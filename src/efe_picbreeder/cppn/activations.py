@@ -43,6 +43,27 @@ def act_identity(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
+# Picbreeder-exact zero-centered activation primitives (Kumar et al. 2025 Appendix A.1)
+def act_picbreeder_gaussian(x: torch.Tensor) -> torch.Tensor:
+    """Zero-centered Picbreeder Gaussian: 2 * exp(-x^2) - 1 in (-1, 1]."""
+    return 2.0 * torch.exp(-(x * x)) - 1.0
+
+
+def act_picbreeder_sin(x: torch.Tensor) -> torch.Tensor:
+    """Unscaled Picbreeder sine: sin(x)."""
+    return torch.sin(x)
+
+
+def act_picbreeder_cos(x: torch.Tensor) -> torch.Tensor:
+    """Unscaled Picbreeder cosine: cos(x)."""
+    return torch.cos(x)
+
+
+def act_picbreeder_sigmoid(x: torch.Tensor) -> torch.Tensor:
+    """Zero-centered Picbreeder sigmoid: 2 / (1 + exp(-x)) - 1 in (-1, 1)."""
+    return 2.0 * torch.sigmoid(x) - 1.0
+
+
 ACTIVATION_NAMES: tuple[str, ...] = (
     "gaussian",
     "sin",
@@ -67,7 +88,33 @@ ACTIVATION_FNS: tuple[Callable[[torch.Tensor], torch.Tensor], ...] = (
     act_identity,
 )
 
+PICBREEDER_ACTIVATION_FNS: tuple[Callable[[torch.Tensor], torch.Tensor], ...] = (
+    act_picbreeder_gaussian,
+    act_picbreeder_sin,
+    act_picbreeder_cos,
+    act_tanh,
+    act_picbreeder_sigmoid,
+    act_abs,
+    act_identity,
+)
+
+ACTIVATION_PRESETS: dict[str, tuple[Callable[[torch.Tensor], torch.Tensor], ...]] = {
+    "default": ACTIVATION_FNS,
+    "picbreeder": PICBREEDER_ACTIVATION_FNS,
+}
+
 NUM_ACTIVATIONS: int = len(ACTIVATION_FNS)
+
+
+def get_activation_fns(
+    preset: str = "default",
+) -> tuple[Callable[[torch.Tensor], torch.Tensor], ...]:
+    """Return the activation function tuple for a preset ('default' or 'picbreeder')."""
+    if preset not in ACTIVATION_PRESETS:
+        raise ValueError(
+            f"Unknown activation_preset '{preset}'. Valid options: {tuple(ACTIVATION_PRESETS.keys())}"
+        )
+    return ACTIVATION_PRESETS[preset]
 
 
 def get_activation_ids(names: list[str]) -> list[int]:

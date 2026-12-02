@@ -25,6 +25,7 @@ htmlcov/
 runs/
 outputs/*/runs/
 outputs/ufr_forgetting/runs/
+outputs/kumar_alignment/models/
 outputs/*/checkpoints/
 outputs/**/checkpoints/
 
@@ -41,6 +42,8 @@ outputs/**/checkpoints/
 !outputs/weight_space/summary.json
 !outputs/ufr_forgetting/ufr_forgetting_results.png
 !outputs/ufr_forgetting/summary.json
+!outputs/kumar_alignment/summary.json
+!outputs/kumar_alignment/*.png
 
 # OS & IDE files
 .DS_Store

@@ -71,7 +71,7 @@ pip install -e ".[dev]"
 
 ### Run Unit & Integration Tests
 ```bash
-pytest
+pytest  # 79/79 unit & integration tests
 ```
 
 ### Phase 3: Mandatory Observer Sanity Checks
@@ -85,12 +85,21 @@ python scripts/run_sanity_checks.py --device auto --render-size 112 --seed 0
 # Recommended compute-matched default: Multi-Scale RFF-BLR + DINOv2-S/14 + HSV color space
 python scripts/run_evolution.py --config configs/rff_dinov2_hsv.yaml --seed 42 --generations 100
 
+# Opt-in Kumar et al. (2025) App. A.1-A.2 Picbreeder-Exact preset (zero-centered acts, d=1.4r, picbreeder_hsv)
+python scripts/run_evolution.py --config configs/picbreeder_exact_rff.yaml --seed 42 --generations 100
+
 # Dual-backbone perceptual lens: DINOv2 + CLIP fused on S^{895}
 python scripts/run_evolution.py --config configs/rff_dinov2_clip.yaml --seed 42 --generations 100
 
 # RGB baseline & neural RND ensemble variant
 python scripts/run_evolution.py --config configs/default_rff_dinov2.yaml --seed 42 --generations 100
 python scripts/run_evolution.py --config configs/ensemble_rnd_dinov2.yaml --seed 42 --generations 100
+```
+
+### Phase 8: Kumar et al. (2025) Exact Protocol Alignment
+```bash
+# Lossless NEAT -> Dense MLP layerization, high-PSNR SGD & ReLU twins, PCA symmetry, column sweeps & dense forgetting
+python scripts/run_kumar_alignment.py --workers 6
 ```
 
 ### Phase 4: Controlled Multi-Seed Ablation Suite
@@ -238,7 +247,39 @@ python scripts/launch_explorer.py --host 127.0.0.1 --port 8765 --no-browser
 
 ---
 
-## 11. Scale-Up: Google Colab Cloud GPU & Zen 5 CPU Overnight Runner
+## 11. Phase 8: Kumar et al. (2025) Exact Protocol Alignment
+
+To eliminate the under-trained sparse-SGD confound and align strictly with Kumar, Clune, Lehman & Stanley (2025, Appendices A–F) and Lehman & Stanley (2026), we implemented lossless NEAT-to-dense-MLP layerization (`LayerizedCPPN`, `max_abs_diff <= 3.5e-6` across all 3 deep HSV Hero seeds `42, 137, 256`), trained identical-capacity **Layerized SGD Twins** (App. C, mean **`39.59 dB`** PSNR; `42.2 dB` on Seed 42) and **ReLU-Only MLPs** (App. E, mean **`40.69 dB`** PSNR; `42.0 dB` on Seeds 42 & 256), and added an opt-in Appendix A.1–A.2 **Picbreeder-Exact preset** ([`configs/picbreeder_exact_rff.yaml`](configs/picbreeder_exact_rff.yaml): zero-centered activations excluding `abs`, radial scaling $d = 1.4\sqrt{x^2+y^2}$, and `picbreeder_hsv` mapping $\text{hsv2rgb}(h \bmod 1, \text{clip}(s,0,1), \text{clip}(|v|,0,1))$). Full analysis in [KUMAR_ALIGNMENT_REPORT.md](KUMAR_ALIGNMENT_REPORT.md) and [`outputs/kumar_alignment/summary.json`](outputs/kumar_alignment/summary.json):
+
+| Diagnostic Metric (3-Seed `mean ± std`) | Layerized EFE Hero | Layerized SGD Twin (App. C) | ReLU-Only MLP (App. E) |
+| :--- | :---: | :---: | :---: |
+| **Target PSNR (dB $\uparrow$)** | **Exact ($\infty$)** | `39.59 ± 3.55` | `40.69 ± 1.87` |
+| **Novel Latent Maps (`\|ρ\| ≤ 0.98`, $\downarrow$)** | **`11.7 ± 1.9` (11.2%)** | `95.3 ± 26.0` (80.6%, **8.2×**) | `71.0 ± 29.3` (60.7%, **6.1×**) |
+| **PCA-Basis Hidden Symmetry $L_{\text{sym}}$ ($\downarrow$)** | **`1.247 ± 0.166`** | `1.617 ± 0.039` | `1.654 ± 0.218` |
+| **Col-Sweep Path Straightness ($R=16$, $\uparrow$)** | `0.234 ± 0.096` *(S42: **0.369**)* | `0.244 ± 0.081` *(S42: 0.347)* | `0.157 ± 0.028` *(act: 0.213)* |
+| **Col-Sweep Mid-Sweep Jitter ($\downarrow$)** | **`0.0027 ± 0.0011`** | `0.0034 ± 0.0017` | `0.0059 ± 0.0017` |
+| **Col-Sweep Min Identity Retention ($\uparrow$)** | `0.757 ± 0.104` *(S42: **0.896**)* | `0.751 ± 0.012` *(S42: 0.767)* | `0.844 ± 0.019`* *(act: 0.775)* |
+| **Col-Sweep Symmetry Energy $E_{\text{sym}}$ ($\downarrow$)** | **`1.556 ± 0.210`** | `1.686 ± 0.154` | `1.761 ± 0.101` |
+| **Dense Masked Forgetting MSE on $\bar{M}$ ($\downarrow$)** | `0.0139 ± 0.0013` | **`0.0114 ± 0.0030`** | `0.0125 ± 0.0034` |
+| **Dense Masked DINOv2 Cosine Drift ($\downarrow$)** | `0.369 ± 0.249` | **`0.192 ± 0.053`** | `0.249 ± 0.141` |
+
+*\*25% of sampled ReLU columns are dead neurons (`12.0/16` active vs. `16/16` for EFE & SGD), inflating all-16 ReLU Identity Retention (`0.844` all vs. `0.775` active).*
+
+**Key Findings:**
+1. **8.2× Fewer Novel Latent Maps & True Basis-Independent Symmetry:** Even at 42 dB pixel-identical PSNR, dense SGD fills **80.6%** of hidden slots with fractured blotches vs. **11.2%** for Layerized EFE (**8.2×** fewer novel maps), and orthonormal layer-wise **PCA** fails to recover symmetry (`PCA L_sym = 1.617` SGD / `1.654` ReLU vs. **`1.247`** EFE, lower on all 3 seeds).
+2. **Cleaner Basis-Agnostic Layer-Column Articulation:** Across paired random `(layer_idx, col_idx, u)` perturbations, Layerized EFE achieves lower spatial jitter (`0.0027` vs. `0.0034` / `0.0059`), lower sweep symmetry energy (`1.556` vs. `1.686` / `1.761`), and leads on deep Seed 42 in Straightness (`0.369` vs. `0.347` / `0.118`) and Min Identity Retention (`0.896` vs. `0.767`).
+3. **The `UFR+X` Free-Capacity Forgetting Discovery:** Whereas sparse-topology fine-tuning in Phase 7A yielded **1.70× lower forgetting** on deep Seed 42, fine-tuning the full dense `LayerizedCPPN` with Adam reverses held-out MSE (`0.0139` vs. `0.0114` SGD) because Adam immediately activates `>90%` exact-zero off-support dense weights on step 1 and the discontinuous half-canvas mask rewards spatially fractured circuits—directly corroborating Lehman & Stanley (2026)'s `UFR+X` free-capacity effect.
+4. **CLI & Artifacts:** Run `python scripts/run_kumar_alignment.py` · [Report](KUMAR_ALIGNMENT_REPORT.md) · [Internal Feature Maps & PCA (Seed 42)](outputs/kumar_alignment/internal_feature_maps_seed42.png) · [Column Sweeps (Seed 42)](outputs/kumar_alignment/column_sweeps_seed42.png) · [3-Seed Metrics](outputs/kumar_alignment/kumar_metrics_3seed.png) · [Raw Summary](outputs/kumar_alignment/summary.json)
+
+![Phase 8 Internal Feature Maps & Layer-PCA (Seed 42)](outputs/kumar_alignment/internal_feature_maps_seed42.png)
+
+![Phase 8 Basis-Agnostic Layer-Column Sweeps (Seed 42)](outputs/kumar_alignment/column_sweeps_seed42.png)
+
+![Phase 8 3-Seed Kumar Alignment Metrics](outputs/kumar_alignment/kumar_metrics_3seed.png)
+
+---
+
+## 12. Scale-Up: Google Colab Cloud GPU & Zen 5 CPU Overnight Runner
 
 ### Google Colab Cloud GPU (T4 / L4 / A100)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/cdenn016/PicBreeder_EFE/blob/main/notebooks/EFE_Picbreeder_Colab_GPU.ipynb)
@@ -266,15 +307,15 @@ python scripts/run_overnight_cpu.py --seeds 42 137 256 512 1024 --generations 50
 
 ---
 
-## 12. Phase 7C: LaTeX Preprint
+## 13. LaTeX Preprint
 
-The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–7 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, and Hybrid EFE) are located at:
+The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–8 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, and Phase 8 Kumar exact protocol alignment) are located at:
 - LaTeX source: [`../Research/manuscripts/efe_picbreeder/main.tex`](../Research/manuscripts/efe_picbreeder/main.tex)
 - Compiled PDF: [`../Research/manuscripts/efe_picbreeder/main.pdf`](../Research/manuscripts/efe_picbreeder/main.pdf)
 
 ---
 
-## 13. Repository Structure & Documentation
+## 14. Repository Structure & Documentation
 
 ```text
 EFE_Picbreeder/
@@ -285,10 +326,11 @@ EFE_Picbreeder/
 ├── PHASE5_REPORT.md           # Phase 5 multi-backbone fusion & jitter sweep report
 ├── WEIGHT_SPACE_REPORT.md     # Phase 6 weight-space disentanglement (UFR vs. FER) report
 ├── UFR_FORGETTING_REPORT.md   # Phase 7A 3-seed basis-agnostic UFR & forgetting report
+├── KUMAR_ALIGNMENT_REPORT.md  # Phase 8 Kumar et al. (2025) exact protocol alignment report
 ├── pyproject.toml             # Package metadata & dependencies
-├── configs/                   # YAML experiment configs (RFF-BLR, RND, baselines, CPU overnight)
+├── configs/                   # YAML experiment configs (RFF-BLR, Picbreeder-exact, RND, baselines, CPU overnight)
 ├── notebooks/                 # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)
 ├── src/efe_picbreeder/        # Core package (cppn, encoder, observer, engine, diagnostics, app)
-├── scripts/                   # CLI runners (evolution, sanity checks, ablations, phase 5-7, overnight CPU, explorer)
-└── tests/                     # Pytest suite (60 tests)
+├── scripts/                   # CLI runners (evolution, sanity checks, ablations, phases 5-8, overnight CPU, explorer)
+└── tests/                     # Pytest suite (79 tests)
 ```

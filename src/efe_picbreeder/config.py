@@ -19,7 +19,7 @@ class CPPNConfig:
     """Configuration for CPPN spatial grid, output mode, and activation set."""
 
     render_size: int = 112
-    color_mode: str = "rgb"  # "rgb" or "hsv"
+    color_mode: str = "rgb"  # "rgb", "hsv", or "picbreeder_hsv"
     num_inputs: int = 4  # (x, y, d, b)
     num_outputs: int = 3  # (r, g, b) or (h, s, v)
     activations: list[str] = field(
@@ -36,6 +36,8 @@ class CPPNConfig:
     init_hidden_nodes: int = 2
     init_weight_std: float = 1.0
     init_bias_std: float = 0.5
+    activation_preset: str = "default"  # "default" or "picbreeder" (Kumar et al. 2025 App. A.1)
+    radial_scale: float = 1.0  # 1.0 (default) or 1.4 (Kumar et al. 2025 App. A.2)
 
 
 @dataclass

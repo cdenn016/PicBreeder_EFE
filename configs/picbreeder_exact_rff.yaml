@@ -1,0 +1,56 @@
+# Picbreeder-Exact Preset (Kumar et al. 2025 Appendix A.1-A.2):
+# Zero-centered Picbreeder activations, d = 1.4*sqrt(x^2 + y^2), picbreeder_hsv color mapping,
+# Exact RFF-BLR observer + Frozen DINOv2-S/14 (CPU BF16 enabled).
+evolution:
+  pop_size: 48
+  generations: 300
+  seed: 42
+  device: auto
+
+cppn:
+  render_size: 112
+  color_mode: picbreeder_hsv
+  activation_preset: picbreeder
+  radial_scale: 1.4
+  activations:
+    - gaussian
+    - sin
+    - cos
+    - tanh
+    - sigmoid
+    - identity
+  init_hidden_nodes: 2
+
+selection:
+  mode: boltzmann
+  num_parents: 12
+  beta: 2.0
+  adaptive_beta: false
+
+encoder:
+  backend: dinov2
+  model_name: facebook/dinov2-small
+  dinov2_pool: cls
+  use_amp_bf16: true
+  cpu_bf16: true
+  sigma0_sq: 0.05
+  alpha_jit: 2.0
+  jitter_views: 2
+  jitter_max_shift_px: 1.0
+
+observer:
+  kind: rff_blr
+  rff_dim: 1024
+  rff_lengthscales: [0.4, 0.8, 1.4]
+  prior_precision: 1.0
+  cholesky_refresh_interval: 50
+  preseed_trivial: true
+  sigma0_sq: 0.05
+
+diagnostics:
+  output_dir: outputs/picbreeder_exact
+  exp_name: picbreeder_exact_rff
+  grid_interval: 25
+  checkpoint_interval: 50
+  revisit_min_gen_gap: 20
+  revisit_cos_threshold: 0.95

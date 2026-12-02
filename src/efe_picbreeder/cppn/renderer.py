@@ -5,21 +5,28 @@ from __future__ import annotations
 import torch
 
 from efe_picbreeder.config import CPPNConfig
-from efe_picbreeder.cppn.activations import ACTIVATION_FNS, NUM_ACTIVATIONS
+from efe_picbreeder.cppn.activations import NUM_ACTIVATIONS, get_activation_fns
 from efe_picbreeder.cppn.genome import Genome, NodeKind
 
 
-def make_coordinate_grid(render_size: int, device: torch.device) -> torch.Tensor:
+def make_coordinate_grid(
+    render_size: int,
+    device: torch.device,
+    radial_scale: float = 1.0,
+) -> torch.Tensor:
     """Create normalized 4-channel spatial coordinate grid (x, y, d, b) of shape (H*W, 4).
 
     - x in [-1, 1] (horizontal)
     - y in [-1, 1] (vertical)
-    - d = sqrt(x^2 + y^2) in [0, sqrt(2)] (radial distance)
+    - d = radial_scale * sqrt(x^2 + y^2) (radial distance; radial_scale=1.4 matches
+      Kumar et al. 2025 Appendix A.2)
     - b = 1.0 (constant bias)
     """
     coords = torch.linspace(-1.0, 1.0, steps=render_size, device=device, dtype=torch.float32)
     yy, xx = torch.meshgrid(coords, coords, indexing="ij")
     dd = torch.sqrt(xx * xx + yy * yy)
+    if radial_scale != 1.0:
+        dd = dd * float(radial_scale)
     bb = torch.ones_like(xx)
     grid = torch.stack([xx, yy, dd, bb], dim=-1)  # (H, W, 4)
     return grid.reshape(render_size * render_size, 4)
@@ -59,12 +66,20 @@ class CPPNRenderer:
     def __init__(self, cfg: CPPNConfig, device: torch.device) -> None:
         self.cfg = cfg
         self.device = device
-        self._grid_cache: dict[int, torch.Tensor] = {}
+        # Validate activation_preset eagerly so misconfigured presets fail fast
+        get_activation_fns(cfg.activation_preset)
+        self._grid_cache: dict[tuple[int, float], torch.Tensor] = {}
 
     def _get_grid(self, render_size: int) -> torch.Tensor:
-        if render_size not in self._grid_cache:
-            self._grid_cache[render_size] = make_coordinate_grid(render_size, self.device)
-        return self._grid_cache[render_size]
+        scale = float(self.cfg.radial_scale)
+        key = (render_size, scale)
+        if key not in self._grid_cache:
+            self._grid_cache[key] = make_coordinate_grid(
+                render_size,
+                self.device,
+                radial_scale=scale,
+            )
+        return self._grid_cache[key]
 
     @torch.no_grad()
     def render_batch(
@@ -122,6 +137,7 @@ class CPPNRenderer:
         out_indices = out_indices.to(self.device)
 
         # 2. Vectorized topological-layer forward pass
+        act_fns = get_activation_fns(self.cfg.activation_preset)
         grid = self._get_grid(size)  # (P, 4)
         state = torch.zeros((batch_size, num_pixels, n_max), dtype=torch.float32, device=self.device)
         state[:, :, : self.cfg.num_inputs] = grid.unsqueeze(0)
@@ -133,7 +149,7 @@ class CPPNRenderer:
             for a in range(NUM_ACTIVATIONS):
                 mask = active & (act_id == a)
                 if mask.any():
-                    state = torch.where(mask.unsqueeze(1), ACTIVATION_FNS[a](pre), state)
+                    state = torch.where(mask.unsqueeze(1), act_fns[a](pre), state)
 
         # 3. Gather output channels -> (B, 3, H, W) in [0, 1]
         gather_idx = out_indices.unsqueeze(1).expand(batch_size, num_pixels, self.cfg.num_outputs)
@@ -150,7 +166,15 @@ class CPPNRenderer:
             s = torch.sigmoid(raw_out[:, 1:2, :, :])
             v = torch.sigmoid(raw_out[:, 2:3, :, :])
             return hsv_to_rgb(torch.cat([h, s, v], dim=1))
-        raise ValueError(f"Unknown color_mode '{self.cfg.color_mode}'. Expected 'rgb' or 'hsv'.")
+        if self.cfg.color_mode == "picbreeder_hsv":
+            h = raw_out[:, 0:1, :, :] % 1.0
+            s = raw_out[:, 1:2, :, :].clamp(0.0, 1.0)
+            v = raw_out[:, 2:3, :, :].abs().clamp(0.0, 1.0)
+            return hsv_to_rgb(torch.cat([h, s, v], dim=1))
+        raise ValueError(
+            f"Unknown color_mode '{self.cfg.color_mode}'. "
+            "Expected 'rgb', 'hsv', or 'picbreeder_hsv'."
+        )
 
     @torch.no_grad()
     def render_single_reference(
@@ -159,6 +183,7 @@ class CPPNRenderer:
         render_size: int | None = None,
     ) -> torch.Tensor:
         """Unbatched node-by-node topological reference evaluator for unit testing."""
+        act_fns = get_activation_fns(self.cfg.activation_preset)
         size = self.cfg.render_size if render_size is None else render_size
         grid = self._get_grid(size)  # (P, 4)
         depths = genome.topological_depths()
@@ -181,7 +206,7 @@ class CPPNRenderer:
                 acc = torch.full((size * size,), node.bias, dtype=torch.float32, device=self.device)
                 for src, w in incoming[nid]:
                     acc = acc + w * values[src]
-                values[nid] = ACTIVATION_FNS[node.activation_id](acc)
+                values[nid] = act_fns[node.activation_id](acc)
 
         outs = torch.stack([values[oid] for oid in genome.output_ids()], dim=0)  # (3, P)
         raw_out = outs.reshape(1, self.cfg.num_outputs, size, size)
