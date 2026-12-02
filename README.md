@@ -71,7 +71,7 @@ pip install -e ".[dev]"
 
 ### Run Unit & Integration Tests
 ```bash
-pytest  # 79/79 unit & integration tests
+pytest  # 91/91 unit & integration tests
 ```
 
 ### Phase 3: Mandatory Observer Sanity Checks
@@ -100,6 +100,15 @@ python scripts/run_evolution.py --config configs/ensemble_rnd_dinov2.yaml --seed
 ```bash
 # Lossless NEAT -> Dense MLP layerization, high-PSNR SGD & ReLU twins, PCA symmetry, column sweeps & dense forgetting
 python scripts/run_kumar_alignment.py --workers 6
+```
+
+### Phase 9 & 10: Semantic Emergence Audit & EoT-Hardened Multi-Niche Branching EFE
+```bash
+# Phase 9: 2,736-image pure-epistemic CLIP audit + 3-regime (Pure EFE vs. Broad Semantic EFE vs. Fixed-Goal Skull) benchmark
+python scripts/run_semantic_emergence.py --seed 42 --pop-size 48 --num-parents 12 --generations 100 --render-size 112 --jitter-views 1
+
+# Phase 10: EoT-Hardened Semantic EFE (64 concrete concepts vs. 10 abstract/symmetry controls) + Multi-Niche Branching Archive
+python scripts/run_branching_efe.py --generations 120 --render-size 112 --pop-size 48 --num-parents 12 --seed 42 --output-dir outputs/phase10_branching
 ```
 
 ### Phase 4: Controlled Multi-Seed Ablation Suite
@@ -279,7 +288,53 @@ To eliminate the under-trained sparse-SGD confound and align strictly with Kumar
 
 ---
 
-## 12. Scale-Up: Google Colab Cloud GPU & Zen 5 CPU Overnight Runner
+## 12. Phase 9: Goal-Free Semantic Emergence vs. Fixed-Goal `"Seek a Skull"`
+
+Do recognizable objects emerge under pure epistemic BALD ($\lambda_{\text{prag}}=0$), and how does adding a **broad, target-free Active Inference pragmatic prior** compare to **fixed-goal objective search** (`"a drawing of a skull"`) on both recognizability and Kumar-exact UFR vs. FER structure? Full analysis in [SEMANTIC_EMERGENCE_REPORT.md](SEMANTIC_EMERGENCE_REPORT.md) and [`outputs/semantic_emergence/summary.json`](outputs/semantic_emergence/summary.json):
+
+- **Pure-Epistemic Archive Audit (`N = 2,736`):** Across all archived pure-epistemic genomes, frozen CLIP assigns a negative mean Objectness Margin (`-0.0297`, only `4.2%` positive). Pure epistemic BALD excels at shift-stable abstract geometry and proto-eyes/spirals, NOT recognizable skulls or butterflies (the #1 `"skull"` match across all 2,736 images is a solid black canvas, correctly rejected by `margin = -0.0051`).
+- **3-Regime Controlled Benchmark (100 gens, seed 42, `pop=48`, `M=12`, HSV, `112×112`):**
+
+| Metric (100 Gens, 1,200 Winners) | Regime 1: Pure Epistemic EFE ($\lambda_{\text{prag}}=0$) | Regime 2: Broad Goal-Free Semantic EFE ($\lambda_{\text{prag}}=1.0$) | Regime 3: Fixed-Goal `"Seek a Skull"` ($\lambda_{\text{epi}}=0$) |
+| :--- | ---: | ---: | ---: |
+| **Mean / Max Objectness Margin** | `-0.0293` / `+0.0197` | **`-0.0149`** / **`+0.0340`** | `-0.0217` / `+0.0279` |
+| **Positive Objectness (`margin > 0`, all / final)** | `4.1%` / `0.0%` | **`17.4%` (`4.3×`) / `25.0%`** | `8.5%` / `16.7%` |
+| **Distinct Concepts (`m > 0`)** | `8` | **`11`** | `10` *(final: `1`)* |
+| **DINOv2 / CLIP Archive eRank ($\uparrow$)** | `86.44` / `42.38` | **`87.25`** / **`47.83`** | `49.54` (`-43%`) / `44.95` |
+| **Late Revisit Rate (Gens 20–99, $\downarrow$)** | **`0.000`** | **`0.000`** | **`0.821`** *(stuck)* |
+| **Final Pop NEAT Complexity (`N / E / D`)** | `12.9 N / 30.2 E / D=6.1` | **`18.2 N / 40.6 E / D=7.3`** | `9.1 N / 15.6 E / D=3.6` *(frozen)* |
+| **Layerized Novel Maps (Top-5, $\downarrow$)** | `17.5%` | **`16.6%`** | `29.0%` |
+| **Top-1 Layer-Column Mid-Sweep Jitter ($\downarrow$)** | **`0.0006`** | **`0.0010`** | **`0.0078` (`13.0×` worse)** |
+
+Fixed-Goal `"Seek a Skull"` collapses into a **deceptive maroon U-cavity with a neon HSV rim** (`82.1%` late revisit rate, `13.0×` higher Top-1 sweep jitter, frozen at 9 nodes), whereas **Broad Goal-Free Semantic EFE** quadruples positive objectness yield (`4.3×`), maximizes DINOv2 & CLIP diversity with `0.0%` revisit, and preserves UFR internal compactness (`16.6%` novel hidden maps).
+
+![Phase 9 Three Regimes Gallery](outputs/semantic_emergence/three_regimes_gallery.png)
+
+---
+
+## 13. Phase 10: EoT-Hardened Semantic EFE + Multi-Niche Picbreeder Branching Archive
+
+Closing the un-jittered pragmatic loophole and symmetry prompt-hijacking identified in Phase 9, Phase 10 introduces:
+1. **`EoTSemanticEfeObserver` (`src/efe_picbreeder/observer/semantic_efe.py`):** Fuses exact `RffBlrObserver` epistemic BALD $I_t^{\text{DINOv2}}(o_i; \theta)$ with an **Expectation-Over-Transformations (EoT) + Ambiguity-Penalized** CLIP pragmatic prior across **64 concrete object concepts** contrasted against **10 abstract/symmetry controls** (explicitly including `"a symmetric geometric mandala"` and `"a colorful kaleidoscope pattern"`):
+   $$u_{\text{EoT}}(o_i) = \frac{1}{V+1}\sum_{v=0}^{V} u_{\text{broad}}\!\left(z_{\text{clip}}(\mathcal{T}_v(o_i))\right) - \gamma_{\text{amb}} \cdot \operatorname{Var}_{v}\!\left[u_{\text{broad}}\!\left(z_{\text{clip}}(\mathcal{T}_v(o_i))\right)\right], \qquad \text{Score}(o_i) = \tilde{I}_t^{\text{DINOv2}}(o_i; \theta) + \lambda_{\text{prag}} \cdot \tilde{u}_{\text{EoT}}(o_i).$$
+2. **`MultiNicheBranchingArchive` & `BranchingEvolutionRunner` (`src/efe_picbreeder/engine/branching_archive.py`):** Maintains per-concept elite niches (`eot_margin > 0`, top-3 elites/concept) plus an open-ended epistemic frontier pool, periodically injecting stepping-stone parents from **under-explored niches** into the breeding pool so multiple recognizable lineages co-evolve without one motif crowding out the population.
+
+**120-Generation Live Verification Run** (`seed=42`, `pop=48`, `M=12`, `112×112`, HSV, `cpu_bf16=True`, `jitter_views=1`, `gamma_amb=50.0`, **`153.3 s`** on CPU; config [`configs/semantic_branching_efe.yaml`](configs/semantic_branching_efe.yaml), summary [`outputs/phase10_branching/summary.json`](outputs/phase10_branching/summary.json)):
+
+| Metric | Phase 10 EoT Semantic EFE + Multi-Niche Branching (120 Gens) |
+| :--- | ---: |
+| **Discovered Positive-Margin Concept Niches** | **`30`** *(79 elites, 69 branch injections — 2.7× Phase 9)* |
+| **Winner EoT Margin (Mean / Max / Positive %)** | **`-0.0125`** / **`+0.0333`** *(archive max `+0.0366`)* / **`18.9%`** *(final gen `25.0%`)* |
+| **EoT Across-View Variance ($\text{mean } \operatorname{Var}_v[u_{\text{broad}}]$)** | **`2.38 × 10⁻⁷`** *(clean, zero neon-rim aliasing)* |
+| **Archive Effective Rank (DINOv2 / CLIP)** | **`98.15`** *(KoLeo `-0.519`)* / **`56.87`** *(KoLeo `-1.503`)* |
+| **Late Revisit Rate (lag $\ge 10$)** | **`0.0015`** *(0.15%, near-zero)* |
+| **Top Discovered Concepts** | `moon (+0.037)`, `sword (+0.033)`, `frog (+0.032)`, `eye (+0.028)`, `shield (+0.028)`, `human face (+0.025)`, `robot face (+0.025)`, `cactus`, `rabbit`, `bee`, `seashell`, `guitar`, `alien face`, `whale`, `sun`, `bat` |
+
+![Phase 10 512x512 Multi-Niche Discovered-Concept Showcase](outputs/phase10_branching/branching_showcase_512.png)
+
+---
+
+## 14. Scale-Up: Google Colab Cloud GPU & Zen 5 CPU Overnight Runner
 
 ### Google Colab Cloud GPU (T4 / L4 / A100)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/cdenn016/PicBreeder_EFE/blob/main/notebooks/EFE_Picbreeder_Colab_GPU.ipynb)
@@ -289,6 +344,7 @@ Launch [`notebooks/EFE_Picbreeder_Colab_GPU.ipynb`](notebooks/EFE_Picbreeder_Col
 - **5-Seed × 1,000-Gen `224×224` Controlled Ablations** (`SEEDS = [42, 137, 256, 512, 1024]`, `POP_SIZE = 64`, `M = 16`)
 - **Deep 1,000-Gen HSV Hero Run & `512×512` Gallery** (stepping-stone poster, branching phylogeny tree, timelapse GIF)
 - **Deep UFR vs. FER Weight-Space & Catastrophic Forgetting Suite** + one-click `.zip` artifact download
+- **Phase 10 EoT-Hardened Semantic EFE + Multi-Niche Branching** (`500–2,000` gens @ `224×224`, `pop=64`, `512×512` Discovered-Concept Showcase, `--resume` safe)
 
 ### Local Zen 5 CPU BF16 Optimization & Overnight Scale-Up
 On AVX-512 BF16-capable CPUs (measured on **AMD Ryzen 9 9900X**, 12 physical cores, `facebook/dinov2-small`), `cpu_bf16: true` (enabled by default) combined with single-shift spatial jitter (`jitter_views: 1`) delivers up to **2.20×** encoder speedup with $>0.9995$ cosine fidelity to FP32:
@@ -307,30 +363,31 @@ python scripts/run_overnight_cpu.py --seeds 42 137 256 512 1024 --generations 50
 
 ---
 
-## 13. LaTeX Preprint
+## 15. LaTeX Preprint
 
-The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–8 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, and Phase 8 Kumar exact protocol alignment) are located at:
+The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–9 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, and Phase 9 goal-free semantic emergence) are located at:
 - LaTeX source: [`../Research/manuscripts/efe_picbreeder/main.tex`](../Research/manuscripts/efe_picbreeder/main.tex)
 - Compiled PDF: [`../Research/manuscripts/efe_picbreeder/main.pdf`](../Research/manuscripts/efe_picbreeder/main.pdf)
 
 ---
 
-## 14. Repository Structure & Documentation
+## 16. Repository Structure & Documentation
 
 ```text
 EFE_Picbreeder/
-├── README.md                  # Project overview, math, quickstart, and benchmark results
-├── RESEARCH_NOTES.md          # Literature audit, observer proofs, hardware profiling
-├── ARCHITECTURE.md            # System design, module interfaces, verification protocol
-├── ABLATION_REPORT.md         # Phase 4 controlled 5-regime ablation report
-├── PHASE5_REPORT.md           # Phase 5 multi-backbone fusion & jitter sweep report
-├── WEIGHT_SPACE_REPORT.md     # Phase 6 weight-space disentanglement (UFR vs. FER) report
-├── UFR_FORGETTING_REPORT.md   # Phase 7A 3-seed basis-agnostic UFR & forgetting report
-├── KUMAR_ALIGNMENT_REPORT.md  # Phase 8 Kumar et al. (2025) exact protocol alignment report
-├── pyproject.toml             # Package metadata & dependencies
-├── configs/                   # YAML experiment configs (RFF-BLR, Picbreeder-exact, RND, baselines, CPU overnight)
-├── notebooks/                 # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)
-├── src/efe_picbreeder/        # Core package (cppn, encoder, observer, engine, diagnostics, app)
-├── scripts/                   # CLI runners (evolution, sanity checks, ablations, phases 5-8, overnight CPU, explorer)
-└── tests/                     # Pytest suite (79 tests)
+├── README.md                    # Project overview, math, quickstart, and benchmark results
+├── RESEARCH_NOTES.md            # Literature audit, observer proofs, hardware profiling
+├── ARCHITECTURE.md              # System design, module interfaces, verification protocol
+├── ABLATION_REPORT.md           # Phase 4 controlled 5-regime ablation report
+├── PHASE5_REPORT.md             # Phase 5 multi-backbone fusion & jitter sweep report
+├── WEIGHT_SPACE_REPORT.md       # Phase 6 weight-space disentanglement (UFR vs. FER) report
+├── UFR_FORGETTING_REPORT.md     # Phase 7A 3-seed basis-agnostic UFR & forgetting report
+├── KUMAR_ALIGNMENT_REPORT.md    # Phase 8 Kumar et al. (2025) exact protocol alignment report
+├── SEMANTIC_EMERGENCE_REPORT.md # Phase 9 goal-free semantic emergence vs. fixed-goal report
+├── pyproject.toml               # Package metadata & dependencies
+├── configs/                     # YAML experiment configs (RFF-BLR, Picbreeder-exact, Semantic Branching, RND, baselines)
+├── notebooks/                   # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)
+├── src/efe_picbreeder/          # Core package (cppn, encoder, observer, engine, diagnostics, app)
+├── scripts/                     # CLI runners (evolution, sanity checks, ablations, phases 5-10, overnight CPU, explorer)
+└── tests/                       # Pytest suite (91 tests)
 ```

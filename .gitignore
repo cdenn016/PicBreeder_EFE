@@ -44,6 +44,19 @@ outputs/**/checkpoints/
 !outputs/ufr_forgetting/summary.json
 !outputs/kumar_alignment/summary.json
 !outputs/kumar_alignment/*.png
+!outputs/semantic_emergence/summary.json
+!outputs/semantic_emergence/*.png
+!outputs/phase10_branching/summary.json
+!outputs/phase10_branching/branching_showcase_512.png
+
+# Ignore raw per-gen grids, plots, metrics, and checkpoints inside phase10_branching
+outputs/phase10_branching/grids/
+outputs/phase10_branching/plots/
+outputs/phase10_branching/metrics.jsonl
+outputs/phase10_branching/lineage.json
+outputs/phase10_branching/config.yaml
+outputs/phase10_branching/config.json
+outputs/semantic_emergence/runs/
 
 # OS & IDE files
 .DS_Store

@@ -1,0 +1,1022 @@
+"""Phase 10: Multi-Niche Picbreeder Branching Archive & Branching Evolution Runner.
+
+Implements:
+1. ``MultiNicheBranchingArchive``:
+   - Maintains per-concept elite niches keyed by top-matching concrete concept
+     when ``eot_margin > margin_threshold`` (keeping top-K elites per concept).
+   - Maintains an open-ended epistemic frontier pool for high-BALD stepping-stone
+     genomes before they cross the positive-margin threshold.
+   - Supports **Picbreeder-style branching**: periodically sampling stepping-stone
+     elites from *under-explored* niches (lowest branch count first) to inject
+     into the breeding pool so multiple independent recognizable lineages
+     co-evolve without one motif crowding out the population.
+
+2. ``BranchingEvolutionRunner``:
+   - Orchestrates CPPN-NEAT + ``MultiBackboneEncoder`` (DINOv2 + CLIP with
+     ``cpu_bf16=True``, ``jitter_views=1``) + ``EoTSemanticEfeObserver`` +
+     ``MultiNicheBranchingArchive`` with checkpointing and ``--resume`` support.
+
+3. ``render_branching_showcase``:
+   - Renders a crisp high-resolution (``512x512`` per tile) Discovered-Concept
+     Showcase Grid displaying top diverse niche elites with concept label,
+     EoT margin, generation, and node/edge count.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+
+from efe_picbreeder.config import (
+    ExperimentConfig,
+    resolve_device,
+    seed_everything,
+)
+from efe_picbreeder.cppn import (
+    CPPNRenderer,
+    Genome,
+    InnovationTracker,
+    Speciator,
+    boltzmann_select,
+    create_initial_genome,
+    mutate_genome,
+    reproduce_population,
+)
+from efe_picbreeder.diagnostics import (
+    RunLogger,
+    compute_cppn_complexity,
+    effective_rank,
+    koleo_entropy,
+    mean_pairwise_cosine_distance,
+    revisit_rate,
+    save_generation_grid,
+    save_summary_dashboard,
+)
+from efe_picbreeder.encoder import BaseEncoder, EncodedBatch, MultiBackboneEncoder
+from efe_picbreeder.engine.runner import make_trivial_stimuli
+from efe_picbreeder.observer.semantic_efe import (
+    ABSTRACT_CONTROL_LABELS_10,
+    ABSTRACT_CONTROL_PROMPTS_10,
+    CONCRETE_CONCEPT_LABELS_64,
+    CONCRETE_CONCEPT_PROMPTS_64,
+    EoTSemanticEfeObserver,
+)
+
+
+@dataclass
+class NicheEntry:
+    """An archived stepping-stone or concept-niche elite genome."""
+
+    genome: Genome
+    concept_label: str
+    eot_margin: float
+    u_eot: float
+    bald_score: float
+    generation: int
+    source: str = "niche"  # "niche" or "frontier"
+    num_nodes: int = 0
+    num_conns: int = 0
+    branch_uses: int = 0
+    dino_embedding: torch.Tensor | None = field(default=None, repr=False)
+    clip_embedding: torch.Tensor | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.num_nodes <= 0:
+            self.num_nodes = len(self.genome.nodes)
+        if self.num_conns <= 0:
+            self.num_conns = len(self.genome.enabled_connections())
+
+    def to_meta_dict(self) -> dict[str, Any]:
+        return {
+            "genome_id": self.genome.genome_id,
+            "parent_ids": list(self.genome.parent_ids),
+            "concept_label": self.concept_label,
+            "eot_margin": float(self.eot_margin),
+            "u_eot": float(self.u_eot),
+            "bald_score": float(self.bald_score),
+            "generation": int(self.generation),
+            "source": self.source,
+            "num_nodes": int(self.num_nodes),
+            "num_conns": int(self.num_conns),
+            "branch_uses": int(self.branch_uses),
+        }
+
+
+class MultiNicheBranchingArchive:
+    """Multi-niche concept archive + epistemic frontier pool for Picbreeder branching.
+
+    - Concept niches: keyed by concrete concept label when ``eot_margin > margin_threshold``.
+      Each niche keeps up to ``elites_per_niche`` highest-``eot_margin`` elites.
+    - Frontier pool: keeps up to ``max_frontier_size`` highest-``bald_score`` stepping-stone
+      genomes regardless of margin, preserving open-ended pre-object stepping stones.
+    - Branching: ``sample_branch_parents(k, rng)`` prioritizes under-explored niches
+      (fewest historical branch injections) so no single motif crowds out the population.
+    """
+
+    def __init__(
+        self,
+        margin_threshold: float = 0.0,
+        elites_per_niche: int = 3,
+        max_frontier_size: int = 64,
+    ) -> None:
+        self.margin_threshold = float(margin_threshold)
+        self.elites_per_niche = max(1, int(elites_per_niche))
+        self.max_frontier_size = max(1, int(max_frontier_size))
+
+        self.niches: dict[str, list[NicheEntry]] = {}
+        self.frontier_pool: list[NicheEntry] = []
+        self.branch_counts: dict[str, int] = {}
+        self.niche_discovery_gen: dict[str, int] = {}
+        self.total_insertions: int = 0
+        self.total_branches: int = 0
+
+    @property
+    def num_niches(self) -> int:
+        return len(self.niches)
+
+    @property
+    def total_niche_elites(self) -> int:
+        return sum(len(entries) for entries in self.niches.values())
+
+    def insert(
+        self,
+        genome: Genome,
+        concept_label: str,
+        eot_margin: float,
+        u_eot: float,
+        bald_score: float,
+        generation: int,
+        dino_embedding: torch.Tensor | None = None,
+        clip_embedding: torch.Tensor | None = None,
+    ) -> dict[str, bool]:
+        """Consider a candidate genome for concept-niche and/or epistemic-frontier archiving."""
+        self.total_insertions += 1
+        niche_added = False
+        new_concept = False
+        frontier_added = False
+
+        dino_cpu = dino_embedding.detach().float().cpu().clone() if dino_embedding is not None else None
+        clip_cpu = clip_embedding.detach().float().cpu().clone() if clip_embedding is not None else None
+
+        # 1. Per-concept elite niche insertion when EoT margin exceeds threshold
+        if float(eot_margin) > self.margin_threshold:
+            if concept_label not in self.niches:
+                self.niches[concept_label] = []
+                self.branch_counts.setdefault(concept_label, 0)
+                self.niche_discovery_gen[concept_label] = int(generation)
+                new_concept = True
+
+            bucket = self.niches[concept_label]
+            # Deduplicate by genome_id
+            existing_ids = {e.genome.genome_id for e in bucket}
+            if genome.genome_id not in existing_ids:
+                entry = NicheEntry(
+                    genome=genome.clone(),
+                    concept_label=str(concept_label),
+                    eot_margin=float(eot_margin),
+                    u_eot=float(u_eot),
+                    bald_score=float(bald_score),
+                    generation=int(generation),
+                    source="niche",
+                    dino_embedding=dino_cpu,
+                    clip_embedding=clip_cpu,
+                )
+                if len(bucket) < self.elites_per_niche:
+                    bucket.append(entry)
+                    bucket.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
+                    niche_added = True
+                elif (entry.eot_margin, entry.u_eot) > (bucket[-1].eot_margin, bucket[-1].u_eot):
+                    bucket[-1] = entry
+                    bucket.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
+                    niche_added = True
+
+        # 2. Open-ended epistemic frontier pool (ranked by raw BALD + u_eot tiebreak)
+        frontier_ids = {e.genome.genome_id for e in self.frontier_pool}
+        if genome.genome_id not in frontier_ids:
+            f_entry = NicheEntry(
+                genome=genome.clone(),
+                concept_label=str(concept_label),
+                eot_margin=float(eot_margin),
+                u_eot=float(u_eot),
+                bald_score=float(bald_score),
+                generation=int(generation),
+                source="frontier",
+                dino_embedding=dino_cpu,
+                clip_embedding=clip_cpu,
+            )
+            if len(self.frontier_pool) < self.max_frontier_size:
+                self.frontier_pool.append(f_entry)
+                self.frontier_pool.sort(key=lambda e: (e.bald_score, e.eot_margin), reverse=True)
+                frontier_added = True
+            elif (f_entry.bald_score, f_entry.eot_margin) > (
+                self.frontier_pool[-1].bald_score,
+                self.frontier_pool[-1].eot_margin,
+            ):
+                self.frontier_pool[-1] = f_entry
+                self.frontier_pool.sort(key=lambda e: (e.bald_score, e.eot_margin), reverse=True)
+                frontier_added = True
+
+        return {
+            "niche_added": niche_added,
+            "new_concept": new_concept,
+            "frontier_added": frontier_added,
+        }
+
+    def sample_branch_parents(
+        self,
+        k: int,
+        rng: random.Random,
+        prefer_underexplored: bool = True,
+    ) -> list[NicheEntry]:
+        """Sample up to ``k`` stepping-stone parents for Picbreeder-style branching.
+
+        Prioritizes under-explored concept niches (lowest ``branch_counts`` first,
+        random tie-break) so newly discovered motifs receive breeding slots without
+        being crowded out by dominant niches. Falls back to the epistemic frontier
+        pool when fewer than ``k`` concept niches exist.
+        """
+        if k <= 0:
+            return []
+
+        selected: list[NicheEntry] = []
+        used_genome_ids: set[int] = set()
+
+        if self.niches:
+            concepts = list(self.niches.keys())
+            if prefer_underexplored:
+                # Sort by (branch_count, random tie-breaker)
+                concepts.sort(key=lambda c: (self.branch_counts.get(c, 0), rng.random()))
+            else:
+                rng.shuffle(concepts)
+
+            for concept in concepts:
+                if len(selected) >= k:
+                    break
+                bucket = self.niches[concept]
+                if not bucket:
+                    continue
+                # Pick elite from niche (prefer top elite 70% of the time, else random niche member)
+                if len(bucket) == 1 or rng.random() < 0.7:
+                    chosen = bucket[0]
+                else:
+                    chosen = rng.choice(bucket)
+                if chosen.genome.genome_id in used_genome_ids:
+                    continue
+                chosen.branch_uses += 1
+                self.branch_counts[concept] = self.branch_counts.get(concept, 0) + 1
+                self.total_branches += 1
+                used_genome_ids.add(chosen.genome.genome_id)
+                selected.append(chosen)
+
+        # Fill remaining slots from epistemic frontier pool (least-branched first)
+        if len(selected) < k and self.frontier_pool:
+            frontier_candidates = [
+                e for e in self.frontier_pool if e.genome.genome_id not in used_genome_ids
+            ]
+            if prefer_underexplored:
+                frontier_candidates.sort(key=lambda e: (e.branch_uses, -e.eot_margin, rng.random()))
+            else:
+                rng.shuffle(frontier_candidates)
+            for cand in frontier_candidates[: k - len(selected)]:
+                cand.branch_uses += 1
+                self.total_branches += 1
+                used_genome_ids.add(cand.genome.genome_id)
+                selected.append(cand)
+
+        return selected
+
+    def get_top_diverse_elites(self, max_items: int = 16) -> list[NicheEntry]:
+        """Return #1 elite per discovered concept niche (sorted by EoT margin),
+        supplemented by highest-margin frontier elites if fewer than ``max_items`` niches exist.
+        """
+        results: list[NicheEntry] = []
+        seen_ids: set[int] = set()
+
+        # Best single elite per distinct concept niche
+        niche_bests = [bucket[0] for bucket in self.niches.values() if bucket]
+        niche_bests.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
+        for entry in niche_bests:
+            if len(results) >= max_items:
+                break
+            if entry.genome.genome_id not in seen_ids:
+                results.append(entry)
+                seen_ids.add(entry.genome.genome_id)
+
+        # If fewer than max_items niches, add runner-up niche elites (diverse across concepts)
+        if len(results) < max_items:
+            runner_ups: list[NicheEntry] = []
+            for bucket in self.niches.values():
+                runner_ups.extend(bucket[1:])
+            runner_ups.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
+            for entry in runner_ups:
+                if len(results) >= max_items:
+                    break
+                if entry.genome.genome_id not in seen_ids:
+                    results.append(entry)
+                    seen_ids.add(entry.genome.genome_id)
+
+        # Finally supplement from epistemic frontier pool sorted by EoT margin
+        if len(results) < max_items:
+            frontier_sorted = sorted(
+                self.frontier_pool, key=lambda e: (e.eot_margin, e.u_eot), reverse=True
+            )
+            for entry in frontier_sorted:
+                if len(results) >= max_items:
+                    break
+                if entry.genome.genome_id not in seen_ids:
+                    results.append(entry)
+                    seen_ids.add(entry.genome.genome_id)
+
+        return results
+
+    def summary(self) -> dict[str, Any]:
+        niche_summary = {}
+        for concept, bucket in sorted(
+            self.niches.items(),
+            key=lambda kv: (-kv[1][0].eot_margin if kv[1] else 0.0, kv[0]),
+        ):
+            top = bucket[0]
+            niche_summary[concept] = {
+                "count": len(bucket),
+                "top_eot_margin": float(top.eot_margin),
+                "top_u_eot": float(top.u_eot),
+                "top_gen": int(top.generation),
+                "discovery_gen": int(self.niche_discovery_gen.get(concept, top.generation)),
+                "branch_count": int(self.branch_counts.get(concept, 0)),
+                "top_nodes": int(top.num_nodes),
+                "top_conns": int(top.num_conns),
+            }
+        return {
+            "margin_threshold": self.margin_threshold,
+            "num_niches": self.num_niches,
+            "total_niche_elites": self.total_niche_elites,
+            "frontier_size": len(self.frontier_pool),
+            "total_insertions": self.total_insertions,
+            "total_branches": self.total_branches,
+            "discovered_concepts": list(niche_summary.keys()),
+            "niches": niche_summary,
+        }
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "margin_threshold": self.margin_threshold,
+            "elites_per_niche": self.elites_per_niche,
+            "max_frontier_size": self.max_frontier_size,
+            "niches": self.niches,
+            "frontier_pool": self.frontier_pool,
+            "branch_counts": dict(self.branch_counts),
+            "niche_discovery_gen": dict(self.niche_discovery_gen),
+            "total_insertions": self.total_insertions,
+            "total_branches": self.total_branches,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.margin_threshold = float(state["margin_threshold"])
+        self.elites_per_niche = int(state["elites_per_niche"])
+        self.max_frontier_size = int(state["max_frontier_size"])
+        self.niches = state["niches"]
+        self.frontier_pool = state["frontier_pool"]
+        self.branch_counts = dict(state["branch_counts"])
+        self.niche_discovery_gen = dict(state["niche_discovery_gen"])
+        self.total_insertions = int(state["total_insertions"])
+        self.total_branches = int(state["total_branches"])
+
+
+@torch.no_grad()
+def render_branching_showcase(
+    entries: Sequence[NicheEntry],
+    renderer: CPPNRenderer,
+    save_path: str | Path,
+    tile_size: int = 512,
+    title: str = "Phase 10: EoT-Hardened Semantic EFE — Multi-Niche Discovered Concepts (512×512)",
+) -> Path:
+    """Render a crisp high-resolution showcase grid of top diverse niche elites.
+
+    Each tile is rendered directly from its CPPN genome at ``tile_size x tile_size``
+    (default ``512x512``) and annotated with concept label, EoT margin, generation,
+    and CPPN node/edge count.
+    """
+    out_path = Path(save_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    items = list(entries)
+    if not items:
+        fig, ax = plt.subplots(figsize=(6, 4), dpi=150)
+        ax.text(0.5, 0.5, "No archived elites available", ha="center", va="center")
+        ax.axis("off")
+        fig.savefig(out_path, bbox_inches="tight")
+        plt.close(fig)
+        return out_path
+
+    n = len(items)
+    ncols = min(4, n)
+    nrows = math.ceil(n / ncols)
+
+    # Render each genome at full tile_size x tile_size
+    hi_renderer = CPPNRenderer(renderer.cfg, device=renderer.device)
+    rendered_imgs: list[np.ndarray] = []
+    for entry in items:
+        img = hi_renderer.render_batch([entry.genome], render_size=tile_size)[0]  # (3, H, W)
+        img_np = img.detach().float().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy()
+        rendered_imgs.append(img_np)
+
+    fig, axes = plt.subplots(
+        nrows,
+        ncols,
+        figsize=(ncols * 3.4, nrows * 3.85 + 0.7),
+        dpi=160,
+        facecolor="#0f1117",
+    )
+    if nrows == 1 and ncols == 1:
+        axes_flat = [axes]
+    else:
+        axes_flat = list(np.asarray(axes).ravel())
+
+    for idx, ax in enumerate(axes_flat):
+        ax.set_facecolor("#0f1117")
+        if idx < n:
+            entry = items[idx]
+            ax.imshow(rendered_imgs[idx], interpolation="bilinear")
+            tag = "NICHE" if entry.source == "niche" else "FRONTIER"
+            sign = "+" if entry.eot_margin >= 0 else ""
+            ax.set_title(
+                f"{entry.concept_label}  ({sign}{entry.eot_margin:.3f})\n"
+                f"g{entry.generation} · {entry.num_nodes}N/{entry.num_conns}E · {tag}",
+                fontsize=9.5,
+                color="#e6edf3",
+                pad=6,
+                fontweight="bold" if entry.eot_margin > 0 else "normal",
+            )
+            for spine in ax.spines.values():
+                spine.set_edgecolor("#2ea043" if entry.eot_margin > 0 else "#484f58")
+                spine.set_linewidth(1.8 if entry.eot_margin > 0 else 1.0)
+            ax.set_xticks([])
+            ax.set_yticks([])
+        else:
+            ax.axis("off")
+
+    fig.suptitle(title, fontsize=13, color="#f0f6fc", fontweight="bold", y=0.992)
+    plt.tight_layout(rect=(0.0, 0.0, 1.0, 0.965))
+    fig.savefig(out_path, dpi=160, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return out_path
+
+
+class BranchingEvolutionRunner:
+    """End-to-end Phase 10 EoT-Hardened Semantic EFE + Multi-Niche Branching Runner."""
+
+    def __init__(
+        self,
+        cfg: ExperimentConfig,
+        output_dir: str | Path,
+        lambda_prag: float = 1.0,
+        tau: float = 20.0,
+        gamma_amb: float = 50.0,
+        margin_threshold: float = 0.0,
+        elites_per_niche: int = 3,
+        max_frontier_size: int = 64,
+        branch_interval: int = 5,
+        branch_inject_count: int = 3,
+        branch_children_per_parent: int = 2,
+        encoder: BaseEncoder | None = None,
+        observer: EoTSemanticEfeObserver | None = None,
+        resume: bool = False,
+    ) -> None:
+        self.cfg = cfg
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.lambda_prag = float(lambda_prag)
+        self.tau = float(tau)
+        self.gamma_amb = float(gamma_amb)
+        self.branch_interval = max(1, int(branch_interval))
+        self.branch_inject_count = max(0, int(branch_inject_count))
+        self.branch_children_per_parent = max(1, int(branch_children_per_parent))
+
+        seed_everything(cfg.evolution.seed)
+        self.device = resolve_device(cfg.evolution.device)
+        self.rng = random.Random(cfg.evolution.seed)
+        self.torch_gen = torch.Generator(device="cpu").manual_seed(cfg.evolution.seed + 101)
+
+        self.renderer = CPPNRenderer(cfg.cppn, device=self.device)
+        self.tracker = InnovationTracker(initial_node_id=cfg.cppn.num_inputs + cfg.cppn.num_outputs)
+        self.speciator = Speciator(cfg.neat)
+
+        # Build encoder (default: MultiBackboneEncoder with DINOv2-S/14 + CLIP-B/32)
+        if encoder is not None:
+            self.encoder = encoder
+        else:
+            if "+" in cfg.encoder.model_name:
+                dino_name, clip_name = [p.strip() for p in cfg.encoder.model_name.split("+", 1)]
+            else:
+                dino_name = "facebook/dinov2-small"
+                clip_name = "openai/clip-vit-base-patch32"
+            self.encoder = MultiBackboneEncoder(
+                dinov2_model_name=dino_name,
+                clip_model_name=clip_name,
+                device=self.device,
+                dinov2_pooling=cfg.encoder.dinov2_pool,
+                use_amp_bf16=cfg.encoder.use_amp_bf16,
+                cpu_bf16=cfg.encoder.cpu_bf16,
+            )
+
+        # Build EoT-Hardened Semantic EFE Observer
+        if observer is not None:
+            self.observer = observer
+        else:
+            dino_dim = int(getattr(self.encoder, "dino_dim", 384))
+            clip_name = getattr(self.encoder, "clip_model_name", "openai/clip-vit-base-patch32")
+            self.observer = EoTSemanticEfeObserver.from_clip_model(
+                clip_model_name=clip_name,
+                object_prompts=CONCRETE_CONCEPT_PROMPTS_64,
+                concept_labels=CONCRETE_CONCEPT_LABELS_64,
+                abstract_prompts=ABSTRACT_CONTROL_PROMPTS_10,
+                abstract_labels=ABSTRACT_CONTROL_LABELS_10,
+                dino_dim=dino_dim,
+                lambda_prag=self.lambda_prag,
+                tau=self.tau,
+                gamma_amb=self.gamma_amb,
+                num_features=cfg.observer.rff_dim,
+                lengthscales=cfg.observer.rff_lengthscales,
+                prior_precision=cfg.observer.prior_precision,
+                sigma0_sq=cfg.observer.sigma0_sq,
+                alpha_jit=cfg.encoder.alpha_jit,
+                cholesky_refresh_interval=cfg.observer.cholesky_refresh_interval,
+                seed=cfg.evolution.seed,
+                device=self.device,
+            )
+
+        self.archive = MultiNicheBranchingArchive(
+            margin_threshold=margin_threshold,
+            elites_per_niche=elites_per_niche,
+            max_frontier_size=max_frontier_size,
+        )
+
+        # Pre-seed internal DINOv2 RFF-BLR on trivial stimuli
+        if cfg.observer.preseed_trivial:
+            trivial_imgs = make_trivial_stimuli(
+                render_size=cfg.cppn.render_size,
+                device=self.device,
+                seed=cfg.evolution.seed,
+            )
+            trivial_batch = self._encode_images(trivial_imgs)
+            self.observer.preseed(trivial_batch)
+
+        self.logger = RunLogger(self.output_dir, config_dict=cfg.to_dict())
+        self.population: list[Genome] = [
+            create_initial_genome(cfg.cppn, self.tracker, self.rng)
+            for _ in range(cfg.evolution.pop_size)
+        ]
+
+        self._archive_dino_embeddings: list[torch.Tensor] = []
+        self._archive_clip_embeddings: list[torch.Tensor] = []
+        self._archive_gens: list[int] = []
+        self._all_winner_margins: list[float] = []
+        self._all_winner_u_eot: list[float] = []
+        self._all_winner_u_var: list[float] = []
+        self._start_gen: int = 0
+
+        if resume:
+            self._try_resume()
+
+    def _encode_images(self, images: torch.Tensor) -> EncodedBatch:
+        use_jitter = (
+            self.cfg.encoder.jitter_views >= 1
+            and self.cfg.encoder.jitter_max_shift_px > 0.0
+        )
+        if use_jitter:
+            return self.encoder.encode_with_jitter(
+                images,
+                num_views=self.cfg.encoder.jitter_views,
+                max_shift_px=self.cfg.encoder.jitter_max_shift_px,
+            )
+        return self.encoder.encode_with_jitter(images, num_views=0, max_shift_px=0.0)
+
+    def _latest_checkpoint_path(self) -> Path | None:
+        ckpts = sorted(self.logger.checkpoints_dir.glob("gen_*.pt"))
+        return ckpts[-1] if ckpts else None
+
+    def _try_resume(self) -> None:
+        ckpt_path = self._latest_checkpoint_path()
+        if ckpt_path is None:
+            return
+        state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        self._start_gen = int(state["generation"]) + 1
+        self.population = state["population"]
+        self.tracker.load_state_dict(state["tracker"])
+        self.observer.load_state_dict(state["observer"])
+        self.archive.load_state_dict(state["archive"])
+        if state.get("archive_dino_embeddings") is not None:
+            self._archive_dino_embeddings = [state["archive_dino_embeddings"]]
+        if state.get("archive_clip_embeddings") is not None:
+            self._archive_clip_embeddings = [state["archive_clip_embeddings"]]
+        self._archive_gens = list(state.get("archive_gens", []))
+        self._all_winner_margins = list(state.get("all_winner_margins", []))
+        self._all_winner_u_eot = list(state.get("all_winner_u_eot", []))
+        self._all_winner_u_var = list(state.get("all_winner_u_var", []))
+        if "rng_state" in state:
+            self.rng.setstate(state["rng_state"])
+        if "torch_gen_state" in state:
+            self.torch_gen.set_state(state["torch_gen_state"])
+
+    def _reproduce_with_branching(
+        self,
+        gen: int,
+        scores_list: list[float],
+        winner_idx: list[int],
+    ) -> tuple[list[Genome], int, list[str]]:
+        """Reproduce next generation with periodic Picbreeder-style niche branching."""
+        should_branch = (
+            self.branch_inject_count > 0
+            and gen > 0
+            and gen % self.branch_interval == 0
+            and (self.archive.num_niches > 0 or len(self.archive.frontier_pool) > 0)
+        )
+        if not should_branch:
+            next_pop = reproduce_population(
+                population=self.population,
+                scores=scores_list,
+                parent_indices=winner_idx,
+                pop_size=self.cfg.evolution.pop_size,
+                neat_cfg=self.cfg.neat,
+                cppn_cfg=self.cfg.cppn,
+                tracker=self.tracker,
+                rng=self.rng,
+            )
+            return next_pop, 0, []
+
+        branch_entries = self.archive.sample_branch_parents(
+            k=self.branch_inject_count,
+            rng=self.rng,
+            prefer_underexplored=True,
+        )
+        if not branch_entries:
+            next_pop = reproduce_population(
+                population=self.population,
+                scores=scores_list,
+                parent_indices=winner_idx,
+                pop_size=self.cfg.evolution.pop_size,
+                neat_cfg=self.cfg.neat,
+                cppn_cfg=self.cfg.cppn,
+                tracker=self.tracker,
+                rng=self.rng,
+            )
+            return next_pop, 0, []
+
+        # Explicitly spawn mutated stepping-stone children from under-explored niches
+        # so they are guaranteed representation alongside the active breeding pool.
+        self.tracker.reset_generation()
+        branch_offspring: list[Genome] = []
+        branched_labels: list[str] = []
+        max_branch_slots = max(1, self.cfg.evolution.pop_size // 4)
+        for entry in branch_entries:
+            branched_labels.append(entry.concept_label)
+            for _ in range(self.branch_children_per_parent):
+                if len(branch_offspring) >= max_branch_slots:
+                    break
+                child = entry.genome.clone(
+                    new_genome_id=self.tracker.next_genome_id(),
+                    parent_ids=(entry.genome.genome_id,),
+                )
+                mutate_genome(child, self.cfg.neat, self.cfg.cppn, self.tracker, self.rng)
+                branch_offspring.append(child)
+
+        # Also add branched elites into the parent pool for crossover with current winners
+        breeding_pop = list(self.population)
+        breeding_scores = list(scores_list)
+        breeding_parents = list(winner_idx)
+        top_score = max(scores_list[i] for i in winner_idx)
+        for entry in branch_entries:
+            breeding_parents.append(len(breeding_pop))
+            breeding_pop.append(entry.genome.clone())
+            breeding_scores.append(top_score)
+
+        remaining_slots = max(1, self.cfg.evolution.pop_size - len(branch_offspring))
+        core_pop = reproduce_population(
+            population=breeding_pop,
+            scores=breeding_scores,
+            parent_indices=breeding_parents,
+            pop_size=remaining_slots,
+            neat_cfg=self.cfg.neat,
+            cppn_cfg=self.cfg.cppn,
+            tracker=self.tracker,
+            rng=self.rng,
+        )
+        next_pop = (core_pop + branch_offspring)[: self.cfg.evolution.pop_size]
+        return next_pop, len(branch_entries), branched_labels
+
+    def run(
+        self,
+        verbose: bool = True,
+        render_showcase: bool = True,
+        showcase_tile_size: int = 512,
+        showcase_max_items: int = 16,
+    ) -> dict[str, Any]:
+        """Run multi-niche branching EoT Semantic EFE evolution."""
+        num_gens = self.cfg.evolution.generations
+        grid_interval = self.cfg.diagnostics.grid_interval
+        ckpt_interval = self.cfg.diagnostics.checkpoint_interval
+
+        t_run_start = time.perf_counter()
+        last_record: dict[str, Any] = {}
+
+        for gen in range(self._start_gen, num_gens):
+            t_gen0 = time.perf_counter()
+
+            # 1. Render population
+            t0 = time.perf_counter()
+            images = self.renderer.render_batch(self.population)
+            render_ms = (time.perf_counter() - t0) * 1000.0
+
+            # 2. Encode with spatial jitter (base + V shifted views)
+            t0 = time.perf_counter()
+            encoded = self._encode_images(images)
+            encode_ms = (time.perf_counter() - t0) * 1000.0
+
+            # 3. Score with EoT-Hardened Semantic EFE Observer
+            t0 = time.perf_counter()
+            details = self.observer.score_detailed(encoded)
+            scores = details.scores
+
+            # 4. Scale-invariant Boltzmann Gumbel-top-M parent selection
+            sel = boltzmann_select(scores.score, self.cfg.selection, generator=self.torch_gen)
+            winner_idx = sel.parent_indices
+
+            # 5. Revisit rate on DINOv2 embeddings BEFORE appending current winners
+            winner_dino = details.dino_embeddings[winner_idx]
+            winner_clip = details.clip_embeddings[winner_idx]
+            arch_dino_prev = (
+                torch.cat(self._archive_dino_embeddings, dim=0)
+                if self._archive_dino_embeddings
+                else None
+            )
+            rev_rate = revisit_rate(
+                current_embeddings=winner_dino,
+                archive_embeddings=arch_dino_prev,
+                archive_gens=self._archive_gens,
+                current_gen=gen,
+                min_gen_gap=self.cfg.diagnostics.revisit_min_gen_gap,
+                cos_threshold=self.cfg.diagnostics.revisit_cos_threshold,
+            )
+
+            self._archive_dino_embeddings.append(winner_dino)
+            self._archive_clip_embeddings.append(winner_clip)
+            self._archive_gens.extend([gen] * int(winner_dino.shape[0]))
+            full_dino = torch.cat(self._archive_dino_embeddings, dim=0)
+            full_clip = torch.cat(self._archive_clip_embeddings, dim=0)
+
+            # 6. Update Multi-Niche Branching Archive (all winners + any positive-margin pop member)
+            candidate_indices = set(winner_idx)
+            for idx in range(len(self.population)):
+                if float(details.eot_margin[idx].item()) > self.archive.margin_threshold:
+                    candidate_indices.add(idx)
+
+            new_concepts_this_gen = 0
+            for idx in sorted(candidate_indices):
+                res = self.archive.insert(
+                    genome=self.population[idx],
+                    concept_label=details.best_concept_labels[idx],
+                    eot_margin=float(details.eot_margin[idx].item()),
+                    u_eot=float(details.u_eot[idx].item()),
+                    bald_score=float(details.raw_bald[idx].item()),
+                    generation=gen,
+                    dino_embedding=details.dino_embeddings[idx],
+                    clip_embedding=details.clip_embeddings[idx],
+                )
+                if res["new_concept"]:
+                    new_concepts_this_gen += 1
+
+            for idx in winner_idx:
+                self._all_winner_margins.append(float(details.eot_margin[idx].item()))
+                self._all_winner_u_eot.append(float(details.u_eot[idx].item()))
+                self._all_winner_u_var.append(float(details.u_var[idx].item()))
+
+            # 7. Online posterior update on selected winners
+            obs_stats = self.observer.update(encoded, winner_idx, generation=gen)
+            observer_ms = (time.perf_counter() - t0) * 1000.0
+
+            # 8. Speciation & telemetry
+            species = self.speciator.speciate(self.population, self.rng)
+            complexity = compute_cppn_complexity(self.population)
+
+            score_t = scores.score.detach().float().cpu()
+            epi_t = scores.epistemic.detach().float().cpu()
+            alea_t = scores.aleatoric.detach().float().cpu()
+
+            dino_erank = effective_rank(full_dino)
+            dino_koleo = koleo_entropy(full_dino)
+            dino_cos = mean_pairwise_cosine_distance(full_dino)
+            clip_erank = effective_rank(full_clip)
+            clip_koleo = koleo_entropy(full_clip)
+
+            winner_margins = details.eot_margin[winner_idx]
+            winner_pos_frac = float((winner_margins > 0.0).float().mean().item())
+
+            # 9. Reproduce with periodic Picbreeder-style niche branching
+            branched_count = 0
+            branched_labels: list[str] = []
+            next_population: list[Genome] | None = None
+            if gen < num_gens - 1:
+                next_population, branched_count, branched_labels = self._reproduce_with_branching(
+                    gen=gen,
+                    scores_list=score_t.tolist(),
+                    winner_idx=winner_idx,
+                )
+
+            wall_s = time.perf_counter() - t_run_start
+            record: dict[str, Any] = {
+                "gen": gen,
+                "wall_time_s": wall_s,
+                "gen_time_ms": (time.perf_counter() - t_gen0) * 1000.0,
+                "render_ms": render_ms,
+                "encode_ms": encode_ms,
+                "observer_ms": observer_ms,
+                "bald_mean": float(details.raw_bald.mean().item()),
+                "bald_max": float(details.raw_bald.max().item()),
+                "score_mean": float(score_t.mean().item()),
+                "score_max": float(score_t.max().item()),
+                "epistemic_mean": float(epi_t.mean().item()),
+                "aleatoric_mean": float(alea_t.mean().item()),
+                "n_eff": float(sel.n_eff),
+                "beta_used": float(sel.beta_used),
+                "active_species": len(species),
+                "mean_nodes": float(complexity["mean_nodes"]),
+                "max_nodes": int(complexity["max_nodes"]),
+                "mean_conns": float(complexity["mean_conns"]),
+                "max_conns": int(complexity["max_conns"]),
+                "mean_depth": float(complexity["mean_depth"]),
+                "max_depth": int(complexity["max_depth"]),
+                "effective_rank": dino_erank,
+                "koleo_entropy": dino_koleo,
+                "pairwise_cos_dist": dino_cos,
+                "clip_effective_rank": clip_erank,
+                "clip_koleo_entropy": clip_koleo,
+                "revisit_rate": rev_rate,
+                "archive_size": int(full_dino.shape[0]),
+                "winner_eot_margin_mean": float(winner_margins.mean().item()),
+                "winner_eot_margin_max": float(winner_margins.max().item()),
+                "winner_positive_margin_frac": winner_pos_frac,
+                "num_niches": self.archive.num_niches,
+                "total_niche_elites": self.archive.total_niche_elites,
+                "frontier_size": len(self.archive.frontier_pool),
+                "new_concepts_this_gen": new_concepts_this_gen,
+                "branched_parents_injected": branched_count,
+            }
+            for k, v in obs_stats.items():
+                record[k] = float(v)
+
+            self.logger.log_generation(record)
+            last_record = record
+
+            # Periodic visual grid
+            should_grid = (
+                gen == 0
+                or gen == num_gens - 1
+                or (grid_interval > 0 and gen % grid_interval == 0)
+            )
+            if should_grid:
+                grid_path = self.logger.grids_dir / f"gen_{gen:04d}.png"
+                winner_imgs = images[winner_idx]
+                winner_meta = [
+                    {
+                        "bald": float(details.eot_margin[i].item()),
+                        "epistemic": float(details.raw_bald[i].item()),
+                        "num_nodes": len(self.population[i].nodes),
+                        "num_conns": len(self.population[i].enabled_connections()),
+                    }
+                    for i in winner_idx
+                ]
+                save_generation_grid(
+                    winner_images=winner_imgs,
+                    winner_meta=winner_meta,
+                    sample_images=None,
+                    save_path=grid_path,
+                    generation=gen,
+                )
+
+            # Periodic checkpointing (with next_population if advancing)
+            should_ckpt = gen == num_gens - 1 or (ckpt_interval > 0 and (gen + 1) % ckpt_interval == 0)
+            if should_ckpt:
+                self.logger.save_checkpoint(
+                    gen,
+                    {
+                        "generation": gen,
+                        "config": self.cfg.to_dict(),
+                        "population": next_population if next_population is not None else self.population,
+                        "tracker": self.tracker.state_dict(),
+                        "observer": self.observer.state_dict(),
+                        "archive": self.archive.state_dict(),
+                        "archive_dino_embeddings": full_dino,
+                        "archive_clip_embeddings": full_clip,
+                        "archive_gens": list(self._archive_gens),
+                        "all_winner_margins": list(self._all_winner_margins),
+                        "all_winner_u_eot": list(self._all_winner_u_eot),
+                        "all_winner_u_var": list(self._all_winner_u_var),
+                        "rng_state": self.rng.getstate(),
+                        "torch_gen_state": self.torch_gen.get_state(),
+                    },
+                )
+
+            if verbose and (gen == 0 or gen == num_gens - 1 or (gen + 1) % max(1, grid_interval) == 0):
+                b_str = f" branch={branched_labels}" if branched_labels else ""
+                print(
+                    f"[Gen {gen:4d}/{num_gens - 1}] "
+                    f"BALD={record['bald_mean']:.3f} uEoT={record.get('u_eot_mean', 0.0):+.4f} "
+                    f"uVar={record.get('u_var_mean', 0.0):.2e} | "
+                    f"margin={record['winner_eot_margin_mean']:+.4f} (max={record['winner_eot_margin_max']:+.4f}) | "
+                    f"niches={record['num_niches']} ({record['total_niche_elites']} elites) | "
+                    f"DINO_eRank={dino_erank:.1f} CLIP_eRank={clip_erank:.1f} rev={rev_rate:.2f} | "
+                    f"N={record['mean_nodes']:.1f} E={record['mean_conns']:.1f} | "
+                    f"{record['gen_time_ms']:.0f}ms{b_str}"
+                )
+
+            if next_population is not None:
+                self.population = next_population
+
+        # Final summary dashboard
+        all_metrics = self.logger.load_metrics()
+        if all_metrics:
+            save_summary_dashboard(all_metrics, self.logger.plots_dir / "summary.png")
+
+        # Render 512x512 Discovered-Concept Showcase Grid
+        top_elites = self.archive.get_top_diverse_elites(max_items=showcase_max_items)
+        showcase_path: Path | None = None
+        if render_showcase:
+            showcase_path = render_branching_showcase(
+                entries=top_elites,
+                renderer=self.renderer,
+                save_path=self.output_dir / f"branching_showcase_{showcase_tile_size}.png",
+                tile_size=showcase_tile_size,
+            )
+
+        # Aggregate final summary.json
+        margins_arr = np.asarray(self._all_winner_margins, dtype=np.float64)
+        u_eot_arr = np.asarray(self._all_winner_u_eot, dtype=np.float64)
+        u_var_arr = np.asarray(self._all_winner_u_var, dtype=np.float64)
+        late_revisits = [
+            float(m["revisit_rate"])
+            for m in all_metrics
+            if int(m["gen"]) >= self.cfg.diagnostics.revisit_min_gen_gap
+        ]
+
+        summary: dict[str, Any] = {
+            "output_dir": str(self.output_dir),
+            "generations": num_gens,
+            "pop_size": self.cfg.evolution.pop_size,
+            "num_parents": self.cfg.selection.num_parents,
+            "render_size": self.cfg.cppn.render_size,
+            "color_mode": self.cfg.cppn.color_mode,
+            "seed": self.cfg.evolution.seed,
+            "lambda_prag": self.lambda_prag,
+            "tau": self.tau,
+            "gamma_amb": self.gamma_amb,
+            "num_concrete_concepts": len(self.observer.concept_labels),
+            "num_abstract_controls": len(self.observer.abstract_labels),
+            "branch_interval": self.branch_interval,
+            "branch_inject_count": self.branch_inject_count,
+            "total_wall_time_s": float(time.perf_counter() - t_run_start),
+            "winner_stats": {
+                "total_winners": int(margins_arr.size),
+                "mean_eot_margin": float(margins_arr.mean()) if margins_arr.size else 0.0,
+                "median_eot_margin": float(np.median(margins_arr)) if margins_arr.size else 0.0,
+                "max_eot_margin": float(margins_arr.max()) if margins_arr.size else 0.0,
+                "positive_margin_frac": float((margins_arr > 0.0).mean()) if margins_arr.size else 0.0,
+                "mean_u_eot": float(u_eot_arr.mean()) if u_eot_arr.size else 0.0,
+                "mean_u_var": float(u_var_arr.mean()) if u_var_arr.size else 0.0,
+            },
+            "diversity_stats": {
+                "final_dino_erank": float(last_record.get("effective_rank", 0.0)),
+                "final_dino_koleo": float(last_record.get("koleo_entropy", 0.0)),
+                "final_clip_erank": float(last_record.get("clip_effective_rank", 0.0)),
+                "final_clip_koleo": float(last_record.get("clip_koleo_entropy", 0.0)),
+                "mean_late_revisit_rate": (
+                    float(np.mean(late_revisits)) if late_revisits else 0.0
+                ),
+            },
+            "complexity_stats": {
+                "final_mean_nodes": float(last_record.get("mean_nodes", 0.0)),
+                "final_max_nodes": int(last_record.get("max_nodes", 0)),
+                "final_mean_conns": float(last_record.get("mean_conns", 0.0)),
+                "final_max_conns": int(last_record.get("max_conns", 0)),
+                "final_mean_depth": float(last_record.get("mean_depth", 0.0)),
+                "final_active_species": int(last_record.get("active_species", 0)),
+            },
+            "archive_summary": self.archive.summary(),
+            "showcase_elites": [e.to_meta_dict() for e in top_elites],
+            "showcase_path": str(showcase_path) if showcase_path is not None else None,
+            "final_metrics": last_record,
+        }
+
+        summary_path = self.output_dir / "summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        return summary

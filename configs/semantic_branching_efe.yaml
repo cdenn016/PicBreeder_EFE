@@ -1,0 +1,58 @@
+# Phase 10: EoT-Hardened Broad Goal-Free Semantic EFE + Multi-Niche Picbreeder Branching Archive
+evolution:
+  pop_size: 48
+  generations: 120
+  seed: 42
+  device: auto
+
+cppn:
+  render_size: 112
+  color_mode: hsv
+  init_hidden_nodes: 2
+
+selection:
+  mode: boltzmann
+  num_parents: 12
+  beta: 2.0
+  adaptive_beta: false
+
+encoder:
+  backend: dinov2_clip
+  model_name: facebook/dinov2-small+openai/clip-vit-base-patch32
+  dinov2_pool: cls
+  use_amp_bf16: true
+  cpu_bf16: true
+  sigma0_sq: 0.05
+  alpha_jit: 2.0
+  jitter_views: 1
+  jitter_max_shift_px: 1.0
+
+observer:
+  kind: eot_semantic_efe
+  rff_dim: 1024
+  rff_lengthscales: [0.4, 0.8, 1.4]
+  prior_precision: 1.0
+  cholesky_refresh_interval: 50
+  preseed_trivial: true
+  sigma0_sq: 0.05
+  lambda_prag: 1.0
+  tau: 20.0
+  gamma_amb: 50.0
+
+branching:
+  margin_threshold: 0.0
+  elites_per_niche: 3
+  max_frontier_size: 64
+  branch_interval: 5
+  branch_inject_count: 3
+  branch_children_per_parent: 2
+  showcase_tile_size: 512
+  showcase_max_items: 16
+
+diagnostics:
+  output_dir: outputs/phase10_branching
+  exp_name: semantic_branching_efe
+  grid_interval: 20
+  checkpoint_interval: 40
+  revisit_min_gen_gap: 10
+  revisit_cos_threshold: 0.95

@@ -1,0 +1,637 @@
+"""Phase 10: EoT-Hardened Broad Goal-Free Semantic EFE Observer.
+
+Fuses exact Multi-Scale RFF-BLR epistemic BALD in DINOv2 space with an
+Expectation-Over-Transformations (EoT) + Ambiguity-Penalized CLIP pragmatic
+prior across an expanded 64-concept concrete object vocabulary contrasted
+against 10 abstract/texture controls (explicitly including symmetric geometric
+mandala and colorful kaleidoscope patterns to block symmetry prompt-hijacking):
+
+    u_broad(z) = tau^-1 log((1/K) sum_{k=1}^K exp(tau cos(z, t_k)))
+               - tau^-1 log((1/A) sum_{a=1}^A exp(tau cos(z, t_a)))
+
+    u_EoT(o_i) = (1/(V+1)) sum_{v=0}^V u_broad(z_clip(T_v(o_i)))
+               - gamma_amb * Var_v[u_broad(z_clip(T_v(o_i)))]
+
+    Score(o_i) = tilde_I_t^{DINOv2}(o_i; theta) + lambda_prag * tilde_u_EoT(o_i)
+
+where tilde denotes within-generation z-score standardization so epistemic and
+pragmatic pressures stay balanced as Sigma_t contracts across generations.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Sequence
+
+import torch
+import torch.nn.functional as F
+
+from efe_picbreeder.encoder.base import EncodedBatch
+from efe_picbreeder.observer.base import BaseObserver, ObserverScores
+from efe_picbreeder.observer.rff_blr import RffBlrObserver
+
+# ---------------------------------------------------------------------------
+# Expanded 64-Concept Concrete Object Vocabulary & 10 Abstract Controls
+# ---------------------------------------------------------------------------
+
+CONCRETE_CONCEPT_PROMPTS_64: tuple[str, ...] = (
+    # Original 24 Phase-9 concepts
+    "a drawing of a skull",
+    "a butterfly",
+    "an apple",
+    "a human face",
+    "an alien face",
+    "an eye",
+    "a flower",
+    "a bird",
+    "a car",
+    "a spaceship",
+    "a fish",
+    "a beetle",
+    "a mask",
+    "a moth",
+    "a tree",
+    "a mushroom",
+    "a jellyfish",
+    "a cat face",
+    "a heart shape",
+    "a sun",
+    "a leaf",
+    "a spiral seashell",
+    "a spider",
+    "a crown",
+    # 40 additional concrete silhouettes, fauna, flora, and iconic Picbreeder forms
+    "an owl",
+    "a dragonfly",
+    "a turtle",
+    "a frog",
+    "a crab",
+    "a starfish",
+    "an octopus",
+    "a whale",
+    "a shark",
+    "a seahorse",
+    "a ladybug",
+    "a bee",
+    "a fox face",
+    "a wolf face",
+    "a lion face",
+    "an elephant",
+    "a rabbit",
+    "a bat",
+    "a dragon",
+    "a ghost",
+    "a robot face",
+    "a teapot",
+    "a cup",
+    "a vase",
+    "a bottle",
+    "a bell",
+    "a key",
+    "a shield",
+    "a sword",
+    "a rocket",
+    "an airplane",
+    "a sailboat",
+    "a house",
+    "a lighthouse",
+    "a guitar",
+    "a violin",
+    "a crescent moon",
+    "a cactus",
+    "a strawberry",
+    "a pumpkin",
+)
+
+CONCRETE_CONCEPT_LABELS_64: tuple[str, ...] = (
+    "skull",
+    "butterfly",
+    "apple",
+    "human face",
+    "alien face",
+    "eye",
+    "flower",
+    "bird",
+    "car",
+    "spaceship",
+    "fish",
+    "beetle",
+    "mask",
+    "moth",
+    "tree",
+    "mushroom",
+    "jellyfish",
+    "cat face",
+    "heart",
+    "sun",
+    "leaf",
+    "seashell",
+    "spider",
+    "crown",
+    "owl",
+    "dragonfly",
+    "turtle",
+    "frog",
+    "crab",
+    "starfish",
+    "octopus",
+    "whale",
+    "shark",
+    "seahorse",
+    "ladybug",
+    "bee",
+    "fox face",
+    "wolf face",
+    "lion face",
+    "elephant",
+    "rabbit",
+    "bat",
+    "dragon",
+    "ghost",
+    "robot face",
+    "teapot",
+    "cup",
+    "vase",
+    "bottle",
+    "bell",
+    "key",
+    "shield",
+    "sword",
+    "rocket",
+    "airplane",
+    "sailboat",
+    "house",
+    "lighthouse",
+    "guitar",
+    "violin",
+    "moon",
+    "cactus",
+    "strawberry",
+    "pumpkin",
+)
+
+ABSTRACT_CONTROL_PROMPTS_10: tuple[str, ...] = (
+    "abstract colorful stripes",
+    "a smooth color gradient",
+    "random visual static noise",
+    "blurry abstract texture",
+    "a checkerboard pattern",
+    "a solid blank color",
+    "a symmetric geometric mandala",
+    "a colorful kaleidoscope pattern",
+    "concentric colorful circles",
+    "abstract psychedelic swirl",
+)
+
+ABSTRACT_CONTROL_LABELS_10: tuple[str, ...] = (
+    "stripes",
+    "gradient",
+    "static noise",
+    "blurry texture",
+    "checkerboard",
+    "solid blank",
+    "mandala",
+    "kaleidoscope",
+    "concentric circles",
+    "psychedelic swirl",
+)
+
+assert len(CONCRETE_CONCEPT_PROMPTS_64) == 64
+assert len(CONCRETE_CONCEPT_LABELS_64) == 64
+assert len(ABSTRACT_CONTROL_PROMPTS_10) == 10
+assert len(ABSTRACT_CONTROL_LABELS_10) == 10
+
+
+def zscore_1d(values: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Within-generation standardization ``(x - mu) / (sigma + eps)``."""
+    x = values.detach().float().reshape(-1)
+    if x.numel() == 0:
+        return x
+    mean = x.mean()
+    std = x.std(unbiased=False)
+    if float(std.item()) <= eps:
+        return torch.zeros_like(x)
+    return (x - mean) / (std + eps)
+
+
+def compute_broad_log_odds(
+    z_clip: torch.Tensor,
+    object_text_embeds: torch.Tensor,
+    abstract_text_embeds: torch.Tensor,
+    tau: float = 20.0,
+) -> dict[str, torch.Tensor]:
+    """Compute broad object-vs-abstract CLIP log-odds ``u_broad`` and margins.
+
+    Supports arbitrary leading batch dimensions (e.g. ``(B, D)`` or ``(B, V, D)``).
+    """
+    if tau <= 0.0:
+        raise ValueError(f"tau must be positive, got {tau}")
+    z = F.normalize(z_clip.float(), p=2, dim=-1, eps=1e-12)
+    t_obj = F.normalize(
+        object_text_embeds.to(device=z.device, dtype=torch.float32), p=2, dim=-1, eps=1e-12
+    )
+    t_abs = F.normalize(
+        abstract_text_embeds.to(device=z.device, dtype=torch.float32), p=2, dim=-1, eps=1e-12
+    )
+    k_obj = int(t_obj.shape[0])
+    a_abs = int(t_abs.shape[0])
+    if k_obj < 1 or a_abs < 1:
+        raise ValueError("object_text_embeds and abstract_text_embeds must be non-empty.")
+
+    obj_sims = torch.matmul(z, t_obj.T)  # (..., K)
+    abs_sims = torch.matmul(z, t_abs.T)  # (..., A)
+
+    max_obj_sim, best_obj_idx = obj_sims.max(dim=-1)
+    max_abs_sim, best_abs_idx = abs_sims.max(dim=-1)
+    margin = max_obj_sim - max_abs_sim
+
+    lse_obj = (torch.logsumexp(tau * obj_sims, dim=-1) - math.log(k_obj)) / tau
+    lse_abs = (torch.logsumexp(tau * abs_sims, dim=-1) - math.log(a_abs)) / tau
+    u_broad = lse_obj - lse_abs
+
+    return {
+        "obj_sims": obj_sims,
+        "abs_sims": abs_sims,
+        "max_obj_sim": max_obj_sim,
+        "best_obj_idx": best_obj_idx,
+        "max_abs_sim": max_abs_sim,
+        "best_abs_idx": best_abs_idx,
+        "margin": margin,
+        "u_broad": u_broad,
+    }
+
+
+def compute_eot_pragmatic_utility(
+    clip_view_embeds: torch.Tensor,
+    object_text_embeds: torch.Tensor,
+    abstract_text_embeds: torch.Tensor,
+    tau: float = 20.0,
+    gamma_amb: float = 50.0,
+) -> dict[str, torch.Tensor]:
+    """Compute EoT + Ambiguity-Penalized CLIP pragmatic utility across views.
+
+    Args:
+        clip_view_embeds: ``(B, V_total, D)`` (or ``(B, D)`` treated as ``V_total=1``)
+            CLIP embeddings across unperturbed and spatial-jitter views.
+        object_text_embeds: ``(K, D)`` concrete object text prototypes (default K=64).
+        abstract_text_embeds: ``(A, D)`` abstract control text prototypes (default A=10).
+        tau: Inverse temperature for smooth log-sum-exp log-odds (default 20.0).
+        gamma_amb: Variance penalty coefficient ``gamma_amb >= 0`` penalizing
+            phase-fragile / high-ambiguity perturbations.
+
+    Returns:
+        Dict with ``u_eot``, ``u_mean``, ``u_var``, ``u_views``, ``eot_margin``,
+        ``margin_views``, ``obj_sims_mean``, ``abs_sims_mean``, ``best_obj_idx``,
+        ``max_obj_sim``, ``max_abs_sim``.
+    """
+    if gamma_amb < 0.0:
+        raise ValueError(f"gamma_amb must be non-negative, got {gamma_amb}")
+    if clip_view_embeds.ndim == 2:
+        views = clip_view_embeds.unsqueeze(1)
+    elif clip_view_embeds.ndim == 3:
+        views = clip_view_embeds
+    else:
+        raise ValueError(f"Expected 2D or 3D clip_view_embeds, got shape {tuple(clip_view_embeds.shape)}")
+
+    out = compute_broad_log_odds(
+        z_clip=views,
+        object_text_embeds=object_text_embeds,
+        abstract_text_embeds=abstract_text_embeds,
+        tau=tau,
+    )
+    u_views = out["u_broad"]  # (B, V_total)
+    u_mean = u_views.mean(dim=1)  # (B,)
+    if u_views.shape[1] > 1:
+        u_var = u_views.var(dim=1, unbiased=False)
+    else:
+        u_var = torch.zeros_like(u_mean)
+    u_eot = u_mean - float(gamma_amb) * u_var
+
+    margin_views = out["margin"]  # (B, V_total)
+    obj_sims_mean = out["obj_sims"].mean(dim=1)  # (B, K)
+    abs_sims_mean = out["abs_sims"].mean(dim=1)  # (B, A)
+    max_obj_sim, best_obj_idx = obj_sims_mean.max(dim=-1)
+    max_abs_sim, _ = abs_sims_mean.max(dim=-1)
+    # EoT-averaged objectness margin across views
+    eot_margin = margin_views.mean(dim=1)
+
+    return {
+        "u_eot": u_eot,
+        "u_mean": u_mean,
+        "u_var": u_var,
+        "u_views": u_views,
+        "eot_margin": eot_margin,
+        "margin_views": margin_views,
+        "obj_sims_mean": obj_sims_mean,
+        "abs_sims_mean": abs_sims_mean,
+        "best_obj_idx": best_obj_idx,
+        "max_obj_sim": max_obj_sim,
+        "max_abs_sim": max_abs_sim,
+    }
+
+
+@torch.no_grad()
+def encode_clip_text_prototypes(
+    prompts: Sequence[str],
+    model_name: str = "openai/clip-vit-base-patch32",
+    device: str | torch.device = "cpu",
+) -> torch.Tensor:
+    """Encode a list of text prompts with frozen CLIP into ``(K, D)`` unit vectors."""
+    from transformers import CLIPModel, CLIPProcessor
+
+    dev = torch.device(device)
+    processor = CLIPProcessor.from_pretrained(model_name)
+    model = CLIPModel.from_pretrained(model_name)
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    model.to(dev)
+
+    inputs = processor(text=list(prompts), return_tensors="pt", padding=True, truncation=True)
+    inputs = {k: v.to(dev) for k, v in inputs.items()}
+    feats = model.get_text_features(**inputs)
+    if not isinstance(feats, torch.Tensor):
+        feats = feats.text_embeds if hasattr(feats, "text_embeds") else feats.pooler_output
+    return F.normalize(feats.float(), p=2, dim=-1, eps=1e-12).detach().cpu()
+
+
+def _extract_dino_subbatch(batch: EncodedBatch, dino_dim: int) -> EncodedBatch:
+    """Extract L2-normalized DINOv2 embeddings and DINOv2 spatial-jitter variance."""
+    z_dino = F.normalize(batch.embeddings[:, :dino_dim].float(), p=2, dim=-1, eps=1e-12)
+    dino_views: torch.Tensor | None = None
+    dino_jitter: torch.Tensor | None = None
+
+    if batch.view_embeddings is not None:
+        dino_views = F.normalize(
+            batch.view_embeddings[:, :, :dino_dim].float(), p=2, dim=-1, eps=1e-12
+        )
+        z_mean = dino_views.mean(dim=1, keepdim=True)
+        dino_jitter = (dino_views - z_mean).pow(2).sum(dim=-1).mean(dim=1).clamp_min(0.0)
+    elif batch.jitter_var is not None:
+        dino_jitter = batch.jitter_var
+
+    return EncodedBatch(
+        embeddings=z_dino,
+        jitter_var=dino_jitter,
+        view_embeddings=dino_views,
+    )
+
+
+def _extract_clip_view_embeddings(
+    batch: EncodedBatch, dino_dim: int, clip_dim: int
+) -> torch.Tensor:
+    """Extract ``(B, V_total, clip_dim)`` L2-normalized CLIP view embeddings."""
+    if batch.view_embeddings is not None:
+        raw = batch.view_embeddings[:, :, dino_dim : dino_dim + clip_dim].float()
+    else:
+        raw = batch.embeddings[:, dino_dim : dino_dim + clip_dim].float().unsqueeze(1)
+    return F.normalize(raw, p=2, dim=-1, eps=1e-12)
+
+
+@dataclass
+class EoTSemanticBatchDetails:
+    """Per-candidate semantic and epistemic diagnostics from ``EoTSemanticEfeObserver``."""
+
+    scores: ObserverScores
+    raw_bald: torch.Tensor
+    u_eot: torch.Tensor
+    u_mean: torch.Tensor
+    u_var: torch.Tensor
+    eot_margin: torch.Tensor
+    best_concept_idx: torch.Tensor
+    best_concept_labels: list[str]
+    max_obj_sim: torch.Tensor
+    max_abs_sim: torch.Tensor
+    dino_embeddings: torch.Tensor
+    clip_embeddings: torch.Tensor
+
+
+class EoTSemanticEfeObserver(BaseObserver):
+    """EoT-Hardened Broad Goal-Free Semantic EFE Observer.
+
+    Fuses exact Multi-Scale RFF-BLR epistemic BALD in DINOv2 space with an
+    Expectation-Over-Transformations (EoT) + Ambiguity-Penalized CLIP pragmatic
+    prior over 64 concrete object concepts contrasted against 10 abstract controls:
+
+        u_EoT(o_i) = mean_v[u_broad(z_clip(T_v(o_i)))]
+                   - gamma_amb * Var_v[u_broad(z_clip(T_v(o_i)))]
+
+        Score(o_i) = zscore(I_t^{DINOv2}(o_i; theta)) + lambda_prag * zscore(u_EoT(o_i))
+    """
+
+    def __init__(
+        self,
+        object_text_embeds: torch.Tensor,
+        abstract_text_embeds: torch.Tensor,
+        concept_labels: Sequence[str] = CONCRETE_CONCEPT_LABELS_64,
+        abstract_labels: Sequence[str] = ABSTRACT_CONTROL_LABELS_10,
+        dino_dim: int = 384,
+        clip_dim: int = 512,
+        lambda_prag: float = 1.0,
+        tau: float = 20.0,
+        gamma_amb: float = 50.0,
+        num_features: int = 1024,
+        lengthscales: Sequence[float] = (0.4, 0.8, 1.4),
+        prior_precision: float = 1.0,
+        sigma0_sq: float = 0.05,
+        alpha_jit: float = 2.0,
+        cholesky_refresh_interval: int = 50,
+        seed: int = 42,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        self.dino_dim = int(dino_dim)
+        self.clip_dim = int(clip_dim)
+        self.lambda_prag = float(lambda_prag)
+        self.tau = float(tau)
+        self.gamma_amb = float(gamma_amb)
+        self.device = torch.device(device)
+
+        self.object_text_embeds = F.normalize(
+            object_text_embeds.detach().to(device=self.device, dtype=torch.float32),
+            p=2,
+            dim=-1,
+            eps=1e-12,
+        )
+        self.abstract_text_embeds = F.normalize(
+            abstract_text_embeds.detach().to(device=self.device, dtype=torch.float32),
+            p=2,
+            dim=-1,
+            eps=1e-12,
+        )
+        self.concept_labels = (
+            tuple(concept_labels)
+            if len(concept_labels) == int(self.object_text_embeds.shape[0])
+            else tuple(f"concept_{i}" for i in range(int(self.object_text_embeds.shape[0])))
+        )
+        self.abstract_labels = (
+            tuple(abstract_labels)
+            if len(abstract_labels) == int(self.abstract_text_embeds.shape[0])
+            else tuple(f"abstract_{i}" for i in range(int(self.abstract_text_embeds.shape[0])))
+        )
+
+        self.rff_observer = RffBlrObserver(
+            embed_dim=self.dino_dim,
+            num_features=num_features,
+            lengthscales=lengthscales,
+            prior_precision=prior_precision,
+            sigma0_sq=sigma0_sq,
+            alpha_jit=alpha_jit,
+            cholesky_refresh_interval=cholesky_refresh_interval,
+            seed=seed,
+            device=self.device,
+        )
+
+        self._last_stats: dict[str, float] = {}
+        self.last_details: EoTSemanticBatchDetails | None = None
+
+    @classmethod
+    def from_clip_model(
+        cls,
+        clip_model_name: str = "openai/clip-vit-base-patch32",
+        object_prompts: Sequence[str] = CONCRETE_CONCEPT_PROMPTS_64,
+        concept_labels: Sequence[str] = CONCRETE_CONCEPT_LABELS_64,
+        abstract_prompts: Sequence[str] = ABSTRACT_CONTROL_PROMPTS_10,
+        abstract_labels: Sequence[str] = ABSTRACT_CONTROL_LABELS_10,
+        device: str | torch.device = "cpu",
+        **kwargs: Any,
+    ) -> "EoTSemanticEfeObserver":
+        """Build an ``EoTSemanticEfeObserver`` by encoding text prototypes from CLIP."""
+        obj_embeds = encode_clip_text_prototypes(object_prompts, model_name=clip_model_name, device=device)
+        abs_embeds = encode_clip_text_prototypes(abstract_prompts, model_name=clip_model_name, device=device)
+        return cls(
+            object_text_embeds=obj_embeds,
+            abstract_text_embeds=abs_embeds,
+            concept_labels=concept_labels,
+            abstract_labels=abstract_labels,
+            clip_dim=int(obj_embeds.shape[-1]),
+            device=device,
+            **kwargs,
+        )
+
+    @torch.no_grad()
+    def preseed(self, trivial_batch: EncodedBatch) -> dict[str, float]:
+        """Pre-condition the internal DINOv2 RFF-BLR observer on trivial stimuli."""
+        dino_batch = _extract_dino_subbatch(trivial_batch, self.dino_dim)
+        return self.rff_observer.preseed(dino_batch)
+
+    @torch.no_grad()
+    def score_detailed(self, batch: EncodedBatch) -> EoTSemanticBatchDetails:
+        """Score a batch and return full per-candidate epistemic & EoT semantic diagnostics."""
+        out_device = batch.embeddings.device
+        out_dtype = batch.embeddings.dtype
+
+        dino_batch = _extract_dino_subbatch(batch, self.dino_dim)
+        rff_scores = self.rff_observer.score(dino_batch)
+
+        clip_views = _extract_clip_view_embeddings(batch, self.dino_dim, self.clip_dim)
+        eot_out = compute_eot_pragmatic_utility(
+            clip_view_embeds=clip_views.to(self.device),
+            object_text_embeds=self.object_text_embeds,
+            abstract_text_embeds=self.abstract_text_embeds,
+            tau=self.tau,
+            gamma_amb=self.gamma_amb,
+        )
+
+        raw_bald = rff_scores.score.detach().float()
+        u_eot = eot_out["u_eot"].detach().float()
+        u_mean = eot_out["u_mean"].detach().float()
+        u_var = eot_out["u_var"].detach().float()
+        eot_margin = eot_out["eot_margin"].detach().float()
+
+        bald_z = zscore_1d(raw_bald)
+        u_eot_z = zscore_1d(u_eot)
+        neg_efe = bald_z + self.lambda_prag * u_eot_z
+
+        best_idx = eot_out["best_obj_idx"].detach().cpu()
+        best_labels = [self.concept_labels[int(i)] for i in best_idx.tolist()]
+
+        self._last_stats = {
+            "raw_bald_mean": float(raw_bald.mean().item()) if raw_bald.numel() else 0.0,
+            "raw_bald_max": float(raw_bald.max().item()) if raw_bald.numel() else 0.0,
+            "u_eot_mean": float(u_eot.mean().item()) if u_eot.numel() else 0.0,
+            "u_eot_max": float(u_eot.max().item()) if u_eot.numel() else 0.0,
+            "u_mean_mean": float(u_mean.mean().item()) if u_mean.numel() else 0.0,
+            "u_var_mean": float(u_var.mean().item()) if u_var.numel() else 0.0,
+            "u_var_max": float(u_var.max().item()) if u_var.numel() else 0.0,
+            "pop_eot_margin_mean": float(eot_margin.mean().item()) if eot_margin.numel() else 0.0,
+            "pop_eot_margin_max": float(eot_margin.max().item()) if eot_margin.numel() else 0.0,
+            "pop_positive_margin_frac": (
+                float((eot_margin > 0.0).float().mean().item()) if eot_margin.numel() else 0.0
+            ),
+        }
+
+        obs_scores = ObserverScores(
+            score=neg_efe.to(device=out_device, dtype=out_dtype),
+            epistemic=rff_scores.epistemic.to(device=out_device, dtype=out_dtype),
+            aleatoric=rff_scores.aleatoric.to(device=out_device, dtype=out_dtype),
+        )
+        details = EoTSemanticBatchDetails(
+            scores=obs_scores,
+            raw_bald=raw_bald.cpu(),
+            u_eot=u_eot.cpu(),
+            u_mean=u_mean.cpu(),
+            u_var=u_var.cpu(),
+            eot_margin=eot_margin.cpu(),
+            best_concept_idx=best_idx,
+            best_concept_labels=best_labels,
+            max_obj_sim=eot_out["max_obj_sim"].detach().float().cpu(),
+            max_abs_sim=eot_out["max_abs_sim"].detach().float().cpu(),
+            dino_embeddings=dino_batch.embeddings.detach().float().cpu(),
+            clip_embeddings=clip_views[:, 0, :].detach().float().cpu(),
+        )
+        self.last_details = details
+        return details
+
+    @torch.no_grad()
+    def score(self, batch: EncodedBatch) -> ObserverScores:
+        """Compute combined z-scored EoT Semantic EFE score."""
+        return self.score_detailed(batch).scores
+
+    @torch.no_grad()
+    def update(
+        self,
+        batch: EncodedBatch,
+        selected_indices: Sequence[int] | torch.Tensor | int | None = None,
+        generation: int = 0,
+    ) -> dict[str, float]:
+        """Update internal DINOv2 RFF-BLR posterior on selected winners."""
+        selected, gen = self._resolve_update_args(batch, selected_indices, generation)
+        dino_selected = _extract_dino_subbatch(selected, self.dino_dim)
+        stats = self.rff_observer.update(dino_selected, selected_indices=None, generation=gen)
+        stats.update(self._last_stats)
+        return stats
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "dino_dim": self.dino_dim,
+            "clip_dim": self.clip_dim,
+            "lambda_prag": self.lambda_prag,
+            "tau": self.tau,
+            "gamma_amb": self.gamma_amb,
+            "concept_labels": list(self.concept_labels),
+            "abstract_labels": list(self.abstract_labels),
+            "object_text_embeds": self.object_text_embeds.detach().cpu(),
+            "abstract_text_embeds": self.abstract_text_embeds.detach().cpu(),
+            "rff_observer": self.rff_observer.state_dict(),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.dino_dim = int(state["dino_dim"])
+        self.clip_dim = int(state["clip_dim"])
+        self.lambda_prag = float(state["lambda_prag"])
+        self.tau = float(state["tau"])
+        self.gamma_amb = float(state["gamma_amb"])
+        if "concept_labels" in state:
+            self.concept_labels = tuple(state["concept_labels"])
+        if "abstract_labels" in state:
+            self.abstract_labels = tuple(state["abstract_labels"])
+        if "object_text_embeds" in state:
+            self.object_text_embeds = state["object_text_embeds"].to(
+                device=self.device, dtype=torch.float32
+            )
+        if "abstract_text_embeds" in state:
+            self.abstract_text_embeds = state["abstract_text_embeds"].to(
+                device=self.device, dtype=torch.float32
+            )
+        self.rff_observer.load_state_dict(state["rff_observer"])

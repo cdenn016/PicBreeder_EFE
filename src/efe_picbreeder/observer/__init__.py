@@ -9,9 +9,25 @@ from efe_picbreeder.observer.baselines import (
 from efe_picbreeder.observer.replay import StratifiedReplayBuffer
 from efe_picbreeder.observer.rff_blr import RffBlrObserver
 from efe_picbreeder.observer.rnd_ensemble import RndEnsembleObserver
+from efe_picbreeder.observer.semantic_efe import (
+    ABSTRACT_CONTROL_LABELS_10,
+    ABSTRACT_CONTROL_PROMPTS_10,
+    CONCRETE_CONCEPT_LABELS_64,
+    CONCRETE_CONCEPT_PROMPTS_64,
+    EoTSemanticBatchDetails,
+    EoTSemanticEfeObserver,
+    compute_broad_log_odds,
+    compute_eot_pragmatic_utility,
+)
 
 __all__ = [
+    "ABSTRACT_CONTROL_LABELS_10",
+    "ABSTRACT_CONTROL_PROMPTS_10",
     "BaseObserver",
+    "CONCRETE_CONCEPT_LABELS_64",
+    "CONCRETE_CONCEPT_PROMPTS_64",
+    "EoTSemanticBatchDetails",
+    "EoTSemanticEfeObserver",
     "KnnNoveltyObserver",
     "ObserverScores",
     "PixelSurprisalObserver",
@@ -19,5 +35,7 @@ __all__ = [
     "RffBlrObserver",
     "RndEnsembleObserver",
     "StratifiedReplayBuffer",
+    "compute_broad_log_odds",
+    "compute_eot_pragmatic_utility",
     "slice_encoded_batch",
 ]

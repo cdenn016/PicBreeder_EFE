@@ -141,6 +141,25 @@ class ObserverConfig:
     knn_k: int = 15
     knn_metric: str = "cosine"  # "cosine" or "l2"
 
+    # Phase 10: EoT-Hardened Semantic EFE pragmatic prior parameters
+    lambda_prag: float = 1.0
+    tau: float = 20.0
+    gamma_amb: float = 50.0
+
+
+@dataclass
+class BranchingConfig:
+    """Configuration for Phase 10 Multi-Niche Picbreeder Branching Archive."""
+
+    margin_threshold: float = 0.0
+    elites_per_niche: int = 3
+    max_frontier_size: int = 64
+    branch_interval: int = 5
+    branch_inject_count: int = 3
+    branch_children_per_parent: int = 2
+    showcase_tile_size: int = 512
+    showcase_max_items: int = 16
+
 
 @dataclass
 class EvolutionConfig:
@@ -175,6 +194,7 @@ class ExperimentConfig:
     encoder: EncoderConfig = field(default_factory=EncoderConfig)
     observer: ObserverConfig = field(default_factory=ObserverConfig)
     diagnostics: DiagnosticsConfig = field(default_factory=DiagnosticsConfig)
+    branching: BranchingConfig = field(default_factory=BranchingConfig)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -207,6 +227,7 @@ _SUBCONFIG_MAP: dict[str, type] = {
     "encoder": EncoderConfig,
     "observer": ObserverConfig,
     "diagnostics": DiagnosticsConfig,
+    "branching": BranchingConfig,
 }
 
 
