@@ -34,6 +34,7 @@ class MultiBackboneEncoder(BaseEncoder):
         device: torch.device | str = "cpu",
         dinov2_pooling: str = "cls",
         use_amp_bf16: bool = True,
+        cpu_bf16: bool = True,
         dinov2_encoder: BaseEncoder | None = None,
         clip_encoder: BaseEncoder | None = None,
     ) -> None:
@@ -42,6 +43,7 @@ class MultiBackboneEncoder(BaseEncoder):
         self.clip_model_name = clip_model_name
         self.dinov2_pooling = dinov2_pooling
         self.use_amp_bf16 = use_amp_bf16
+        self.cpu_bf16 = cpu_bf16
 
         self.dinov2: BaseEncoder = (
             dinov2_encoder
@@ -51,6 +53,7 @@ class MultiBackboneEncoder(BaseEncoder):
                 device=self.device,
                 pooling=dinov2_pooling,
                 use_amp_bf16=use_amp_bf16,
+                cpu_bf16=cpu_bf16,
             )
         )
         self.clip: BaseEncoder = (
@@ -60,6 +63,7 @@ class MultiBackboneEncoder(BaseEncoder):
                 model_name=clip_model_name,
                 device=self.device,
                 use_amp_bf16=use_amp_bf16,
+                cpu_bf16=cpu_bf16,
             )
         )
 

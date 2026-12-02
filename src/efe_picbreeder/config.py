@@ -96,6 +96,7 @@ class EncoderConfig:
     dinov2_pool: str = "cls"  # "cls" or "cls_mean"
     pixel_downsample_size: int = 32
     use_amp_bf16: bool = True
+    cpu_bf16: bool = True
     # Spatial-jitter empirical aleatoric variance:
     # sigma^2_alea(o) = sigma0_sq + alpha_jit * (1/V) * sum_v ||z(T_v(o)) - z_bar(o)||_2^2
     sigma0_sq: float = 0.05

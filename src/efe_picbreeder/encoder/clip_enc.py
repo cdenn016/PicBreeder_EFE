@@ -28,10 +28,12 @@ class CLIPEncoder(BaseEncoder):
         model_name: str = "openai/clip-vit-base-patch32",
         device: torch.device | str = "cpu",
         use_amp_bf16: bool = True,
+        cpu_bf16: bool = True,
     ) -> None:
         self.model_name = model_name
         self.device = torch.device(device)
         self.use_amp_bf16 = use_amp_bf16
+        self.cpu_bf16 = cpu_bf16
 
         self.model = CLIPVisionModelWithProjection.from_pretrained(model_name)
         self.model.eval()
@@ -60,11 +62,12 @@ class CLIPEncoder(BaseEncoder):
             )
         pixel_values = (x - self._mean) / self._std
 
-        amp_ctx = (
-            torch.amp.autocast("cuda", dtype=torch.bfloat16)
-            if (self.device.type == "cuda" and self.use_amp_bf16)
-            else nullcontext()
-        )
+        if self.device.type == "cuda" and self.use_amp_bf16:
+            amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        elif self.device.type == "cpu" and self.cpu_bf16:
+            amp_ctx = torch.amp.autocast("cpu", dtype=torch.bfloat16)
+        else:
+            amp_ctx = nullcontext()
         with amp_ctx:
             outputs = self.model(pixel_values=pixel_values)
             feat = outputs.image_embeds

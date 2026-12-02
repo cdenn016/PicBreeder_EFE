@@ -37,6 +37,7 @@ class DINOv2Encoder(BaseEncoder):
         target_size: int | None = None,
         pooling: str = "cls",
         use_amp_bf16: bool = True,
+        cpu_bf16: bool = True,
     ) -> None:
         if pooling not in ("cls", "cls_mean", "cls_patch_mean"):
             raise ValueError(
@@ -48,6 +49,7 @@ class DINOv2Encoder(BaseEncoder):
         self.target_size = target_size
         self.pooling = pooling
         self.use_amp_bf16 = use_amp_bf16
+        self.cpu_bf16 = cpu_bf16
 
         self.model = AutoModel.from_pretrained(model_name)
         self.model.eval()
@@ -84,11 +86,12 @@ class DINOv2Encoder(BaseEncoder):
         """Encode ``(B, 3, H, W)`` RGB images in ``[0, 1]`` to ``(B, d)`` on ``S^{d-1}``."""
         pixel_values = self._prepare_pixels(images)
 
-        amp_ctx = (
-            torch.amp.autocast("cuda", dtype=torch.bfloat16)
-            if (self.device.type == "cuda" and self.use_amp_bf16)
-            else nullcontext()
-        )
+        if self.device.type == "cuda" and self.use_amp_bf16:
+            amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        elif self.device.type == "cpu" and self.cpu_bf16:
+            amp_ctx = torch.amp.autocast("cpu", dtype=torch.bfloat16)
+        else:
+            amp_ctx = nullcontext()
         with amp_ctx:
             outputs = self.model(pixel_values=pixel_values, interpolate_pos_encoding=True)
             hidden = outputs.last_hidden_state

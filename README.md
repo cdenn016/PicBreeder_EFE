@@ -1,5 +1,7 @@
 # EFE-Picbreeder
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/cdenn016/PicBreeder_EFE/blob/main/notebooks/EFE_Picbreeder_Colab_GPU.ipynb)
+
 **Expected Free Energy (BALD)-Driven Automated Picbreeder** — an open-ended visual evolution system combining a vectorized PyTorch **CPPN-NEAT** engine, frozen pretrained foundation-model perceptual encoders (**DINOv2** / **CLIP**), and an online **Bayesian observer** $q_t(\theta)$ that selects evolutionary parents by maximizing **Bayesian Active Learning by Disagreement (BALD)** epistemic value.
 
 ---
@@ -236,7 +238,35 @@ python scripts/launch_explorer.py --host 127.0.0.1 --port 8765 --no-browser
 
 ---
 
-## 11. Phase 7C: LaTeX Preprint
+## 11. Scale-Up: Google Colab Cloud GPU & Zen 5 CPU Overnight Runner
+
+### Google Colab Cloud GPU (T4 / L4 / A100)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/cdenn016/PicBreeder_EFE/blob/main/notebooks/EFE_Picbreeder_Colab_GPU.ipynb)
+
+Launch [`notebooks/EFE_Picbreeder_Colab_GPU.ipynb`](notebooks/EFE_Picbreeder_Colab_GPU.ipynb) directly in Google Colab to run the full deep-horizon GPU suite with optional Google Drive persistence (`USE_GOOGLE_DRIVE = True`, `--resume` safe across disconnects):
+- **Phase 3 GPU Sanity Checks** (~5 s on GPU)
+- **5-Seed × 1,000-Gen `224×224` Controlled Ablations** (`SEEDS = [42, 137, 256, 512, 1024]`, `POP_SIZE = 64`, `M = 16`)
+- **Deep 1,000-Gen HSV Hero Run & `512×512` Gallery** (stepping-stone poster, branching phylogeny tree, timelapse GIF)
+- **Deep UFR vs. FER Weight-Space & Catastrophic Forgetting Suite** + one-click `.zip` artifact download
+
+### Local Zen 5 CPU BF16 Optimization & Overnight Scale-Up
+On AVX-512 BF16-capable CPUs (measured on **AMD Ryzen 9 9900X**, 12 physical cores, `facebook/dinov2-small`), `cpu_bf16: true` (enabled by default) combined with single-shift spatial jitter (`jitter_views: 1`) delivers up to **2.20×** encoder speedup with $>0.9995$ cosine fidelity to FP32:
+
+| Workload (`facebook/dinov2-small`) | FP32 | CPU BF16 | Speedup | Cosine vs. FP32 |
+| :--- | ---: | ---: | ---: | ---: |
+| DINOv2 `112×112`, `B=48` (12 threads) | 164.0 ms | **88.8 ms** | **1.85×** | mean 0.9998 / min 0.9995 |
+| DINOv2 `112×112`, `B=96` (jitter base+1, 12t) | 359.1 ms | **163.2 ms** | **2.20×** | $> 0.9995$ |
+| DINOv2 `224×224`, `B=48` (12t / 24t) | 718.3 / 617.1 ms | **501.9 / 398.5 ms** | **1.43×–1.55×** | $> 0.9995$ |
+| End-to-end 5-gen `full_rff_blr_hsv` (`112×112`, `B=48`, `M=12`, `V=1`) | 0.828 s/gen | **0.641 s/gen** | **1.29×** | — |
+
+Run the resumable overnight CPU suite (**5 regimes × 5 seeds × 500 generations** + Phase 7A UFR probes, ~5.3 min per 500-gen run, config `configs/cpu_overnight_rff_hsv.yaml`):
+```bash
+python scripts/run_overnight_cpu.py --seeds 42 137 256 512 1024 --generations 500 --render-size 112 --pop-size 48 --num-parents 12 --jitter-views 1 --threads 12 --resume
+```
+
+---
+
+## 12. Phase 7C: LaTeX Preprint
 
 The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–7 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, and Hybrid EFE) are located at:
 - LaTeX source: [`../Research/manuscripts/efe_picbreeder/main.tex`](../Research/manuscripts/efe_picbreeder/main.tex)
@@ -244,7 +274,7 @@ The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Ph
 
 ---
 
-## 12. Repository Structure & Documentation
+## 13. Repository Structure & Documentation
 
 ```text
 EFE_Picbreeder/
@@ -256,8 +286,9 @@ EFE_Picbreeder/
 ├── WEIGHT_SPACE_REPORT.md     # Phase 6 weight-space disentanglement (UFR vs. FER) report
 ├── UFR_FORGETTING_REPORT.md   # Phase 7A 3-seed basis-agnostic UFR & forgetting report
 ├── pyproject.toml             # Package metadata & dependencies
-├── configs/                   # YAML experiment configs (RFF-BLR, RND, baselines)
+├── configs/                   # YAML experiment configs (RFF-BLR, RND, baselines, CPU overnight)
+├── notebooks/                 # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)
 ├── src/efe_picbreeder/        # Core package (cppn, encoder, observer, engine, diagnostics, app)
-├── scripts/                   # CLI runners (evolution, sanity checks, ablations, phase 5-7, explorer)
-└── tests/                     # Pytest suite
+├── scripts/                   # CLI runners (evolution, sanity checks, ablations, phase 5-7, overnight CPU, explorer)
+└── tests/                     # Pytest suite (60 tests)
 ```

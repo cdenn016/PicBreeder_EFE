@@ -117,12 +117,14 @@ def build_encoder(cfg: ExperimentConfig, device: torch.device) -> BaseEncoder:
             device=device,
             pooling=cfg.encoder.dinov2_pool,
             use_amp_bf16=cfg.encoder.use_amp_bf16,
+            cpu_bf16=cfg.encoder.cpu_bf16,
         )
     if backend == "clip":
         return CLIPEncoder(
             model_name=cfg.encoder.model_name,
             device=device,
             use_amp_bf16=cfg.encoder.use_amp_bf16,
+            cpu_bf16=cfg.encoder.cpu_bf16,
         )
     if backend == "dinov2_clip":
         if "+" in cfg.encoder.model_name:
@@ -136,6 +138,7 @@ def build_encoder(cfg: ExperimentConfig, device: torch.device) -> BaseEncoder:
             device=device,
             dinov2_pooling=cfg.encoder.dinov2_pool,
             use_amp_bf16=cfg.encoder.use_amp_bf16,
+            cpu_bf16=cfg.encoder.cpu_bf16,
         )
     if backend == "pixel":
         return PixelEncoder(
@@ -262,7 +265,7 @@ class EvolutionRunner:
     def _encode_images(self, images: torch.Tensor) -> EncodedBatch:
         use_jitter = (
             self.cfg.encoder.alpha_jit > 0.0
-            and self.cfg.encoder.jitter_views > 1
+            and self.cfg.encoder.jitter_views >= 1
             and self.cfg.encoder.jitter_max_shift_px > 0.0
         )
         if use_jitter:

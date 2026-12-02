@@ -188,18 +188,21 @@ class BaseEncoder(ABC):
             ``EncodedBatch`` with ``embeddings`` of shape ``(B, d)``,
             ``jitter_var`` of shape ``(B,)``, and ``view_embeddings`` of shape ``(B, V, d)``.
         """
-        if num_views <= 1 or max_shift_px <= 0.0:
+        if num_views <= 0 or max_shift_px <= 0.0:
             emb = self.encode(images)
             return EncodedBatch(embeddings=emb, jitter_var=None, view_embeddings=None)
 
+        # num_views=1 with max_shift_px > 0 means base (view 0) + 1 shifted view (2 total views)
+        effective_views = 2 if num_views == 1 else int(num_views)
+
         b = images.shape[0]
-        offsets = _jitter_offsets(num_views, max_shift_px)
+        offsets = _jitter_offsets(effective_views, max_shift_px)
         views = [_subpixel_shift(images, dx, dy) for dx, dy in offsets]
         # Stack as (V * B, 3, H, W) -> encode -> reshape to (V, B, d) -> (B, V, d)
         stacked = torch.cat(views, dim=0)
         z_all = self.encode(stacked)
         d = z_all.shape[-1]
-        view_embeddings = z_all.view(num_views, b, d).permute(1, 0, 2).contiguous()
+        view_embeddings = z_all.view(effective_views, b, d).permute(1, 0, 2).contiguous()
 
         # Primary embedding is the unperturbed view 0
         embeddings = view_embeddings[:, 0, :].contiguous()
