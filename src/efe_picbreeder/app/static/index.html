@@ -1,0 +1,1065 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EFE-Picbreeder · Interactive Explorer</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --bg-elev: #121722;
+      --bg-card: #171d2b;
+      --bg-card-hover: #1d2536;
+      --border: #263147;
+      --border-hi: #3a4c6e;
+      --text: #e7edf7;
+      --text-dim: #8f9db8;
+      --accent: #6366f1;
+      --accent-glow: rgba(99, 102, 241, 0.35);
+      --cyan: #22d3ee;
+      --gold: #fbbf24;
+      --emerald: #34d399;
+      --rose: #fb7185;
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: radial-gradient(circle at 20% 0%, #151c2e 0%, var(--bg) 55%);
+      color: var(--text);
+      font-family: var(--sans);
+      min-height: 100vh;
+      line-height: 1.45;
+    }
+
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      background: rgba(11, 14, 20, 0.88);
+      backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--cyan), var(--accent));
+      box-shadow: 0 0 14px var(--accent-glow);
+    }
+    .brand h1 {
+      font-size: 1.05rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand span {
+      font-size: 0.78rem;
+      color: var(--text-dim);
+      font-family: var(--mono);
+    }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 4px;
+    }
+    .tab-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-dim);
+      padding: 8px 16px;
+      border-radius: 7px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+    .tab-btn:hover { color: var(--text); background: rgba(255,255,255,0.04); }
+    .tab-btn.active {
+      background: linear-gradient(135deg, var(--accent), #4f46e5);
+      color: #fff;
+      box-shadow: 0 2px 10px var(--accent-glow);
+    }
+
+    .status-pill {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--text-dim);
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      padding: 6px 11px;
+      border-radius: 999px;
+    }
+    .status-pill b { color: var(--emerald); }
+
+    main {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 24px;
+    }
+
+    .panel { display: none; }
+    .panel.active { display: block; animation: fadeIn 0.2s ease; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+
+    select, button, input[type="number"] {
+      font-family: inherit;
+    }
+
+    select {
+      background: var(--bg-elev);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 0.88rem;
+      min-width: 260px;
+      outline: none;
+    }
+    select:focus { border-color: var(--accent); }
+
+    .btn {
+      background: var(--bg-elev);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 15px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .btn:hover:not(:disabled) { border-color: var(--border-hi); background: var(--bg-card-hover); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary {
+      background: linear-gradient(135deg, var(--accent), #4f46e5);
+      border-color: transparent;
+      color: #fff;
+      box-shadow: 0 3px 12px var(--accent-glow);
+    }
+    .btn-primary:hover:not(:disabled) {
+      filter: brightness(1.1);
+      background: linear-gradient(135deg, var(--accent), #4f46e5);
+    }
+    .btn-active {
+      background: rgba(34, 211, 238, 0.14);
+      border-color: var(--cyan);
+      color: var(--cyan);
+    }
+    .btn-danger {
+      border-color: rgba(251, 113, 133, 0.4);
+      color: var(--rose);
+    }
+
+    /* Tab 1: Articulator Layout */
+    .articulator-grid {
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 920px) {
+      .articulator-grid { grid-template-columns: 1fr; }
+    }
+
+    .preview-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 14px;
+    }
+    .preview-frame {
+      width: 300px;
+      height: 300px;
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--border-hi);
+      background: #06080d;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+    .preview-frame img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      image-rendering: auto;
+    }
+    .meta-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      justify-content: center;
+    }
+    .badge {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      padding: 4px 9px;
+      border-radius: 6px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--text-dim);
+    }
+    .badge strong { color: var(--text); }
+
+    .sliders-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+      gap: 12px;
+    }
+    .slider-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      transition: border-color 0.15s ease;
+    }
+    .slider-card.anim-target {
+      border-color: var(--cyan);
+      box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.25);
+    }
+    .slider-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      font-size: 0.82rem;
+    }
+    .slider-label {
+      font-family: var(--mono);
+      font-weight: 600;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .slider-val {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--cyan);
+    }
+    .slider-sub {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.72rem;
+      color: var(--text-dim);
+      font-family: var(--mono);
+      margin-top: 4px;
+    }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    /* Tab 2: Hybrid EFE Picbreeder */
+    .hybrid-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    .formula-bar {
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      color: var(--cyan);
+      background: rgba(34, 211, 238, 0.08);
+      border: 1px solid rgba(34, 211, 238, 0.25);
+      padding: 7px 12px;
+      border-radius: 8px;
+    }
+
+    .stats-strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .stat-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+    }
+    .stat-box .k {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-dim);
+    }
+    .stat-box .v {
+      font-family: var(--mono);
+      font-size: 1.15rem;
+      font-weight: 700;
+      margin-top: 2px;
+    }
+
+    .lambda-control {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 10px;
+      min-width: 280px;
+    }
+    .lambda-control label {
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      white-space: nowrap;
+    }
+    .lambda-control input[type="range"] { width: 150px; }
+
+    .cand-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+    }
+    @media (max-width: 960px) { .cand-grid { grid-template-columns: repeat(3, 1fr); } }
+    @media (max-width: 640px) { .cand-grid { grid-template-columns: repeat(2, 1fr); } }
+
+    .cand-card {
+      position: relative;
+      background: var(--bg-elev);
+      border: 2px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+      cursor: pointer;
+      transition: transform 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+      user-select: none;
+    }
+    .cand-card:hover {
+      transform: translateY(-2px);
+      border-color: var(--border-hi);
+    }
+    .cand-card.starred {
+      border-color: var(--gold);
+      box-shadow: 0 0 18px rgba(251, 191, 36, 0.28);
+    }
+    .cand-img-wrap {
+      aspect-ratio: 1 / 1;
+      background: #06080d;
+      position: relative;
+    }
+    .cand-img-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .star-badge {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      background: rgba(11, 14, 20, 0.78);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1rem;
+      color: var(--text-dim);
+      transition: all 0.15s ease;
+    }
+    .cand-card.starred .star-badge {
+      background: var(--gold);
+      border-color: var(--gold);
+      color: #0b0e14;
+    }
+    .cand-meta {
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 3px 6px;
+      color: var(--text-dim);
+    }
+    .cand-meta .hi { color: var(--text); font-weight: 600; }
+    .cand-meta .score-hi { color: var(--emerald); font-weight: 700; }
+
+    /* Tab 3: Gallery */
+    .filter-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 18px;
+    }
+    .pill {
+      background: var(--bg-elev);
+      color: var(--text-dim);
+      border: 1px solid var(--border);
+      padding: 6px 13px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pill.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .gallery-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      gap: 18px;
+    }
+    .gallery-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .gallery-thumb {
+      background: #06080d;
+      height: 240px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      cursor: zoom-in;
+      border-bottom: 1px solid var(--border);
+    }
+    .gallery-thumb img {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+    }
+    .gallery-body {
+      padding: 14px 16px;
+    }
+    .gallery-cat {
+      font-family: var(--mono);
+      font-size: 0.7rem;
+      text-transform: uppercase;
+      color: var(--cyan);
+      letter-spacing: 0.05em;
+    }
+    .gallery-body h3 {
+      font-size: 0.96rem;
+      margin: 4px 0 6px;
+    }
+    .gallery-body p {
+      font-size: 0.82rem;
+      color: var(--text-dim);
+    }
+
+    /* Lightbox modal */
+    .lightbox {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 200;
+      background: rgba(5, 7, 12, 0.9);
+      backdrop-filter: blur(8px);
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img {
+      max-width: 94vw;
+      max-height: 90vh;
+      border-radius: 10px;
+      border: 1px solid var(--border-hi);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.7);
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-hi);
+      color: var(--text);
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 0.84rem;
+      box-shadow: 0 10px 28px rgba(0,0,0,0.45);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+      z-index: 300;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>EFE-Picbreeder Explorer</h1>
+        <span>Phase 7B · Exact RFF-BLR Active Inference</span>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="articulator">1. Weight-Space Articulator</button>
+      <button class="tab-btn" data-tab="hybrid">2. Hybrid Human + EFE</button>
+      <button class="tab-btn" data-tab="gallery">3. Gallery &amp; Ablations</button>
+    </nav>
+
+    <div class="status-pill" id="health-pill">Connecting…</div>
+  </header>
+
+  <main>
+    <!-- TAB 1: LIVE WEIGHT-SPACE ARTICULATOR -->
+    <section id="tab-articulator" class="panel active">
+      <div class="card">
+        <div class="controls-row">
+          <label for="ckpt-select" style="font-size:0.85rem;color:var(--text-dim);">Checkpoint:</label>
+          <select id="ckpt-select"></select>
+
+          <label for="genome-select" style="font-size:0.85rem;color:var(--text-dim);">Genome:</label>
+          <select id="genome-select" style="min-width:120px;"></select>
+
+          <button class="btn" id="btn-reset-weights">↺ Reset All</button>
+          <button class="btn" id="btn-animate">▶ Ping-Pong Animate</button>
+        </div>
+
+        <div class="articulator-grid">
+          <div class="preview-box">
+            <div class="preview-frame">
+              <img id="articulator-img" alt="Live CPPN Render" />
+            </div>
+            <div class="meta-badges" id="ckpt-badges"></div>
+            <p style="font-size:0.78rem;color:var(--text-dim);text-align:center;max-width:300px;">
+              Click any slider label to set it as the Ping-Pong animation target. Live 256×256 CPPN rendering via <code>/api/render_weight</code>.
+            </p>
+          </div>
+
+          <div>
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+              <h2 style="font-size:0.95rem;">Top-8 Most Sensitive Enabled Weights (δ ∈ [-2, +2])</h2>
+              <span style="font-size:0.76rem;color:var(--text-dim);font-family:var(--mono);" id="render-latency">ready</span>
+            </div>
+            <div class="sliders-list" id="weight-sliders"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: HYBRID HUMAN + EFE PICBREEDER -->
+    <section id="tab-hybrid" class="panel">
+      <div class="card">
+        <div class="hybrid-header">
+          <div class="formula-bar">
+            Score(oᵢ) = Ĩₜ(oᵢ; θ) + λ_prag · ũ_C(oᵢ)
+          </div>
+          <div class="controls-row" style="margin-bottom:0;">
+            <div class="lambda-control">
+              <label for="lambda-slider">λ_prag = <strong id="lambda-readout" style="color:var(--gold);">1.00</strong></label>
+              <input type="range" id="lambda-slider" min="0" max="3" step="0.05" value="1.0" />
+            </div>
+            <button class="btn btn-primary" id="btn-evolve">⚡ Evolve Next Gen</button>
+            <button class="btn" id="btn-clear-prefs">Clear Stars / C</button>
+            <button class="btn btn-danger" id="btn-reset-hybrid">↺ Reset Gen 0</button>
+          </div>
+        </div>
+
+        <div class="stats-strip" id="hybrid-stats">
+          <div class="stat-box"><div class="k">Generation</div><div class="v" id="st-gen">—</div></div>
+          <div class="stat-box"><div class="k">Mean BALD (nats)</div><div class="v" id="st-bald">—</div></div>
+          <div class="stat-box"><div class="k">Mean Pragmatic u_C</div><div class="v" id="st-prag">—</div></div>
+          <div class="stat-box"><div class="k">Preference Bank |C|</div><div class="v" id="st-prefs">—</div></div>
+          <div class="stat-box"><div class="k">Observer Updates</div><div class="v" id="st-obs">—</div></div>
+        </div>
+
+        <div class="cand-grid" id="hybrid-grid"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: GALLERY & ABLATIONS VIEWER -->
+    <section id="tab-gallery" class="panel">
+      <div class="filter-pills" id="gallery-filters"></div>
+      <div class="gallery-grid" id="gallery-grid"></div>
+    </section>
+  </main>
+
+  <div class="lightbox" id="lightbox">
+    <img id="lightbox-img" alt="Zoomed artifact" />
+  </div>
+  <div class="toast" id="toast"></div>
+
+  <script>
+    // ---------- Utilities ----------
+    const $ = (sel) => document.querySelector(sel);
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = $("#toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+    }
+
+    async function apiJson(url, opts = {}) {
+      const res = await fetch(url, opts);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data;
+    }
+
+    // ---------- Tabs ----------
+    let hybridLoaded = false;
+    let galleryLoaded = false;
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        const tab = btn.dataset.tab;
+        $(`#tab-${tab}`).classList.add("active");
+        if (tab === "hybrid" && !hybridLoaded) loadHybridState();
+        if (tab === "gallery" && !galleryLoaded) loadGallery();
+      });
+    });
+
+    // ---------- Health ----------
+    async function loadHealth() {
+      try {
+        const h = await apiJson("/api/health");
+        $("#health-pill").innerHTML = `<b>●</b> ${h.device} · ${h.encoder_backend}`;
+      } catch (e) {
+        $("#health-pill").textContent = "Offline";
+      }
+    }
+
+    // ---------- Tab 1: Live Weight-Space Articulator ----------
+    let currentCkptId = "";
+    let currentGenomeIdx = null;
+    let currentWeights = [];
+    let currentDeltas = {};
+    let activeAnimConnIdx = null;
+    let animRunning = false;
+    let animPhase = 0;
+    let animHandle = null;
+    let renderInFlight = false;
+    let renderPending = false;
+    let lastObjUrl = null;
+
+    async function loadCheckpoints() {
+      try {
+        const data = await apiJson("/api/checkpoints");
+        const sel = $("#ckpt-select");
+        sel.innerHTML = "";
+        if (!data.checkpoints.length) {
+          sel.innerHTML = `<option value="">No checkpoints found in outputs/</option>`;
+          return;
+        }
+        for (const ck of data.checkpoints) {
+          const opt = document.createElement("option");
+          opt.value = ck.id;
+          opt.textContent = ck.label;
+          sel.appendChild(opt);
+        }
+        currentCkptId = data.checkpoints[0].id;
+        await loadCheckpointInfo(currentCkptId, null);
+      } catch (e) {
+        showToast("Failed to list checkpoints: " + e.message);
+      }
+    }
+
+    async function loadCheckpointInfo(ckptId, genomeIdx) {
+      stopAnimation();
+      const q = new URLSearchParams({ id: ckptId });
+      if (genomeIdx !== null && genomeIdx !== undefined) q.set("genome_idx", String(genomeIdx));
+      const info = await apiJson(`/api/checkpoint/info?${q.toString()}`);
+      currentCkptId = info.id;
+      currentGenomeIdx = info.genome_idx;
+      currentWeights = info.top_weights;
+      currentDeltas = {};
+      activeAnimConnIdx = currentWeights.length ? currentWeights[0].conn_idx : null;
+
+      // Populate genome selector
+      const gSel = $("#genome-select");
+      gSel.innerHTML = "";
+      for (let i = 0; i < info.num_genomes; i++) {
+        const opt = document.createElement("option");
+        opt.value = String(i);
+        opt.textContent = i === info.default_genome_idx ? `#${i} (richest)` : `#${i}`;
+        if (i === info.genome_idx) opt.selected = true;
+        gSel.appendChild(opt);
+      }
+
+      $("#ckpt-badges").innerHTML = `
+        <span class="badge">Gen <strong>${info.generation}</strong></span>
+        <span class="badge">Color <strong>${info.color_mode.toUpperCase()}</strong></span>
+        <span class="badge">Nodes <strong>${info.num_nodes}</strong></span>
+        <span class="badge">Conns <strong>${info.num_enabled_conns}</strong></span>
+      `;
+
+      renderWeightSliders();
+      requestArticulatorRender();
+    }
+
+    function renderWeightSliders() {
+      const wrap = $("#weight-sliders");
+      wrap.innerHTML = "";
+      for (const w of currentWeights) {
+        const delta = currentDeltas[w.conn_idx] || 0;
+        const card = document.createElement("div");
+        card.className = "slider-card" + (w.conn_idx === activeAnimConnIdx ? " anim-target" : "");
+        card.dataset.connIdx = String(w.conn_idx);
+        card.innerHTML = `
+          <div class="slider-head">
+            <span class="slider-label" title="Click to set animation target">${w.label}</span>
+            <span class="slider-val" id="val-${w.conn_idx}">${delta >= 0 ? "+" : ""}${delta.toFixed(2)}</span>
+          </div>
+          <input type="range" min="-2" max="2" step="0.05" value="${delta}" data-conn="${w.conn_idx}" />
+          <div class="slider-sub">
+            <span>base w₀=${w.base_weight.toFixed(2)}</span>
+            <span>sens=${w.sensitivity.toFixed(3)}</span>
+          </div>
+        `;
+        card.querySelector(".slider-label").addEventListener("click", () => {
+          activeAnimConnIdx = w.conn_idx;
+          document.querySelectorAll(".slider-card").forEach((c) => c.classList.remove("anim-target"));
+          card.classList.add("anim-target");
+        });
+        const input = card.querySelector("input");
+        input.addEventListener("input", () => {
+          const v = parseFloat(input.value);
+          currentDeltas[w.conn_idx] = v;
+          $(`#val-${w.conn_idx}`).textContent = `${v >= 0 ? "+" : ""}${v.toFixed(2)}`;
+          activeAnimConnIdx = w.conn_idx;
+          document.querySelectorAll(".slider-card").forEach((c) => c.classList.remove("anim-target"));
+          card.classList.add("anim-target");
+          requestArticulatorRender();
+        });
+        wrap.appendChild(card);
+      }
+    }
+
+    async function requestArticulatorRender() {
+      if (!currentCkptId) return;
+      if (renderInFlight) {
+        renderPending = true;
+        return;
+      }
+      renderInFlight = true;
+      renderPending = false;
+      const t0 = performance.now();
+      try {
+        const pairs = Object.entries(currentDeltas)
+          .filter(([, v]) => Math.abs(v) > 1e-4)
+          .map(([k, v]) => `${k}:${v.toFixed(3)}`);
+        const q = new URLSearchParams({
+          id: currentCkptId,
+          genome_idx: String(currentGenomeIdx ?? 0),
+          size: "256",
+        });
+        if (pairs.length) q.set("deltas", pairs.join(","));
+        const res = await fetch(`/api/render_weight?${q.toString()}`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const img = $("#articulator-img");
+        img.src = url;
+        if (lastObjUrl) URL.revokeObjectURL(lastObjUrl);
+        lastObjUrl = url;
+        $("#render-latency").textContent = `${Math.round(performance.now() - t0)} ms`;
+      } catch (e) {
+        $("#render-latency").textContent = "error";
+      } finally {
+        renderInFlight = false;
+        if (renderPending) requestArticulatorRender();
+      }
+    }
+
+    function stopAnimation() {
+      animRunning = false;
+      if (animHandle) clearInterval(animHandle);
+      animHandle = null;
+      const btn = $("#btn-animate");
+      btn.textContent = "▶ Ping-Pong Animate";
+      btn.classList.remove("btn-active");
+    }
+
+    $("#btn-animate").addEventListener("click", () => {
+      if (animRunning) {
+        stopAnimation();
+        return;
+      }
+      if (activeAnimConnIdx === null) return;
+      animRunning = true;
+      const btn = $("#btn-animate");
+      btn.textContent = "⏸ Stop Animate";
+      btn.classList.add("btn-active");
+      animHandle = setInterval(() => {
+        if (!animRunning || activeAnimConnIdx === null) return;
+        animPhase += 0.14;
+        const v = 2.0 * Math.sin(animPhase);
+        currentDeltas[activeAnimConnIdx] = v;
+        const input = document.querySelector(`input[data-conn="${activeAnimConnIdx}"]`);
+        if (input) input.value = v.toFixed(2);
+        const lbl = $(`#val-${activeAnimConnIdx}`);
+        if (lbl) lbl.textContent = `${v >= 0 ? "+" : ""}${v.toFixed(2)}`;
+        requestArticulatorRender();
+      }, 95);
+    });
+
+    $("#btn-reset-weights").addEventListener("click", () => {
+      stopAnimation();
+      currentDeltas = {};
+      renderWeightSliders();
+      requestArticulatorRender();
+    });
+
+    $("#ckpt-select").addEventListener("change", (e) => {
+      loadCheckpointInfo(e.target.value, null);
+    });
+    $("#genome-select").addEventListener("change", (e) => {
+      loadCheckpointInfo(currentCkptId, parseInt(e.target.value, 10));
+    });
+
+    // ---------- Tab 2: Hybrid Human + EFE Picbreeder ----------
+    let hybridBusy = false;
+
+    function renderHybridState(state) {
+      hybridLoaded = true;
+      $("#st-gen").textContent = String(state.generation);
+      $("#st-bald").textContent = state.stats.bald_mean.toFixed(4);
+      $("#st-prag").textContent = state.stats.pragmatic_mean.toFixed(3);
+      $("#st-prefs").textContent = `${state.preference_count} (+${state.starred_indices.length})`;
+      $("#st-obs").textContent = String(state.observer_updates);
+
+      $("#lambda-slider").value = state.lambda_prag;
+      $("#lambda-readout").textContent = state.lambda_prag.toFixed(2);
+
+      const grid = $("#hybrid-grid");
+      grid.innerHTML = "";
+      for (const c of state.candidates) {
+        const card = document.createElement("div");
+        card.className = "cand-card" + (c.starred ? " starred" : "");
+        card.innerHTML = `
+          <div class="cand-img-wrap">
+            <img src="${c.image_b64}" alt="Candidate ${c.index}" />
+            <div class="star-badge">${c.starred ? "★" : "☆"}</div>
+          </div>
+          <div class="cand-meta">
+            <span>BALD <span class="hi">${c.bald.toFixed(3)}</span></span>
+            <span>u_C <span class="hi">${c.pragmatic.toFixed(2)}</span></span>
+            <span>Score <span class="score-hi">${c.hybrid_score >= 0 ? "+" : ""}${c.hybrid_score.toFixed(2)}</span></span>
+            <span>${c.num_nodes}n/${c.num_conns}e</span>
+          </div>
+        `;
+        card.addEventListener("click", () => toggleStar(c.index));
+        grid.appendChild(card);
+      }
+    }
+
+    async function loadHybridState() {
+      if (hybridBusy) return;
+      hybridBusy = true;
+      $("#hybrid-grid").innerHTML = `<div style="grid-column:1/-1;padding:40px;text-align:center;color:var(--text-dim);">Loading encoder &amp; initializing RFF-BLR observer…</div>`;
+      try {
+        const state = await apiJson("/api/hybrid/state");
+        renderHybridState(state);
+        loadHealth();
+      } catch (e) {
+        showToast("Hybrid init failed: " + e.message);
+      } finally {
+        hybridBusy = false;
+      }
+    }
+
+    async function toggleStar(idx) {
+      if (hybridBusy) return;
+      try {
+        const state = await apiJson("/api/hybrid/star", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ index: idx }),
+        });
+        renderHybridState(state);
+      } catch (e) {
+        showToast("Star toggle failed: " + e.message);
+      }
+    }
+
+    let lambdaDebounce = null;
+    $("#lambda-slider").addEventListener("input", (e) => {
+      const val = parseFloat(e.target.value);
+      $("#lambda-readout").textContent = val.toFixed(2);
+      clearTimeout(lambdaDebounce);
+      lambdaDebounce = setTimeout(async () => {
+        try {
+          const state = await apiJson("/api/hybrid/lambda", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ lambda_prag: val }),
+          });
+          renderHybridState(state);
+        } catch (err) {
+          showToast("Lambda update failed: " + err.message);
+        }
+      }, 120);
+    });
+
+    $("#btn-evolve").addEventListener("click", async () => {
+      if (hybridBusy) return;
+      hybridBusy = true;
+      const btn = $("#btn-evolve");
+      btn.disabled = true;
+      btn.textContent = "⏳ Evolving…";
+      try {
+        const lam = parseFloat($("#lambda-slider").value);
+        const state = await apiJson("/api/hybrid/evolve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ lambda_prag: lam }),
+        });
+        renderHybridState(state);
+      } catch (e) {
+        showToast("Evolution step failed: " + e.message);
+      } finally {
+        hybridBusy = false;
+        btn.disabled = false;
+        btn.textContent = "⚡ Evolve Next Gen";
+      }
+    });
+
+    $("#btn-clear-prefs").addEventListener("click", async () => {
+      if (hybridBusy) return;
+      try {
+        const state = await apiJson("/api/hybrid/clear_prefs", { method: "POST" });
+        renderHybridState(state);
+        showToast("Cleared pragmatic preference bank C");
+      } catch (e) {
+        showToast(e.message);
+      }
+    });
+
+    $("#btn-reset-hybrid").addEventListener("click", async () => {
+      if (hybridBusy) return;
+      hybridBusy = true;
+      try {
+        const state = await apiJson("/api/hybrid/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ seed: Math.floor(Math.random() * 100000) }),
+        });
+        renderHybridState(state);
+        showToast("Reset to Generation 0");
+      } catch (e) {
+        showToast(e.message);
+      } finally {
+        hybridBusy = false;
+      }
+    });
+
+    // ---------- Tab 3: Gallery & Ablations Viewer ----------
+    let galleryItems = [];
+    let galleryCategory = "All";
+
+    async function loadGallery() {
+      try {
+        const data = await apiJson("/api/gallery");
+        galleryItems = data.items;
+        galleryLoaded = true;
+        renderGallery();
+      } catch (e) {
+        showToast("Failed to load gallery: " + e.message);
+      }
+    }
+
+    function renderGallery() {
+      const cats = ["All", ...new Set(galleryItems.map((i) => i.category))];
+      const filters = $("#gallery-filters");
+      filters.innerHTML = "";
+      for (const cat of cats) {
+        const p = document.createElement("button");
+        p.className = "pill" + (cat === galleryCategory ? " active" : "");
+        p.textContent = cat;
+        p.addEventListener("click", () => {
+          galleryCategory = cat;
+          renderGallery();
+        });
+        filters.appendChild(p);
+      }
+
+      const grid = $("#gallery-grid");
+      grid.innerHTML = "";
+      const visible = galleryItems.filter((i) => galleryCategory === "All" || i.category === galleryCategory);
+      for (const item of visible) {
+        const card = document.createElement("div");
+        card.className = "gallery-card";
+        card.innerHTML = `
+          <div class="gallery-thumb">
+            ${item.exists
+              ? `<img src="${item.url}" alt="${item.title}" loading="lazy" />`
+              : `<span style="color:var(--text-dim);font-family:var(--mono);font-size:0.8rem;">Not generated yet</span>`
+            }
+          </div>
+          <div class="gallery-body">
+            <div class="gallery-cat">${item.category} · ${item.size_kb} KB</div>
+            <h3>${item.title}</h3>
+            <p>${item.description}</p>
+          </div>
+        `;
+        if (item.exists) {
+          card.querySelector(".gallery-thumb").addEventListener("click", () => {
+            $("#lightbox-img").src = item.url;
+            $("#lightbox").classList.add("open");
+          });
+        }
+        grid.appendChild(card);
+      }
+    }
+
+    $("#lightbox").addEventListener("click", () => $("#lightbox").classList.remove("open"));
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") $("#lightbox").classList.remove("open");
+    });
+
+    // ---------- Boot ----------
+    loadHealth();
+    loadCheckpoints();
+  </script>
+</body>
+</html>

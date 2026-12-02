@@ -1,0 +1,51 @@
+# Python bytecode & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments & test/lint caches
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# PyTorch checkpoints & raw run artifacts
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+runs/
+outputs/*/runs/
+outputs/ufr_forgetting/runs/
+outputs/*/checkpoints/
+outputs/**/checkpoints/
+
+# Keep curated reports, summary metrics, and publication figures trackable
+!outputs/*/summary.json
+!outputs/*/summary.csv
+!outputs/*/figures/
+!outputs/*/figures/*.png
+!outputs/hero_run/hero_summary.json
+!outputs/hero_run/*.png
+!outputs/hero_run/*.gif
+!outputs/weight_space/*.png
+!outputs/weight_space/*.gif
+!outputs/weight_space/summary.json
+!outputs/ufr_forgetting/ufr_forgetting_results.png
+!outputs/ufr_forgetting/summary.json
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

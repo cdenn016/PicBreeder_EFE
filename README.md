@@ -1,0 +1,263 @@
+# EFE-Picbreeder
+
+**Expected Free Energy (BALD)-Driven Automated Picbreeder** — an open-ended visual evolution system combining a vectorized PyTorch **CPPN-NEAT** engine, frozen pretrained foundation-model perceptual encoders (**DINOv2** / **CLIP**), and an online **Bayesian observer** $q_t(\theta)$ that selects evolutionary parents by maximizing **Bayesian Active Learning by Disagreement (BALD)** epistemic value.
+
+---
+
+## 1. Overview & Core Hypothesis
+
+Human-in-the-loop Picbreeder (Secretan et al., 2008) produces remarkable open-ended visual morphologies because human selectors continuously gravitate toward patterns that are *structured yet surprising* while growing bored with both trivial uniformity and unstructured noise. Existing automated approaches either lack semantic visual priors (pixel novelty / scratch autoencoders), lock onto fixed taxonomies (ImageNet classifiers), or use static distance metrics (ASAL-style $k$-NN) without separating **reducible epistemic uncertainty** from **irreducible aleatoric noise**.
+
+**Core Hypothesis:** Replacing the human selector with an online Bayesian observer $q_t(\theta)$ operating in frozen foundation-model embedding space $z_i = \phi(o_i)/\|\phi(o_i)\|_2 \in \mathbb{S}^{d-1}$ and selecting parents by maximizing BALD mutual information $I_t(o_i; \theta)$ drives sustained **CPPN structural complexification**, **uniform semantic coverage**, **zero evolutionary limit cycles**, and **immunity to both white-noise/blank traps and high-frequency aliasing**.
+
+### Key Engineering & Scientific Features
+- **Custom Vectorized PyTorch CPPN-NEAT:** ~300 LOC topological-layer batched renderer (`torch.bmm` + 7-primitive masked dispatch: `gaussian`, `sin`, `cos`, `tanh`, `sigmoid`, `abs`, `identity`) with strict DAG invariants, global innovation tracking, and dynamic $\delta$-speciation (~71 ms/gen on CPU for $B=64, 128\times 128$).
+- **Exact Online Bayesian Observer (Multi-Scale RFF-BLR / Online GP):** Sub-millisecond rank-$M$ `float64` Woodbury updates with periodic Cholesky refresh, exact infinite sufficient-statistic memory ($\Sigma_{t+1} \preceq \Sigma_t$), and closed-form BALD.
+- **OOD-Safe Spatial-Jitter Aleatoric Variance:** Measures perceptual shift sensitivity under subtle sub-pixel spatial perturbations directly on $\mathbb{S}^{d-1}$, suppressing high-frequency moiré/aliasing CPPNs on first sight without fragile learned variance heads.
+- **Neural Observer Baseline:** Anchored Heteroscedastic RND Ensemble ($K=5$) with moment-matched BALD upper bound (eliminating $\log K$ MC saturation), $\beta$-NLL, and 50/50 stratified reservoir-sampled archive replay.
+
+---
+
+## 2. Mathematical Formulation
+
+### 2.1 Conditional Predictive BALD (Expected Free Energy)
+To avoid the unconditional density trap (where $H[p(Z \mid \theta)]$ integrates out the candidate $o_i$), selecting candidate $o_i$ induces a conditional predictive distribution $p(Y \mid z_i, \theta)$ over a probe variable $Y \in \mathbb{R}^m$ given $z_i = \phi(o_i)/\|\phi(o_i)\|_2 \in \mathbb{S}^{d-1}$:
+
+$$I_t(o_i; \theta) \triangleq I_t(Y; \Theta \mid z_i) = H\!\left[\mathbb{E}_{q_t(\theta)}[p(Y \mid z_i, \theta)]\right] - \mathbb{E}_{q_t(\theta)}\!\left[H[p(Y \mid z_i, \theta)]\right] \ge 0.$$
+
+The first term captures **total predictive uncertainty** (epistemic + aleatoric); subtracting **expected aleatoric uncertainty** isolates pure **epistemic information gain**.
+
+### 2.2 Exact Closed-Form Multi-Scale RFF-BLR & Spatial-Jitter Aleatoric Variance
+We map $z_i \in \mathbb{S}^{d-1}$ via a frozen multi-scale Random Fourier Feature map $\psi: \mathbb{S}^{d-1} \to \mathbb{R}^p$ ($p = 1024$ across lengthscales $\mathcal{L} = \{0.4, 0.8, 1.4\}$):
+
+$$\psi(z) = \frac{1}{\sqrt{|\mathcal{L}|}} \bigoplus_{\ell \in \mathcal{L}} \sqrt{\frac{2}{p_\ell}} \cos(\Omega_\ell z + b_\ell), \qquad (\Omega_\ell)_{r,\cdot} \sim \mathcal{N}(0, \ell^{-2} I_d), \quad b_{\ell,r} \sim \mathcal{U}(0, 2\pi).$$
+
+Under a factorized Gaussian linear model with prior precision $\Lambda_0 = \lambda I_p$ and empirical observation noise $\hat{\sigma}^2_{\text{alea}}(o_i)$, the posterior covariance $\Sigma_t = \Lambda_t^{-1}$ yields the **exact closed-form BALD score** (in nats per output dimension):
+
+$$I_t(o_i; \theta) = \frac{1}{2} \log\!\left(1 + \frac{\psi(z_i)^\top \Sigma_t \psi(z_i)}{\hat{\sigma}^2_{\text{alea}}(o_i)}\right),$$
+
+where **OOD-safe spatial-jitter aleatoric variance** is measured over $V=2$ subtle sub-pixel spatial shifts $\mathcal{T}_v$:
+
+$$\hat{\sigma}^2_{\text{alea}}(o_i) = \sigma^2_0 + \alpha_{\text{jit}} \cdot \frac{1}{V} \sum_{v=1}^V \left\| z(\mathcal{T}_v(o_i)) - \bar{z}(o_i) \right\|_2^2, \qquad \sigma^2_0 = 0.05.$$
+
+After selecting $M$ winners $S_t$ with features $\Psi_{S_t} \in \mathbb{R}^{M \times p}$ and noise matrix $R_{S_t} = \operatorname{diag}(\hat{\sigma}^2_{\text{alea}}(o_i))_{i \in S_t}$, the posterior updates exactly via rank-$M$ Woodbury (<0.3 ms/gen):
+
+$$\Lambda_{t+1} = \Lambda_t + \Psi_{S_t}^\top R_{S_t}^{-1} \Psi_{S_t}, \qquad \Sigma_{t+1} = \Sigma_t - \Sigma_t \Psi_{S_t}^\top \!\left(R_{S_t} + \Psi_{S_t} \Sigma_t \Psi_{S_t}^\top\right)^{-1}\! \Psi_{S_t} \Sigma_t.$$
+
+Because $\Lambda_{t+1} \succeq \Lambda_t \implies \Sigma_{t+1} \preceq \Sigma_t$ in the Loewner order, RFF-BLR maintains **exact infinite memory** of all historical winners and is mathematically immune to catastrophic forgetting and limit cycles.
+
+### 2.3 Neural Variant: Anchored Heteroscedastic RND Ensemble + Stratified Replay
+For the neural ablation observer ($K=5$ ensemble members predicting $\mu_k(z) = f_{\theta_k}(z) + \alpha_{\text{prior}} p_k(z)$ and clamped $\log \sigma^2_k(z)$ against a frozen random target $f^*(z)$), we use the **moment-matched Gaussian BALD upper bound** (eliminating $\log K$ discrete-mixture saturation):
+
+$$I_t^{\text{UB}}(o_i; \theta) = \frac{1}{2} \sum_{j=1}^m \left[\log\!\left(\sigma^2_{\text{epi},j}(z_i) + \sigma^2_{\text{alea},j}(z_i)\right) - \frac{1}{K}\sum_{k=1}^K \log \sigma^2_{k,j}(z_i)\right],$$
+
+trained online via $\beta$-NLL ($\beta_{\text{nll}} = 0.5$) + anchored L2 regularization $\lambda_{\text{anc}}\|\theta_k - \theta_{k,0}\|_2^2$ on mini-batches mixing **50% newly selected winners** with **50% uniform samples from a reservoir-sampled archive buffer**.
+
+### 2.4 Scale-Invariant Boltzmann Parent Selection
+To maintain constant selection pressure as $\Sigma_t$ contracts across generations, BALD scores are standardized per generation and $M$ distinct parents are sampled without replacement via **Gumbel-top-$M$**:
+
+$$\tilde{s}_i = \frac{I_t(o_i; \theta) - \mu_I}{\sigma_I + \epsilon}, \qquad p_t(i) \propto \exp(\beta \, \tilde{s}_i), \qquad S_t = \arg\operatorname{top-}M_i\!\left[\beta \tilde{s}_i + G_i\right].$$
+
+---
+
+## 3. Quickstart & CLI Reference
+
+### Installation
+```bash
+pip install -e ".[dev]"
+```
+
+### Run Unit & Integration Tests
+```bash
+pytest
+```
+
+### Phase 3: Mandatory Observer Sanity Checks
+Validates both `RffBlrObserver` and `RndEnsembleObserver` on real `facebook/dinov2-small` embeddings against the White Noise & Blank Trap and Decay & Repulsion invariants:
+```bash
+python scripts/run_sanity_checks.py --device auto --render-size 112 --seed 0
+```
+
+### Run a Single Evolutionary Experiment
+```bash
+# Recommended compute-matched default: Multi-Scale RFF-BLR + DINOv2-S/14 + HSV color space
+python scripts/run_evolution.py --config configs/rff_dinov2_hsv.yaml --seed 42 --generations 100
+
+# Dual-backbone perceptual lens: DINOv2 + CLIP fused on S^{895}
+python scripts/run_evolution.py --config configs/rff_dinov2_clip.yaml --seed 42 --generations 100
+
+# RGB baseline & neural RND ensemble variant
+python scripts/run_evolution.py --config configs/default_rff_dinov2.yaml --seed 42 --generations 100
+python scripts/run_evolution.py --config configs/ensemble_rnd_dinov2.yaml --seed 42 --generations 100
+```
+
+### Phase 4: Controlled Multi-Seed Ablation Suite
+```bash
+python scripts/run_ablations.py --seeds 42 137 --pop-size 48 --num-parents 12 --generations 100 --resume
+```
+
+### Phase 5: Multi-Backbone Fusion & Spatial-Jitter Sweep
+```bash
+python scripts/run_phase5_experiments.py --seed 42 --pop-size 48 --num-parents 12 --generations 100 --resume
+```
+
+### High-Resolution Hero Gallery Rendering
+```bash
+# Run the 200-generation HSV full_rff_blr Hero Run and render all 512x512 gallery artifacts
+python scripts/render_gallery.py --run-hero --run-dir outputs/hero_run
+
+# Or re-render high-res gallery visuals from an existing run directory
+python scripts/render_gallery.py --run-dir outputs/hero_run --render-size 512
+```
+
+---
+
+## 4. Phase 3 Sanity Check Results
+
+Both online Bayesian observers pass **all** mandatory Phase 3 invariants on `facebook/dinov2-small` (`112×112`, report saved to `runs/sanity_checks/sanity_report.json`):
+
+| Observer | Check 1: Struct / Noise BALD (Req $>2\times$) | Check 1: Struct / Blank BALD (Req $>2\times$) | Check 1: Alias / Struct $\hat{\sigma}^2_{\text{alea}}$ (Req $>1.5\times$) | Check 1: Top-8 Noise/Blank (Req $=0$) | Check 2: $A$ Decay $t_0 \to t_{10}$ (Req $\ge 70\%$) | Check 2: Repulsion $B_{10}/A_{10}$ (Req $>2\times$) | Check 2: Memory $A_{20}/A_0$ (Req $<50\%$) | Status |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`RffBlrObserver`** | **5.22×** | **2.15×** | **7.09×** | **0 / 8** | **96.8%** *(strictly monotone)* | **23.81×** | **3.2%** | **PASS** |
+| **`RndEnsembleObserver`** | **114.38×** | **4.42×** | **23.09×** | **0 / 8** | **95.4%** | **22.06×** | **11.7%** | **PASS** |
+
+---
+
+## 5. Phase 4 Controlled Ablation Results
+
+Evaluated across **5 regimes × 2 seeds** (`seeds = [42, 137]`, strictly matched budget: `pop_size = 48`, `M = 12`, `generations = 100`, `112×112`, evaluated uniformly post-hoc in both frozen DINOv2 and frozen CLIP spaces; full analysis in [ABLATION_REPORT.md](ABLATION_REPORT.md)):
+
+| Regime | Final DINOv2 Erank | Final DINOv2 KoLeo | Final CLIP Erank | Archive DINOv2 KoLeo | Final Mean Nodes | Final Mean Conns | Active Species | Mean Revisit ($\Delta t \ge 10$) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `baseline_a_pixel_surprisal` | 17.71 ± 0.24 | −0.791 ± 0.033 | 18.04 ± 0.64 | −3.704 ± 0.136 | 12.32 ± 0.09 | 22.74 ± 0.11 | 9.0 ± 0.0 | 0.5380 ± 0.0472 |
+| `baseline_b_asal_knn` | 23.97 ± 0.66 | −0.427 ± 0.053 | **21.80 ± 1.18** | −2.790 ± 0.104 | 16.05 ± 0.80 | 32.50 ± 3.75 | 6.0 ± 2.0 | 0.0005 ± 0.0005 |
+| `baseline_c_no_replay` | 22.53 ± 1.36 | −0.500 ± 0.072 | 19.15 ± 0.86 | −1.941 ± 0.144 | 15.49 ± 0.86 | 27.82 ± 0.78 | 4.0 ± 1.0 | 0.0111 ± 0.0009 |
+| `full_ensemble_replay` | 23.27 ± 0.49 | −0.475 ± 0.029 | 16.98 ± 1.45 | −2.538 ± 0.008 | **20.80 ± 2.07** | **42.20 ± 6.72** | 4.5 ± 0.5 | 0.0051 ± 0.0023 |
+| **`full_rff_blr`** | **25.77 ± 0.22** | **−0.417 ± 0.025** | 17.39 ± 0.37 | **−0.525 ± 0.014** | 20.47 ± 1.74 | 39.84 ± 0.28 | 8.0 ± 1.0 | **0.0000 ± 0.0000** |
+
+**Key Findings:**
+1. **Exact Multi-Scale RFF-BLR (`full_rff_blr`)** achieves **0.000 revisit rate**, highest final-population DINOv2 effective rank (**25.77**), vastly superior archive KoLeo uniformity (**−0.525** vs. −1.94 to −3.70), and clean noise-free stepping-stone lineages across 8.0 active species.
+2. **Stratified Replay** cuts neural revisit rate by **2.18×** (`0.0111 → 0.0051`) and boosts structural complexification by **+34.3% nodes** and **+51.7% connections**.
+3. **Aleatoric Jitter Suppression** prevents the high-frequency moiré/aliasing trap seen in ASAL $k$-NN (`baseline_b_asal_knn` Gen 66–88), revealing a classic texture-vs-structure trade-off on CLIP effective rank investigated further in Phase 5.
+
+![Phase 4 Ablation Curves](outputs/ablations/figures/ablation_curves.png)
+
+---
+
+## 6. Phase 5: Multi-Backbone Fusion, HSV Color & Spatial-Jitter Sweep
+
+To causally isolate the role of spatial-jitter aleatoric suppression and test richer visual representations (`HSV` output space and dual-backbone `DINOv2 + CLIP` fusion on $\mathbb{S}^{895}$), we compared 4 controlled Exact RFF-BLR regimes under a strictly matched budget (`seed = 42`, `pop_size = 48`, `M = 12`, `generations = 100`, `112×112`; full analysis in [PHASE5_REPORT.md](PHASE5_REPORT.md) and [`outputs/phase5/summary.json`](outputs/phase5/summary.json)):
+
+| Regime | Final DINOv2 Erank | Final CLIP Erank | Final CLIP Cos Dist | Archive KoLeo (Native / DINOv2) | Archive Erank (Native / DINOv2) | Final DINOv2 Jitter | Mean Nodes / Conns | Revisit ($\Delta t \ge 10$) | Wall Time (s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rff_dinov2_jit0` ($\alpha_{\text{jit}}=0.0$) | 25.55 | **22.56** | 0.114 | −0.536 / −0.536 | 78.47 / 78.47 | 0.0108 *(2.85×)* | 17.3 / 40.9 | **0.0000** | **55.4** |
+| `rff_dinov2_jit2` ($\alpha_{\text{jit}}=2.0$) | 25.08 | 19.44 | 0.120 | −0.518 / −0.518 | 83.24 / 83.24 | 0.0038 | **22.3 / 44.9** | **0.0000** | 145.9 |
+| **`rff_dinov2_hsv`** (HSV, $\alpha_{\text{jit}}=2.0$) | 27.90 | 21.65 | 0.117 | **−0.454 / −0.454** | 90.19 / **90.19** | **0.0036** | 19.5 / 39.3 | **0.0000** | 128.9 |
+| **`rff_dinov2_clip`** ($\mathbb{S}^{895}$, $\alpha_{\text{jit}}=2.0$) | **28.98** | 20.02 | **0.135** | −0.728 / −0.536 | **102.84** / 82.43 | 0.0046 | 18.3 / 36.1 | **0.0000** | 197.9 |
+
+**Key Findings:**
+1. **Causal Confirmation of the Jitter Penalty:** Disabling spatial jitter (`α_jit = 0.0`) causes final-population DINOv2 jitter to jump **2.85×** (`0.0038 → 0.0108`), triggers high-frequency moiré/static aliasing by Gen 66–88, inflates CLIP erank (`22.56`), and suppresses node growth by **−22.3%** (`22.3 → 17.3`).
+2. **Best Compute-Matched Default (`rff_dinov2_hsv`):** Switching CPPN outputs to HSV yields the **best archive KoLeo spacing (`−0.454`)**, highest uniform DINOv2 archive effective rank (**`90.19`**), strong dual-backbone final erank (`27.90` DINOv2 / `21.65` CLIP), lowest aliasing jitter (`0.0036` DINOv2 / `0.0009` CLIP), and painterly Picbreeder stepping stones (`configs/rff_dinov2_hsv.yaml`).
+3. **Peak Joint Final-Population Coverage (`rff_dinov2_clip`):** Fusing `facebook/dinov2-small` and `openai/clip-vit-base-patch32` on $\mathbb{S}^{895}$ (`MultiBackboneEncoder`, `configs/rff_dinov2_clip.yaml`) achieves peak final DINOv2 erank (**`28.98`**), final DINOv2 KoLeo (**`−0.333`**), CLIP cosine spread (**`0.135`**), CLIP KoLeo (**`−1.112`**), and native archive erank (**`102.84`**) with crisp graphic figure-ground motifs.
+4. **Universal Zero-Revisit Stability:** All four exact RFF-BLR regimes maintain an exact **`0.0000`** lag-10 revisit rate across 100 generations.
+
+![Phase 5 Multi-Backbone & Jitter Sweep Comparison](outputs/phase5/figures/phase5_comparison.png)
+
+---
+
+## 7. 200-Generation High-Resolution Hero Gallery
+
+To showcase open-ended CPPN-NEAT complexification over an extended horizon, we ran a **200-generation HSV `full_rff_blr` Hero Run** (`facebook/dinov2-small`, `pop_size = 48`, `M = 12`, `112×112` evolution resolution, `seed = 42`, **305.3 s** total wall time on CPU; full metrics in [`outputs/hero_run/hero_summary.json`](outputs/hero_run/hero_summary.json)) and re-rendered the winning phylogenetic lineage at **512×512**:
+
+| Metric | Initial (Gen 0) | Final (Gen 199) | Notes |
+| :--- | ---: | ---: | :--- |
+| **CPPN Complexity (Mean / Max Nodes)** | 9.0 / 9 | **31.9 / 34** | Sustained topological growth (depth `10.0`) |
+| **CPPN Connections (Mean / Max Edges)** | 14.0 / 14 | **69.2 / 74** | `4.9×` edge complexification |
+| **Archive Effective Rank (DINOv2)** | 7.11 | **96.58** | Across 2,400 archived winners |
+| **Pairwise Cosine Distance / KoLeo** | — | **0.588 / −0.468** | Broad, uniform semantic dispersion |
+| **Limit-Cycle Revisit Rate** | — | **0.000** | Mean `0.0004` across all 200 generations |
+| **Traced Hero Lineage** | Gen 0 (`N=9, E=14`) | Gen 199 (`N=33, E=72`) | Unbroken 200-gen chain (`BALD 1.402 → 0.282`) |
+
+### Stepping-Stone Poster (512×512)
+![200-Gen High-Res Stepping Stones](outputs/hero_run/hero_stepping_stones_512.png)
+
+### 2,400-Node Branching Phylogeny & Evolution Timelapse
+- **Branching Phylogeny Tree** (`2,400` archived winners with 16 embedded CPPN thumbnails): [`outputs/hero_run/phylogeny_tree.png`](outputs/hero_run/phylogeny_tree.png)
+- **200-Frame Animated Timelapse** (`256×256` top winner per generation): [`outputs/hero_run/evolution_timelapse.gif`](outputs/hero_run/evolution_timelapse.gif)
+
+![200-Gen Phylogeny Tree](outputs/hero_run/phylogeny_tree.png)
+
+---
+
+## 8. Phase 6: Weight-Space Disentanglement (UFR vs. FER)
+
+Testing Kenneth Stanley's **Unified Factored Representation (UFR)** vs. **Fractured Entangled Representation (FER)** hypothesis under fully automated EFE/BALD evolution ([WEIGHT_SPACE_REPORT.md](WEIGHT_SPACE_REPORT.md)): sweeping a *single* connection weight $w_e \mapsto w_e + \delta$ ($\delta \in [-2, +2]$) of the 200-gen EFE Hero (`N=33, E=72, D=13`) vs. an exact-topology SGD Twin fitted to the exact same target image (`PSNR = 33.96 dB`):
+
+- **1.82× higher Path Straightness** in frozen DINOv2-S/14 space (`0.432` vs. `0.237`; **2.17×** vs. matched-topology random CPPN at `0.199`).
+- **4.35× lower Mid-Sweep Spatial Jitter** (`0.0017` vs. `0.0074` for the SGD Twin), preserving clean ribbon articulation while the SGD Twin fractures into chromatic blotches and halo artifacts.
+- **Visual Artifacts:** [Weight-Sweep Comparison](outputs/weight_space/efe_vs_sgd_weight_sweep.png) · [Animated Hero Weight Articulation](outputs/weight_space/hero_weight_articulation.gif) · [Raw Summary](outputs/weight_space/summary.json)
+
+![EFE vs. SGD Weight-Space Sweep](outputs/weight_space/efe_vs_sgd_weight_sweep.png)
+
+---
+
+## 9. Phase 7A: 3-Seed Basis-Agnostic UFR & Catastrophic Forgetting
+
+Extending Phase 6 across **3 matched evolutionary seeds (`42, 137, 256`)** with basis-agnostic random-direction sweeps, hidden-layer bilateral symmetry energy, and masked cyclic fine-tuning ([UFR_FORGETTING_REPORT.md](UFR_FORGETTING_REPORT.md), [`outputs/ufr_forgetting/summary.json`](outputs/ufr_forgetting/summary.json)):
+
+| Probe / Metric (3-Seed `mean ± std`) | EFE Hero (HSV) | SGD Twin (Exact DAG) | Takeaway |
+| :--- | :---: | :---: | :--- |
+| **Coord. Sweep Straightness ($\uparrow$)** | **0.314 ± 0.093** | 0.252 ± 0.053 | **1.25×** higher |
+| **Coord. Sweep Mid-Jitter ($\downarrow$)** | **0.00244 ± 0.00106** | 0.00621 ± 0.00360 | **2.55×** lower |
+| **P1 Random-Dir Straightness ($\uparrow$)** | **0.242 ± 0.086** | 0.166 ± 0.024 | **1.46×** higher (**2.35×** on Seed 42) |
+| **P1 Random-Dir Mid-Jitter ($\downarrow$)** | **0.00277 ± 0.00135** | 0.00568 ± 0.00319 | **2.05×** lower (**3.26×** on Seed 42) |
+| **P1 Min Identity Retention ($\uparrow$)** | **0.729 ± 0.110** | 0.658 ± 0.018 | **+0.071** (**+0.220** on Seed 42) |
+| **P2 Hidden Sym. Energy $L_{\text{sym}}$ ($\downarrow$)** | 0.841 ± 0.279 | 0.792 ± 0.160 | Comparable (~2× below output `1.64 / 1.83`) |
+| **P3 In-Mask Final MSE on $M$ ($\downarrow$)** | **0.00262 ± 0.00084** | 0.00416 ± 0.00145 | **1.59×** better adaptation (3/3 seeds) |
+| **P3 Held-Out MSE on $\bar{M}$ ($\downarrow$)** | 0.01019 ± 0.00326 | 0.01016 ± 0.00206 | Matched overall; **1.70×** lower on deep Seed 42 |
+| **P3 Full-Image DINOv2 Drift ($\downarrow$)** | **0.3059 ± 0.0446** | 0.3078 ± 0.0947 | Matched overall; **1.61×** lower on deep Seed 42 |
+
+![Phase 7A 3-Seed UFR and Catastrophic Forgetting Results](outputs/ufr_forgetting/ufr_forgetting_results.png)
+
+---
+
+## 10. Phase 7B: Interactive Weight-Space & Hybrid Human+EFE Explorer
+
+A zero-dependency local web application (Python stdlib `ThreadingHTTPServer` + dark-mode SPA) offering:
+1. **Live Weight-Space Articulator:** Select any saved checkpoint (default `outputs/hero_run/checkpoints/gen_0199.pt`), drag the top-8 most sensitive enabled weights ($\delta \in [-2, +2]$) for live `256×256` CPPN rendering, or toggle Ping-Pong Animate.
+2. **Hybrid Human + EFE Picbreeder:** Interactive 3×4 grid combining exact RFF-BLR BALD $\tilde{I}_t(o_i;\theta)$ with human-clicked pragmatic preferences $\tilde{u}_C(o_i)$ via $\text{Score}(o_i) = \tilde{I}_t(o_i;\theta) + \lambda_{\text{prag}} \cdot \tilde{u}_C(o_i)$ ($\lambda_{\text{prag}} \in [0, 3]$).
+3. **Gallery & Ablations Viewer:** Curated PNG/GIF showcase with category filters and click-to-zoom lightbox.
+
+```bash
+python scripts/launch_explorer.py --host 127.0.0.1 --port 8765
+# Headless / no auto-open:
+python scripts/launch_explorer.py --host 127.0.0.1 --port 8765 --no-browser
+```
+
+---
+
+## 11. Phase 7C: LaTeX Preprint
+
+The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–7 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, and Hybrid EFE) are located at:
+- LaTeX source: [`../Research/manuscripts/efe_picbreeder/main.tex`](../Research/manuscripts/efe_picbreeder/main.tex)
+- Compiled PDF: [`../Research/manuscripts/efe_picbreeder/main.pdf`](../Research/manuscripts/efe_picbreeder/main.pdf)
+
+---
+
+## 12. Repository Structure & Documentation
+
+```text
+EFE_Picbreeder/
+├── README.md                  # Project overview, math, quickstart, and benchmark results
+├── RESEARCH_NOTES.md          # Literature audit, observer proofs, hardware profiling
+├── ARCHITECTURE.md            # System design, module interfaces, verification protocol
+├── ABLATION_REPORT.md         # Phase 4 controlled 5-regime ablation report
+├── PHASE5_REPORT.md           # Phase 5 multi-backbone fusion & jitter sweep report
+├── WEIGHT_SPACE_REPORT.md     # Phase 6 weight-space disentanglement (UFR vs. FER) report
+├── UFR_FORGETTING_REPORT.md   # Phase 7A 3-seed basis-agnostic UFR & forgetting report
+├── pyproject.toml             # Package metadata & dependencies
+├── configs/                   # YAML experiment configs (RFF-BLR, RND, baselines)
+├── src/efe_picbreeder/        # Core package (cppn, encoder, observer, engine, diagnostics, app)
+├── scripts/                   # CLI runners (evolution, sanity checks, ablations, phase 5-7, explorer)
+└── tests/                     # Pytest suite
+```

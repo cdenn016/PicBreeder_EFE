@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "efe-picbreeder"
+version = "0.1.0"
+description = "Expected Free Energy (BALD)-driven automated Picbreeder combining CPPN-NEAT, frozen DINOv2/CLIP, and an online Bayesian observer."
+readme = "ARCHITECTURE.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.5",
+    "torchvision>=0.20",
+    "transformers>=4.45",
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "pillow>=10.0",
+    "pyyaml>=6.0",
+    "matplotlib>=3.8",
+    "networkx>=3.2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

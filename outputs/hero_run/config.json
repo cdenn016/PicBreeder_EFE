@@ -1,0 +1,110 @@
+{
+  "evolution": {
+    "pop_size": 48,
+    "generations": 200,
+    "seed": 42,
+    "device": "auto"
+  },
+  "cppn": {
+    "render_size": 112,
+    "color_mode": "hsv",
+    "num_inputs": 4,
+    "num_outputs": 3,
+    "activations": [
+      "gaussian",
+      "sin",
+      "cos",
+      "tanh",
+      "sigmoid",
+      "abs",
+      "identity"
+    ],
+    "init_hidden_nodes": 2,
+    "init_weight_std": 1.0,
+    "init_bias_std": 0.5
+  },
+  "neat": {
+    "weight_mutate_rate": 0.8,
+    "weight_mutate_power": 0.3,
+    "weight_replace_rate": 0.1,
+    "weight_min": -5.0,
+    "weight_max": 5.0,
+    "bias_mutate_rate": 0.5,
+    "bias_mutate_power": 0.25,
+    "bias_replace_rate": 0.05,
+    "bias_min": -3.0,
+    "bias_max": 3.0,
+    "activation_mutate_rate": 0.15,
+    "add_conn_rate": 0.15,
+    "add_node_rate": 0.08,
+    "toggle_conn_rate": 0.05,
+    "crossover_rate": 0.5,
+    "max_nodes": 64,
+    "max_conns": 256,
+    "compat_c1": 1.0,
+    "compat_c2": 1.0,
+    "compat_c3": 0.4,
+    "compat_threshold": 2.0,
+    "target_species": 6,
+    "compat_threshold_step": 0.1,
+    "compat_threshold_min": 0.3,
+    "compat_threshold_max": 8.0,
+    "elitism": 2,
+    "use_species_sharing": true
+  },
+  "selection": {
+    "mode": "boltzmann",
+    "num_parents": 12,
+    "beta": 2.0,
+    "adaptive_beta": false,
+    "eps": 1e-08
+  },
+  "encoder": {
+    "backend": "dinov2",
+    "model_name": "facebook/dinov2-small",
+    "dinov2_pool": "cls",
+    "pixel_downsample_size": 32,
+    "use_amp_bf16": true,
+    "sigma0_sq": 0.05,
+    "alpha_jit": 2.0,
+    "jitter_views": 2,
+    "jitter_max_shift_px": 1.0
+  },
+  "observer": {
+    "kind": "rff_blr",
+    "rff_dim": 1024,
+    "rff_lengthscales": [
+      0.4,
+      0.8,
+      1.4
+    ],
+    "prior_precision": 1.0,
+    "cholesky_refresh_interval": 50,
+    "preseed_trivial": true,
+    "sigma0_sq": 0.05,
+    "ensemble_size": 5,
+    "rnd_hidden_dim": 256,
+    "rnd_out_dim": 64,
+    "prior_scale": 1.0,
+    "beta_nll": 0.5,
+    "lambda_anc": 0.001,
+    "sigma_sq_min": 0.01,
+    "sigma_sq_max": 10.0,
+    "ensemble_lr": 0.001,
+    "update_steps": 15,
+    "batch_size": 32,
+    "use_replay": true,
+    "max_archive_size": 10000,
+    "replay_new_fraction": 0.5,
+    "knn_k": 15,
+    "knn_metric": "cosine"
+  },
+  "diagnostics": {
+    "output_dir": "runs",
+    "exp_name": "hero_full_rff_blr_hsv",
+    "grid_interval": 25,
+    "checkpoint_interval": 50,
+    "revisit_min_gen_gap": 20,
+    "revisit_cos_threshold": 0.95
+  }
+}

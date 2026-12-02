@@ -1,0 +1,655 @@
+"""Weight-space disentanglement diagnostics for EFE-Picbreeder (Phase 6).
+
+Tests Kenneth Stanley's Picbreeder hypothesis under automated EFE/BALD evolution:
+whether sweeping a *single* connection weight ``w_e -> w_e + delta`` smoothly
+articulates a coherent, low-jitter, factorized semantic axis in frozen DINOv2
+embedding space—compared to an SGD-reconstructed twin with the exact same DAG
+topology and activations fitted to the exact same image via pixel MSE.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Sequence
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from efe_picbreeder.cppn.activations import ACTIVATION_FNS, NUM_ACTIVATIONS
+from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeKind
+from efe_picbreeder.cppn.renderer import CPPNRenderer
+from efe_picbreeder.encoder.base import BaseEncoder
+
+
+def get_sorted_enabled_connections(genome: Genome) -> list[ConnGene]:
+    """Return enabled connections deterministically sorted by ``innovation_id``."""
+    return sorted(genome.enabled_connections(), key=lambda c: c.innovation_id)
+
+
+def create_matched_random_genome(
+    template_genome: Genome,
+    seed: int = 42,
+    weight_std: float = 1.0,
+    bias_std: float = 0.5,
+    new_genome_id: int | None = None,
+) -> Genome:
+    """Create a freshly randomized CPPN with the exact same DAG topology and activations."""
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    clone = template_genome.clone(
+        new_genome_id=template_genome.genome_id if new_genome_id is None else new_genome_id,
+        parent_ids=(),
+    )
+    for nid in sorted(clone.nodes.keys()):
+        node = clone.nodes[nid]
+        if node.kind != NodeKind.INPUT:
+            node.bias = float(torch.randn((), generator=gen).item() * bias_std)
+    for innov_id in sorted(clone.connections.keys()):
+        conn = clone.connections[innov_id]
+        if conn.enabled:
+            conn.weight = float(torch.randn((), generator=gen).item() * weight_std)
+    return clone
+
+
+@torch.no_grad()
+def sweep_single_weight(
+    genome: Genome,
+    conn_idx: int,
+    deltas: Sequence[float] | torch.Tensor,
+    renderer: CPPNRenderer,
+    render_size: int | None = None,
+) -> torch.Tensor:
+    """Sweep one enabled connection weight ``w_e -> w_e + delta`` in one batched render.
+
+    Args:
+        genome: Source CPPN genome (not mutated).
+        conn_idx: Index into ``get_sorted_enabled_connections(genome)``.
+        deltas: 1D sequence/tensor of weight offsets (e.g. 21 steps in ``[-2.0, +2.0]``).
+        renderer: ``CPPNRenderer`` instance.
+        render_size: Optional spatial render resolution (defaults to ``renderer.cfg.render_size``).
+
+    Returns:
+        Rendered sweep frames of shape ``(len(deltas), 3, H, W)`` in ``[0, 1]``.
+    """
+    enabled = get_sorted_enabled_connections(genome)
+    if conn_idx < 0 or conn_idx >= len(enabled):
+        raise IndexError(
+            f"conn_idx={conn_idx} out of range for genome with {len(enabled)} enabled connections."
+        )
+
+    delta_list = [float(d) for d in (deltas.tolist() if isinstance(deltas, torch.Tensor) else deltas)]
+    if not delta_list:
+        raise ValueError("deltas must be non-empty.")
+
+    target_innov = enabled[conn_idx].innovation_id
+    base_weight = enabled[conn_idx].weight
+
+    mutated: list[Genome] = []
+    for d in delta_list:
+        g_copy = genome.clone()
+        g_copy.connections[target_innov].weight = base_weight + d
+        mutated.append(g_copy)
+
+    return renderer.render_batch(mutated, render_size=render_size)
+
+
+@dataclass
+class WeightSweepMetrics:
+    """Per-connection quantitative disentanglement metrics along a 1D weight sweep."""
+
+    conn_idx: int
+    innovation_id: int
+    in_id: int
+    out_id: int
+    base_weight: float
+    semantic_range: float
+    path_length: float
+    path_straightness: float
+    mid_sweep_jitter: float
+    pixel_range: float
+    tangent_vec: torch.Tensor = field(repr=False)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "conn_idx": self.conn_idx,
+            "innovation_id": self.innovation_id,
+            "in_id": self.in_id,
+            "out_id": self.out_id,
+            "base_weight": self.base_weight,
+            "semantic_range": self.semantic_range,
+            "path_length": self.path_length,
+            "path_straightness": self.path_straightness,
+            "mid_sweep_jitter": self.mid_sweep_jitter,
+            "pixel_range": self.pixel_range,
+        }
+
+
+@dataclass
+class GenomeWeightSpaceReport:
+    """Genome-level weight-space disentanglement report across top-k active weights."""
+
+    num_enabled_conns: int
+    num_active_conns: int
+    top_k: int
+    mean_semantic_range: float
+    mean_path_straightness: float
+    mean_mid_sweep_jitter: float
+    base_jitter: float
+    axis_effective_rank: float
+    axis_effective_rank_norm: float
+    mean_off_diag_cosine: float
+    cosine_matrix: list[list[float]]
+    per_weight: list[WeightSweepMetrics]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "num_enabled_conns": self.num_enabled_conns,
+            "num_active_conns": self.num_active_conns,
+            "top_k": self.top_k,
+            "mean_semantic_range": self.mean_semantic_range,
+            "mean_path_straightness": self.mean_path_straightness,
+            "mean_mid_sweep_jitter": self.mean_mid_sweep_jitter,
+            "base_jitter": self.base_jitter,
+            "axis_effective_rank": self.axis_effective_rank,
+            "axis_effective_rank_norm": self.axis_effective_rank_norm,
+            "mean_off_diag_cosine": self.mean_off_diag_cosine,
+            "cosine_matrix": self.cosine_matrix,
+            "per_weight": [w.to_dict() for w in self.per_weight],
+        }
+
+
+@torch.no_grad()
+def compute_sweep_metrics(
+    embeddings: torch.Tensor,
+    jitter_var: torch.Tensor | None = None,
+    eps: float = 1e-12,
+) -> dict[str, Any]:
+    """Compute Semantic Range, Path Straightness, Mid-Sweep Jitter, and unit tangent vector.
+
+    Args:
+        embeddings: ``(S, d)`` sweep embeddings from ``delta = -Delta`` to ``+Delta``.
+        jitter_var: Optional ``(S,)`` spatial-jitter aleatoric variance along the sweep.
+        eps: Numerical stability epsilon.
+
+    Returns:
+        Dict with keys ``semantic_range``, ``path_length``, ``path_straightness``,
+        ``mid_sweep_jitter``, and ``tangent_vec`` (shape ``(d,)``).
+    """
+    if embeddings.ndim != 2 or embeddings.shape[0] < 2:
+        raise ValueError(f"Expected embeddings of shape (S >= 2, d), got {tuple(embeddings.shape)}.")
+
+    z = embeddings.detach().float().cpu()
+    chord = z[-1] - z[0]
+    semantic_range = float(torch.linalg.norm(chord, ord=2).item())
+
+    step_diffs = z[1:] - z[:-1]
+    step_norms = torch.linalg.norm(step_diffs, ord=2, dim=-1)
+    path_length = float(step_norms.sum().item())
+
+    if path_length > eps:
+        path_straightness = float(min(1.0, max(0.0, semantic_range / path_length)))
+    else:
+        path_straightness = 0.0
+
+    if semantic_range > eps:
+        tangent_vec = chord / semantic_range
+    else:
+        tangent_vec = torch.zeros_like(chord)
+
+    mid_sweep_jitter = float(jitter_var.detach().float().mean().item()) if jitter_var is not None else 0.0
+
+    return {
+        "semantic_range": semantic_range,
+        "path_length": path_length,
+        "path_straightness": path_straightness,
+        "mid_sweep_jitter": mid_sweep_jitter,
+        "tangent_vec": tangent_vec,
+    }
+
+
+@torch.no_grad()
+def compute_axis_disentanglement(
+    tangent_vecs: torch.Tensor,
+    eps: float = 1e-12,
+) -> dict[str, Any]:
+    """Compute effective rank and mean off-diagonal ``|cos(v_i, v_j)|`` of unit tangent axes.
+
+    Uses the uncentered Gram matrix ``G = V V^T`` of unit tangent vectors ``V in R^{K x d}``
+    so mutually orthogonal axes achieve ``axis_effective_rank == K`` and collinear axes
+    achieve ``axis_effective_rank == 1.0``.
+
+    Args:
+        tangent_vecs: ``(K, d)`` tensor of semantic tangent vectors.
+        eps: Numerical stability epsilon.
+
+    Returns:
+        Dict with ``axis_effective_rank``, ``axis_effective_rank_norm``,
+        ``mean_off_diag_cosine``, and ``cosine_matrix``.
+    """
+    if tangent_vecs.ndim != 2:
+        raise ValueError(f"Expected 2D tensor (K, d), got {tuple(tangent_vecs.shape)}.")
+
+    v = tangent_vecs.detach().float().cpu()
+    norms = torch.linalg.norm(v, ord=2, dim=-1)
+    valid_mask = norms > eps
+    v_valid = v[valid_mask]
+    k = int(v_valid.shape[0])
+
+    if k == 0:
+        return {
+            "axis_effective_rank": 0.0,
+            "axis_effective_rank_norm": 0.0,
+            "mean_off_diag_cosine": 0.0,
+            "cosine_matrix": [],
+        }
+
+    v_unit = v_valid / norms[valid_mask].unsqueeze(-1)
+    cos_abs = (v_unit @ v_unit.T).abs().clamp(0.0, 1.0)
+
+    if k == 1:
+        return {
+            "axis_effective_rank": 1.0,
+            "axis_effective_rank_norm": 1.0,
+            "mean_off_diag_cosine": 0.0,
+            "cosine_matrix": [[1.0]],
+        }
+
+    # Uncentered SVD: squared singular values equal eigenvalues of Gram matrix V V^T
+    s = torch.linalg.svdvals(v_unit)
+    eigvals = s.pow(2)
+    total = float(eigvals.sum().item())
+    if total <= eps:
+        erank = 1.0
+    else:
+        p = eigvals / total
+        p = p[p > eps]
+        entropy = -float((p * torch.log(p)).sum().item())
+        erank = float(math.exp(entropy))
+
+    off_diag_sum = float(cos_abs.sum().item() - torch.diag(cos_abs).sum().item())
+    mean_off_diag = off_diag_sum / float(k * (k - 1))
+
+    return {
+        "axis_effective_rank": erank,
+        "axis_effective_rank_norm": erank / float(k),
+        "mean_off_diag_cosine": float(mean_off_diag),
+        "cosine_matrix": [[float(x) for x in row] for row in cos_abs.tolist()],
+    }
+
+
+@torch.no_grad()
+def analyze_genome_weight_space(
+    genome: Genome,
+    renderer: CPPNRenderer,
+    encoder: BaseEncoder,
+    deltas: Sequence[float] | torch.Tensor | None = None,
+    top_k: int = 8,
+    render_size: int | None = None,
+    jitter_views: int = 2,
+    jitter_max_shift_px: float = 1.0,
+    active_eps: float = 1e-4,
+    screen_batch_size: int = 64,
+) -> GenomeWeightSpaceReport:
+    """Run full Phase 6 weight-space disentanglement analysis on a single CPPN genome.
+
+    1. Screens all enabled connections via endpoints ``(w_e - Delta, w_e + Delta)`` in DINOv2 space
+       to rank every connection by exact Semantic Range ``||z(+Delta) - z(-Delta)||_2``.
+    2. Performs full ``len(deltas)``-step sweeps with spatial-jitter aleatoric variance on the
+       top-``k`` active connections.
+    3. Computes Path Straightness, Mid-Sweep Structural Stability (jitter), Axis Effective Rank,
+       and Mean Off-Diagonal Cosine Overlap.
+    """
+    if deltas is None:
+        delta_t = torch.linspace(-2.0, 2.0, steps=21, dtype=torch.float32)
+    elif isinstance(deltas, torch.Tensor):
+        delta_t = deltas.detach().float().cpu()
+    else:
+        delta_t = torch.tensor(list(deltas), dtype=torch.float32)
+
+    if delta_t.ndim != 1 or delta_t.shape[0] < 2:
+        raise ValueError("deltas must be a 1D sequence of at least 2 offsets.")
+
+    enabled = get_sorted_enabled_connections(genome)
+    num_enabled = len(enabled)
+    if num_enabled == 0:
+        raise ValueError(f"Genome {genome.genome_id} has no enabled connections.")
+
+    # Base image jitter
+    base_img = renderer.render_batch([genome], render_size=render_size)
+    base_enc = encoder.encode_with_jitter(
+        base_img,
+        num_views=jitter_views,
+        max_shift_px=jitter_max_shift_px,
+    )
+    base_jitter = float(base_enc.jitter_var[0].item()) if base_enc.jitter_var is not None else 0.0
+
+    # 1. Endpoint screen over all enabled connections
+    d_low = float(delta_t[0].item())
+    d_high = float(delta_t[-1].item())
+    endpoint_genomes: list[Genome] = []
+    for conn in enabled:
+        g_lo = genome.clone()
+        g_lo.connections[conn.innovation_id].weight = conn.weight + d_low
+        g_hi = genome.clone()
+        g_hi.connections[conn.innovation_id].weight = conn.weight + d_high
+        endpoint_genomes.append(g_lo)
+        endpoint_genomes.append(g_hi)
+
+    endpoint_embs: list[torch.Tensor] = []
+    for start in range(0, len(endpoint_genomes), screen_batch_size):
+        chunk = endpoint_genomes[start : start + screen_batch_size]
+        imgs = renderer.render_batch(chunk, render_size=render_size)
+        z = encoder.encode(imgs).detach().float().cpu()
+        endpoint_embs.append(z)
+    z_end = torch.cat(endpoint_embs, dim=0).view(num_enabled, 2, -1)
+    screen_ranges = torch.linalg.norm(z_end[:, 1, :] - z_end[:, 0, :], ord=2, dim=-1)
+
+    ranked_indices = torch.argsort(screen_ranges, descending=True).tolist()
+    active_indices = [idx for idx in ranked_indices if float(screen_ranges[idx].item()) > active_eps]
+    num_active = len(active_indices)
+    selected_indices = active_indices[:top_k] if active_indices else ranked_indices[: min(top_k, num_enabled)]
+
+    # 2. Full sweep + spatial jitter on top-k active connections
+    per_weight: list[WeightSweepMetrics] = []
+    for conn_idx in selected_indices:
+        conn = enabled[conn_idx]
+        frames = sweep_single_weight(
+            genome=genome,
+            conn_idx=conn_idx,
+            deltas=delta_t,
+            renderer=renderer,
+            render_size=render_size,
+        )
+        encoded = encoder.encode_with_jitter(
+            frames,
+            num_views=jitter_views,
+            max_shift_px=jitter_max_shift_px,
+        )
+        m = compute_sweep_metrics(encoded.embeddings, encoded.jitter_var)
+        pixel_range = float((frames[-1] - frames[0]).abs().mean().item())
+        per_weight.append(
+            WeightSweepMetrics(
+                conn_idx=conn_idx,
+                innovation_id=conn.innovation_id,
+                in_id=conn.in_id,
+                out_id=conn.out_id,
+                base_weight=float(conn.weight),
+                semantic_range=m["semantic_range"],
+                path_length=m["path_length"],
+                path_straightness=m["path_straightness"],
+                mid_sweep_jitter=m["mid_sweep_jitter"],
+                pixel_range=pixel_range,
+                tangent_vec=m["tangent_vec"],
+            )
+        )
+
+    # Sort descending by semantic_range
+    per_weight.sort(key=lambda w: w.semantic_range, reverse=True)
+
+    # 3. Axis disentanglement across top-k active tangent vectors
+    tangents = torch.stack([w.tangent_vec for w in per_weight], dim=0)
+    axis = compute_axis_disentanglement(tangents)
+
+    k_actual = len(per_weight)
+    mean_range = sum(w.semantic_range for w in per_weight) / max(1, k_actual)
+    mean_straight = sum(w.path_straightness for w in per_weight) / max(1, k_actual)
+    mean_jitter = sum(w.mid_sweep_jitter for w in per_weight) / max(1, k_actual)
+
+    return GenomeWeightSpaceReport(
+        num_enabled_conns=num_enabled,
+        num_active_conns=num_active,
+        top_k=k_actual,
+        mean_semantic_range=mean_range,
+        mean_path_straightness=mean_straight,
+        mean_mid_sweep_jitter=mean_jitter,
+        base_jitter=base_jitter,
+        axis_effective_rank=axis["axis_effective_rank"],
+        axis_effective_rank_norm=axis["axis_effective_rank_norm"],
+        mean_off_diag_cosine=axis["mean_off_diag_cosine"],
+        cosine_matrix=axis["cosine_matrix"],
+        per_weight=per_weight,
+    )
+
+
+class DifferentiableCPPN(nn.Module):
+    """Differentiable PyTorch mirror of a fixed-topology NEAT CPPN genome.
+
+    Matches ``CPPNRenderer.render_batch`` numerically (including RGB and HSV color mapping)
+    while exposing enabled connection weights and non-input node biases as trainable
+    ``nn.Parameter``s for SGD reconstruction experiments.
+    """
+
+    def __init__(
+        self,
+        genome: Genome,
+        renderer: CPPNRenderer,
+    ) -> None:
+        super().__init__()
+        self.renderer = renderer
+        self.device = renderer.device
+
+        depths = genome.topological_depths()
+        inputs = genome.input_ids()
+        others = [nid for nid in sorted(genome.nodes.keys()) if genome.nodes[nid].kind != NodeKind.INPUT]
+        self.ordered_ids: list[int] = inputs + others
+        self.id_to_slot: dict[int, int] = {nid: slot for slot, nid in enumerate(self.ordered_ids)}
+        self.num_nodes: int = len(self.ordered_ids)
+        self.num_inputs: int = len(inputs)
+        self.num_outputs: int = renderer.cfg.num_outputs
+        self.l_max: int = max(depths.values(), default=0)
+
+        # Non-input node metadata
+        self.non_input_ids: list[int] = others
+        non_input_slots = [self.id_to_slot[nid] for nid in others]
+        init_biases = [float(genome.nodes[nid].bias) for nid in others]
+        self.register_buffer("non_input_slots", torch.tensor(non_input_slots, dtype=torch.long))
+        self.node_biases = nn.Parameter(torch.tensor(init_biases, dtype=torch.float32))
+
+        # Per-node activation IDs and topological layer masks
+        act_id = torch.zeros(self.num_nodes, dtype=torch.long)
+        layer_mask = torch.zeros((max(self.l_max, 1), self.num_nodes), dtype=torch.bool)
+        for nid, slot in self.id_to_slot.items():
+            act_id[slot] = genome.nodes[nid].activation_id
+            d = depths[nid]
+            if d >= 1:
+                layer_mask[d - 1, slot] = True
+        self.register_buffer("act_id", act_id)
+        self.register_buffer("layer_mask", layer_mask)
+
+        # Enabled connection metadata
+        self.enabled_conns: list[ConnGene] = get_sorted_enabled_connections(genome)
+        src_slots = [self.id_to_slot[c.in_id] for c in self.enabled_conns]
+        dst_slots = [self.id_to_slot[c.out_id] for c in self.enabled_conns]
+        init_weights = [float(c.weight) for c in self.enabled_conns]
+        self.register_buffer("src_slots", torch.tensor(src_slots, dtype=torch.long))
+        self.register_buffer("dst_slots", torch.tensor(dst_slots, dtype=torch.long))
+        self.edge_weights = nn.Parameter(torch.tensor(init_weights, dtype=torch.float32))
+
+        # Output node slots
+        out_slots = [self.id_to_slot[oid] for oid in genome.output_ids()]
+        self.register_buffer("out_slots", torch.tensor(out_slots, dtype=torch.long))
+
+        self.to(self.device)
+
+    @torch.no_grad()
+    def randomize_parameters(
+        self,
+        seed: int = 42,
+        weight_std: float = 1.0,
+        bias_std: float = 0.5,
+    ) -> None:
+        """Freshly randomize all trainable connection weights and node biases."""
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        w = torch.randn(self.edge_weights.shape, generator=gen, dtype=torch.float32) * weight_std
+        b = torch.randn(self.node_biases.shape, generator=gen, dtype=torch.float32) * bias_std
+        self.edge_weights.copy_(w.to(self.device))
+        self.node_biases.copy_(b.to(self.device))
+
+    def forward(self, render_size: int | None = None) -> torch.Tensor:
+        """Render the differentiable CPPN to an RGB image of shape ``(1, 3, H, W)`` in ``[0, 1]``."""
+        size = self.renderer.cfg.render_size if render_size is None else render_size
+        grid = self.renderer._get_grid(size)  # (P, 4)
+        num_pixels = size * size
+
+        # Build dense weight matrix and bias vector differentiably
+        W = torch.zeros((self.num_nodes, self.num_nodes), dtype=torch.float32, device=self.device)
+        if self.edge_weights.numel() > 0:
+            W[self.src_slots, self.dst_slots] = self.edge_weights
+
+        bias = torch.zeros((1, self.num_nodes), dtype=torch.float32, device=self.device)
+        if self.node_biases.numel() > 0:
+            bias[0, self.non_input_slots] = self.node_biases
+
+        # Initial state: input coordinates at slots 0..num_inputs-1
+        pad = torch.zeros((num_pixels, self.num_nodes - self.num_inputs), dtype=torch.float32, device=self.device)
+        state = torch.cat([grid, pad], dim=1)  # (P, N)
+
+        for depth_idx in range(self.l_max):
+            pre = state @ W + bias  # (P, N)
+            active = self.layer_mask[depth_idx]  # (N,)
+            next_state = state
+            for a in range(NUM_ACTIVATIONS):
+                mask = active & (self.act_id == a)
+                if mask.any():
+                    next_state = torch.where(mask.unsqueeze(0), ACTIVATION_FNS[a](pre), next_state)
+            state = next_state
+
+        raw_out = state.index_select(dim=1, index=self.out_slots)  # (P, 3)
+        raw_out = raw_out.transpose(0, 1).reshape(1, self.num_outputs, size, size)
+        return self.renderer._map_color(raw_out)
+
+    @torch.no_grad()
+    def to_genome(self, template_genome: Genome, new_genome_id: int | None = None) -> Genome:
+        """Export current parameters into a cloned ``Genome`` with identical topology."""
+        g = template_genome.clone(
+            new_genome_id=template_genome.genome_id if new_genome_id is None else new_genome_id,
+            parent_ids=(),
+        )
+        biases_cpu = self.node_biases.detach().cpu().tolist()
+        for nid, val in zip(self.non_input_ids, biases_cpu):
+            g.nodes[nid].bias = float(val)
+
+        weights_cpu = self.edge_weights.detach().cpu().tolist()
+        for conn, val in zip(self.enabled_conns, weights_cpu):
+            g.connections[conn.innovation_id].weight = float(val)
+        return g
+
+
+def compute_psnr(img_a: torch.Tensor, img_b: torch.Tensor, eps: float = 1e-10) -> float:
+    """Compute Peak Signal-to-Noise Ratio (dB) between two ``[0, 1]`` image tensors."""
+    mse = float(F.mse_loss(img_a.detach().float(), img_b.detach().float()).item())
+    return float(10.0 * math.log10(1.0 / max(mse, eps)))
+
+
+def train_sgd_twin(
+    target_genome: Genome,
+    renderer: CPPNRenderer,
+    steps: int = 1500,
+    lr: float = 0.02,
+    render_size: int | None = None,
+    seed: int = 42,
+    target_psnr: float = 30.0,
+    max_restarts: int = 3,
+    weight_init_std: float = 1.0,
+    bias_init_std: float = 0.5,
+) -> tuple[Genome, dict[str, Any]]:
+    """Fit a freshly-initialized exact-topology CPPN twin via Adam pixel MSE.
+
+    Reconstructs the exact target image rendered from ``target_genome`` using only
+    pixel-level MSE loss and fresh random weights/biases—testing whether SGD induces
+    a fractured weight space compared to automated EFE/BALD evolution.
+
+    Args:
+        target_genome: Evolved genome whose topology, activations, and image are matched.
+        renderer: ``CPPNRenderer`` matching the genome's color mode.
+        steps: Adam optimization steps per restart (default 1500).
+        lr: Initial Adam learning rate (default 0.02, cosine annealed to ``0.05 * lr``).
+        render_size: Optional training resolution (defaults to ``renderer.cfg.render_size``).
+        seed: Base random seed for fresh parameter initialization.
+        target_psnr: Early-stop restart threshold in dB (default 30.0 dB).
+        max_restarts: Maximum independent random restarts if ``target_psnr`` is not met.
+        weight_init_std: Initial weight std for fresh randomization.
+        bias_init_std: Initial bias std for fresh randomization.
+
+    Returns:
+        ``(twin_genome, info_dict)`` where ``info_dict`` reports verified ``psnr``,
+        ``mse``, ``steps``, ``restarts_used``, and ``loss_history``.
+    """
+    size = renderer.cfg.render_size if render_size is None else render_size
+    with torch.no_grad():
+        target_img = renderer.render_batch([target_genome], render_size=size).detach()
+
+    best_psnr = -float("inf")
+    best_mse = float("inf")
+    best_genome: Genome | None = None
+    best_history: list[float] = []
+    restarts_used = 0
+
+    for restart in range(max(1, max_restarts)):
+        restarts_used = restart + 1
+        model = DifferentiableCPPN(target_genome, renderer)
+        model.randomize_parameters(
+            seed=seed + restart * 997,
+            weight_std=weight_init_std,
+            bias_std=bias_init_std,
+        )
+
+        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, steps), eta_min=lr * 0.05
+        )
+
+        run_best_loss = float("inf")
+        run_best_state: tuple[torch.Tensor, torch.Tensor] | None = None
+        history: list[float] = []
+
+        for step in range(steps):
+            optimizer.zero_grad(set_to_none=True)
+            pred = model(render_size=size)
+            loss = F.mse_loss(pred, target_img)
+            loss_val = float(loss.item())
+
+            if loss_val < run_best_loss:
+                run_best_loss = loss_val
+                run_best_state = (
+                    model.edge_weights.detach().clone(),
+                    model.node_biases.detach().clone(),
+                )
+
+            if step % max(1, steps // 30) == 0 or step == steps - 1:
+                history.append(loss_val)
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
+            optimizer.step()
+            scheduler.step()
+
+        if run_best_state is not None:
+            with torch.no_grad():
+                model.edge_weights.copy_(run_best_state[0])
+                model.node_biases.copy_(run_best_state[1])
+
+        candidate = model.to_genome(target_genome)
+        with torch.no_grad():
+            recon_img = renderer.render_batch([candidate], render_size=size)
+            mse = float(F.mse_loss(recon_img, target_img).item())
+            psnr = compute_psnr(recon_img, target_img)
+
+        if psnr > best_psnr:
+            best_psnr = psnr
+            best_mse = mse
+            best_genome = candidate
+            best_history = history
+
+        if best_psnr >= target_psnr:
+            break
+
+    assert best_genome is not None
+    return best_genome, {
+        "psnr": best_psnr,
+        "mse": best_mse,
+        "steps": steps,
+        "restarts_used": restarts_used,
+        "loss_history": best_history,
+    }

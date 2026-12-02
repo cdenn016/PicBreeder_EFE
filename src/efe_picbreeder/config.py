@@ -1,0 +1,244 @@
+"""Typed configuration dataclasses, YAML I/O, device resolution, and deterministic seeding."""
+
+from __future__ import annotations
+
+import dataclasses
+import os
+import random
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import yaml
+
+
+@dataclass
+class CPPNConfig:
+    """Configuration for CPPN spatial grid, output mode, and activation set."""
+
+    render_size: int = 112
+    color_mode: str = "rgb"  # "rgb" or "hsv"
+    num_inputs: int = 4  # (x, y, d, b)
+    num_outputs: int = 3  # (r, g, b) or (h, s, v)
+    activations: list[str] = field(
+        default_factory=lambda: [
+            "gaussian",
+            "sin",
+            "cos",
+            "tanh",
+            "sigmoid",
+            "abs",
+            "identity",
+        ]
+    )
+    init_hidden_nodes: int = 2
+    init_weight_std: float = 1.0
+    init_bias_std: float = 0.5
+
+
+@dataclass
+class NEATConfig:
+    """Configuration for NEAT structural mutations, crossover, and delta-speciation."""
+
+    weight_mutate_rate: float = 0.8
+    weight_mutate_power: float = 0.3
+    weight_replace_rate: float = 0.1
+    weight_min: float = -5.0
+    weight_max: float = 5.0
+
+    bias_mutate_rate: float = 0.5
+    bias_mutate_power: float = 0.25
+    bias_replace_rate: float = 0.05
+    bias_min: float = -3.0
+    bias_max: float = 3.0
+
+    activation_mutate_rate: float = 0.15
+    add_conn_rate: float = 0.15
+    add_node_rate: float = 0.08
+    toggle_conn_rate: float = 0.05
+    crossover_rate: float = 0.5
+
+    max_nodes: int = 64
+    max_conns: int = 256
+
+    # Compatibility distance: delta = c1*E/N + c2*D/N + c3*W_bar
+    compat_c1: float = 1.0
+    compat_c2: float = 1.0
+    compat_c3: float = 0.4
+    compat_threshold: float = 2.0
+    target_species: int = 6
+    compat_threshold_step: float = 0.1
+    compat_threshold_min: float = 0.3
+    compat_threshold_max: float = 8.0
+    elitism: int = 2
+    use_species_sharing: bool = True
+
+
+@dataclass
+class SelectionConfig:
+    """Configuration for scale-invariant Boltzmann parent selection."""
+
+    mode: str = "boltzmann"  # "boltzmann" or "uniform"
+    num_parents: int = 8  # M winners selected per generation
+    beta: float = 2.0  # inverse temperature on z-scored BALD
+    adaptive_beta: bool = False  # if True, solve beta_t via bisection so N_eff = M
+    eps: float = 1e-8
+
+
+@dataclass
+class EncoderConfig:
+    """Configuration for the frozen perceptual encoder phi(o)."""
+
+    backend: str = "dinov2"  # "dinov2", "clip", "pixel"
+    model_name: str = "facebook/dinov2-small"
+    dinov2_pool: str = "cls"  # "cls" or "cls_mean"
+    pixel_downsample_size: int = 32
+    use_amp_bf16: bool = True
+    # Spatial-jitter empirical aleatoric variance:
+    # sigma^2_alea(o) = sigma0_sq + alpha_jit * (1/V) * sum_v ||z(T_v(o)) - z_bar(o)||_2^2
+    sigma0_sq: float = 0.05
+    alpha_jit: float = 2.0
+    jitter_views: int = 2
+    jitter_max_shift_px: float = 1.0
+
+
+@dataclass
+class ObserverConfig:
+    """Configuration for the online Bayesian observer q_t(theta) and baselines."""
+
+    kind: str = "rff_blr"  # "rff_blr", "rnd_ensemble", "knn_novelty", "pixel_surprisal", "random"
+
+    # Option C: Multi-Scale RFF-BLR / Exact Online GP
+    rff_dim: int = 1024
+    rff_lengthscales: list[float] = field(default_factory=lambda: [0.4, 0.8, 1.4])
+    prior_precision: float = 1.0  # lambda in Lambda_0 = lambda * I_p
+    cholesky_refresh_interval: int = 50
+    preseed_trivial: bool = True
+    sigma0_sq: float = 0.05
+
+    # Option B: Anchored Heteroscedastic RND Ensemble
+    ensemble_size: int = 5  # K
+    rnd_hidden_dim: int = 256
+    rnd_out_dim: int = 64  # m
+    prior_scale: float = 1.0  # alpha_prior for randomized prior p_k(z)
+    beta_nll: float = 0.5
+    lambda_anc: float = 1e-3
+    sigma_sq_min: float = 1e-2
+    sigma_sq_max: float = 10.0
+    ensemble_lr: float = 1e-3
+    update_steps: int = 15
+    batch_size: int = 32
+    use_replay: bool = True
+    max_archive_size: int = 10_000  # B_max (reservoir sampled)
+    replay_new_fraction: float = 0.5
+
+    # Baseline B/C: k-NN novelty & Pixel surprisal
+    knn_k: int = 15
+    knn_metric: str = "cosine"  # "cosine" or "l2"
+
+
+@dataclass
+class EvolutionConfig:
+    """Top-level evolutionary loop budget."""
+
+    pop_size: int = 64
+    generations: int = 300
+    seed: int = 0
+    device: str = "auto"  # "auto", "cpu", "cuda"
+
+
+@dataclass
+class DiagnosticsConfig:
+    """Logging, checkpointing, and visualization cadence."""
+
+    output_dir: str = "runs"
+    exp_name: str = "default_rff_dinov2"
+    grid_interval: int = 25
+    checkpoint_interval: int = 50
+    revisit_min_gen_gap: int = 20
+    revisit_cos_threshold: float = 0.95
+
+
+@dataclass
+class ExperimentConfig:
+    """Complete experiment configuration."""
+
+    evolution: EvolutionConfig = field(default_factory=EvolutionConfig)
+    cppn: CPPNConfig = field(default_factory=CPPNConfig)
+    neat: NEATConfig = field(default_factory=NEATConfig)
+    selection: SelectionConfig = field(default_factory=SelectionConfig)
+    encoder: EncoderConfig = field(default_factory=EncoderConfig)
+    observer: ObserverConfig = field(default_factory=ObserverConfig)
+    diagnostics: DiagnosticsConfig = field(default_factory=DiagnosticsConfig)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _merge_dataclass(cls: type, data: dict[str, Any] | None) -> Any:
+    """Recursively instantiate a dataclass from a partial dict."""
+    if data is None:
+        return cls()
+    valid_fields = {f.name: f for f in dataclasses.fields(cls)}
+    kwargs: dict[str, Any] = {}
+    for key, val in data.items():
+        if key not in valid_fields:
+            raise ValueError(f"Unknown config key '{key}' for {cls.__name__}")
+        field_type = valid_fields[key].type
+        # Handle nested dataclasses
+        sub_cls = _SUBCONFIG_MAP.get(key)
+        if sub_cls is not None and isinstance(val, dict):
+            kwargs[key] = _merge_dataclass(sub_cls, val)
+        else:
+            kwargs[key] = val
+    return cls(**kwargs)
+
+
+_SUBCONFIG_MAP: dict[str, type] = {
+    "evolution": EvolutionConfig,
+    "cppn": CPPNConfig,
+    "neat": NEATConfig,
+    "selection": SelectionConfig,
+    "encoder": EncoderConfig,
+    "observer": ObserverConfig,
+    "diagnostics": DiagnosticsConfig,
+}
+
+
+def load_config(path: str | Path) -> ExperimentConfig:
+    """Load an ExperimentConfig from a YAML file, filling unspecified fields with defaults."""
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    if raw is None:
+        return ExperimentConfig()
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config YAML at {path} must be a mapping, got {type(raw).__name__}")
+    return _merge_dataclass(ExperimentConfig, raw)
+
+
+def save_config(cfg: ExperimentConfig, path: str | Path) -> None:
+    """Serialize an ExperimentConfig to YAML."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False), encoding="utf-8")
+
+
+def resolve_device(device: str = "auto") -> torch.device:
+    """Resolve 'auto' to CUDA if available, otherwise CPU."""
+    if device == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(device)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("Requested CUDA device, but torch.cuda.is_available() is False.")
+    return dev
+
+
+def seed_everything(seed: int) -> None:
+    """Set deterministic RNG seeds for Python, NumPy, and PyTorch."""
+    os.environ["PYTHONHASHSEED"] = str(seed)
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)

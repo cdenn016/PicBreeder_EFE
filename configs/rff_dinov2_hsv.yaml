@@ -1,0 +1,44 @@
+# Phase 5 HSV Color-Space Lens: Exact RFF-BLR + Frozen DINOv2-S/14 + HSV CPPN Outputs
+evolution:
+  pop_size: 48
+  generations: 100
+  seed: 42
+  device: auto
+
+cppn:
+  render_size: 112
+  color_mode: hsv
+  init_hidden_nodes: 2
+
+selection:
+  mode: boltzmann
+  num_parents: 12
+  beta: 2.0
+  adaptive_beta: false
+
+encoder:
+  backend: dinov2
+  model_name: facebook/dinov2-small
+  dinov2_pool: cls
+  use_amp_bf16: true
+  sigma0_sq: 0.05
+  alpha_jit: 2.0
+  jitter_views: 2
+  jitter_max_shift_px: 1.0
+
+observer:
+  kind: rff_blr
+  rff_dim: 1024
+  rff_lengthscales: [0.4, 0.8, 1.4]
+  prior_precision: 1.0
+  cholesky_refresh_interval: 50
+  preseed_trivial: true
+  sigma0_sq: 0.05
+
+diagnostics:
+  output_dir: outputs/phase5
+  exp_name: rff_dinov2_hsv
+  grid_interval: 20
+  checkpoint_interval: 100
+  revisit_min_gen_gap: 10
+  revisit_cos_threshold: 0.95

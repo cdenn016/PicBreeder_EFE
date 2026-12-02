@@ -1,0 +1,131 @@
+{
+  "run_dir": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run",
+  "config_summary": {
+    "observer": "rff_blr",
+    "encoder": "facebook/dinov2-small",
+    "color_mode": "hsv",
+    "pop_size": 48,
+    "num_parents": 12,
+    "render_size_evolution": 112,
+    "seed": 42,
+    "generations": 200
+  },
+  "evolution_metrics": {
+    "wall_time_s": 305.2562110000008,
+    "initial_mean_nodes": 9.0,
+    "final_mean_nodes": 31.916666666666668,
+    "final_max_nodes": 34,
+    "initial_mean_conns": 14.0,
+    "final_mean_conns": 69.22916666666667,
+    "final_max_conns": 74,
+    "final_mean_depth": 10.020833333333334,
+    "final_effective_rank": 96.58363316626462,
+    "final_koleo_entropy": -0.4681747555732727,
+    "final_pairwise_cos_dist": 0.5877670383493122,
+    "final_revisit_rate": 0.0,
+    "mean_revisit_rate": 0.000416666679084301,
+    "final_bald_mean": 0.19426484405994415,
+    "final_bald_max": 0.2815597355365753,
+    "final_active_species": 4,
+    "total_archived_winners": 2400
+  },
+  "hero_phylogenetic_chain": {
+    "full_chain_length": 200,
+    "start_gen": 0,
+    "end_gen": 199,
+    "start_nodes": 9,
+    "end_nodes": 33,
+    "start_conns": 14,
+    "end_conns": 72,
+    "sampled_stones": [
+      {
+        "gen": 0,
+        "genome_id": 31,
+        "num_nodes": 9,
+        "num_conns": 14,
+        "bald_score": 1.4022,
+        "epistemic": 0.8291
+      },
+      {
+        "gen": 24,
+        "genome_id": 1199,
+        "num_nodes": 14,
+        "num_conns": 19,
+        "bald_score": 0.9732,
+        "epistemic": 0.3021
+      },
+      {
+        "gen": 47,
+        "genome_id": 2292,
+        "num_nodes": 18,
+        "num_conns": 27,
+        "bald_score": 0.8606,
+        "epistemic": 0.2364
+      },
+      {
+        "gen": 67,
+        "genome_id": 3228,
+        "num_nodes": 19,
+        "num_conns": 34,
+        "bald_score": 0.7222,
+        "epistemic": 0.169
+      },
+      {
+        "gen": 86,
+        "genome_id": 4134,
+        "num_nodes": 22,
+        "num_conns": 41,
+        "bald_score": 0.4642,
+        "epistemic": 0.1032
+      },
+      {
+        "gen": 109,
+        "genome_id": 5265,
+        "num_nodes": 24,
+        "num_conns": 48,
+        "bald_score": 0.3798,
+        "epistemic": 0.0903
+      },
+      {
+        "gen": 131,
+        "genome_id": 6290,
+        "num_nodes": 25,
+        "num_conns": 52,
+        "bald_score": 0.3356,
+        "epistemic": 0.0512
+      },
+      {
+        "gen": 155,
+        "genome_id": 7467,
+        "num_nodes": 28,
+        "num_conns": 60,
+        "bald_score": 0.2826,
+        "epistemic": 0.044
+      },
+      {
+        "gen": 177,
+        "genome_id": 8512,
+        "num_nodes": 30,
+        "num_conns": 68,
+        "bald_score": 0.2775,
+        "epistemic": 0.043
+      },
+      {
+        "gen": 199,
+        "genome_id": 9595,
+        "num_nodes": 33,
+        "num_conns": 72,
+        "bald_score": 0.2816,
+        "epistemic": 0.0417
+      }
+    ]
+  },
+  "artifacts": {
+    "stepping_stones_poster": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run\\hero_stepping_stones_512.png",
+    "phylogeny_tree": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run\\phylogeny_tree.png",
+    "evolution_timelapse": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run\\evolution_timelapse.gif",
+    "winner_archive": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run\\winner_archive.pt",
+    "summary_dashboard": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run\\plots\\summary.png"
+  },
+  "gallery_render_time_s": 3.91
+}

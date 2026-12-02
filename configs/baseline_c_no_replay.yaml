@@ -1,0 +1,54 @@
+# Baseline C (Ablation): Anchored Heteroscedastic RND Ensemble WITHOUT Archive Replay
+# Isolates catastrophic forgetting and evolutionary limit cycles.
+evolution:
+  pop_size: 64
+  generations: 300
+  seed: 0
+  device: auto
+
+cppn:
+  render_size: 112
+  color_mode: rgb
+  init_hidden_nodes: 2
+
+selection:
+  mode: boltzmann
+  num_parents: 8
+  beta: 2.0
+  adaptive_beta: false
+
+encoder:
+  backend: dinov2
+  model_name: facebook/dinov2-small
+  dinov2_pool: cls
+  use_amp_bf16: true
+  sigma0_sq: 0.05
+  alpha_jit: 2.0
+  jitter_views: 2
+  jitter_max_shift_px: 1.0
+
+observer:
+  kind: rnd_ensemble
+  ensemble_size: 5
+  rnd_hidden_dim: 256
+  rnd_out_dim: 64
+  prior_scale: 1.0
+  beta_nll: 0.5
+  lambda_anc: 0.001
+  sigma_sq_min: 0.01
+  sigma_sq_max: 10.0
+  ensemble_lr: 0.001
+  update_steps: 15
+  batch_size: 32
+  use_replay: false
+  max_archive_size: 10000
+  replay_new_fraction: 1.0
+  sigma0_sq: 0.05
+
+diagnostics:
+  output_dir: runs
+  exp_name: baseline_c_no_replay
+  grid_interval: 25
+  checkpoint_interval: 50
+  revisit_min_gen_gap: 20
+  revisit_cos_threshold: 0.95
