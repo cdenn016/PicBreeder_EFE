@@ -71,7 +71,7 @@ pip install -e ".[dev]"
 
 ### Run Unit & Integration Tests
 ```bash
-pytest  # 94/94 unit & integration tests
+pytest  # 103/103 unit & integration tests
 ```
 
 ### Phase 3: Mandatory Observer Sanity Checks
@@ -117,6 +117,21 @@ python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.y
 
 # Phase 10E: 3-Seed Controlled Phase 10 Ablation (No-BALD vs. No-EoT vs. Full EoT-EFE, 200 gens × 3 seeds)
 python scripts/run_phase10_ablation.py --resume
+```
+
+### Phases 11 & 12A–C: Exaptation Bursts, Object UFR Showdown, Picbreeder Basis & Cascading Exaptation
+```bash
+# Phase 11: Two-Timescale Opportunistic Exaptation Bursts (120-gen detail-aware bursts vs. Gen-0 controls)
+python scripts/run_exaptation_bursts.py
+
+# Phase 12A: Kumar-Exact UFR vs. FER Showdown on Autonomously Evolved Recognizable Objects (eye, apple, mushroom)
+python scripts/run_object_ufr_showdown.py
+
+# Phase 12B: Picbreeder-Exact [-1, 1] Basis (picbreeder_hsv, r=1.4, no abs) + 300-Gen Branching + 80-Gen Bursts
+python scripts/run_picbreeder_basis_branching.py
+
+# Phase 12C: Closed-Loop Cascading Exaptation vs. Matched-Budget (17,760 evals) Flat Branching Control
+python scripts/run_cascading_exaptation.py
 ```
 
 ### Phase 4: Controlled Multi-Seed Ablation Suite
@@ -403,7 +418,83 @@ To causally isolate **DINOv2 BALD epistemic repulsion** and **Expectation-over-T
 
 ---
 
-## 14. Scale-Up: Google Colab Cloud GPU & Zen 5 CPU Overnight Runner
+## 14. Phase 11: Two-Timescale Opportunistic Exaptation Bursts
+
+While slow goal-free Active Inference (Phase 10D) discovers **61 compact concept niches**, global 64-way novelty pressure leaves many elites as rough silhouettes. **Phase 11** introduces a fast refinement timescale (`src/efe_picbreeder/engine/exaptation.py`, [`scripts/run_exaptation_bursts.py`](scripts/run_exaptation_bursts.py)): forking isolated 120-generation clades (`pop=32`, `M=8`, strict top-2 elitism, $\lambda_{\text{prag}}=3.0$, $\lambda_{\text{epi}}=0.4$) from Phase 10D stepping stones using a `DetailAwareEoTCritic` (anti-silhouette prompts + clade-local DINOv2 BALD). Full analysis in [PHASE11_EXAPTATION_REPORT.md](PHASE11_EXAPTATION_REPORT.md) and [`outputs/phase11_exaptation/summary.json`](outputs/phase11_exaptation/summary.json):
+
+| Cohort (120 Gens, `ViT-B/16` Detail Critic) | Positive Rate | Mean $u_{\text{detail,EoT}}$ | Mean Topology (`N / E / D`) | Mean Novel Maps | Mean Output $L_{\text{sym}}$ ($\downarrow$) | Mean Mid-Sweep Jitter ($\downarrow$) |
+| :--- | :---: | ---: | :---: | ---: | ---: | ---: |
+| **Before Exaptation (6 stepping stones)** | `5 / 6` | `+0.0171` | `26.0 / 68.7 / 10.3` | `12.0` | `1.334` | `0.0086` |
+| **After Exaptation (5 in-basin / 6 total)** | **`5 / 5`** *(in-basin)* | **`+0.0429`** *(`+0.0334` all 6)* | **`26.2 / 71.2 / 10.2`** | **`14.7`** *(+22%)* | **`0.785`** *(**−41%**)* | **`0.0077`** |
+| **Gen-0 From-Scratch Controls (`skull`, `butterfly`)** | **`0 / 2`** | `-0.0107` | `10.5 / 15.5 / 4.0` | `2.0` | `1.558` | `0.0011` |
+
+**Key Findings:**
+1. **5/5 In-Basin Positive vs. 0/2 From-Scratch Controls:** Every same-concept refinement finished strongly positive (`eye +0.0574`, `apple +0.0455`, `butterfly +0.0378`, `dragonfly +0.0372`, `mushroom +0.0366`), yielding three genuinely human-recognizable objects (`eye`, `apple`, `mushroom`), while **0/2** Gen-0 from-scratch controls crossed zero (flat gradient and bullseye rings). Forced distant cross-concept exaptation (`human face → skull`, $u_0 = -0.0499 \to -0.0145$) failed into negative-avoidance bands, confirming exaptation works opportunistically when already near the target basin.
+2. **UFR Preservation Without Bloat:** 120 refinement generations added zero structural bloat (`N: 26.0 → 26.2`, lossless `LayerizedCPPN` diff $\le 8.9\times 10^{-6}$), boosted novel latent maps **+22%**, cut output symmetry energy $L_{\text{sym}}$ by **−41%** (`1.334 → 0.785`), and reduced mid-sweep jitter (`0.0086 → 0.0077`).
+3. **Visual Artifacts & Articulation GIFs:** [Phase 11 Report](PHASE11_EXAPTATION_REPORT.md) · [Before/After 512×512 Poster](outputs/phase11_exaptation/exaptation_before_after_512.png) · [Refined `eye` Articulation GIF](outputs/phase11_exaptation/refined_1_articulation.gif) · [Refined `apple` Articulation GIF](outputs/phase11_exaptation/refined_2_articulation.gif) · [Summary JSON](outputs/phase11_exaptation/summary.json)
+
+![Phase 11 Exaptation Before/After 512x512 Poster](outputs/phase11_exaptation/exaptation_before_after_512.png)
+
+---
+
+## 15. Phase 12A–C: Recognizable Object UFR Showdown, Picbreeder Basis & Closed-Loop Cascading Exaptation
+
+### 15.1 Phase 12A: Kumar-Exact UFR vs. FER Showdown on Recognizable Objects (`eye`, `apple`, `mushroom`)
+Running the exact Kumar et al. (2025, App. B/C/E/F) & Lehman & Stanley (2026) protocol on our three autonomously evolved recognizable Phase 11 objects ([PHASE12A_OBJECT_UFR_REPORT.md](PHASE12A_OBJECT_UFR_REPORT.md), [`scripts/run_object_ufr_showdown.py`](scripts/run_object_ufr_showdown.py), [`outputs/phase12_object_ufr/summary.json`](outputs/phase12_object_ufr/summary.json)):
+
+| Diagnostic Metric (3-Object `mean ± std`) | Layerized EFE (Oracle) | Dense SGD Twin (App. C) | ReLU-Only MLP (App. E) | Sparse-DAG EFE (`UFR+X`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Target PSNR @ 112×112 (dB $\uparrow$)** | **Exact ($\infty$, diff $\le 7.5\text{e-}6$)** | `38.75 ± 5.30` *(**42.50** on `apple`/`mushroom`)* | `39.50 ± 3.79` *(41.85–42.50 on 2/3)* | Exact ($\infty$) |
+| **Novel Latent Maps (`\|ρ\| ≤ 0.98`, $\downarrow$)** | **`14.0 ± 5.0` (`13.0%`)** | `107.3 ± 38.2` (**`93.1%`**, **7.7×**) | `73.7 ± 26.6` (`65.3%`, **5.3×**) | — |
+| **PCA-Basis Hidden Symmetry $L_{\text{sym}}$ ($\downarrow$)** | **`1.033 ± 0.338`** | `1.554 ± 0.109` *(+50% worse)* | `1.541 ± 0.009` | — |
+| **Col-Sweep Mean $E_{\text{sym}}$ / Jitter ($\downarrow$)** | **`0.706`** / **`0.0053`** | `0.803` / `0.0054` | `0.688`\* / `0.0084` | — |
+| **Masked Forgetting Held-Out MSE / Drift ($\downarrow$)** | `0.04792` / `0.3880` | `0.01058` / `0.2024` | `0.01142` / `0.2172` | **`0.00603` / `0.1897`** |
+| **`apple` Masked Forgetting Held-Out MSE / Drift ($\downarrow$)** | `0.10729` / `0.6893` | `0.01425` / `0.3497` | `0.01265` / `0.3821` | **`0.00007` / `0.0016` (`218×` lower)** |
+
+*\*29.2% of sampled ReLU columns are dead neurons (`11.3/16` active vs. `16/16` for EFE & SGD).*
+
+- **7.7× Fewer Novel Maps at 42.5 dB:** Even at pixel-identical `42.50 dB` reconstruction on `apple` and `mushroom` (`31.26 dB` barrier on 620-param `eye`), Dense SGD fills **`93.1%`** of hidden slots with fractured blotches vs. **`13.0%`** for Layerized EFE (**7.7×** fewer; **11.3×** on `mushroom`), and layer-wise PCA remains `1.80×–2.33×` cleaner in EFE on `apple`/`mushroom`.
+- **218× Lower `apple` Forgetting Drift in Sparse-DAG EFE (`UFR+X`):** Preserving the sparse evolved DAG eliminates dense off-support Adam wake-up, delivering the lowest 3-object forgetting MSE (`0.00603`, `27.53 dB`) and DINOv2 drift (`0.1897`), peaking at **`218×` lower forgetting drift** on `apple` (`0.0016` vs. `0.3497` for `42.50 dB` Dense SGD).
+- **Artifacts:** [Phase 12A Report](PHASE12A_OBJECT_UFR_REPORT.md) · [Internal Feature Maps & PCA Showdown](outputs/phase12_object_ufr/object_internal_maps_showdown.png) · [Paired 256×256 Weight-Sweep Showdown](outputs/phase12_object_ufr/object_weight_sweeps_showdown.png)
+
+![Phase 12A Object Internal Feature Maps Showdown](outputs/phase12_object_ufr/object_internal_maps_showdown.png)
+
+![Phase 12A Object Weight Sweeps Showdown](outputs/phase12_object_ufr/object_weight_sweeps_showdown.png)
+
+### 15.2 Phase 12B: Picbreeder-Exact `[-1, 1]` Basis (`picbreeder_hsv`, $d = 1.4r$, No `abs`)
+Testing Kumar et al. (2025, App. A.1–A.2)'s zero-centered `[-1, 1]` basis against Default `[0, 1]` HSV at strictly matched Gen 300 (`ViT-B/16`, `seed=42`, `pop=48`, plus two 80-gen bursts; [PHASE12B_PICBREEDER_BASIS_REPORT.md](PHASE12B_PICBREEDER_BASIS_REPORT.md), [`scripts/run_picbreeder_basis_branching.py`](scripts/run_picbreeder_basis_branching.py), [`outputs/phase12_picbreeder_basis/summary.json`](outputs/phase12_picbreeder_basis/summary.json)):
+
+- **0.0% Corona Hue-Wrap Confirmed & +22.9% Niche Discovery:** Picbreeder-Exact discovered **`43` vs. `35` niches** (`11/12` vs. `8/12` primary iconic targets, `2.78×` positive winner rate `41.4%` vs. `14.9%`) and achieved **`0.0%` rainbow corona hue-wrap** across all 129 archive elites and all 72 top-4 weight-sweep frames (`mean_temporal_h_shift = 0.000`, with clean single-hue red fill gating on `apple` sweep `W1`).
+- **Honest Bilateral-Symmetry Refutation (`1.441` vs. `1.217`):** Contrary to naive expectation, Picbreeder-Exact produced *worse* archive top-1 bilateral symmetry energy (**`1.441` vs. `1.217`**; DINOv2 eRank `85.70` vs. `102.62`) because `clip(s, 0, 1)` + `clip(|v|, 0, 1)` drove **`92.5%` of the archive into B&W ink-art on white paper** (`achromatic_frac = 92.5%` vs. `7.1%`) while excluding `abs(x)` made off-center ink strokes score high flip error.
+- **Artifacts:** [Phase 12B Report](PHASE12B_PICBREEDER_BASIS_REPORT.md) · [Top-12 512×512 Showcase](outputs/phase12_picbreeder_basis/picbreeder_basis_showcase_512.png) · [80-Gen Exapted + Weight-Sweep Poster](outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png)
+
+![Phase 12B Picbreeder Basis Showcase](outputs/phase12_picbreeder_basis/picbreeder_basis_showcase_512.png)
+
+![Phase 12B Picbreeder Basis Exapted Poster](outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png)
+
+### 15.3 Phase 12C: Closed-Loop Cascading Exaptation (`17,760` Matched Evals)
+Closing the Two-Timescale Active Inference loop automatically (`src/efe_picbreeder/engine/cascading_exaptation.py`, CLI [`scripts/run_cascading_exaptation.py`](scripts/run_cascading_exaptation.py)), comparing **250 outer gens + 6 automatic 40-gen bursts** (`cascading_efe`) against a **370-gen flat branching control** (`flat_branching`) at an exact matched budget of **`17,760` CPPN evaluations** ([PHASE12C_CASCADING_REPORT.md](PHASE12C_CASCADING_REPORT.md), [`outputs/phase12_cascading/summary.json`](outputs/phase12_cascading/summary.json)):
+
+| Metric (Exact Matched `17,760` Evals, `ViT-B/32`, Seed 42) | `flat_branching` (370g, 0 Bursts) | **`cascading_efe`** (250g + 6 Bursts) | Delta |
+| :--- | ---: | ---: | ---: |
+| **Archive Max `u_detail_eot` ($\uparrow$)** | `+0.0525` | **`+0.0709`** | **`+35.0%`** |
+| **Top-8 Mean `u_detail_eot` ($\uparrow$)** | `+0.0353` | **`+0.0406`** | **`+14.8%`** |
+| **Human-Recognizable Top-8 Forms ($\uparrow$)** | `3 / 8` | **`6 / 8`** | **`2.0×`** |
+| **Top-3 UFR Col-Sweep Straightness ($\uparrow$)** | `0.145 ± 0.021` | **`0.199 ± 0.078`** | **`+37.0%`** |
+| **Top-3 UFR Min ID Retention / Mid-Jitter** | `0.653` / `0.0043` | **`0.717`** / **`0.0041`** | **`+9.8%`** / tighter |
+| **Cross-Concept Cascade Niches (Final `#1` / Multi-Hop Chains)** | `0` / `0` | **`40 / 45`** / **`6` chains** | **`+40`** / **`+6`** |
+| **Raw Positive Niches / Matched DINOv2 eRank** | **`50`** / **`110.26`** | `45` / `107.80` | `-5` / `-2.45` *(honest breadth trade-off)* |
+
+- **Cascading Exaptation in Action:** **`40/45`** final `#1` archive elites descended from an earlier burst-refined elite of a *different* concept, including genuine late-stage multi-hop chains (`sword → pumpkin → frog → bat`, `sword → pumpkin → human face → bell`), doubling Top-8 human recognizability (**`6/8` vs. `3/8`**: `frog`, `lighthouse`, `human face`, `bell`, `eye`, `bat`) and boosting UFR straightness **+37%** with zero topology bloat (`14.0N/22.0E/D4.7` vs. `12.7N/21.7E/D4.7`).
+- **Artifacts:** [Phase 12C Report](PHASE12C_CASCADING_REPORT.md) · [Cascading vs. Flat 512×512 Comparison](outputs/phase12_cascading/cascading_vs_flat_512.png) · [Cascading Lineage Graph](outputs/phase12_cascading/cascading_lineage_graph.png)
+
+![Phase 12C Cascading vs Flat Comparison](outputs/phase12_cascading/cascading_vs_flat_512.png)
+
+![Phase 12C Cascading Lineage Graph](outputs/phase12_cascading/cascading_lineage_graph.png)
+
+---
+
+## 16. Scale-Up: Google Colab Cloud GPU & Zen 5 CPU Overnight Runner
 
 ### Google Colab Cloud GPU (T4 / L4 / A100)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/cdenn016/PicBreeder_EFE/blob/main/notebooks/EFE_Picbreeder_Colab_GPU.ipynb)
@@ -432,35 +523,39 @@ python scripts/run_overnight_cpu.py --seeds 42 137 256 512 1024 --generations 50
 
 ---
 
-## 15. LaTeX Preprint
+## 17. LaTeX Preprint
 
-The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–10 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, Phase 9 goal-free semantic emergence, Phase 10B–D 2,000-gen `ViT-B/16` scaling, and Phase 10E 3-seed controlled ablation) are located at:
+The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–12C (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, Phase 9 goal-free semantic emergence, Phase 10B–E 2,000-gen `ViT-B/16` scaling & 3-seed ablation, Phase 11 two-timescale exaptation bursts, and Phase 12A–C recognizable object UFR showdown, Picbreeder-exact basis, and closed-loop cascading exaptation) are located at:
 - LaTeX source: [`../Research/manuscripts/efe_picbreeder/main.tex`](../Research/manuscripts/efe_picbreeder/main.tex)
 - Compiled PDF: [`../Research/manuscripts/efe_picbreeder/main.pdf`](../Research/manuscripts/efe_picbreeder/main.pdf)
 
 ---
 
-## 16. Repository Structure & Documentation
+## 18. Repository Structure & Documentation
 
 ```text
 EFE_Picbreeder/
-├── README.md                    # Project overview, math, quickstart, and benchmark results
-├── RESEARCH_NOTES.md            # Literature audit, observer proofs, hardware profiling
-├── ARCHITECTURE.md              # System design, module interfaces, verification protocol
-├── ABLATION_REPORT.md           # Phase 4 controlled 5-regime ablation report
-├── PHASE5_REPORT.md             # Phase 5 multi-backbone fusion & jitter sweep report
-├── WEIGHT_SPACE_REPORT.md       # Phase 6 weight-space disentanglement (UFR vs. FER) report
-├── UFR_FORGETTING_REPORT.md     # Phase 7A 3-seed basis-agnostic UFR & forgetting report
-├── KUMAR_ALIGNMENT_REPORT.md    # Phase 8 Kumar et al. (2025) exact protocol alignment report
-├── SEMANTIC_EMERGENCE_REPORT.md  # Phase 9 goal-free semantic emergence vs. fixed-goal report
-├── PHASE10_SCALEUP_REPORT.md     # Phase 10B 500-gen ViT-B/32 branching scale-up & UFR audit report
-├── PHASE10_VITB16_1000_REPORT.md # Phase 10C 1,000-gen ViT-B/16 branching scale-up & UFR audit report
-├── PHASE10_VITB16_2000_REPORT.md # Phase 10D 2,000-gen ViT-B/16 4-way scaling & UFR audit report
-├── PHASE10_ABLATION_REPORT.md    # Phase 10E 3-seed controlled ablation (No-BALD vs. No-EoT vs. Full EoT-EFE)
-├── pyproject.toml               # Package metadata & dependencies
-├── configs/                     # YAML experiment configs (RFF-BLR, Picbreeder-exact, Semantic Branching, RND, baselines)
-├── notebooks/                   # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)
-├── src/efe_picbreeder/          # Core package (cppn, encoder, observer, engine, diagnostics, app)
-├── scripts/                     # CLI runners (evolution, sanity checks, ablations, phases 5-10, overnight CPU, explorer)
-└── tests/                       # Pytest suite (94 tests)
+├── README.md                         # Project overview, math, quickstart, and benchmark results
+├── RESEARCH_NOTES.md                 # Literature audit, observer proofs, hardware profiling
+├── ARCHITECTURE.md                   # System design, module interfaces, verification protocol
+├── ABLATION_REPORT.md                # Phase 4 controlled 5-regime ablation report
+├── PHASE5_REPORT.md                  # Phase 5 multi-backbone fusion & jitter sweep report
+├── WEIGHT_SPACE_REPORT.md            # Phase 6 weight-space disentanglement (UFR vs. FER) report
+├── UFR_FORGETTING_REPORT.md          # Phase 7A 3-seed basis-agnostic UFR & forgetting report
+├── KUMAR_ALIGNMENT_REPORT.md         # Phase 8 Kumar et al. (2025) exact protocol alignment report
+├── SEMANTIC_EMERGENCE_REPORT.md      # Phase 9 goal-free semantic emergence vs. fixed-goal report
+├── PHASE10_SCALEUP_REPORT.md         # Phase 10B 500-gen ViT-B/32 branching scale-up & UFR audit report
+├── PHASE10_VITB16_1000_REPORT.md     # Phase 10C 1,000-gen ViT-B/16 branching scale-up & UFR audit report
+├── PHASE10_VITB16_2000_REPORT.md     # Phase 10D 2,000-gen ViT-B/16 4-way scaling & UFR audit report
+├── PHASE10_ABLATION_REPORT.md        # Phase 10E 3-seed controlled ablation (No-BALD vs. No-EoT vs. Full EoT-EFE)
+├── PHASE11_EXAPTATION_REPORT.md      # Phase 11 two-timescale opportunistic exaptation bursts report
+├── PHASE12A_OBJECT_UFR_REPORT.md     # Phase 12A recognizable object UFR vs. FER showdown report
+├── PHASE12B_PICBREEDER_BASIS_REPORT.md # Phase 12B Picbreeder-exact [-1, 1] basis evaluation report
+├── PHASE12C_CASCADING_REPORT.md      # Phase 12C closed-loop cascading exaptation report
+├── pyproject.toml                    # Package metadata & dependencies
+├── configs/                          # YAML experiment configs (RFF-BLR, Picbreeder-exact, Semantic Branching, RND, baselines)
+├── notebooks/                        # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)
+├── src/efe_picbreeder/               # Core package (cppn, encoder, observer, engine, diagnostics, app)
+├── scripts/                          # CLI runners (evolution, sanity checks, ablations, phases 5-12C, overnight CPU, explorer)
+└── tests/                            # Pytest suite (103 tests)
 ```

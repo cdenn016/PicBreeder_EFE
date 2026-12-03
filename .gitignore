@@ -26,8 +26,12 @@ runs/
 outputs/*/runs/
 outputs/ufr_forgetting/runs/
 outputs/kumar_alignment/models/
+outputs/*/models/
+outputs/**/models/
 outputs/*/checkpoints/
 outputs/**/checkpoints/
+outputs/*/bursts/
+outputs/**/bursts/
 
 # Keep curated reports, summary metrics, and publication figures trackable
 !outputs/*/summary.json
@@ -55,8 +59,21 @@ outputs/**/checkpoints/
 !outputs/phase10_ablation/summary.csv
 !outputs/phase10_ablation/phase10_ablation_curves.png
 !outputs/phase10_ablation/phase10_ablation_showcases_seed42.png
+!outputs/phase11_exaptation/summary.json
+!outputs/phase11_exaptation/*.png
+!outputs/phase11_exaptation/*.gif
+!outputs/phase11_exaptation/refined_512/
+!outputs/phase11_exaptation/refined_512/*.png
+!outputs/phase12_object_ufr/summary.json
+!outputs/phase12_object_ufr/*.png
+!outputs/phase12_picbreeder_basis/summary.json
+!outputs/phase12_picbreeder_basis/*.png
+!outputs/phase12_picbreeder_basis/refined_512/
+!outputs/phase12_picbreeder_basis/refined_512/*.png
+!outputs/phase12_cascading/summary.json
+!outputs/phase12_cascading/*.png
 
-# Ignore raw per-gen grids, plots, metrics, and checkpoints inside phase10_branching* and phase10_ablation
+# Ignore raw per-gen grids, plots, metrics, and checkpoints inside phase10-12 runs
 outputs/phase10_branching*/grids/
 outputs/phase10_branching*/plots/
 outputs/phase10_branching*/metrics.jsonl
@@ -70,6 +87,12 @@ outputs/phase10_ablation/control_a_no_bald/
 outputs/phase10_ablation/control_b_no_eot/
 outputs/phase10_ablation/full_eot_efe/
 outputs/semantic_emergence/runs/
+outputs/phase12_picbreeder_basis/grids/
+outputs/phase12_picbreeder_basis/plots/
+outputs/phase12_picbreeder_basis/metrics.jsonl
+outputs/phase12_picbreeder_basis/config.json
+outputs/phase12_cascading/cascading_efe/
+outputs/phase12_cascading/flat_branching/
 
 # OS & IDE files
 .DS_Store

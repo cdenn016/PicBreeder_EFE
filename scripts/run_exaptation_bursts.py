@@ -1,0 +1,686 @@
+"""Phase 11: Two-Timescale Active Inference ("Opportunistic Exaptation Bursts") Experiment.
+
+Runs:
+1. 6 isolated 120-gen Exaptation Refinement Bursts forked from clean Phase 10D
+   (2,000-gen ViT-B/16) UFR stepping stones:
+   - dragonfly        (dragonfly -> dragonfly)
+   - eye              (eye -> eye)
+   - apple            (apple -> apple)
+   - butterfly        (butterfly -> butterfly)
+   - skull_exapted    (human face -> skull, classic Picbreeder exaptation!)
+   - mushroom         (mushroom -> mushroom)
+2. 2 matched Gen-0 From-Scratch Controls (same 120-gen ExaptationBurstRunner,
+   same ViT-B/16 detail-aware critic, same budget, random minimal Gen-0 CPPNs):
+   - from_scratch_skull
+   - from_scratch_butterfly
+3. Kumar-exact LayerizedCPPN UFR audit on all 6 Before stepping stones, all 6
+   After refined genomes, and both From-Scratch controls -> ``summary.json``.
+4. Crisp 512x512 progression poster ``exaptation_before_after_512.png`` showing
+   ``Gen 0 -> Burst g40 -> Burst g80 -> Burst g120`` for all 8 runs.
+5. 256x256 2x2 Animated Weight-Articulation GIFs (``refined_1_articulation.gif``
+   and ``refined_2_articulation.gif``) for the top 2 refined objects.
+
+Usage:
+    C:\\anaconda\\python.exe scripts/run_exaptation_bursts.py
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from PIL import Image, ImageDraw, ImageFont
+
+from efe_picbreeder.config import CPPNConfig
+from efe_picbreeder.cppn import CPPNRenderer, Genome
+from efe_picbreeder.cppn.activations import ACTIVATION_NAME_TO_ID
+from efe_picbreeder.diagnostics.semantic_emergence import (
+    audit_genome_kumar_ufr,
+    summarize_ufr_audits,
+)
+from efe_picbreeder.encoder import MultiBackboneEncoder
+from efe_picbreeder.engine.exaptation import (
+    CLIPTextEncoderCache,
+    DetailAwareEoTCritic,
+    ExaptationBurstConfig,
+    ExaptationBurstResult,
+    ExaptationBurstRunner,
+    load_niche_stepping_stone,
+)
+
+ACTIVATION_ID_TO_NAME = {v: k for k, v in ACTIVATION_NAME_TO_ID.items()}
+
+DEFAULT_CHECKPOINT = Path("outputs/phase10_branching_vitb16_2000/checkpoints/gen_1999.pt")
+DEFAULT_OUTPUT_DIR = Path("outputs/phase11_exaptation")
+
+
+@dataclass(frozen=True)
+class BurstSpec:
+    run_name: str
+    display_label: str
+    target_concept: str
+    source_concept: str | None  # None -> Gen-0 From-Scratch control
+    seed: int
+
+
+BURST_SPECS: tuple[BurstSpec, ...] = (
+    BurstSpec(
+        run_name="dragonfly",
+        display_label="dragonfly",
+        target_concept="dragonfly",
+        source_concept="dragonfly",
+        seed=101,
+    ),
+    BurstSpec(
+        run_name="eye",
+        display_label="eye",
+        target_concept="eye",
+        source_concept="eye",
+        seed=102,
+    ),
+    BurstSpec(
+        run_name="apple",
+        display_label="apple",
+        target_concept="apple",
+        source_concept="apple",
+        seed=103,
+    ),
+    BurstSpec(
+        run_name="butterfly",
+        display_label="butterfly",
+        target_concept="butterfly",
+        source_concept="butterfly",
+        seed=104,
+    ),
+    BurstSpec(
+        run_name="skull_exapted",
+        display_label="human face -> skull",
+        target_concept="skull",
+        source_concept="human face",
+        seed=105,
+    ),
+    BurstSpec(
+        run_name="mushroom",
+        display_label="mushroom",
+        target_concept="mushroom",
+        source_concept="mushroom",
+        seed=106,
+    ),
+    BurstSpec(
+        run_name="from_scratch_skull",
+        display_label="Gen-0 -> skull (ctrl)",
+        target_concept="skull",
+        source_concept=None,
+        seed=205,
+    ),
+    BurstSpec(
+        run_name="from_scratch_butterfly",
+        display_label="Gen-0 -> butterfly (ctrl)",
+        target_concept="butterfly",
+        source_concept=None,
+        seed=204,
+    ),
+)
+
+
+def _canonicalize_for_renderer(genome: Genome) -> Genome:
+    """Deduplicate enabled (in_id, out_id) edges with CPPNRenderer last-write-wins semantics."""
+    g = genome.clone()
+    last_innov_for_pair: dict[tuple[int, int], int] = {}
+    for innov_id, conn in g.connections.items():
+        if conn.enabled:
+            last_innov_for_pair[(conn.in_id, conn.out_id)] = innov_id
+    for innov_id, conn in g.connections.items():
+        if conn.enabled and last_innov_for_pair.get((conn.in_id, conn.out_id)) != innov_id:
+            conn.enabled = False
+    return g
+
+
+@torch.no_grad()
+def find_top_sensitive_weights(
+    genome: Genome,
+    renderer: CPPNRenderer,
+    top_k: int = 4,
+    probe_delta: float = 1.0,
+    probe_size: int = 112,
+) -> list[dict[str, Any]]:
+    """Rank enabled connections by visual pixel sensitivity under +/- probe_delta."""
+    base_img = renderer.render_batch([genome], render_size=probe_size)[0]
+    enabled = genome.enabled_connections()
+    ranked: list[dict[str, Any]] = []
+
+    for conn in enabled:
+        g_plus = genome.clone()
+        g_minus = genome.clone()
+        g_plus.connections[conn.innovation_id].weight = float(conn.weight + probe_delta)
+        g_minus.connections[conn.innovation_id].weight = float(conn.weight - probe_delta)
+
+        imgs = renderer.render_batch([g_plus, g_minus], render_size=probe_size)
+        diff_plus = float(torch.mean((imgs[0] - base_img) ** 2).sqrt().item())
+        diff_minus = float(torch.mean((imgs[1] - base_img) ** 2).sqrt().item())
+        diff_span = float(torch.mean((imgs[0] - imgs[1]) ** 2).sqrt().item())
+        sensitivity = 0.5 * (diff_plus + diff_minus) + 0.5 * diff_span
+
+        out_act = ACTIVATION_ID_TO_NAME.get(
+            genome.nodes[conn.out_id].activation_id,
+            f"act{genome.nodes[conn.out_id].activation_id}",
+        )
+        ranked.append(
+            {
+                "innovation": int(conn.innovation_id),
+                "in_node": int(conn.in_id),
+                "out_node": int(conn.out_id),
+                "out_activation": str(out_act),
+                "base_weight": float(conn.weight),
+                "sensitivity_rmse": float(sensitivity),
+                "span_rmse": float(diff_span),
+            }
+        )
+
+    ranked.sort(key=lambda d: d["sensitivity_rmse"], reverse=True)
+    return ranked[:top_k]
+
+
+@torch.no_grad()
+def render_weight_articulation_gif(
+    genome: Genome,
+    label: str,
+    u_detail_eot: float,
+    renderer: CPPNRenderer,
+    save_path: Path,
+    tile_size: int = 256,
+    n_frames: int = 32,
+    delta_max: float = 1.5,
+    frame_duration_ms: int = 90,
+) -> tuple[Path, list[dict[str, Any]]]:
+    """Render a 256x256 2x2 Animated Weight-Articulation GIF for the top 4 sensitive weights."""
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    top_weights = find_top_sensitive_weights(genome, renderer, top_k=4, probe_delta=1.0, probe_size=112)
+
+    pad = 8
+    header_h = 34
+    sub_h = 22
+    grid_w = 2 * tile_size + 3 * pad
+    grid_h = header_h + 2 * (tile_size + sub_h) + 3 * pad
+
+    try:
+        font_title = ImageFont.truetype("arial.ttf", 14)
+        font_sub = ImageFont.truetype("arial.ttf", 11)
+    except OSError:
+        font_title = ImageFont.load_default()
+        font_sub = ImageFont.load_default()
+
+    hi_renderer = CPPNRenderer(renderer.cfg, device=renderer.device)
+    frames: list[Image.Image] = []
+
+    for f_idx in range(n_frames):
+        phase = 2.0 * math.pi * f_idx / float(n_frames)
+        delta = float(delta_max * math.sin(phase))
+
+        batch_genomes: list[Genome] = []
+        for w_info in top_weights:
+            g_mod = genome.clone()
+            g_mod.connections[w_info["innovation"]].weight = float(w_info["base_weight"] + delta)
+            batch_genomes.append(g_mod)
+
+        imgs = hi_renderer.render_batch(batch_genomes, render_size=tile_size)
+        imgs_u8 = (
+            imgs.detach()
+            .float()
+            .cpu()
+            .clamp(0.0, 1.0)
+            .mul(255.0)
+            .round()
+            .to(torch.uint8)
+            .permute(0, 2, 3, 1)
+            .numpy()
+        )
+
+        canvas = Image.new("RGB", (grid_w, grid_h), (15, 17, 23))
+        draw = ImageDraw.Draw(canvas)
+        title_str = (
+            f"Phase 11 Refined: {label} (u_detail {u_detail_eot:+.4f}, "
+            f"N={len(genome.nodes)} E={len(genome.enabled_connections())}) | dw={delta:+.2f}"
+        )
+        draw.text((pad, 9), title_str, fill=(241, 245, 249), font=font_title)
+
+        for q_idx, w_info in enumerate(top_weights):
+            r = q_idx // 2
+            c = q_idx % 2
+            x0 = pad + c * (tile_size + pad)
+            y0 = header_h + pad + r * (tile_size + sub_h + pad)
+
+            sub_str = (
+                f"W{q_idx + 1}: n{w_info['in_node']}->n{w_info['out_node']}({w_info['out_activation']}) "
+                f"w={w_info['base_weight'] + delta:+.2f}"
+            )
+            draw.text((x0 + 2, y0 + 4), sub_str, fill=(203, 213, 225), font=font_sub)
+
+            tile_img = Image.fromarray(imgs_u8[q_idx], mode="RGB")
+            canvas.paste(tile_img, (x0, y0 + sub_h))
+
+        frames.append(canvas.convert("P", palette=Image.Palette.ADAPTIVE, colors=256))
+
+    frames[0].save(
+        save_path,
+        save_all=True,
+        append_images=frames[1:],
+        duration=frame_duration_ms,
+        loop=0,
+        optimize=True,
+    )
+    return save_path, top_weights
+
+
+@torch.no_grad()
+def render_progression_poster(
+    results: Sequence[tuple[BurstSpec, ExaptationBurstResult]],
+    renderer: CPPNRenderer,
+    save_path: Path,
+    refined_dir: Path,
+    tile_size: int = 512,
+    milestone_gens: tuple[int, ...] = (0, 40, 80, 119),
+) -> Path:
+    """Render 512x512 progression poster (Gen 0 -> g40 -> g80 -> g120) for all 8 runs."""
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    refined_dir.mkdir(parents=True, exist_ok=True)
+
+    nrows = len(results)
+    ncols = len(milestone_gens)
+    hi_renderer = CPPNRenderer(renderer.cfg, device=renderer.device)
+
+    fig, axes = plt.subplots(
+        nrows,
+        ncols,
+        figsize=(ncols * 3.5 + 0.6, nrows * 3.8 + 1.0),
+        dpi=160,
+        facecolor="#0f1117",
+    )
+    if nrows == 1:
+        axes = np.expand_dims(axes, axis=0)
+
+    col_headers = [
+        "Gen 0 (Stepping Stone / Init)",
+        "Burst Gen 40",
+        "Burst Gen 80",
+        "Burst Gen 120 (Refined)",
+    ]
+
+    for r_idx, (spec, res) in enumerate(results):
+        avail_gens = sorted(res.snapshots.keys())
+        for c_idx, target_g in enumerate(milestone_gens):
+            ax = axes[r_idx, c_idx]
+            ax.set_facecolor("#0f1117")
+            # Match closest available milestone if generations != 120
+            snap_g = target_g if target_g in res.snapshots else avail_gens[min(c_idx, len(avail_gens) - 1)]
+            snap = res.snapshots[snap_g]
+
+            img = hi_renderer.render_batch([snap.genome], render_size=tile_size)[0]
+            img_np = img.detach().float().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy()
+            ax.imshow(img_np, interpolation="bilinear")
+
+            # Also save individual 512x512 final refined PNG
+            if c_idx == ncols - 1:
+                u8 = np.clip(np.round(img_np * 255.0), 0, 255).astype(np.uint8)
+                Image.fromarray(u8, mode="RGB").save(refined_dir / f"{spec.run_name}_512.png")
+
+            tag = f"{spec.display_label}" if c_idx == 0 else f"g{snap.generation + 1 if snap.generation > 0 else 0}"
+            title_color = "#fde68a" if spec.source_concept is None else "#f1f5f9"
+            ax.set_title(
+                f"{tag}  |  u={snap.u_detail_eot:+.4f} (m={snap.raw_detail_margin:+.4f})\n"
+                f"N={snap.num_nodes}  E={snap.num_conns}  D={snap.max_depth}",
+                color=title_color,
+                fontsize=8.8,
+                fontweight="bold",
+                pad=4,
+            )
+
+            border_color = "#f59e0b" if spec.source_concept is None else "#38bdf8" if c_idx == ncols - 1 else "#334155"
+            border_width = 1.8 if c_idx == ncols - 1 else 1.0
+            for spine in ax.spines.values():
+                spine.set_edgecolor(border_color)
+                spine.set_linewidth(border_width)
+            ax.set_xticks([])
+            ax.set_yticks([])
+
+            if r_idx == 0:
+                ax.text(
+                    0.5,
+                    1.22,
+                    col_headers[c_idx],
+                    transform=ax.transAxes,
+                    ha="center",
+                    va="bottom",
+                    color="#94a3b8",
+                    fontsize=10.5,
+                    fontweight="bold",
+                )
+
+    fig.suptitle(
+        "Phase 11: Two-Timescale Active Inference — Exaptation Bursts vs. Gen-0 From-Scratch Controls (512×512)",
+        color="#f8fafc",
+        fontsize=13.5,
+        fontweight="bold",
+        y=0.992,
+    )
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.975])
+    fig.savefig(save_path, facecolor=fig.get_facecolor(), bbox_inches="tight")
+    plt.close(fig)
+    return save_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Phase 11 Exaptation Bursts Experiment")
+    parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--generations", type=int, default=120)
+    parser.add_argument("--pop-size", type=int, default=32)
+    parser.add_argument("--num-parents", type=int, default=8)
+    parser.add_argument("--elitism", type=int, default=2)
+    parser.add_argument("--render-size", type=int, default=112)
+    parser.add_argument("--tile-size", type=int, default=512)
+    parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--no-resume", action="store_true", help="Re-run even if burst_result.pt exists")
+    parser.add_argument("--eval-only", action="store_true", help="Skip evolution; audit & render from saved burst_result.pt")
+    parser.add_argument(
+        "--gif-runs",
+        nargs=2,
+        default=None,
+        help="Optional two run_names to render as refined_1_articulation.gif and refined_2_articulation.gif",
+    )
+    args = parser.parse_args()
+
+    out_dir: Path = args.output_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bursts_dir = out_dir / "bursts"
+    bursts_dir.mkdir(parents=True, exist_ok=True)
+
+    t_start_all = time.perf_counter()
+
+    # Load shared MultiBackboneEncoder (DINOv2-small + CLIP ViT-B/16, CPU BF16) ONCE
+    print("[Phase 11] Loading shared MultiBackboneEncoder (DINOv2-small + CLIP ViT-B/16, cpu_bf16=True)...", flush=True)
+    encoder = MultiBackboneEncoder(
+        dinov2_model_name="facebook/dinov2-small",
+        clip_model_name="openai/clip-vit-base-patch16",
+        device=args.device,
+        cpu_bf16=True,
+    )
+
+    # Pre-encode all detail-aware positive & anti-silhouette negative text prototypes ONCE
+    critics: dict[str, DetailAwareEoTCritic] = {}
+    if not args.eval_only:
+        print("[Phase 11] Encoding CLIP ViT-B/16 detail-aware & anti-silhouette text prototypes...", flush=True)
+        text_cache = CLIPTextEncoderCache(model_name="openai/clip-vit-base-patch16", device=args.device)
+        for concept in dict.fromkeys(s.target_concept for s in BURST_SPECS):
+            critics[concept] = DetailAwareEoTCritic.from_clip(
+                target_concept=concept,
+                model_name="openai/clip-vit-base-patch16",
+                device=args.device,
+                text_cache=text_cache,
+                gamma_amb=50.0,
+                brightness_reg_weight=0.15,
+                min_brightness=0.08,
+                min_contrast=0.05,
+            )
+        del text_cache
+
+    results: list[tuple[BurstSpec, ExaptationBurstResult]] = []
+    snap_gens = (0, 40, 80, max(0, args.generations - 1))
+
+    for idx, spec in enumerate(BURST_SPECS, start=1):
+        save_pt = bursts_dir / f"{spec.run_name}.pt"
+        if save_pt.exists() and (args.eval_only or not args.no_resume):
+            print(f"[{idx}/{len(BURST_SPECS)}] Loading cached burst: {spec.run_name} ({save_pt})", flush=True)
+            res: ExaptationBurstResult = torch.load(save_pt, map_location="cpu", weights_only=False)
+            results.append((spec, res))
+            continue
+        if args.eval_only:
+            raise FileNotFoundError(f"--eval-only specified but missing {save_pt}")
+
+        if spec.source_concept is not None:
+            stone, meta = load_niche_stepping_stone(args.checkpoint, spec.source_concept, rank=0)
+            print(
+                f"\n[{idx}/{len(BURST_SPECS)}] Starting Exaptation Burst: {spec.run_name} "
+                f"({spec.source_concept} -> {spec.target_concept} | Gen {meta.get('generation')} "
+                f"N={len(stone.nodes)} E={len(stone.enabled_connections())} D={stone.max_depth})",
+                flush=True,
+            )
+        else:
+            stone = None
+            print(
+                f"\n[{idx}/{len(BURST_SPECS)}] Starting Gen-0 From-Scratch Control: {spec.run_name} "
+                f"(target={spec.target_concept})",
+                flush=True,
+            )
+
+        cfg = ExaptationBurstConfig(
+            target_concept=spec.target_concept,
+            source_concept=spec.source_concept or "from_scratch",
+            pop_size=args.pop_size,
+            num_parents=args.num_parents,
+            elitism=args.elitism,
+            generations=args.generations,
+            render_size=args.render_size,
+            color_mode="hsv",
+            jitter_views=1,
+            jitter_max_shift_px=1.0,
+            lambda_prag=3.0,
+            lambda_epi=0.4,
+            gamma_amb=50.0,
+            brightness_reg_weight=0.15,
+            min_brightness=0.08,
+            min_contrast=0.05,
+            snapshot_gens=snap_gens,
+            cpu_bf16=True,
+            device=args.device,
+            seed=spec.seed,
+        )
+
+        runner = ExaptationBurstRunner(
+            config=cfg,
+            encoder=encoder,
+            critic=critics[spec.target_concept],
+        )
+
+        def _log_cb(gen: int, rec: Any, _name: str = spec.run_name) -> None:
+            if gen in (0, 39, 79, args.generations - 1):
+                print(
+                    f"  [{_name}] gen {gen + 1:3d}/{args.generations}: "
+                    f"best_u={rec.best_u_detail_eot:+.4f} (raw_m={rec.best_raw_detail_margin:+.4f}) "
+                    f"mean_u={rec.mean_u_detail_eot:+.4f} BALD={rec.mean_clade_bald:.4f} "
+                    f"N={rec.best_nodes} E={rec.best_conns} D={rec.best_depth}",
+                    flush=True,
+                )
+
+        res = runner.run(stepping_stone=stone, run_name=spec.run_name, progress_callback=_log_cb)
+        torch.save(res, save_pt)
+        print(
+            f"  -> Completed {spec.run_name} in {res.wall_time_s:.1f}s | "
+            f"u_detail_eot: {res.before_snapshot.u_detail_eot:+.4f} -> {res.final_snapshot.u_detail_eot:+.4f} "
+            f"(gain {res.u_detail_eot_gain:+.4f})",
+            flush=True,
+        )
+        results.append((spec, res))
+
+    # -----------------------------------------------------------------------
+    # Kumar-Exact LayerizedCPPN UFR Audit (Before vs. After vs. From-Scratch)
+    # -----------------------------------------------------------------------
+    print("\n[Phase 11] Running Kumar-exact LayerizedCPPN UFR audit on Before / After / From-Scratch...", flush=True)
+    renderer = CPPNRenderer(CPPNConfig(render_size=args.render_size, color_mode="hsv"), device=args.device)
+    dinov2_encoder = encoder.dinov2
+
+    ufr_before_exapt = []
+    ufr_after_exapt = []
+    ufr_after_scratch = []
+    per_run_summary: dict[str, Any] = {}
+
+    for spec, res in results:
+        g_before = _canonicalize_for_renderer(res.before_snapshot.genome)
+        g_after = _canonicalize_for_renderer(res.final_snapshot.genome)
+
+        audit_before = audit_genome_kumar_ufr(
+            genome=g_before,
+            renderer=renderer,
+            dinov2_encoder=dinov2_encoder,
+            render_size=args.render_size,
+            num_sweeps=16,
+            sweep_steps=17,
+            delta_max=1.5,
+            jitter_views=1,
+            jitter_max_shift_px=1.0,
+            seed=spec.seed,
+        )
+        audit_after = audit_genome_kumar_ufr(
+            genome=g_after,
+            renderer=renderer,
+            dinov2_encoder=dinov2_encoder,
+            render_size=args.render_size,
+            num_sweeps=16,
+            sweep_steps=17,
+            delta_max=1.5,
+            jitter_views=1,
+            jitter_max_shift_px=1.0,
+            seed=spec.seed + 1000,
+        )
+
+        if res.is_from_scratch:
+            ufr_after_scratch.append(audit_after)
+        else:
+            ufr_before_exapt.append(audit_before)
+            ufr_after_exapt.append(audit_after)
+
+        run_entry = res.to_summary_dict()
+        run_entry["display_label"] = spec.display_label
+        run_entry["ufr_before"] = audit_before.to_dict()
+        run_entry["ufr_after"] = audit_after.to_dict()
+        per_run_summary[spec.run_name] = run_entry
+        print(
+            f"  [UFR] {spec.run_name:22s} | "
+            f"Before: N={audit_before.num_nodes:2d} E={audit_before.num_enabled_conns:3d} "
+            f"D={audit_before.max_depth:2d} Nov={audit_before.num_novel_maps:2d} "
+            f"Str={audit_before.col_sweep_active_straightness:.3f} Sym={audit_before.raw_active_hidden_sym_energy:.3f} | "
+            f"After: N={audit_after.num_nodes:2d} E={audit_after.num_enabled_conns:3d} "
+            f"D={audit_after.max_depth:2d} Nov={audit_after.num_novel_maps:2d} "
+            f"Str={audit_after.col_sweep_active_straightness:.3f} Sym={audit_after.raw_active_hidden_sym_energy:.3f}",
+            flush=True,
+        )
+
+    # -----------------------------------------------------------------------
+    # Render 512x512 Progression Poster
+    # -----------------------------------------------------------------------
+    poster_path = out_dir / "exaptation_before_after_512.png"
+    refined_dir = out_dir / "refined_512"
+    print(f"\n[Phase 11] Rendering 512x512 progression poster -> {poster_path}...", flush=True)
+    render_progression_poster(
+        results=results,
+        renderer=renderer,
+        save_path=poster_path,
+        refined_dir=refined_dir,
+        tile_size=args.tile_size,
+        milestone_gens=snap_gens,
+    )
+
+    # -----------------------------------------------------------------------
+    # Render Top-2 256x256 2x2 Animated Weight-Articulation GIFs
+    # -----------------------------------------------------------------------
+    exapt_results = [(s, r) for (s, r) in results if not r.is_from_scratch]
+    by_name = {s.run_name: (s, r) for (s, r) in results}
+    if args.gif_runs is not None:
+        gif_picks = [by_name[name] for name in args.gif_runs]
+    else:
+        gif_picks = sorted(
+            exapt_results,
+            key=lambda sr: sr[1].final_snapshot.u_detail_eot,
+            reverse=True,
+        )[:2]
+
+    gif_records: list[dict[str, Any]] = []
+    for gif_idx, (g_spec, g_res) in enumerate(gif_picks, start=1):
+        gif_path = out_dir / f"refined_{gif_idx}_articulation.gif"
+        print(f"[Phase 11] Rendering 256x256 2x2 articulation GIF #{gif_idx} ({g_spec.run_name}) -> {gif_path}...", flush=True)
+        _, top_w = render_weight_articulation_gif(
+            genome=g_res.final_snapshot.genome,
+            label=g_spec.display_label,
+            u_detail_eot=g_res.final_snapshot.u_detail_eot,
+            renderer=renderer,
+            save_path=gif_path,
+            tile_size=256,
+            n_frames=32,
+            delta_max=1.5,
+            frame_duration_ms=90,
+        )
+        gif_records.append(
+            {
+                "gif_file": str(gif_path.name),
+                "run_name": g_spec.run_name,
+                "display_label": g_spec.display_label,
+                "u_detail_eot": g_res.final_snapshot.u_detail_eot,
+                "top_weights": top_w,
+            }
+        )
+
+    # -----------------------------------------------------------------------
+    # Save summary.json
+    # -----------------------------------------------------------------------
+    total_wall_s = time.perf_counter() - t_start_all
+    exapt_before_u = [r.before_snapshot.u_detail_eot for _, r in exapt_results]
+    exapt_after_u = [r.final_snapshot.u_detail_eot for _, r in exapt_results]
+    scratch_results = [(s, r) for (s, r) in results if r.is_from_scratch]
+    scratch_after_u = [r.final_snapshot.u_detail_eot for _, r in scratch_results]
+
+    summary = {
+        "checkpoint": str(args.checkpoint),
+        "total_wall_time_s": float(total_wall_s),
+        "generations": int(args.generations),
+        "pop_size": int(args.pop_size),
+        "num_parents": int(args.num_parents),
+        "elitism": int(args.elitism),
+        "render_size": int(args.render_size),
+        "aggregate": {
+            "exaptation_before_mean_u_detail_eot": float(np.mean(exapt_before_u)),
+            "exaptation_after_mean_u_detail_eot": float(np.mean(exapt_after_u)),
+            "exaptation_mean_u_detail_gain": float(np.mean(np.array(exapt_after_u) - np.array(exapt_before_u))),
+            "from_scratch_after_mean_u_detail_eot": float(np.mean(scratch_after_u)) if scratch_after_u else 0.0,
+            "ufr_before_exaptation": summarize_ufr_audits(ufr_before_exapt),
+            "ufr_after_exaptation": summarize_ufr_audits(ufr_after_exapt),
+            "ufr_after_from_scratch": summarize_ufr_audits(ufr_after_scratch),
+        },
+        "matched_comparisons": {
+            "skull": {
+                "exapted_u_detail_eot": per_run_summary["skull_exapted"]["final"]["u_detail_eot"],
+                "from_scratch_u_detail_eot": per_run_summary["from_scratch_skull"]["final"]["u_detail_eot"],
+                "delta_u_detail_eot": (
+                    per_run_summary["skull_exapted"]["final"]["u_detail_eot"]
+                    - per_run_summary["from_scratch_skull"]["final"]["u_detail_eot"]
+                ),
+            },
+            "butterfly": {
+                "exapted_u_detail_eot": per_run_summary["butterfly"]["final"]["u_detail_eot"],
+                "from_scratch_u_detail_eot": per_run_summary["from_scratch_butterfly"]["final"]["u_detail_eot"],
+                "delta_u_detail_eot": (
+                    per_run_summary["butterfly"]["final"]["u_detail_eot"]
+                    - per_run_summary["from_scratch_butterfly"]["final"]["u_detail_eot"]
+                ),
+            },
+        },
+        "gifs": gif_records,
+        "runs": per_run_summary,
+    }
+
+    summary_path = out_dir / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(f"\n[Phase 11] Saved full summary -> {summary_path} (total wall time {total_wall_s:.1f}s)", flush=True)
+
+
+if __name__ == "__main__":
+    main()
