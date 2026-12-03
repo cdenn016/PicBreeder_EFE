@@ -51,8 +51,12 @@ outputs/**/checkpoints/
 !outputs/phase10_branching*/branching_showcase_512.png
 !outputs/phase10_branching*/top12_multipart_512.png
 !outputs/phase10_branching*/*_articulation.gif
+!outputs/phase10_ablation/summary.json
+!outputs/phase10_ablation/summary.csv
+!outputs/phase10_ablation/phase10_ablation_curves.png
+!outputs/phase10_ablation/phase10_ablation_showcases_seed42.png
 
-# Ignore raw per-gen grids, plots, metrics, and checkpoints inside phase10_branching*
+# Ignore raw per-gen grids, plots, metrics, and checkpoints inside phase10_branching* and phase10_ablation
 outputs/phase10_branching*/grids/
 outputs/phase10_branching*/plots/
 outputs/phase10_branching*/metrics.jsonl
@@ -61,6 +65,10 @@ outputs/phase10_branching*/config.yaml
 outputs/phase10_branching*/config.json
 outputs/phase10_branching_vitb16_2000/analysis_1000.json
 outputs/phase10_branching_vitb16_2000/top_elite_articulation.gif
+outputs/phase10_ablation/runs/
+outputs/phase10_ablation/control_a_no_bald/
+outputs/phase10_ablation/control_b_no_eot/
+outputs/phase10_ablation/full_eot_efe/
 outputs/semantic_emergence/runs/
 
 # OS & IDE files

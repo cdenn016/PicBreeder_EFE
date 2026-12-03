@@ -12,10 +12,13 @@ mandala and colorful kaleidoscope patterns to block symmetry prompt-hijacking):
     u_EoT(o_i) = (1/(V+1)) sum_{v=0}^V u_broad(z_clip(T_v(o_i)))
                - gamma_amb * Var_v[u_broad(z_clip(T_v(o_i)))]
 
-    Score(o_i) = tilde_I_t^{DINOv2}(o_i; theta) + lambda_prag * tilde_u_EoT(o_i)
+    Score(o_i) = lambda_epi * tilde_I_t^{DINOv2}(o_i; theta) + lambda_prag * tilde_u_EoT(o_i)
 
 where tilde denotes within-generation z-score standardization so epistemic and
 pragmatic pressures stay balanced as Sigma_t contracts across generations.
+Setting ``lambda_epi=0.0`` isolates pure pragmatic selection (no BALD epistemic
+repulsion), and setting ``use_eot=False`` evaluates pragmatic utility on only
+the single unperturbed CLIP view with ``gamma_amb=0.0`` (no EoT hardening).
 """
 
 from __future__ import annotations
@@ -417,7 +420,8 @@ class EoTSemanticEfeObserver(BaseObserver):
         u_EoT(o_i) = mean_v[u_broad(z_clip(T_v(o_i)))]
                    - gamma_amb * Var_v[u_broad(z_clip(T_v(o_i)))]
 
-        Score(o_i) = zscore(I_t^{DINOv2}(o_i; theta)) + lambda_prag * zscore(u_EoT(o_i))
+        Score(o_i) = lambda_epi * zscore(I_t^{DINOv2}(o_i; theta))
+                   + lambda_prag * zscore(u_EoT(o_i))
     """
 
     def __init__(
@@ -439,10 +443,14 @@ class EoTSemanticEfeObserver(BaseObserver):
         cholesky_refresh_interval: int = 50,
         seed: int = 42,
         device: str | torch.device = "cpu",
+        lambda_epi: float = 1.0,
+        use_eot: bool = True,
     ) -> None:
         self.dino_dim = int(dino_dim)
         self.clip_dim = int(clip_dim)
+        self.lambda_epi = float(lambda_epi)
         self.lambda_prag = float(lambda_prag)
+        self.use_eot = bool(use_eot)
         self.tau = float(tau)
         self.gamma_amb = float(gamma_amb)
         self.device = torch.device(device)
@@ -525,12 +533,20 @@ class EoTSemanticEfeObserver(BaseObserver):
         rff_scores = self.rff_observer.score(dino_batch)
 
         clip_views = _extract_clip_view_embeddings(batch, self.dino_dim, self.clip_dim)
+        if self.use_eot:
+            prag_views = clip_views
+            effective_gamma_amb = self.gamma_amb
+        else:
+            # Ablation mode: evaluate pragmatic score on only the single unperturbed view
+            prag_views = clip_views[:, :1, :]
+            effective_gamma_amb = 0.0
+
         eot_out = compute_eot_pragmatic_utility(
-            clip_view_embeds=clip_views.to(self.device),
+            clip_view_embeds=prag_views.to(self.device),
             object_text_embeds=self.object_text_embeds,
             abstract_text_embeds=self.abstract_text_embeds,
             tau=self.tau,
-            gamma_amb=self.gamma_amb,
+            gamma_amb=effective_gamma_amb,
         )
 
         raw_bald = rff_scores.score.detach().float()
@@ -541,7 +557,10 @@ class EoTSemanticEfeObserver(BaseObserver):
 
         bald_z = zscore_1d(raw_bald)
         u_eot_z = zscore_1d(u_eot)
-        neg_efe = bald_z + self.lambda_prag * u_eot_z
+        if self.lambda_epi == 0.0:
+            neg_efe = self.lambda_prag * u_eot_z
+        else:
+            neg_efe = self.lambda_epi * bald_z + self.lambda_prag * u_eot_z
 
         best_idx = eot_out["best_obj_idx"].detach().cpu()
         best_labels = [self.concept_labels[int(i)] for i in best_idx.tolist()]
@@ -606,7 +625,9 @@ class EoTSemanticEfeObserver(BaseObserver):
         return {
             "dino_dim": self.dino_dim,
             "clip_dim": self.clip_dim,
+            "lambda_epi": self.lambda_epi,
             "lambda_prag": self.lambda_prag,
+            "use_eot": self.use_eot,
             "tau": self.tau,
             "gamma_amb": self.gamma_amb,
             "concept_labels": list(self.concept_labels),
@@ -619,7 +640,9 @@ class EoTSemanticEfeObserver(BaseObserver):
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.dino_dim = int(state["dino_dim"])
         self.clip_dim = int(state["clip_dim"])
+        self.lambda_epi = float(state.get("lambda_epi", 1.0))
         self.lambda_prag = float(state["lambda_prag"])
+        self.use_eot = bool(state.get("use_eot", True))
         self.tau = float(state["tau"])
         self.gamma_amb = float(state["gamma_amb"])
         if "concept_labels" in state:

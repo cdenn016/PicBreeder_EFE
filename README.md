@@ -71,7 +71,7 @@ pip install -e ".[dev]"
 
 ### Run Unit & Integration Tests
 ```bash
-pytest  # 91/91 unit & integration tests
+pytest  # 94/94 unit & integration tests
 ```
 
 ### Phase 3: Mandatory Observer Sanity Checks
@@ -114,6 +114,9 @@ python scripts/run_branching_efe.py --generations 500 --render-size 112 --pop-si
 # Phase 10C/D: ViT-B/16 (196 patches, lambda_prag=1.5) 1,000–2,000-gen CPU BF16 Scale-Up
 python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.yaml --generations 1000 --output-dir outputs/phase10_branching_vitb16_1000
 python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.yaml --generations 2000 --output-dir outputs/phase10_branching_vitb16_2000 --resume
+
+# Phase 10E: 3-Seed Controlled Phase 10 Ablation (No-BALD vs. No-EoT vs. Full EoT-EFE, 200 gens × 3 seeds)
+python scripts/run_phase10_ablation.py --resume
 ```
 
 ### Phase 4: Controlled Multi-Seed Ablation Suite
@@ -368,6 +371,36 @@ Scaling Phase 10's CPU BF16 branching evolution from `120` → `500` generations
 
 ![Phase 10D 2000-Gen ViT-B/16 Top-12 Multi-Part Showcase](outputs/phase10_branching_vitb16_2000/top12_multipart_512.png)
 
+### Phase 10E: 3-Seed Controlled Phase 10 Ablation (No-BALD vs. No-EoT vs. Full EoT-EFE)
+
+To causally isolate **DINOv2 BALD epistemic repulsion** and **Expectation-over-Transformations (EoT) pragmatic hardening** from the 64-concept `MultiNicheBranchingArchive` itself, we ran a matched **3-regime × 3-seed (`[42, 137, 256]`) × 200-generation** controlled ablation (`9` runs, `86,400` total evaluations, CPU BF16, `ViT-B/32`, `112×112`, `pop_size=48`, `M=12`, HSV, `jitter_views=1`) holding the branching archive and CPPN-NEAT configuration strictly identical, evaluated uniformly under the same 2-view EoT evaluator, a 5-view spatial-jitter stress test, archive eRank/KoLeo, late revisit rate, and a Kumar-exact `LayerizedCPPN` UFR audit (`9` diverse elites/regime, `27` total; full report in [PHASE10_ABLATION_REPORT.md](PHASE10_ABLATION_REPORT.md), raw summary in [`outputs/phase10_ablation/summary.json`](outputs/phase10_ablation/summary.json), CLI [`scripts/run_phase10_ablation.py`](scripts/run_phase10_ablation.py)):
+
+| Metric (3-Seed `mean ± std`, 200 Gens) | Control A: No-BALD ($\lambda_{\text{epi}}=0$, EoT) | Control B: No-EoT (BALD, 1-View) | **Full EoT-EFE** ($\lambda_{\text{epi}}=1$, EoT) | Full vs. A (Wins) | Full vs. B (Wins) |
+| :--- | ---: | ---: | ---: | :---: | :---: |
+| **Uniform 2-View EoT Positive Niches (of 64)** | `35.3 ± 9.0` | **`37.3 ± 0.5`** | `36.7 ± 5.9` | 2/3 | 1/3 |
+| **Uniform 2-View EoT Elite Survival ($\uparrow$)** | **`100.0% ± 0.0%`** | `95.5% ± 1.5%` | **`100.0% ± 0.0%`** | 3 ties | **3/3** |
+| **5-View EoT Stress Elite Survival ($\uparrow$)** | `99.1% ± 1.2%` | `94.2% ± 2.4%` | **`99.3% ± 0.5%`** | 1/3 (1 tie) | **3/3** |
+| **Archive Mean Top-Niche 2-View EoT Margin ($\uparrow$)** | **`+0.0181 ± 0.0023`** | `+0.0152 ± 0.0012` | `+0.0172 ± 0.0005` | 1/3 | **3/3** |
+| **Top-8 Diverse Mean 2-View EoT Margin ($\uparrow$)** | **`+0.0335 ± 0.0035`** | `+0.0302 ± 0.0015` | `+0.0321 ± 0.0010` | 1/3 | **3/3** |
+| **5-View Stress Mean Archive EoT Margin ($\uparrow$)** | **`+0.0158 ± 0.0023`** | `+0.0121 ± 0.0007` | `+0.0147 ± 0.0002` | 1/3 | **3/3** |
+| **Sub-Pixel Margin Drop (1v→2v / 1v→5v, $\downarrow$)** | **`0.00013` / `0.00045`** | `0.00088` / `0.00132` | `0.00037` / `0.00069` | 0/3 | **3/3** (`2.36×` / `1.90×`) |
+| **Final DINOv2 Archive eRank ($\uparrow$)** | `50.53 ± 22.78` | `104.91 ± 0.55` | **`105.19 ± 1.14`** | **3/3** (`2.08×`) | 2/3 |
+| **Final CLIP Archive eRank ($\uparrow$)** | `24.35 ± 8.85` | **`61.71 ± 1.36`** | `57.44 ± 2.70` | **3/3** (`2.36×`) | 1/3 |
+| **Mean Late Revisit Rate ($\Delta t \ge 10$, $\downarrow$)** | `0.2791 ± 0.2908` | **`0.0003 ± 0.0002`** | **`0.0003 ± 0.0002`** | **3/3** (`~955×`) | 1/3 (1 tie) |
+| **UFR Novel Latent Map Fraction (9 Elites, $\uparrow$)** | `27.8% ± 11.6%` | `22.3% ± 8.6%` | **`29.0% ± 8.7%`** | 2/3 | **3/3** |
+| **UFR Active Mid-Sweep Jitter (9 Elites, $\downarrow$)** | `0.0083 ± 0.0048` | `0.0043 ± 0.0031` | **`0.0037 ± 0.0016`** | 2/3 (`2.24×`) | 2/3 |
+| **Final Mean Topology (`N / E / D`)** | `15.9 / 33.6 / 6.2` | `17.3 / 30.7 / 6.4` | **`12.1 / 23.0 / 4.6`** | — | — |
+
+**Orthogonal Causal Takeaway:** Neither component is redundant—they act along **orthogonal axes**:
+1. **BALD drives anti-collapse exploration (`Full` vs. `Control A: No-BALD`):** Without BALD, the 64-concept branching archive alone collapses into homogeneous stylistic clones (`6/8` Top-8 Seed 42 elites share one pale-pink contour lineage; Seed 137 collapses to `69.0%` revisit rate and DINOv2 eRank `20.4`). Adding BALD boosts DINOv2 eRank **2.08×** (`105.19` vs. `50.53`, 3/3 seeds), boosts CLIP eRank **2.36×** (`57.44` vs. `24.35`, 3/3 seeds), cuts late revisit rate **~955×** (`0.0003` vs. `0.2791`, 3/3 seeds), and cuts UFR mid-sweep spatial jitter **2.24×** (`0.0037` vs. `0.0083`), trading a small amount of raw Top-8 EoT margin (`+0.0321` vs. `+0.0335`) spent on exploration rather than pure pragmatic hill-climbing.
+2. **EoT drives shift-invariant semantic fidelity & compact UFR representations (`Full` vs. `Control B: No-EoT`):** Single-view CLIP admits `~4.5%` false-positive elites that fail a single 0.5 px shift (`95.5%` 2-view / `94.2%` 5-view survival). EoT hardening achieves **100.0%** 2-view and **99.3%** 5-view survival (3/3 seeds), **+13.6%** higher mean top-niche 2-view EoT margin and **+21.2%** higher 5-view stress margin (3/3 seeds), **2.36×** smaller 2-view sub-pixel margin drop (`0.00037` vs. `0.00088`, 3/3 seeds), **+6.7 pp** higher UFR novel latent map fraction (3/3 seeds), and leaner topologies (`12.1 N / 23.0 E` vs. `17.3 N / 30.7 E`), while tying on raw niche count (`36.7` vs. `37.3`) and DINOv2 eRank (`105.19` vs. `104.91`).
+
+- **Phase 10E Artifacts:** [Ablation Report](PHASE10_ABLATION_REPORT.md) · [3-Seed Curves](outputs/phase10_ablation/phase10_ablation_curves.png) · [Seed 42 Top-8 Elite Comparison](outputs/phase10_ablation/phase10_ablation_showcases_seed42.png) · [Summary JSON](outputs/phase10_ablation/summary.json) · [Runner CLI](scripts/run_phase10_ablation.py)
+
+![Phase 10E 3-Seed Controlled Ablation Curves](outputs/phase10_ablation/phase10_ablation_curves.png)
+
+![Phase 10E Seed 42 Top-8 Elite Showcase Comparison](outputs/phase10_ablation/phase10_ablation_showcases_seed42.png)
+
 ---
 
 ## 14. Scale-Up: Google Colab Cloud GPU & Zen 5 CPU Overnight Runner
@@ -401,7 +434,7 @@ python scripts/run_overnight_cpu.py --seeds 42 137 256 512 1024 --generations 50
 
 ## 15. LaTeX Preprint
 
-The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–10 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, Phase 9 goal-free semantic emergence, and Phase 10B–D 2,000-gen `ViT-B/16` scaling) are located at:
+The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–10 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, Phase 9 goal-free semantic emergence, Phase 10B–D 2,000-gen `ViT-B/16` scaling, and Phase 10E 3-seed controlled ablation) are located at:
 - LaTeX source: [`../Research/manuscripts/efe_picbreeder/main.tex`](../Research/manuscripts/efe_picbreeder/main.tex)
 - Compiled PDF: [`../Research/manuscripts/efe_picbreeder/main.pdf`](../Research/manuscripts/efe_picbreeder/main.pdf)
 
@@ -423,10 +456,11 @@ EFE_Picbreeder/
 ├── PHASE10_SCALEUP_REPORT.md     # Phase 10B 500-gen ViT-B/32 branching scale-up & UFR audit report
 ├── PHASE10_VITB16_1000_REPORT.md # Phase 10C 1,000-gen ViT-B/16 branching scale-up & UFR audit report
 ├── PHASE10_VITB16_2000_REPORT.md # Phase 10D 2,000-gen ViT-B/16 4-way scaling & UFR audit report
+├── PHASE10_ABLATION_REPORT.md    # Phase 10E 3-seed controlled ablation (No-BALD vs. No-EoT vs. Full EoT-EFE)
 ├── pyproject.toml               # Package metadata & dependencies
 ├── configs/                     # YAML experiment configs (RFF-BLR, Picbreeder-exact, Semantic Branching, RND, baselines)
 ├── notebooks/                   # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)
 ├── src/efe_picbreeder/          # Core package (cppn, encoder, observer, engine, diagnostics, app)
 ├── scripts/                     # CLI runners (evolution, sanity checks, ablations, phases 5-10, overnight CPU, explorer)
-└── tests/                       # Pytest suite (91 tests)
+└── tests/                       # Pytest suite (94 tests)
 ```

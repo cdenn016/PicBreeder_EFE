@@ -24,6 +24,7 @@ from efe_picbreeder.observer.semantic_efe import (
     EoTSemanticEfeObserver,
     compute_broad_log_odds,
     compute_eot_pragmatic_utility,
+    zscore_1d,
 )
 
 
@@ -297,3 +298,176 @@ def test_branching_evolution_runner_3gen_smoke_and_resume(tmp_path: Path) -> Non
     summary2 = runner2.run(verbose=False, render_showcase=True, showcase_tile_size=32, showcase_max_items=4)
     assert summary2["generations"] == 5
     assert summary2["final_metrics"]["gen"] == 4
+
+
+def test_lambda_epi_zero_pure_pragmatic_mode() -> None:
+    """When lambda_epi=0.0, selection score must equal lambda_prag * zscore(u_eot) with zero BALD influence."""
+    obj_protos, abs_protos = _make_orthogonal_prototypes(64, 10, dim=128, seed=31)
+    dino_dim = 16
+    clip_dim = 128
+    inv_s2 = 1.0 / math.sqrt(2.0)
+
+    # Three distinct DINOv2 embeddings; repeat candidate 1 in posterior so its BALD is much lower
+    gen = torch.Generator().manual_seed(99)
+    dino_vecs = F.normalize(torch.randn((3, dino_dim), generator=gen), p=2, dim=-1)
+    clip_vecs = torch.stack(
+        [
+            abs_protos[0],                                                  # low u_eot
+            obj_protos[0],                                                  # high u_eot
+            F.normalize(0.5 * obj_protos[1] + 0.5 * abs_protos[1], dim=-1), # medium u_eot
+        ],
+        dim=0,
+    )
+    joint = F.normalize(torch.cat((dino_vecs * inv_s2, clip_vecs * inv_s2), dim=-1), p=2, dim=-1)
+    views = joint.unsqueeze(1).repeat(1, 2, 1)
+    batch = EncodedBatch(embeddings=joint, jitter_var=torch.zeros(3), view_embeddings=views)
+
+    obs_no_bald = EoTSemanticEfeObserver(
+        object_text_embeds=obj_protos,
+        abstract_text_embeds=abs_protos,
+        dino_dim=dino_dim,
+        clip_dim=clip_dim,
+        lambda_epi=0.0,
+        lambda_prag=1.0,
+        use_eot=True,
+        gamma_amb=50.0,
+        num_features=64,
+        seed=13,
+    )
+    # Heavily condition RFF posterior on candidate 1 so candidate 1 has strictly lower BALD than candidate 0
+    for g in range(5):
+        obs_no_bald.update(batch, selected_indices=[1], generation=g)
+
+    details = obs_no_bald.score_detailed(batch)
+    assert float(details.raw_bald[0].item()) > float(details.raw_bald[1].item())
+    expected_score = zscore_1d(details.u_eot)
+    assert torch.allclose(details.scores.score, expected_score, atol=1e-6)
+    # Candidate 1 (highest u_eot, lowest BALD) MUST win strictly when lambda_epi=0.0
+    assert int(details.scores.score.argmax().item()) == 1
+
+    # Verify state_dict round-trip and legacy default compatibility
+    state = obs_no_bald.state_dict()
+    assert state["lambda_epi"] == 0.0
+    assert state["use_eot"] is True
+
+    obs_restored = EoTSemanticEfeObserver(
+        object_text_embeds=obj_protos,
+        abstract_text_embeds=abs_protos,
+        dino_dim=dino_dim,
+        clip_dim=clip_dim,
+        num_features=64,
+        seed=13,
+    )
+    obs_restored.load_state_dict(state)
+    assert obs_restored.lambda_epi == 0.0
+    assert obs_restored.use_eot is True
+
+    legacy_state = {k: v for k, v in state.items() if k not in ("lambda_epi", "use_eot")}
+    obs_restored.load_state_dict(legacy_state)
+    assert obs_restored.lambda_epi == 1.0
+    assert obs_restored.use_eot is True
+
+
+def test_use_eot_false_single_view_mode() -> None:
+    """When use_eot=False, pragmatic utility evaluates only unperturbed view 0 with gamma_amb=0.0."""
+    obj_protos, abs_protos = _make_orthogonal_prototypes(64, 10, dim=128, seed=41)
+    dino_dim = 16
+    clip_dim = 128
+    inv_s2 = 1.0 / math.sqrt(2.0)
+
+    # Candidate 0: phase-fragile (view 0 = pure object #0, view 1 = pure abstract #6)
+    # Candidate 1: stable moderate object (both views = 0.75 * object #0 + 0.25 * abstract #6)
+    v_obj = obj_protos[0]
+    v_abs = abs_protos[6]
+    v_stable = F.normalize(0.75 * v_obj + 0.25 * v_abs, p=2, dim=-1)
+
+    clip_views = torch.stack(
+        [
+            torch.stack([v_obj, v_abs], dim=0),
+            torch.stack([v_stable, v_stable], dim=0),
+        ],
+        dim=0,
+    )  # (2, 2, 128)
+    dino_views = F.normalize(torch.ones((1, dino_dim)), p=2, dim=-1).expand(2, 2, dino_dim)
+    view_embs = F.normalize(
+        torch.cat((dino_views * inv_s2, clip_views * inv_s2), dim=-1), p=2, dim=-1
+    )
+    batch = EncodedBatch(
+        embeddings=view_embs[:, 0, :],
+        jitter_var=torch.zeros(2),
+        view_embeddings=view_embs,
+    )
+
+    obs_eot = EoTSemanticEfeObserver(
+        object_text_embeds=obj_protos,
+        abstract_text_embeds=abs_protos,
+        dino_dim=dino_dim,
+        clip_dim=clip_dim,
+        lambda_epi=1.0,
+        lambda_prag=1.0,
+        use_eot=True,
+        gamma_amb=50.0,
+        num_features=64,
+        seed=5,
+    )
+    obs_no_eot = EoTSemanticEfeObserver(
+        object_text_embeds=obj_protos,
+        abstract_text_embeds=abs_protos,
+        dino_dim=dino_dim,
+        clip_dim=clip_dim,
+        lambda_epi=1.0,
+        lambda_prag=1.0,
+        use_eot=False,
+        gamma_amb=50.0,  # Ignored when use_eot=False (enforces gamma_amb=0.0 & view 0 only)
+        num_features=64,
+        seed=5,
+    )
+
+    det_eot = obs_eot.score_detailed(batch)
+    det_no_eot = obs_no_eot.score_detailed(batch)
+
+    # With EoT enabled, stable candidate 1 beats phase-fragile candidate 0
+    assert float(det_eot.u_var[0].item()) > 0.01
+    assert float(det_eot.u_eot[1].item()) > float(det_eot.u_eot[0].item())
+    assert float(det_eot.scores.score[1].item()) > float(det_eot.scores.score[0].item())
+
+    # With use_eot=False, variance is identically zero and view-0-only u_broad lets fragile candidate 0 win
+    assert torch.allclose(det_no_eot.u_var, torch.zeros_like(det_no_eot.u_var), atol=1e-12)
+    single_ref = compute_broad_log_odds(clip_views[:, 0, :], obj_protos, abs_protos, tau=20.0)
+    assert torch.allclose(det_no_eot.u_eot, single_ref["u_broad"], atol=1e-6)
+    assert torch.allclose(det_no_eot.eot_margin, single_ref["margin"], atol=1e-6)
+    assert float(det_no_eot.u_eot[0].item()) > float(det_no_eot.u_eot[1].item())
+    assert float(det_no_eot.scores.score[0].item()) > float(det_no_eot.scores.score[1].item())
+
+
+def test_default_observer_toggles_are_backwards_compatible() -> None:
+    """Default observer toggles must preserve lambda_epi=1.0 and use_eot=True identically."""
+    obj_protos, abs_protos = _make_orthogonal_prototypes(64, 10, dim=128, seed=51)
+    obs_default = EoTSemanticEfeObserver(
+        object_text_embeds=obj_protos,
+        abstract_text_embeds=abs_protos,
+        dino_dim=16,
+        clip_dim=128,
+        num_features=64,
+        seed=17,
+    )
+    obs_explicit = EoTSemanticEfeObserver(
+        object_text_embeds=obj_protos,
+        abstract_text_embeds=abs_protos,
+        dino_dim=16,
+        clip_dim=128,
+        lambda_epi=1.0,
+        use_eot=True,
+        num_features=64,
+        seed=17,
+    )
+    assert obs_default.lambda_epi == 1.0
+    assert obs_default.use_eot is True
+
+    gen = torch.Generator().manual_seed(77)
+    views = F.normalize(torch.randn((4, 2, 144), generator=gen), p=2, dim=-1)
+    batch = EncodedBatch(embeddings=views[:, 0, :], view_embeddings=views)
+    d1 = obs_default.score_detailed(batch)
+    d2 = obs_explicit.score_detailed(batch)
+    assert torch.allclose(d1.scores.score, d2.scores.score, atol=1e-7)
+    assert torch.allclose(d1.u_eot, d2.u_eot, atol=1e-7)
