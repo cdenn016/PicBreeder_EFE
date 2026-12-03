@@ -107,8 +107,13 @@ python scripts/run_kumar_alignment.py --workers 6
 # Phase 9: 2,736-image pure-epistemic CLIP audit + 3-regime (Pure EFE vs. Broad Semantic EFE vs. Fixed-Goal Skull) benchmark
 python scripts/run_semantic_emergence.py --seed 42 --pop-size 48 --num-parents 12 --generations 100 --render-size 112 --jitter-views 1
 
-# Phase 10: EoT-Hardened Semantic EFE (64 concrete concepts vs. 10 abstract/symmetry controls) + Multi-Niche Branching Archive
+# Phase 10A/B: EoT-Hardened Semantic EFE (ViT-B/32, 64 concrete concepts vs. 10 abstract/symmetry controls) + Multi-Niche Branching Archive
 python scripts/run_branching_efe.py --generations 120 --render-size 112 --pop-size 48 --num-parents 12 --seed 42 --output-dir outputs/phase10_branching
+python scripts/run_branching_efe.py --generations 500 --render-size 112 --pop-size 48 --num-parents 12 --seed 42 --output-dir outputs/phase10_branching_500
+
+# Phase 10C/D: ViT-B/16 (196 patches, lambda_prag=1.5) 1,000–2,000-gen CPU BF16 Scale-Up
+python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.yaml --generations 1000 --output-dir outputs/phase10_branching_vitb16_1000
+python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.yaml --generations 2000 --output-dir outputs/phase10_branching_vitb16_2000 --resume
 ```
 
 ### Phase 4: Controlled Multi-Seed Ablation Suite
@@ -330,7 +335,38 @@ Closing the un-jittered pragmatic loophole and symmetry prompt-hijacking identif
 | **Late Revisit Rate (lag $\ge 10$)** | **`0.0015`** *(0.15%, near-zero)* |
 | **Top Discovered Concepts** | `moon (+0.037)`, `sword (+0.033)`, `frog (+0.032)`, `eye (+0.028)`, `shield (+0.028)`, `human face (+0.025)`, `robot face (+0.025)`, `cactus`, `rabbit`, `bee`, `seashell`, `guitar`, `alien face`, `whale`, `sun`, `bat` |
 
-![Phase 10 512x512 Multi-Niche Discovered-Concept Showcase](outputs/phase10_branching/branching_showcase_512.png)
+![Phase 10A 120-Gen 512x512 Multi-Niche Discovered-Concept Showcase](outputs/phase10_branching/branching_showcase_512.png)
+
+### Phase 10B–D Scale-Up: `500g ViT-B/32` → `1,000g ViT-B/16` → `2,000g ViT-B/16`
+
+Scaling Phase 10's CPU BF16 branching evolution from `120` → `500` generations (`ViT-B/32`, 49 patches, $\lambda_{\text{prag}}=1.0$) and then upgrading the CLIP pragmatic backbone to **`openai/clip-vit-base-patch16`** (196 spatial patches, 4× finer grid, $\lambda_{\text{prag}}=1.5$; config [`configs/semantic_branching_vitb16.yaml`](configs/semantic_branching_vitb16.yaml)) across **`1,000`** and **`2,000`** generations (`96,000` total evaluations, `5,931.7 s` / ~98.9 min cumulative on Ryzen 9 9900X CPU BF16) drives sustained open-ended scaling with zero diversity collapse:
+
+| Metric | Phase 10A: 120g `ViT-B/32` ($\lambda=1.0$) | Phase 10B: 500g `ViT-B/32` ($\lambda=1.0$) | Phase 10C: 1,000g `ViT-B/16` ($\lambda=1.5$) | Phase 10D: 2,000g `ViT-B/16` ($\lambda=1.5$) |
+| :--- | ---: | ---: | ---: | ---: |
+| **Generations / Evaluations** | `120 / 5,760` | `500 / 24,000` | `1,000 / 48,000` | **`2,000 / 96,000`** |
+| **Wall Time (CPU BF16, 12T)** | `153.3 s` (2.6 m) | `484.9 s` (8.1 m) | `2,669.1 s` (44.5 m) | **`5,931.7 s` cum.** (+54.4 m) |
+| **Distinct Positive Niches (of 64)** | `30` (46.9%) | `53` (82.8%) | `57` (89.1%) | **`61` (95.3%)** |
+| **Archived Elites / Branch Injections** | `79 / 69` | `157 / 297` | `171 / 597` | **`183 / 1,197`** |
+| **Archive Max / Mean Top-Niche Margin** | `+0.0366 / +0.0146` | `+0.0451 / +0.0224` | **`+0.0662`** `/ +0.0285` | **`+0.0662 / +0.0336`** |
+| **Winner Max Margin / Positive %** | `+0.0333 / 18.9%` | `+0.0440 / 23.5%` | `+0.0582 / 29.7%` | **`+0.0594 / 32.0%`** |
+| **Final DINOv2 / CLIP Archive eRank** | `98.15 / 56.87` | `113.19 / 63.52` | `114.17 / 58.18` | **`115.83 / 61.29`** |
+| **Mean Late Revisit Rate ($\Delta t \ge 10$)** | `0.0015` | `0.0020` | `0.0069` | **`0.0134`** (~1.3%) |
+| **Final Mean Topology (`N / E / D`)** | `12.3 / 18.9 / 3.8` | `19.6 / 49.1 / 9.8` | **`34.8 / 103.0 / 14.2`** | `32.0 / 88.9 / 10.9` |
+| **Top-12 Blurry Color-Bokeh Exploits** | — | `3 / 12` | **`0 / 12`** | **`0 / 12`** |
+
+**Key Phase 10B–D Findings:**
+1. **`ViT-B/16` Eliminated Blurry Color-Bokeh Shortcuts & Scaled to 61/64 Niches (95.3%):** Upgrading to 196-patch `ViT-B/16` reduced Top-12 blurry texture exploits from `3/12` (500g `B/32`) to **`0/12`** at both 1,000g and 2,000g, discovering 61 of 64 concrete concepts (only `beetle`, `house`, `turtle` remaining) while lifting DINOv2 archive eRank to **`115.83`** and rebounding CLIP eRank to **`61.29`**.
+2. **Breakout from Monochrome Silhouettes into Rich Multi-Part Forms:** Extending from 1,000 to 2,000 generations broke out of Phase 10C's late-gen B&W silhouette lineage into studio-vignette shaded figures (`bottle`, `shark`) and warm coral/rose multi-part forms (`rabbit`, `mushroom`, `leaf`, `bee`, `fish`), alongside standout elites including the solar-eclipse/waxing-crescent **`moon`** (`+0.0662`, gen 801; caveat: very dim on black), **`heart`** (`+0.0582`, gen 966), reptilian **`eye`** (`+0.0578`, gen 352), multi-part **`dragonfly`** (`+0.0407`, gen 695), **`rabbit`** (`+0.0452`, gen 1796), and **`mushroom`** (`+0.0432`, gen 1896).
+3. **Hyper-Compact Kumar-Exact `LayerizedCPPN` UFR Structure on Deep Elites:** Even after 1,551–1,896 generations (`26–34` nodes, `10–13` layers, `117–201` dense hidden neurons), lossless layerization holds (`max_abs_diff <= 2.20e-5` after last-write-wins edge canonicalization) and only **`9.8% ± 2.5%`** of layerized hidden neurons compute novel latent maps (`14.8% ± 5.6%` on overall Top-3 `moon`/`heart`/`eye`, down from `21.4% ± 3.6%` at 500g `B/32`), with smooth column sweeps (`mid_jitter = 0.0082 ± 0.0015`, `active_straightness = 0.213 ± 0.041`) and strong identity retention (`0.751 ± 0.118`, peaking at **`0.8882`** on `rabbit`).
+
+**Reports, Showcases (`512×512`) & Animated Weight-Articulation GIFs (`256×256` 2×2):**
+- **Reports & Config:** [Phase 10B 500g `B/32` Report](PHASE10_SCALEUP_REPORT.md) · [Phase 10C 1,000g `B/16` Report](PHASE10_VITB16_1000_REPORT.md) · [Phase 10D 2,000g `B/16` Report](PHASE10_VITB16_2000_REPORT.md) · [`configs/semantic_branching_vitb16.yaml`](configs/semantic_branching_vitb16.yaml)
+- **500g `ViT-B/32` Artifacts:** [Top-12 Multi-Part](outputs/phase10_branching_500/top12_multipart_512.png) · [16-Tile Showcase](outputs/phase10_branching_500/branching_showcase_512.png) · [Top-1 `eye` Articulation GIF](outputs/phase10_branching_500/top_elite_articulation.gif) · [Analysis JSON](outputs/phase10_branching_500/analysis_500.json)
+- **1,000g `ViT-B/16` Artifacts:** [Top-12 Multi-Part](outputs/phase10_branching_vitb16_1000/top12_multipart_512.png) · [16-Tile Showcase](outputs/phase10_branching_vitb16_1000/branching_showcase_512.png) · [Top-1 `moon` Articulation GIF](outputs/phase10_branching_vitb16_1000/top_elite_articulation.gif) · [Analysis JSON](outputs/phase10_branching_vitb16_1000/analysis_1000.json)
+- **2,000g `ViT-B/16` Artifacts:** [Top-12 Multi-Part](outputs/phase10_branching_vitb16_2000/top12_multipart_512.png) · [16-Tile Showcase](outputs/phase10_branching_vitb16_2000/branching_showcase_512.png) · [4-Way Analysis JSON](outputs/phase10_branching_vitb16_2000/analysis_2000.json)
+- **Phase 10D Articulation GIFs (4 Elites):** [#1 `moon` (solar-eclipse crescent)](outputs/phase10_branching_vitb16_2000/top1_articulation.gif) · [#2 `heart`](outputs/phase10_branching_vitb16_2000/top2_articulation.gif) · [#3 `eye`](outputs/phase10_branching_vitb16_2000/top3_articulation.gif) · [`dragonfly`](outputs/phase10_branching_vitb16_2000/dragonfly_articulation.gif)
+
+![Phase 10D 2000-Gen ViT-B/16 Top-12 Multi-Part Showcase](outputs/phase10_branching_vitb16_2000/top12_multipart_512.png)
 
 ---
 
@@ -365,7 +401,7 @@ python scripts/run_overnight_cpu.py --seeds 42 137 256 512 1024 --generations 50
 
 ## 15. LaTeX Preprint
 
-The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–9 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, and Phase 9 goal-free semantic emergence) are located at:
+The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–10 (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, Phase 9 goal-free semantic emergence, and Phase 10B–D 2,000-gen `ViT-B/16` scaling) are located at:
 - LaTeX source: [`../Research/manuscripts/efe_picbreeder/main.tex`](../Research/manuscripts/efe_picbreeder/main.tex)
 - Compiled PDF: [`../Research/manuscripts/efe_picbreeder/main.pdf`](../Research/manuscripts/efe_picbreeder/main.pdf)
 
@@ -383,7 +419,10 @@ EFE_Picbreeder/
 ├── WEIGHT_SPACE_REPORT.md       # Phase 6 weight-space disentanglement (UFR vs. FER) report
 ├── UFR_FORGETTING_REPORT.md     # Phase 7A 3-seed basis-agnostic UFR & forgetting report
 ├── KUMAR_ALIGNMENT_REPORT.md    # Phase 8 Kumar et al. (2025) exact protocol alignment report
-├── SEMANTIC_EMERGENCE_REPORT.md # Phase 9 goal-free semantic emergence vs. fixed-goal report
+├── SEMANTIC_EMERGENCE_REPORT.md  # Phase 9 goal-free semantic emergence vs. fixed-goal report
+├── PHASE10_SCALEUP_REPORT.md     # Phase 10B 500-gen ViT-B/32 branching scale-up & UFR audit report
+├── PHASE10_VITB16_1000_REPORT.md # Phase 10C 1,000-gen ViT-B/16 branching scale-up & UFR audit report
+├── PHASE10_VITB16_2000_REPORT.md # Phase 10D 2,000-gen ViT-B/16 4-way scaling & UFR audit report
 ├── pyproject.toml               # Package metadata & dependencies
 ├── configs/                     # YAML experiment configs (RFF-BLR, Picbreeder-exact, Semantic Branching, RND, baselines)
 ├── notebooks/                   # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)

@@ -1,0 +1,1385 @@
+{
+  "checkpoint_used": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\checkpoints\\gen_1999.pt",
+  "four_way_scaling": {
+    "120g_vitb32": {
+      "label": "Phase 10A: 120g ViT-B/32 (lambda=1.0)",
+      "generations": 120,
+      "total_evals": 5760,
+      "wall_time_s": 153.25269359999947,
+      "num_niches": 30,
+      "total_niche_elites": 79,
+      "total_branches": 69,
+      "archive_max_eot_margin": 0.03660326451063156,
+      "archive_mean_niche_top_margin": 0.014637420078118642,
+      "winner_max_eot_margin": 0.03327415883541107,
+      "winner_mean_eot_margin": -0.012521632145055465,
+      "winner_positive_margin_frac": 0.18888888888888888,
+      "final_dino_erank": 98.15499898924922,
+      "final_dino_koleo": -0.5193219184875488,
+      "final_clip_erank": 56.87098677891867,
+      "final_clip_koleo": -1.5034369230270386,
+      "mean_late_revisit_rate": 0.0015151515603065492,
+      "final_mean_nodes": 12.270833333333334,
+      "final_max_nodes": 14,
+      "final_mean_conns": 18.854166666666668,
+      "final_max_conns": 22,
+      "final_mean_depth": 3.7708333333333335
+    },
+    "500g_vitb32": {
+      "label": "Phase 10B: 500g ViT-B/32 (lambda=1.0)",
+      "generations": 500,
+      "total_evals": 24000,
+      "wall_time_s": 484.8543185000017,
+      "num_niches": 53,
+      "total_niche_elites": 157,
+      "total_branches": 297,
+      "archive_max_eot_margin": 0.04514795541763306,
+      "archive_mean_niche_top_margin": 0.022423779908216226,
+      "winner_max_eot_margin": 0.044002093374729156,
+      "winner_mean_eot_margin": -0.010393804515401523,
+      "winner_positive_margin_frac": 0.23483333333333334,
+      "final_dino_erank": 113.19177884135898,
+      "final_dino_koleo": -0.705918550491333,
+      "final_clip_erank": 63.52408737743923,
+      "final_clip_koleo": -1.639500379562378,
+      "mean_late_revisit_rate": 0.0020408163873516785,
+      "final_mean_nodes": 19.625,
+      "final_max_nodes": 21,
+      "final_mean_conns": 49.0625,
+      "final_max_conns": 53,
+      "final_mean_depth": 9.75
+    },
+    "1000g_vitb16": {
+      "label": "Phase 10C: 1,000g ViT-B/16 (lambda=1.5)",
+      "generations": 1000,
+      "total_evals": 48000,
+      "wall_time_s": 2669.1438947999995,
+      "num_niches": 57,
+      "total_niche_elites": 171,
+      "total_branches": 597,
+      "archive_max_eot_margin": 0.06616455316543579,
+      "archive_mean_niche_top_margin": 0.028538046306685397,
+      "winner_max_eot_margin": 0.05819252133369446,
+      "winner_mean_eot_margin": -0.007309768779824178,
+      "winner_positive_margin_frac": 0.29733333333333334,
+      "final_dino_erank": 114.1692895041547,
+      "final_dino_koleo": -0.799682080745697,
+      "final_clip_erank": 58.17704537741119,
+      "final_clip_koleo": -1.7017723321914673,
+      "mean_late_revisit_rate": 0.006902357108063168,
+      "final_mean_nodes": 34.770833333333336,
+      "final_max_nodes": 36,
+      "final_mean_conns": 102.97916666666667,
+      "final_max_conns": 108,
+      "final_mean_depth": 14.166666666666666
+    },
+    "2000g_vitb16": {
+      "label": "Phase 10D: 2,000g ViT-B/16 (lambda=1.5)",
+      "generations": 2000,
+      "total_evals": 96000,
+      "wall_time_s": 3262.526236500009,
+      "num_niches": 61,
+      "total_niche_elites": 183,
+      "total_branches": 1197,
+      "archive_max_eot_margin": 0.06616455316543579,
+      "archive_mean_niche_top_margin": 0.033582930193572745,
+      "winner_max_eot_margin": 0.059422656893730164,
+      "winner_mean_eot_margin": -0.006616629607975483,
+      "winner_positive_margin_frac": 0.3204166666666667,
+      "final_dino_erank": 115.83416955488033,
+      "final_dino_koleo": -0.8268763422966003,
+      "final_clip_erank": 61.293133376840416,
+      "final_clip_koleo": -1.6571751832962036,
+      "mean_late_revisit_rate": 0.013358459352099117,
+      "final_mean_nodes": 32.041666666666664,
+      "final_max_nodes": 34,
+      "final_mean_conns": 88.89583333333333,
+      "final_max_conns": 99,
+      "final_mean_depth": 10.875,
+      "cumulative_wall_time_s": 5931.6701313000085
+    }
+  },
+  "comparison_1000_vs_2000": {
+    "generations": {
+      "gen_120": 1000,
+      "gen_500": 2000
+    },
+    "total_evals": {
+      "gen_120": 48000,
+      "gen_500": 96000
+    },
+    "wall_time_s": {
+      "gen_120": 2669.1438947999995,
+      "gen_500": 3262.526236500009
+    },
+    "num_niches": {
+      "gen_120": 57,
+      "gen_500": 61
+    },
+    "total_niche_elites": {
+      "gen_120": 171,
+      "gen_500": 183
+    },
+    "total_branches": {
+      "gen_120": 597,
+      "gen_500": 1197
+    },
+    "archive_max_eot_margin": {
+      "gen_120": 0.06616455316543579,
+      "gen_500": 0.06616455316543579
+    },
+    "archive_mean_niche_top_margin": {
+      "gen_120": 0.028538046306685397,
+      "gen_500": 0.033582930193572745
+    },
+    "winner_max_eot_margin": {
+      "gen_120": 0.05819252133369446,
+      "gen_500": 0.059422656893730164
+    },
+    "winner_mean_eot_margin": {
+      "gen_120": -0.007309768779824178,
+      "gen_500": -0.006616629607975483
+    },
+    "winner_positive_margin_frac": {
+      "gen_120": 0.29733333333333334,
+      "gen_500": 0.3204166666666667
+    },
+    "final_dino_erank": {
+      "gen_120": 114.1692895041547,
+      "gen_500": 115.83416955488033
+    },
+    "final_dino_koleo": {
+      "gen_120": -0.799682080745697,
+      "gen_500": -0.8268763422966003
+    },
+    "final_clip_erank": {
+      "gen_120": 58.17704537741119,
+      "gen_500": 61.293133376840416
+    },
+    "final_clip_koleo": {
+      "gen_120": -1.7017723321914673,
+      "gen_500": -1.6571751832962036
+    },
+    "mean_late_revisit_rate": {
+      "gen_120": 0.006902357108063168,
+      "gen_500": 0.013358459352099117
+    },
+    "final_mean_nodes": {
+      "gen_120": 34.770833333333336,
+      "gen_500": 32.041666666666664
+    },
+    "final_max_nodes": {
+      "gen_120": 36,
+      "gen_500": 34
+    },
+    "final_mean_conns": {
+      "gen_120": 102.97916666666667,
+      "gen_500": 88.89583333333333
+    },
+    "final_max_conns": {
+      "gen_120": 108,
+      "gen_500": 99
+    },
+    "final_mean_depth": {
+      "gen_120": 14.166666666666666,
+      "gen_500": 10.875
+    }
+  },
+  "milestones": [
+    {
+      "gen": 0,
+      "num_niches": 0,
+      "total_niche_elites": 0,
+      "winner_eot_margin_mean": -0.04169011488556862,
+      "winner_eot_margin_max": -0.02501191943883896,
+      "winner_positive_margin_frac": 0.0,
+      "effective_rank": 8.286118004046651,
+      "clip_effective_rank": 8.246364559485384,
+      "revisit_rate": 0.0,
+      "mean_nodes": 9.0,
+      "mean_conns": 14.0,
+      "mean_depth": 2.0
+    },
+    {
+      "gen": 50,
+      "num_niches": 13,
+      "total_niche_elites": 33,
+      "winner_eot_margin_mean": -0.012752595357596874,
+      "winner_eot_margin_max": -0.0038116127252578735,
+      "winner_positive_margin_frac": 0.0,
+      "effective_rank": 79.73957880823494,
+      "clip_effective_rank": 47.35549877702759,
+      "revisit_rate": 0.0,
+      "mean_nodes": 10.145833333333334,
+      "mean_conns": 13.1875,
+      "mean_depth": 2.8125
+    },
+    {
+      "gen": 119,
+      "num_niches": 22,
+      "total_niche_elites": 63,
+      "winner_eot_margin_mean": -0.017021162435412407,
+      "winner_eot_margin_max": -0.004909232258796692,
+      "winner_positive_margin_frac": 0.0,
+      "effective_rank": 92.25976539176436,
+      "clip_effective_rank": 54.64615257104842,
+      "revisit_rate": 0.0,
+      "mean_nodes": 12.791666666666666,
+      "mean_conns": 22.833333333333332,
+      "mean_depth": 4.5
+    },
+    {
+      "gen": 200,
+      "num_niches": 29,
+      "total_niche_elites": 85,
+      "winner_eot_margin_mean": -0.011033027432858944,
+      "winner_eot_margin_max": 0.00861881673336029,
+      "winner_positive_margin_frac": 0.25,
+      "effective_rank": 99.45082069451149,
+      "clip_effective_rank": 57.54100728369484,
+      "revisit_rate": 0.0,
+      "mean_nodes": 11.208333333333334,
+      "mean_conns": 19.958333333333332,
+      "mean_depth": 4.208333333333333
+    },
+    {
+      "gen": 400,
+      "num_niches": 39,
+      "total_niche_elites": 116,
+      "winner_eot_margin_mean": -0.010274703614413738,
+      "winner_eot_margin_max": 0.02685287594795227,
+      "winner_positive_margin_frac": 0.25,
+      "effective_rank": 106.9601934415406,
+      "clip_effective_rank": 60.754467007445854,
+      "revisit_rate": 0.0,
+      "mean_nodes": 17.270833333333332,
+      "mean_conns": 48.0625,
+      "mean_depth": 5.833333333333333
+    },
+    {
+      "gen": 499,
+      "num_niches": 42,
+      "total_niche_elites": 124,
+      "winner_eot_margin_mean": -0.005403025075793266,
+      "winner_eot_margin_max": 0.007804691791534424,
+      "winner_positive_margin_frac": 0.4166666567325592,
+      "effective_rank": 110.58667245591698,
+      "clip_effective_rank": 60.8951050040917,
+      "revisit_rate": 0.0,
+      "mean_nodes": 23.604166666666668,
+      "mean_conns": 63.416666666666664,
+      "mean_depth": 6.729166666666667
+    },
+    {
+      "gen": 600,
+      "num_niches": 50,
+      "total_niche_elites": 147,
+      "winner_eot_margin_mean": -0.00661785714328289,
+      "winner_eot_margin_max": 0.015449702739715576,
+      "winner_positive_margin_frac": 0.1666666716337204,
+      "effective_rank": 113.02792440013059,
+      "clip_effective_rank": 57.74949897545099,
+      "revisit_rate": 0.0,
+      "mean_nodes": 27.270833333333332,
+      "mean_conns": 75.4375,
+      "mean_depth": 8.625
+    },
+    {
+      "gen": 800,
+      "num_niches": 57,
+      "total_niche_elites": 170,
+      "winner_eot_margin_mean": -0.007239649072289467,
+      "winner_eot_margin_max": 0.013832658529281616,
+      "winner_positive_margin_frac": 0.25,
+      "effective_rank": 114.6746293486762,
+      "clip_effective_rank": 57.05525452561543,
+      "revisit_rate": 0.0,
+      "mean_nodes": 34.041666666666664,
+      "mean_conns": 100.75,
+      "mean_depth": 14.020833333333334
+    },
+    {
+      "gen": 999,
+      "num_niches": 57,
+      "total_niche_elites": 171,
+      "winner_eot_margin_mean": -0.006382218096405268,
+      "winner_eot_margin_max": 0.020652875304222107,
+      "winner_positive_margin_frac": 0.3333333432674408,
+      "effective_rank": 114.1692895041547,
+      "clip_effective_rank": 58.17704537741119,
+      "revisit_rate": 0.0,
+      "mean_nodes": 34.770833333333336,
+      "mean_conns": 102.97916666666667,
+      "mean_depth": 14.166666666666666
+    },
+    {
+      "gen": 1200,
+      "num_niches": 58,
+      "total_niche_elites": 174,
+      "winner_eot_margin_mean": -0.005304860416799784,
+      "winner_eot_margin_max": 0.01515025645494461,
+      "winner_positive_margin_frac": 0.4166666567325592,
+      "effective_rank": 114.50535228769218,
+      "clip_effective_rank": 59.272994476051096,
+      "revisit_rate": 0.0833333358168602,
+      "mean_nodes": 32.145833333333336,
+      "mean_conns": 94.02083333333333,
+      "mean_depth": 12.0625
+    },
+    {
+      "gen": 1400,
+      "num_niches": 59,
+      "total_niche_elites": 177,
+      "winner_eot_margin_mean": -0.003715209662914276,
+      "winner_eot_margin_max": 0.02752046287059784,
+      "winner_positive_margin_frac": 0.1666666716337204,
+      "effective_rank": 114.36931434749313,
+      "clip_effective_rank": 59.562751911321975,
+      "revisit_rate": 0.0,
+      "mean_nodes": 33.020833333333336,
+      "mean_conns": 97.20833333333333,
+      "mean_depth": 13.145833333333334
+    },
+    {
+      "gen": 1600,
+      "num_niches": 60,
+      "total_niche_elites": 180,
+      "winner_eot_margin_mean": -0.012490340508520603,
+      "winner_eot_margin_max": 0.006938427686691284,
+      "winner_positive_margin_frac": 0.0833333358168602,
+      "effective_rank": 114.49628897887374,
+      "clip_effective_rank": 60.121117965454495,
+      "revisit_rate": 0.0,
+      "mean_nodes": 28.833333333333332,
+      "mean_conns": 82.95833333333333,
+      "mean_depth": 10.416666666666666
+    },
+    {
+      "gen": 1800,
+      "num_niches": 60,
+      "total_niche_elites": 180,
+      "winner_eot_margin_mean": -0.004088371526449919,
+      "winner_eot_margin_max": 0.015908315777778625,
+      "winner_positive_margin_frac": 0.3333333432674408,
+      "effective_rank": 114.73069120038792,
+      "clip_effective_rank": 60.973700898491,
+      "revisit_rate": 0.0,
+      "mean_nodes": 33.479166666666664,
+      "mean_conns": 94.02083333333333,
+      "mean_depth": 11.458333333333334
+    },
+    {
+      "gen": 1999,
+      "num_niches": 61,
+      "total_niche_elites": 183,
+      "winner_eot_margin_mean": -0.002649664878845215,
+      "winner_eot_margin_max": 0.020402640104293823,
+      "winner_positive_margin_frac": 0.3333333432674408,
+      "effective_rank": 115.83416955488033,
+      "clip_effective_rank": 61.293133376840416,
+      "revisit_rate": 0.0,
+      "mean_nodes": 32.041666666666664,
+      "mean_conns": 88.89583333333333,
+      "mean_depth": 10.875
+    }
+  ],
+  "new_concepts_beyond_1000": [
+    "butterfly",
+    "cup",
+    "ladybug",
+    "spaceship"
+  ],
+  "new_concepts_beyond_500": [
+    "bottle",
+    "butterfly",
+    "lighthouse",
+    "moth",
+    "octopus",
+    "seahorse",
+    "teapot",
+    "wolf face"
+  ],
+  "new_concepts_beyond_120": [
+    "airplane",
+    "bottle",
+    "butterfly",
+    "car",
+    "crab",
+    "dragon",
+    "dragonfly",
+    "elephant",
+    "fish",
+    "flower",
+    "fox face",
+    "jellyfish",
+    "key",
+    "ladybug",
+    "lighthouse",
+    "mask",
+    "moth",
+    "mushroom",
+    "octopus",
+    "owl",
+    "rocket",
+    "sailboat",
+    "seahorse",
+    "shark",
+    "skull",
+    "spaceship",
+    "spider",
+    "starfish",
+    "teapot",
+    "violin",
+    "wolf face"
+  ],
+  "missing_concepts_of_64": [
+    "beetle",
+    "house",
+    "turtle"
+  ],
+  "top12_multipart_elites": [
+    {
+      "rank": 1,
+      "concept_label": "moon",
+      "eot_margin": 0.06616455316543579,
+      "u_eot": 0.010552171617746353,
+      "generation": 801,
+      "num_nodes": 33,
+      "num_hidden_nodes": 26,
+      "num_enabled_conns": 98,
+      "max_depth": 13,
+      "genome_id": 38478
+    },
+    {
+      "rank": 2,
+      "concept_label": "heart",
+      "eot_margin": 0.05819252133369446,
+      "u_eot": 0.007594079244881868,
+      "generation": 966,
+      "num_nodes": 12,
+      "num_hidden_nodes": 5,
+      "num_enabled_conns": 22,
+      "max_depth": 5,
+      "genome_id": 46389
+    },
+    {
+      "rank": 3,
+      "concept_label": "eye",
+      "eot_margin": 0.057772278785705566,
+      "u_eot": 0.017547087743878365,
+      "generation": 352,
+      "num_nodes": 17,
+      "num_hidden_nodes": 10,
+      "num_enabled_conns": 39,
+      "max_depth": 7,
+      "genome_id": 16916
+    },
+    {
+      "rank": 4,
+      "concept_label": "bottle",
+      "eot_margin": 0.057714298367500305,
+      "u_eot": 0.005893598310649395,
+      "generation": 1551,
+      "num_nodes": 32,
+      "num_hidden_nodes": 25,
+      "num_enabled_conns": 89,
+      "max_depth": 11,
+      "genome_id": 74446
+    },
+    {
+      "rank": 5,
+      "concept_label": "cactus",
+      "eot_margin": 0.05392608046531677,
+      "u_eot": 0.03265536576509476,
+      "generation": 549,
+      "num_nodes": 25,
+      "num_hidden_nodes": 18,
+      "num_enabled_conns": 70,
+      "max_depth": 9,
+      "genome_id": 26393
+    },
+    {
+      "rank": 6,
+      "concept_label": "sword",
+      "eot_margin": 0.05227412283420563,
+      "u_eot": -0.006964821368455887,
+      "generation": 1682,
+      "num_nodes": 32,
+      "num_hidden_nodes": 25,
+      "num_enabled_conns": 93,
+      "max_depth": 13,
+      "genome_id": 80717
+    },
+    {
+      "rank": 7,
+      "concept_label": "key",
+      "eot_margin": 0.05088190734386444,
+      "u_eot": 0.027026712894439697,
+      "generation": 1253,
+      "num_nodes": 34,
+      "num_hidden_nodes": 27,
+      "num_enabled_conns": 97,
+      "max_depth": 14,
+      "genome_id": 60115
+    },
+    {
+      "rank": 8,
+      "concept_label": "fox face",
+      "eot_margin": 0.046095892786979675,
+      "u_eot": 0.01984567753970623,
+      "generation": 1729,
+      "num_nodes": 33,
+      "num_hidden_nodes": 26,
+      "num_enabled_conns": 91,
+      "max_depth": 11,
+      "genome_id": 82970
+    },
+    {
+      "rank": 9,
+      "concept_label": "vase",
+      "eot_margin": 0.04548989236354828,
+      "u_eot": 0.016783332452178,
+      "generation": 1253,
+      "num_nodes": 34,
+      "num_hidden_nodes": 27,
+      "num_enabled_conns": 97,
+      "max_depth": 14,
+      "genome_id": 60104
+    },
+    {
+      "rank": 10,
+      "concept_label": "rabbit",
+      "eot_margin": 0.045172274112701416,
+      "u_eot": 0.007480591535568237,
+      "generation": 1796,
+      "num_nodes": 34,
+      "num_hidden_nodes": 27,
+      "num_enabled_conns": 100,
+      "max_depth": 13,
+      "genome_id": 86185
+    },
+    {
+      "rank": 11,
+      "concept_label": "fish",
+      "eot_margin": 0.04422059655189514,
+      "u_eot": 0.026770271360874176,
+      "generation": 1895,
+      "num_nodes": 26,
+      "num_hidden_nodes": 19,
+      "num_enabled_conns": 72,
+      "max_depth": 10,
+      "genome_id": 90950
+    },
+    {
+      "rank": 12,
+      "concept_label": "shark",
+      "eot_margin": 0.043741822242736816,
+      "u_eot": 0.004682695027440786,
+      "generation": 1665,
+      "num_nodes": 32,
+      "num_hidden_nodes": 25,
+      "num_enabled_conns": 90,
+      "max_depth": 11,
+      "genome_id": 79893
+    }
+  ],
+  "top16_showcase_elites": [
+    {
+      "rank": 1,
+      "concept_label": "moon",
+      "eot_margin": 0.06616455316543579,
+      "u_eot": 0.010552171617746353,
+      "generation": 801,
+      "num_nodes": 33,
+      "num_hidden_nodes": 26,
+      "num_enabled_conns": 98,
+      "max_depth": 13,
+      "genome_id": 38478
+    },
+    {
+      "rank": 2,
+      "concept_label": "heart",
+      "eot_margin": 0.05819252133369446,
+      "u_eot": 0.007594079244881868,
+      "generation": 966,
+      "num_nodes": 12,
+      "num_hidden_nodes": 5,
+      "num_enabled_conns": 22,
+      "max_depth": 5,
+      "genome_id": 46389
+    },
+    {
+      "rank": 3,
+      "concept_label": "eye",
+      "eot_margin": 0.057772278785705566,
+      "u_eot": 0.017547087743878365,
+      "generation": 352,
+      "num_nodes": 17,
+      "num_hidden_nodes": 10,
+      "num_enabled_conns": 39,
+      "max_depth": 7,
+      "genome_id": 16916
+    },
+    {
+      "rank": 4,
+      "concept_label": "bottle",
+      "eot_margin": 0.057714298367500305,
+      "u_eot": 0.005893598310649395,
+      "generation": 1551,
+      "num_nodes": 32,
+      "num_hidden_nodes": 25,
+      "num_enabled_conns": 89,
+      "max_depth": 11,
+      "genome_id": 74446
+    },
+    {
+      "rank": 5,
+      "concept_label": "cactus",
+      "eot_margin": 0.05392608046531677,
+      "u_eot": 0.03265536576509476,
+      "generation": 549,
+      "num_nodes": 25,
+      "num_hidden_nodes": 18,
+      "num_enabled_conns": 70,
+      "max_depth": 9,
+      "genome_id": 26393
+    },
+    {
+      "rank": 6,
+      "concept_label": "sword",
+      "eot_margin": 0.05227412283420563,
+      "u_eot": -0.006964821368455887,
+      "generation": 1682,
+      "num_nodes": 32,
+      "num_hidden_nodes": 25,
+      "num_enabled_conns": 93,
+      "max_depth": 13,
+      "genome_id": 80717
+    },
+    {
+      "rank": 7,
+      "concept_label": "key",
+      "eot_margin": 0.05088190734386444,
+      "u_eot": 0.027026712894439697,
+      "generation": 1253,
+      "num_nodes": 34,
+      "num_hidden_nodes": 27,
+      "num_enabled_conns": 97,
+      "max_depth": 14,
+      "genome_id": 60115
+    },
+    {
+      "rank": 8,
+      "concept_label": "fox face",
+      "eot_margin": 0.046095892786979675,
+      "u_eot": 0.01984567753970623,
+      "generation": 1729,
+      "num_nodes": 33,
+      "num_hidden_nodes": 26,
+      "num_enabled_conns": 91,
+      "max_depth": 11,
+      "genome_id": 82970
+    },
+    {
+      "rank": 9,
+      "concept_label": "vase",
+      "eot_margin": 0.04548989236354828,
+      "u_eot": 0.016783332452178,
+      "generation": 1253,
+      "num_nodes": 34,
+      "num_hidden_nodes": 27,
+      "num_enabled_conns": 97,
+      "max_depth": 14,
+      "genome_id": 60104
+    },
+    {
+      "rank": 10,
+      "concept_label": "rabbit",
+      "eot_margin": 0.045172274112701416,
+      "u_eot": 0.007480591535568237,
+      "generation": 1796,
+      "num_nodes": 34,
+      "num_hidden_nodes": 27,
+      "num_enabled_conns": 100,
+      "max_depth": 13,
+      "genome_id": 86185
+    },
+    {
+      "rank": 11,
+      "concept_label": "fish",
+      "eot_margin": 0.04422059655189514,
+      "u_eot": 0.026770271360874176,
+      "generation": 1895,
+      "num_nodes": 26,
+      "num_hidden_nodes": 19,
+      "num_enabled_conns": 72,
+      "max_depth": 10,
+      "genome_id": 90950
+    },
+    {
+      "rank": 12,
+      "concept_label": "shark",
+      "eot_margin": 0.043741822242736816,
+      "u_eot": 0.004682695027440786,
+      "generation": 1665,
+      "num_nodes": 32,
+      "num_hidden_nodes": 25,
+      "num_enabled_conns": 90,
+      "max_depth": 11,
+      "genome_id": 79893
+    },
+    {
+      "rank": 13,
+      "concept_label": "mushroom",
+      "eot_margin": 0.04321359097957611,
+      "u_eot": 0.02748885564506054,
+      "generation": 1896,
+      "num_nodes": 26,
+      "num_hidden_nodes": 19,
+      "num_enabled_conns": 73,
+      "max_depth": 10,
+      "genome_id": 90985
+    },
+    {
+      "rank": 14,
+      "concept_label": "leaf",
+      "eot_margin": 0.04309952259063721,
+      "u_eot": 0.022485176101326942,
+      "generation": 1396,
+      "num_nodes": 26,
+      "num_hidden_nodes": 19,
+      "num_enabled_conns": 75,
+      "max_depth": 10,
+      "genome_id": 67005
+    },
+    {
+      "rank": 15,
+      "concept_label": "bee",
+      "eot_margin": 0.0429089218378067,
+      "u_eot": 0.017753319814801216,
+      "generation": 1893,
+      "num_nodes": 26,
+      "num_hidden_nodes": 19,
+      "num_enabled_conns": 72,
+      "max_depth": 10,
+      "genome_id": 90832
+    },
+    {
+      "rank": 16,
+      "concept_label": "violin",
+      "eot_margin": 0.04280737042427063,
+      "u_eot": 0.02219576947391033,
+      "generation": 1491,
+      "num_nodes": 34,
+      "num_hidden_nodes": 27,
+      "num_enabled_conns": 97,
+      "max_depth": 13,
+      "genome_id": 71528
+    }
+  ],
+  "top3_ufr_audits": [
+    {
+      "genome_id": 38478,
+      "num_nodes": 33,
+      "num_hidden_nodes": 26,
+      "num_enabled_conns": 96,
+      "max_depth": 13,
+      "layer_widths": [
+        4,
+        8,
+        15,
+        18,
+        20,
+        16,
+        17,
+        18,
+        17,
+        18,
+        16,
+        16,
+        14,
+        3
+      ],
+      "num_layers": 13,
+      "total_hidden_neurons": 193,
+      "dense_num_parameters": 3298,
+      "layerize_max_abs_diff": 2.205371856689453e-06,
+      "num_structural_novel": 28,
+      "num_novel_maps": 17,
+      "novel_map_fraction": 0.08808290155440414,
+      "num_novel_pca_maps": 104,
+      "raw_active_hidden_sym_energy": 0.9703916727155615,
+      "pca_active_hidden_sym_energy": 0.9766477881039176,
+      "pca_weighted_hidden_sym_energy": 0.9306301339985232,
+      "output_sym_energy": 1.9252136050118767,
+      "col_sweep_num_active": 16,
+      "col_sweep_straightness": 0.17572734716316218,
+      "col_sweep_active_straightness": 0.17572734716316218,
+      "col_sweep_mid_jitter": 0.013195193518185988,
+      "col_sweep_active_mid_jitter": 0.013195193518185988,
+      "col_sweep_min_id_retention": 0.7570488415658474,
+      "col_sweep_sym_energy": 1.758771939248261,
+      "rank": 1,
+      "concept_label": "moon",
+      "eot_margin": 0.06616455316543579,
+      "u_eot": 0.010552171617746353,
+      "generation": 801,
+      "raw_enabled_conns": 98
+    },
+    {
+      "genome_id": 46389,
+      "num_nodes": 12,
+      "num_hidden_nodes": 5,
+      "num_enabled_conns": 22,
+      "max_depth": 5,
+      "layer_widths": [
+        4,
+        5,
+        4,
+        5,
+        4,
+        3
+      ],
+      "num_layers": 5,
+      "total_hidden_neurons": 18,
+      "dense_num_parameters": 113,
+      "layerize_max_abs_diff": 2.086162567138672e-07,
+      "num_structural_novel": 7,
+      "num_novel_maps": 4,
+      "novel_map_fraction": 0.2222222222222222,
+      "num_novel_pca_maps": 7,
+      "raw_active_hidden_sym_energy": 0.20020887002202314,
+      "pca_active_hidden_sym_energy": 0.208146068840267,
+      "pca_weighted_hidden_sym_energy": 0.17847079569759297,
+      "output_sym_energy": 0.16562606332861265,
+      "col_sweep_num_active": 12,
+      "col_sweep_straightness": 0.1815638727832369,
+      "col_sweep_active_straightness": 0.2377350320842664,
+      "col_sweep_mid_jitter": 0.0062390919047174975,
+      "col_sweep_active_mid_jitter": 0.005128544425436606,
+      "col_sweep_min_id_retention": 0.7755596414208412,
+      "col_sweep_sym_energy": 0.21260513774424183,
+      "rank": 2,
+      "concept_label": "heart",
+      "eot_margin": 0.05819252133369446,
+      "u_eot": 0.007594079244881868,
+      "generation": 966,
+      "raw_enabled_conns": 22
+    },
+    {
+      "genome_id": 16916,
+      "num_nodes": 17,
+      "num_hidden_nodes": 10,
+      "num_enabled_conns": 37,
+      "max_depth": 7,
+      "layer_widths": [
+        4,
+        7,
+        9,
+        9,
+        9,
+        9,
+        9,
+        3
+      ],
+      "num_layers": 7,
+      "total_hidden_neurons": 52,
+      "dense_num_parameters": 497,
+      "layerize_max_abs_diff": 4.76837158203125e-07,
+      "num_structural_novel": 12,
+      "num_novel_maps": 7,
+      "novel_map_fraction": 0.1346153846153846,
+      "num_novel_pca_maps": 26,
+      "raw_active_hidden_sym_energy": 1.4331576857830972,
+      "pca_active_hidden_sym_energy": 1.5462372363841494,
+      "pca_weighted_hidden_sym_energy": 1.8339273573794659,
+      "output_sym_energy": 1.0652922416069064,
+      "col_sweep_num_active": 16,
+      "col_sweep_straightness": 0.2102149286190414,
+      "col_sweep_active_straightness": 0.2102149286190414,
+      "col_sweep_mid_jitter": 0.004313310142606497,
+      "col_sweep_active_mid_jitter": 0.004313310142606497,
+      "col_sweep_min_id_retention": 0.7678917571902275,
+      "col_sweep_sym_energy": 1.1236920814278837,
+      "rank": 3,
+      "concept_label": "eye",
+      "eot_margin": 0.057772278785705566,
+      "u_eot": 0.017547087743878365,
+      "generation": 352,
+      "raw_enabled_conns": 39
+    }
+  ],
+  "top3_ufr_summary": {
+    "num_nodes": {
+      "mean": 20.666666666666668,
+      "std": 8.9566858950296
+    },
+    "num_hidden_nodes": {
+      "mean": 13.666666666666666,
+      "std": 8.9566858950296
+    },
+    "num_enabled_conns": {
+      "mean": 51.666666666666664,
+      "std": 31.94091767971331
+    },
+    "max_depth": {
+      "mean": 8.333333333333334,
+      "std": 3.39934634239519
+    },
+    "total_hidden_neurons": {
+      "mean": 87.66666666666667,
+      "std": 75.76425425107954
+    },
+    "dense_num_parameters": {
+      "mean": 1302.6666666666667,
+      "std": 1419.5962649836592
+    },
+    "num_structural_novel": {
+      "mean": 15.666666666666666,
+      "std": 8.9566858950296
+    },
+    "num_novel_maps": {
+      "mean": 9.333333333333334,
+      "std": 5.557777333511022
+    },
+    "novel_map_fraction": {
+      "mean": 0.14830683613067033,
+      "std": 0.055611337098068384
+    },
+    "raw_active_hidden_sym_energy": {
+      "mean": 0.867919409506894,
+      "std": 0.5085378511753008
+    },
+    "pca_active_hidden_sym_energy": {
+      "mean": 0.9103436977761113,
+      "std": 0.5482816596485095
+    },
+    "pca_weighted_hidden_sym_energy": {
+      "mean": 0.981009429025194,
+      "std": 0.6767755225722586
+    },
+    "output_sym_energy": {
+      "mean": 1.0520439699824653,
+      "std": 0.718409686616912
+    },
+    "col_sweep_straightness": {
+      "mean": 0.18916871618848016,
+      "std": 0.015071464230628684
+    },
+    "col_sweep_active_straightness": {
+      "mean": 0.20789243595549,
+      "std": 0.025367744958876705
+    },
+    "col_sweep_mid_jitter": {
+      "mean": 0.007915865188503327,
+      "std": 0.0038149390172725144
+    },
+    "col_sweep_active_mid_jitter": {
+      "mean": 0.007545682695409697,
+      "std": 0.004008647414151497
+    },
+    "col_sweep_min_id_retention": {
+      "mean": 0.7668334133923054,
+      "std": 0.007593966750601427
+    },
+    "col_sweep_sym_energy": {
+      "mean": 1.0316897194734622,
+      "std": 0.6345635090213254
+    }
+  },
+  "articulation_gifs": {
+    "top1": {
+      "path": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\top1_articulation.gif",
+      "concept_label": "moon",
+      "eot_margin": 0.06616455316543579,
+      "generation": 801,
+      "top_weights": [
+        {
+          "innovation": 9538,
+          "in_node": 877,
+          "out_node": 2479,
+          "out_activation": "identity",
+          "base_weight": -0.007823936749952076,
+          "sensitivity_rmse": 0.4767147221136838,
+          "span_rmse": 0.4753258228302002
+        },
+        {
+          "innovation": 8864,
+          "in_node": 877,
+          "out_node": 1089,
+          "out_activation": "abs",
+          "base_weight": 1.0071297711576253,
+          "sensitivity_rmse": 0.4262009107042104,
+          "span_rmse": 0.42488858103752136
+        },
+        {
+          "innovation": 3341,
+          "in_node": 0,
+          "out_node": 865,
+          "out_activation": "abs",
+          "base_weight": 1.127894274758162,
+          "sensitivity_rmse": 0.2829536567442119,
+          "span_rmse": 0.2811490595340729
+        },
+        {
+          "innovation": 4215,
+          "in_node": 1089,
+          "out_node": 7,
+          "out_activation": "identity",
+          "base_weight": 2.4733992932041473,
+          "sensitivity_rmse": 0.21448891353793442,
+          "span_rmse": 0.2128615826368332
+        }
+      ]
+    },
+    "top2": {
+      "path": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\top2_articulation.gif",
+      "concept_label": "heart",
+      "eot_margin": 0.05819252133369446,
+      "generation": 966,
+      "top_weights": [
+        {
+          "innovation": 3138,
+          "in_node": 2,
+          "out_node": 5,
+          "out_activation": "cos",
+          "base_weight": 1.0221071649459168,
+          "sensitivity_rmse": 0.33893490582704544,
+          "span_rmse": 0.1693831831216812
+        },
+        {
+          "innovation": 3961,
+          "in_node": 2,
+          "out_node": 6,
+          "out_activation": "identity",
+          "base_weight": 0.8199635304865445,
+          "sensitivity_rmse": 0.21103544533252716,
+          "span_rmse": 0.2099834829568863
+        },
+        {
+          "innovation": 3390,
+          "in_node": 2,
+          "out_node": 877,
+          "out_activation": "gaussian",
+          "base_weight": -0.3924910100176974,
+          "sensitivity_rmse": 0.209267005790025,
+          "span_rmse": 0.20772604644298553
+        },
+        {
+          "innovation": 3906,
+          "in_node": 5,
+          "out_node": 6,
+          "out_activation": "identity",
+          "base_weight": -0.7840473648367945,
+          "sensitivity_rmse": 0.1994372084736824,
+          "span_rmse": 0.19924016296863556
+        }
+      ]
+    },
+    "top3": {
+      "path": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\top3_articulation.gif",
+      "concept_label": "eye",
+      "eot_margin": 0.057772278785705566,
+      "generation": 352,
+      "top_weights": [
+        {
+          "innovation": 3961,
+          "in_node": 2,
+          "out_node": 6,
+          "out_activation": "cos",
+          "base_weight": 1.3423551809470968,
+          "sensitivity_rmse": 0.3067700117826462,
+          "span_rmse": 0.16300033032894135
+        },
+        {
+          "innovation": 4689,
+          "in_node": 8,
+          "out_node": 1206,
+          "out_activation": "gaussian",
+          "base_weight": 1.0,
+          "sensitivity_rmse": 0.2800482474267483,
+          "span_rmse": 0.23359057307243347
+        },
+        {
+          "innovation": 10,
+          "in_node": 7,
+          "out_node": 6,
+          "out_activation": "cos",
+          "base_weight": -2.137453342733681,
+          "sensitivity_rmse": 0.2737988978624344,
+          "span_rmse": 0.07027103006839752
+        },
+        {
+          "innovation": 3836,
+          "in_node": 3,
+          "out_node": 6,
+          "out_activation": "cos",
+          "base_weight": 0.29804963610148527,
+          "sensitivity_rmse": 0.24665042934588755,
+          "span_rmse": 6.313666034429843e-08
+        }
+      ]
+    },
+    "bonus": {
+      "path": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\dragonfly_articulation.gif",
+      "concept_label": "dragonfly",
+      "eot_margin": 0.04068475961685181,
+      "generation": 695,
+      "top_weights": [
+        {
+          "innovation": 3351,
+          "in_node": 3,
+          "out_node": 4,
+          "out_activation": "sigmoid",
+          "base_weight": -1.12477902387819,
+          "sensitivity_rmse": 0.10561460815370083,
+          "span_rmse": 0.08050840348005295
+        },
+        {
+          "innovation": 5837,
+          "in_node": 3,
+          "out_node": 877,
+          "out_activation": "identity",
+          "base_weight": 0.8760099854726213,
+          "sensitivity_rmse": 0.07889463007450104,
+          "span_rmse": 0.06109791621565819
+        },
+        {
+          "innovation": 3342,
+          "in_node": 865,
+          "out_node": 7,
+          "out_activation": "tanh",
+          "base_weight": -1.747572480342156,
+          "sensitivity_rmse": 0.07412734627723694,
+          "span_rmse": 0.06542768329381943
+        },
+        {
+          "innovation": 8946,
+          "in_node": 2324,
+          "out_node": 7,
+          "out_activation": "tanh",
+          "base_weight": -0.8074208525436745,
+          "sensitivity_rmse": 0.07294298149645329,
+          "span_rmse": 0.06081433966755867
+        }
+      ]
+    }
+  },
+  "artifacts": {
+    "top12_poster": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\top12_multipart_512.png",
+    "branching_showcase": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\branching_showcase_512.png"
+  },
+  "late_gen_ufr_audits": [
+    {
+      "genome_id": 74446,
+      "num_nodes": 32,
+      "num_hidden_nodes": 25,
+      "num_enabled_conns": 88,
+      "max_depth": 11,
+      "layer_widths": [
+        4,
+        11,
+        19,
+        17,
+        17,
+        18,
+        17,
+        18,
+        13,
+        14,
+        13,
+        3
+      ],
+      "num_layers": 11,
+      "total_hidden_neurons": 157,
+      "dense_num_parameters": 2580,
+      "layerize_max_abs_diff": 1.519918441772461e-06,
+      "num_structural_novel": 27,
+      "num_novel_maps": 21,
+      "novel_map_fraction": 0.1337579617834395,
+      "num_novel_pca_maps": 62,
+      "raw_active_hidden_sym_energy": 0.9545972847188173,
+      "pca_active_hidden_sym_energy": 0.9791429180446272,
+      "pca_weighted_hidden_sym_energy": 0.9322749146169329,
+      "output_sym_energy": 1.086199074855618,
+      "col_sweep_num_active": 16,
+      "col_sweep_straightness": 0.25829974966662644,
+      "col_sweep_active_straightness": 0.25829974966662644,
+      "col_sweep_mid_jitter": 0.007326971564907581,
+      "col_sweep_active_mid_jitter": 0.007326971564907581,
+      "col_sweep_min_id_retention": 0.7641381695866585,
+      "col_sweep_sym_energy": 1.0988027324095506,
+      "concept_label": "bottle",
+      "eot_margin": 0.057714298367500305,
+      "generation": 1551,
+      "raw_enabled_conns": 89
+    },
+    {
+      "genome_id": 86185,
+      "num_nodes": 34,
+      "num_hidden_nodes": 27,
+      "num_enabled_conns": 98,
+      "max_depth": 13,
+      "layer_widths": [
+        4,
+        9,
+        14,
+        17,
+        20,
+        18,
+        19,
+        20,
+        19,
+        20,
+        15,
+        16,
+        14,
+        3
+      ],
+      "num_layers": 13,
+      "total_hidden_neurons": 201,
+      "dense_num_parameters": 3592,
+      "layerize_max_abs_diff": 2.2023916244506836e-05,
+      "num_structural_novel": 29,
+      "num_novel_maps": 17,
+      "novel_map_fraction": 0.0845771144278607,
+      "num_novel_pca_maps": 59,
+      "raw_active_hidden_sym_energy": 0.8702105518707661,
+      "pca_active_hidden_sym_energy": 1.0745465019139715,
+      "pca_weighted_hidden_sym_energy": 1.2173702565296418,
+      "output_sym_energy": 1.5496946417966342,
+      "col_sweep_num_active": 16,
+      "col_sweep_straightness": 0.22276354390558736,
+      "col_sweep_active_straightness": 0.22276354390558736,
+      "col_sweep_mid_jitter": 0.0103226836072281,
+      "col_sweep_active_mid_jitter": 0.0103226836072281,
+      "col_sweep_min_id_retention": 0.8882366120815277,
+      "col_sweep_sym_energy": 1.5952379972676063,
+      "concept_label": "rabbit",
+      "eot_margin": 0.045172274112701416,
+      "generation": 1796,
+      "raw_enabled_conns": 100
+    },
+    {
+      "genome_id": 90985,
+      "num_nodes": 26,
+      "num_hidden_nodes": 19,
+      "num_enabled_conns": 71,
+      "max_depth": 10,
+      "layer_widths": [
+        4,
+        9,
+        13,
+        15,
+        16,
+        14,
+        13,
+        14,
+        11,
+        12,
+        3
+      ],
+      "num_layers": 10,
+      "total_hidden_neurons": 117,
+      "dense_num_parameters": 1618,
+      "layerize_max_abs_diff": 4.76837158203125e-07,
+      "num_structural_novel": 21,
+      "num_novel_maps": 9,
+      "novel_map_fraction": 0.07692307692307693,
+      "num_novel_pca_maps": 38,
+      "raw_active_hidden_sym_energy": 0.380372265455443,
+      "pca_active_hidden_sym_energy": 0.6995612784752012,
+      "pca_weighted_hidden_sym_energy": 0.563797037889676,
+      "output_sym_energy": 0.6037558300750353,
+      "col_sweep_num_active": 16,
+      "col_sweep_straightness": 0.1589242976030962,
+      "col_sweep_active_straightness": 0.1589242976030962,
+      "col_sweep_mid_jitter": 0.006823054165579379,
+      "col_sweep_active_mid_jitter": 0.006823054165579379,
+      "col_sweep_min_id_retention": 0.5998951550573111,
+      "col_sweep_sym_energy": 0.743612103443185,
+      "concept_label": "mushroom",
+      "eot_margin": 0.04321359097957611,
+      "generation": 1896,
+      "raw_enabled_conns": 73
+    }
+  ],
+  "late_gen_ufr_summary": {
+    "num_nodes": {
+      "mean": 30.666666666666668,
+      "std": 3.39934634239519
+    },
+    "num_hidden_nodes": {
+      "mean": 23.666666666666668,
+      "std": 3.39934634239519
+    },
+    "num_enabled_conns": {
+      "mean": 85.66666666666667,
+      "std": 11.14550233153366
+    },
+    "max_depth": {
+      "mean": 11.333333333333334,
+      "std": 1.247219128924647
+    },
+    "total_hidden_neurons": {
+      "mean": 158.33333333333334,
+      "std": 34.30581421404962
+    },
+    "dense_num_parameters": {
+      "mean": 2596.6666666666665,
+      "std": 805.9682927317233
+    },
+    "num_structural_novel": {
+      "mean": 25.666666666666668,
+      "std": 3.39934634239519
+    },
+    "num_novel_maps": {
+      "mean": 15.666666666666666,
+      "std": 4.988876515698588
+    },
+    "novel_map_fraction": {
+      "mean": 0.0984193843781257,
+      "std": 0.025182763447838343
+    },
+    "raw_active_hidden_sym_energy": {
+      "mean": 0.7350600340150089,
+      "std": 0.2531571844322748
+    },
+    "pca_active_hidden_sym_energy": {
+      "mean": 0.9177502328112667,
+      "std": 0.15912317199678572
+    },
+    "pca_weighted_hidden_sym_energy": {
+      "mean": 0.9044807363454169,
+      "std": 0.26754298756174094
+    },
+    "output_sym_energy": {
+      "mean": 1.079883182242429,
+      "std": 0.3862037258191965
+    },
+    "col_sweep_straightness": {
+      "mean": 0.21332919705843667,
+      "std": 0.04111467940230922
+    },
+    "col_sweep_active_straightness": {
+      "mean": 0.21332919705843667,
+      "std": 0.04111467940230922
+    },
+    "col_sweep_mid_jitter": {
+      "mean": 0.008157569779238353,
+      "std": 0.0015447268588007692
+    },
+    "col_sweep_active_mid_jitter": {
+      "mean": 0.008157569779238353,
+      "std": 0.0015447268588007692
+    },
+    "col_sweep_min_id_retention": {
+      "mean": 0.7507566455751657,
+      "std": 0.11809458877912135
+    },
+    "col_sweep_sym_energy": {
+      "mean": 1.1458842777067806,
+      "std": 0.3492651043631876
+    }
+  }
+}

@@ -34,6 +34,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=None, help="Random seed.")
     parser.add_argument("--output-dir", type=str, default=None, help="Output directory.")
     parser.add_argument("--device", type=str, default=None, help="Device ('auto', 'cpu', 'cuda').")
+    parser.add_argument(
+        "--clip-model",
+        type=str,
+        default=None,
+        help="Optional CLIP model name override (e.g. 'openai/clip-vit-base-patch16').",
+    )
     parser.add_argument("--lambda-prag", type=float, default=None, help="Pragmatic prior weight.")
     parser.add_argument("--gamma-amb", type=float, default=None, help="EoT ambiguity variance penalty.")
     parser.add_argument("--tau", type=float, default=None, help="Log-sum-exp inverse temperature.")
@@ -67,6 +73,13 @@ def main() -> None:
         cfg.evolution.seed = int(args.seed)
     if args.device is not None:
         cfg.evolution.device = str(args.device)
+    if args.clip_model is not None:
+        clip_override = str(args.clip_model).strip()
+        if "+" in cfg.encoder.model_name:
+            dino_part = cfg.encoder.model_name.split("+", 1)[0].strip()
+            cfg.encoder.model_name = f"{dino_part}+{clip_override}"
+        else:
+            cfg.encoder.model_name = f"facebook/dinov2-small+{clip_override}"
     if args.lambda_prag is not None:
         cfg.observer.lambda_prag = float(args.lambda_prag)
     if args.gamma_amb is not None:
