@@ -155,22 +155,16 @@ def sweep_weight_direction(
         raise ValueError("direction must have non-zero L2 norm.")
     u = u / norm
 
-    delta_list = [float(d) for d in (deltas.tolist() if isinstance(deltas, torch.Tensor) else deltas)]
-    if not delta_list:
+    if isinstance(deltas, torch.Tensor):
+        delta_t = deltas.detach().to(dtype=torch.float32, device="cpu").reshape(-1)
+    else:
+        delta_t = torch.tensor([float(d) for d in deltas], dtype=torch.float32)
+    if int(delta_t.numel()) == 0:
         raise ValueError("deltas must be non-empty.")
 
-    base_weights = [float(c.weight) for c in enabled]
-    innov_ids = [c.innovation_id for c in enabled]
-    u_list = u.tolist()
-
-    mutated: list[Genome] = []
-    for d in delta_list:
-        g_copy = genome.clone()
-        for innov_id, w0, ui in zip(innov_ids, base_weights, u_list):
-            g_copy.connections[innov_id].weight = w0 + d * ui
-        mutated.append(g_copy)
-
-    return renderer.render_batch(mutated, render_size=render_size)
+    base_weights = torch.tensor([float(c.weight) for c in enabled], dtype=torch.float32)
+    weights_batch = base_weights.unsqueeze(0) + delta_t.unsqueeze(1) * u.unsqueeze(0)  # (S, E)
+    return renderer.render_weight_batch(genome, weights_batch, render_size=render_size)
 
 
 @torch.no_grad()

@@ -26,6 +26,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -83,6 +84,26 @@ class EncodedBatch:
         )
 
 
+@lru_cache(maxsize=64)
+def _get_subpixel_shift_grid(
+    h: int,
+    w: int,
+    dx_px: float,
+    dy_px: float,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Build and cache a ``(1, H, W, 2)`` sampling grid for ``_subpixel_shift``."""
+    # Create outside inference_mode so the cached grid is safe in both grad & no_grad calls
+    with torch.inference_mode(False), torch.no_grad():
+        ys = torch.linspace(-1.0 + 1.0 / h, 1.0 - 1.0 / h, h, device=device, dtype=dtype)
+        xs = torch.linspace(-1.0 + 1.0 / w, 1.0 - 1.0 / w, w, device=device, dtype=dtype)
+        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+        grid_x = grid_x + (2.0 * dx_px / w)
+        grid_y = grid_y + (2.0 * dy_px / h)
+        return torch.stack((grid_x, grid_y), dim=-1).unsqueeze(0).contiguous()
+
+
 def _subpixel_shift(images: torch.Tensor, dx_px: float, dy_px: float) -> torch.Tensor:
     """Apply a deterministic sub-pixel spatial shift via bilinear ``F.grid_sample``.
 
@@ -94,20 +115,16 @@ def _subpixel_shift(images: torch.Tensor, dx_px: float, dy_px: float) -> torch.T
     Returns:
         Shifted images of shape ``(B, C, H, W)`` clamped to ``[0, 1]``.
     """
-    if dx_px == 0.0 and dy_px == 0.0:
+    dx = float(dx_px)
+    dy = float(dy_px)
+    if dx == 0.0 and dy == 0.0:
         return images
     b, _, h, w = images.shape
-    device = images.device
-    dtype = images.dtype
 
     # Normalized coordinates in [-1, 1] for align_corners=False:
     # A shift of +dx_px pixels corresponds to +2 * dx_px / W in normalized coords.
-    ys = torch.linspace(-1.0 + 1.0 / h, 1.0 - 1.0 / h, h, device=device, dtype=dtype)
-    xs = torch.linspace(-1.0 + 1.0 / w, 1.0 - 1.0 / w, w, device=device, dtype=dtype)
-    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
-    grid_x = grid_x + (2.0 * dx_px / w)
-    grid_y = grid_y + (2.0 * dy_px / h)
-    grid = torch.stack((grid_x, grid_y), dim=-1).unsqueeze(0).expand(b, h, w, 2)
+    base_grid = _get_subpixel_shift_grid(h, w, dx, dy, images.device, images.dtype)
+    grid = base_grid.expand(b, h, w, 2)
 
     shifted = F.grid_sample(
         images,

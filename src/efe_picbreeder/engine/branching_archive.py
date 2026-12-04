@@ -56,13 +56,10 @@ from efe_picbreeder.cppn import (
 from efe_picbreeder.diagnostics import (
     RunLogger,
     compute_cppn_complexity,
-    effective_rank,
-    koleo_entropy,
-    mean_pairwise_cosine_distance,
-    revisit_rate,
     save_generation_grid,
     save_summary_dashboard,
 )
+from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
 from efe_picbreeder.encoder import BaseEncoder, EncodedBatch, MultiBackboneEncoder
 from efe_picbreeder.engine.runner import make_trivial_stimuli
 from efe_picbreeder.observer.semantic_efe import (
@@ -70,6 +67,7 @@ from efe_picbreeder.observer.semantic_efe import (
     ABSTRACT_CONTROL_PROMPTS_10,
     CONCRETE_CONCEPT_LABELS_64,
     CONCRETE_CONCEPT_PROMPTS_64,
+    EoTSemanticBatchDetails,
     EoTSemanticEfeObserver,
 )
 
@@ -162,54 +160,86 @@ class MultiNicheBranchingArchive:
     ) -> dict[str, bool]:
         """Consider a candidate genome for concept-niche and/or epistemic-frontier archiving."""
         self.total_insertions += 1
-        niche_added = False
+        m_val = float(eot_margin)
+        u_val = float(u_eot)
+        b_val = float(bald_score)
+        gid = genome.genome_id
+
+        # 1. Check niche eligibility BEFORE cloning genome or copying embeddings
+        will_add_niche = False
         new_concept = False
-        frontier_added = False
+        if m_val > self.margin_threshold:
+            bucket = self.niches.get(concept_label)
+            if bucket is None:
+                will_add_niche = True
+                new_concept = True
+            elif all(e.genome.genome_id != gid for e in bucket):
+                if len(bucket) < self.elites_per_niche or (m_val, u_val) > (
+                    bucket[-1].eot_margin,
+                    bucket[-1].u_eot,
+                ):
+                    will_add_niche = True
 
-        dino_cpu = dino_embedding.detach().float().cpu().clone() if dino_embedding is not None else None
-        clip_cpu = clip_embedding.detach().float().cpu().clone() if clip_embedding is not None else None
+        # 2. Check frontier eligibility BEFORE cloning genome or copying embeddings
+        will_add_frontier = False
+        if all(e.genome.genome_id != gid for e in self.frontier_pool):
+            if len(self.frontier_pool) < self.max_frontier_size or (b_val, m_val) > (
+                self.frontier_pool[-1].bald_score,
+                self.frontier_pool[-1].eot_margin,
+            ):
+                will_add_frontier = True
 
-        # 1. Per-concept elite niche insertion when EoT margin exceeds threshold
-        if float(eot_margin) > self.margin_threshold:
-            if concept_label not in self.niches:
+        if not will_add_niche and not will_add_frontier:
+            return {
+                "niche_added": False,
+                "new_concept": False,
+                "frontier_added": False,
+            }
+
+        dino_cpu = (
+            dino_embedding.detach().float().cpu().clone()
+            if dino_embedding is not None
+            else None
+        )
+        clip_cpu = (
+            clip_embedding.detach().float().cpu().clone()
+            if clip_embedding is not None
+            else None
+        )
+
+        niche_added = False
+        if will_add_niche:
+            if new_concept:
                 self.niches[concept_label] = []
                 self.branch_counts.setdefault(concept_label, 0)
                 self.niche_discovery_gen[concept_label] = int(generation)
-                new_concept = True
-
             bucket = self.niches[concept_label]
-            # Deduplicate by genome_id
-            existing_ids = {e.genome.genome_id for e in bucket}
-            if genome.genome_id not in existing_ids:
-                entry = NicheEntry(
-                    genome=genome.clone(),
-                    concept_label=str(concept_label),
-                    eot_margin=float(eot_margin),
-                    u_eot=float(u_eot),
-                    bald_score=float(bald_score),
-                    generation=int(generation),
-                    source="niche",
-                    dino_embedding=dino_cpu,
-                    clip_embedding=clip_cpu,
-                )
-                if len(bucket) < self.elites_per_niche:
-                    bucket.append(entry)
-                    bucket.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
-                    niche_added = True
-                elif (entry.eot_margin, entry.u_eot) > (bucket[-1].eot_margin, bucket[-1].u_eot):
-                    bucket[-1] = entry
-                    bucket.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
-                    niche_added = True
+            entry = NicheEntry(
+                genome=genome.clone(),
+                concept_label=str(concept_label),
+                eot_margin=m_val,
+                u_eot=u_val,
+                bald_score=b_val,
+                generation=int(generation),
+                source="niche",
+                dino_embedding=dino_cpu,
+                clip_embedding=clip_cpu,
+            )
+            if len(bucket) < self.elites_per_niche:
+                bucket.append(entry)
+            else:
+                bucket[-1] = entry
+            bucket.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
+            niche_added = True
 
-        # 2. Open-ended epistemic frontier pool (ranked by raw BALD + u_eot tiebreak)
-        frontier_ids = {e.genome.genome_id for e in self.frontier_pool}
-        if genome.genome_id not in frontier_ids:
+        frontier_added = False
+        if will_add_frontier:
             f_entry = NicheEntry(
                 genome=genome.clone(),
                 concept_label=str(concept_label),
-                eot_margin=float(eot_margin),
-                u_eot=float(u_eot),
-                bald_score=float(bald_score),
+                eot_margin=m_val,
+                u_eot=u_val,
+                bald_score=b_val,
                 generation=int(generation),
                 source="frontier",
                 dino_embedding=dino_cpu,
@@ -217,15 +247,10 @@ class MultiNicheBranchingArchive:
             )
             if len(self.frontier_pool) < self.max_frontier_size:
                 self.frontier_pool.append(f_entry)
-                self.frontier_pool.sort(key=lambda e: (e.bald_score, e.eot_margin), reverse=True)
-                frontier_added = True
-            elif (f_entry.bald_score, f_entry.eot_margin) > (
-                self.frontier_pool[-1].bald_score,
-                self.frontier_pool[-1].eot_margin,
-            ):
+            else:
                 self.frontier_pool[-1] = f_entry
-                self.frontier_pool.sort(key=lambda e: (e.bald_score, e.eot_margin), reverse=True)
-                frontier_added = True
+            self.frontier_pool.sort(key=lambda e: (e.bald_score, e.eot_margin), reverse=True)
+            frontier_added = True
 
         return {
             "niche_added": niche_added,
@@ -586,9 +611,14 @@ class BranchingEvolutionRunner:
             max_frontier_size=resolved_frontier,
         )
 
-        self._archive_dino_embeddings: list[torch.Tensor] = []
-        self._archive_clip_embeddings: list[torch.Tensor] = []
-        self._archive_gens: list[int] = []
+        self._dino_archive = IncrementalArchiveStats(
+            dim=int(getattr(self.encoder, "dino_dim", self.observer.dino_dim)),
+            initial_capacity=256,
+        )
+        self._clip_archive = IncrementalArchiveStats(
+            dim=int(getattr(self.encoder, "clip_dim", self.observer.clip_dim)),
+            initial_capacity=256,
+        )
         self._all_winner_margins: list[float] = []
         self._all_winner_u_eot: list[float] = []
         self._all_winner_u_var: list[float] = []
@@ -611,14 +641,14 @@ class BranchingEvolutionRunner:
         if ckpt_path is not None:
             self._try_resume(ckpt_path)
         else:
-            # Pre-seed internal DINOv2 RFF-BLR on trivial stimuli (fresh runs only)
+            # Pre-seed internal DINOv2 RFF-BLR on trivial stimuli (fresh runs only; skip CLIP)
             if cfg.observer.preseed_trivial:
                 trivial_imgs = make_trivial_stimuli(
                     render_size=cfg.cppn.render_size,
                     device=self.device,
                     seed=cfg.evolution.seed,
                 )
-                trivial_batch = self._encode_images(trivial_imgs)
+                trivial_batch = self._encode_dinov2_for_preseed(trivial_imgs)
                 self.observer.preseed(trivial_batch)
 
             self.population = [
@@ -626,18 +656,89 @@ class BranchingEvolutionRunner:
                 for _ in range(cfg.evolution.pop_size)
             ]
 
-    def _encode_images(self, images: torch.Tensor) -> EncodedBatch:
+    def _encode_with_encoder(self, enc: BaseEncoder, images: torch.Tensor) -> EncodedBatch:
         use_jitter = (
             self.cfg.encoder.jitter_views >= 1
             and self.cfg.encoder.jitter_max_shift_px > 0.0
         )
         if use_jitter:
-            return self.encoder.encode_with_jitter(
+            return enc.encode_with_jitter(
                 images,
                 num_views=self.cfg.encoder.jitter_views,
                 max_shift_px=self.cfg.encoder.jitter_max_shift_px,
             )
-        return self.encoder.encode_with_jitter(images, num_views=0, max_shift_px=0.0)
+        return enc.encode_with_jitter(images, num_views=0, max_shift_px=0.0)
+
+    def _encode_images(self, images: torch.Tensor) -> EncodedBatch:
+        return self._encode_with_encoder(self.encoder, images)
+
+    def _encode_dinov2_for_preseed(self, images: torch.Tensor) -> EncodedBatch:
+        """Encode trivial stimuli via ``encoder.dinov2`` only when available (skipping CLIP)."""
+        dino_sub = getattr(self.encoder, "dinov2", None)
+        if isinstance(dino_sub, BaseEncoder):
+            return self._encode_with_encoder(dino_sub, images)
+        return self._encode_images(images)
+
+    def _encode_and_score_population(
+        self, images: torch.Tensor
+    ) -> tuple[EncodedBatch | None, EoTSemanticBatchDetails, float, float, bool]:
+        """Encode population images and score with ``EoTSemanticEfeObserver``.
+
+        Applies two zero-overhead fast paths when ``self.encoder`` exposes separate
+        ``dinov2`` and ``clip`` sub-encoders:
+          - ``use_eot=False``: encodes CLIP on the single unperturbed view only.
+          - ``lambda_epi == 0.0``: skips encoding all ``B*(1+V)`` images through
+            DINOv2 during selection; callers lazily encode only the ``M`` winners.
+        """
+        dino_sub = getattr(self.encoder, "dinov2", None)
+        clip_sub = getattr(self.encoder, "clip", None)
+        can_split = (
+            isinstance(dino_sub, BaseEncoder)
+            and isinstance(clip_sub, BaseEncoder)
+            and isinstance(self.observer, EoTSemanticEfeObserver)
+        )
+        use_eot = bool(getattr(self.observer, "use_eot", True))
+        skip_dino = float(getattr(self.observer, "lambda_epi", 1.0)) == 0.0
+
+        if not can_split or (use_eot and not skip_dino):
+            t0 = time.perf_counter()
+            encoded = self._encode_images(images)
+            encode_ms = (time.perf_counter() - t0) * 1000.0
+            t0 = time.perf_counter()
+            details = self.observer.score_detailed(encoded)
+            score_ms = (time.perf_counter() - t0) * 1000.0
+            return encoded, details, encode_ms, score_ms, False
+
+        use_jitter = (
+            self.cfg.encoder.jitter_views >= 1
+            and self.cfg.encoder.jitter_max_shift_px > 0.0
+        )
+        t0 = time.perf_counter()
+        if use_eot and use_jitter:
+            clip_batch = clip_sub.encode_with_jitter(
+                images,
+                num_views=self.cfg.encoder.jitter_views,
+                max_shift_px=self.cfg.encoder.jitter_max_shift_px,
+            )
+            clip_views = (
+                clip_batch.view_embeddings
+                if clip_batch.view_embeddings is not None
+                else clip_batch.embeddings.unsqueeze(1)
+            )
+        else:
+            clip_views = clip_sub.encode(images).unsqueeze(1)
+
+        dino_batch: EncodedBatch | None
+        if skip_dino:
+            dino_batch = None
+        else:
+            dino_batch = self._encode_with_encoder(dino_sub, images)
+        encode_ms = (time.perf_counter() - t0) * 1000.0
+
+        t0 = time.perf_counter()
+        details = self.observer.score_split(dino_batch=dino_batch, clip_views=clip_views)
+        score_ms = (time.perf_counter() - t0) * 1000.0
+        return dino_batch, details, encode_ms, score_ms, skip_dino
 
     @staticmethod
     def _parse_checkpoint_gen(path: Path) -> int:
@@ -692,11 +793,19 @@ class BranchingEvolutionRunner:
             self.speciator.load_state_dict(state["speciator"])
         self.observer.load_state_dict(state["observer"])
         self.archive.load_state_dict(state["archive"])
+        saved_gens = state.get("archive_gens", [])
         if state.get("archive_dino_embeddings") is not None:
-            self._archive_dino_embeddings = [state["archive_dino_embeddings"]]
+            dino_t = state["archive_dino_embeddings"]
+            self._dino_archive.load_from_tensor(
+                dino_t,
+                gens=saved_gens if len(saved_gens) == int(dino_t.shape[0]) else None,
+            )
         if state.get("archive_clip_embeddings") is not None:
-            self._archive_clip_embeddings = [state["archive_clip_embeddings"]]
-        self._archive_gens = list(state.get("archive_gens", []))
+            clip_t = state["archive_clip_embeddings"]
+            self._clip_archive.load_from_tensor(
+                clip_t,
+                gens=saved_gens if len(saved_gens) == int(clip_t.shape[0]) else None,
+            )
         self._all_winner_margins = list(state.get("all_winner_margins", []))
         self._all_winner_u_eot = list(state.get("all_winner_u_eot", []))
         self._all_winner_u_var = list(state.get("all_winner_u_var", []))
@@ -860,8 +969,7 @@ class BranchingEvolutionRunner:
             prev_winners = pending.get("winner_idx")
             if prev_scores is None or prev_winners is None:
                 prev_imgs = self.renderer.render_batch(self.population)
-                prev_enc = self._encode_images(prev_imgs)
-                prev_det = self.observer.score_detailed(prev_enc)
+                _, prev_det, _, _, _ = self._encode_and_score_population(prev_imgs)
                 prev_scores_t = prev_det.scores.score.detach().float().cpu()
                 prev_sel = boltzmann_select(
                     prev_scores_t, self.cfg.selection, generator=self.torch_gen
@@ -885,42 +993,45 @@ class BranchingEvolutionRunner:
             images = self.renderer.render_batch(self.population)
             render_ms = (time.perf_counter() - t0) * 1000.0
 
-            # 2. Encode with spatial jitter (base + V shifted views)
-            t0 = time.perf_counter()
-            encoded = self._encode_images(images)
-            encode_ms = (time.perf_counter() - t0) * 1000.0
-
-            # 3. Score with EoT-Hardened Semantic EFE Observer
-            t0 = time.perf_counter()
-            details = self.observer.score_detailed(encoded)
+            # 2-3. Encode (with fast paths for use_eot=False / lambda_epi=0.0) & score
+            encoded_for_update, details, encode_ms, score_ms, deferred_dino = (
+                self._encode_and_score_population(images)
+            )
             scores = details.scores
 
             # 4. Scale-invariant Boltzmann Gumbel-top-M parent selection
+            t_post0 = time.perf_counter()
             sel = boltzmann_select(scores.score, self.cfg.selection, generator=self.torch_gen)
             winner_idx = sel.parent_indices
+            winner_set = set(winner_idx)
+
+            # When lambda_epi == 0.0 skipped full-pop DINOv2 encoding, encode only the M winners
+            if deferred_dino:
+                t_enc_w0 = time.perf_counter()
+                dino_sub = getattr(self.encoder, "dinov2")
+                winner_dino_dev = dino_sub.encode(images[winner_idx])
+                encode_ms += (time.perf_counter() - t_enc_w0) * 1000.0
+                winner_dino = winner_dino_dev.detach().float().cpu()
+                details.dino_embeddings[winner_idx] = winner_dino
+                update_batch = EncodedBatch(embeddings=winner_dino_dev)
+                update_indices: list[int] | None = None
+            else:
+                winner_dino = details.dino_embeddings[winner_idx]
+                assert encoded_for_update is not None
+                update_batch = encoded_for_update
+                update_indices = winner_idx
 
             # 5. Revisit rate on DINOv2 embeddings BEFORE appending current winners
-            winner_dino = details.dino_embeddings[winner_idx]
             winner_clip = details.clip_embeddings[winner_idx]
-            arch_dino_prev = (
-                torch.cat(self._archive_dino_embeddings, dim=0)
-                if self._archive_dino_embeddings
-                else None
-            )
-            rev_rate = revisit_rate(
+            rev_rate = self._dino_archive.revisit_rate(
                 current_embeddings=winner_dino,
-                archive_embeddings=arch_dino_prev,
-                archive_gens=self._archive_gens,
                 current_gen=gen,
                 min_gen_gap=self.cfg.diagnostics.revisit_min_gen_gap,
                 cos_threshold=self.cfg.diagnostics.revisit_cos_threshold,
             )
 
-            self._archive_dino_embeddings.append(winner_dino)
-            self._archive_clip_embeddings.append(winner_clip)
-            self._archive_gens.extend([gen] * int(winner_dino.shape[0]))
-            full_dino = torch.cat(self._archive_dino_embeddings, dim=0)
-            full_clip = torch.cat(self._archive_clip_embeddings, dim=0)
+            self._dino_archive.append(winner_dino, gen=gen)
+            self._clip_archive.append(winner_clip, gen=gen)
 
             # 6. Update Multi-Niche Branching Archive (all winners + any positive-margin pop member)
             candidate_indices = set(winner_idx)
@@ -937,7 +1048,11 @@ class BranchingEvolutionRunner:
                     u_eot=float(details.u_eot[idx].item()),
                     bald_score=float(details.raw_bald[idx].item()),
                     generation=gen,
-                    dino_embedding=details.dino_embeddings[idx],
+                    dino_embedding=(
+                        details.dino_embeddings[idx]
+                        if (not deferred_dino or idx in winner_set)
+                        else None
+                    ),
                     clip_embedding=details.clip_embeddings[idx],
                 )
                 if res["new_concept"]:
@@ -949,8 +1064,8 @@ class BranchingEvolutionRunner:
                 self._all_winner_u_var.append(float(details.u_var[idx].item()))
 
             # 7. Online posterior update on selected winners
-            obs_stats = self.observer.update(encoded, winner_idx, generation=gen)
-            observer_ms = (time.perf_counter() - t0) * 1000.0
+            obs_stats = self.observer.update(update_batch, update_indices, generation=gen)
+            observer_ms = score_ms + (time.perf_counter() - t_post0) * 1000.0
 
             # 8. Speciation & telemetry
             species = self.speciator.speciate(self.population, self.rng)
@@ -960,11 +1075,11 @@ class BranchingEvolutionRunner:
             epi_t = scores.epistemic.detach().float().cpu()
             alea_t = scores.aleatoric.detach().float().cpu()
 
-            dino_erank = effective_rank(full_dino)
-            dino_koleo = koleo_entropy(full_dino)
-            dino_cos = mean_pairwise_cosine_distance(full_dino)
-            clip_erank = effective_rank(full_clip)
-            clip_koleo = koleo_entropy(full_clip)
+            dino_erank = self._dino_archive.effective_rank()
+            dino_koleo = self._dino_archive.koleo_entropy()
+            dino_cos = self._dino_archive.mean_pairwise_cosine_distance()
+            clip_erank = self._clip_archive.effective_rank()
+            clip_koleo = self._clip_archive.koleo_entropy()
 
             winner_margins = details.eot_margin[winner_idx]
             winner_pos_frac = float((winner_margins > 0.0).float().mean().item())
@@ -1009,7 +1124,7 @@ class BranchingEvolutionRunner:
                 "clip_effective_rank": clip_erank,
                 "clip_koleo_entropy": clip_koleo,
                 "revisit_rate": rev_rate,
-                "archive_size": int(full_dino.shape[0]),
+                "archive_size": int(self._dino_archive.n),
                 "winner_eot_margin_mean": float(winner_margins.mean().item()),
                 "winner_eot_margin_max": float(winner_margins.max().item()),
                 "winner_positive_margin_frac": winner_pos_frac,
@@ -1067,9 +1182,9 @@ class BranchingEvolutionRunner:
                         "speciator": self.speciator.state_dict(),
                         "observer": self.observer.state_dict(),
                         "archive": self.archive.state_dict(),
-                        "archive_dino_embeddings": full_dino,
-                        "archive_clip_embeddings": full_clip,
-                        "archive_gens": list(self._archive_gens),
+                        "archive_dino_embeddings": self._dino_archive.archive_tensor().clone(),
+                        "archive_clip_embeddings": self._clip_archive.archive_tensor().clone(),
+                        "archive_gens": self._dino_archive.gens_list(),
                         "all_winner_margins": list(self._all_winner_margins),
                         "all_winner_u_eot": list(self._all_winner_u_eot),
                         "all_winner_u_var": list(self._all_winner_u_var),

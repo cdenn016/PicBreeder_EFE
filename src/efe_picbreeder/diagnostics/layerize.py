@@ -396,6 +396,22 @@ class LayerizedCPPN(nn.Module):
         assert inv_name is not None
         return torch.cat(parts, dim=1).index_select(1, getattr(self, inv_name))
 
+    def _apply_layer_activation_inplace(self, layer_idx: int, pre: torch.Tensor) -> torch.Tensor:
+        """No-grad in-place activation scatter skipping identity pass-through slots."""
+        groups = self._layer_act_groups[layer_idx]
+        if len(groups) == 1:
+            aid = groups[0][0]
+            if aid == ACTIVATION_NAME_TO_ID["identity"]:
+                return pre
+            return self._act_fns[aid](pre)
+        id_aid = ACTIVATION_NAME_TO_ID["identity"]
+        for a, buf_name in groups:
+            if a == id_aid:
+                continue
+            idx = getattr(self, buf_name)
+            pre.index_copy_(1, idx, self._act_fns[a](pre.index_select(1, idx)))
+        return pre
+
     def forward_with_activations(
         self,
         render_size: int | None = None,
@@ -612,12 +628,27 @@ class ReLUCPPN(nn.Module):
 # ---------------------------------------------------------------------------
 
 
-def _copy_state_dict_cpu(model: nn.Module) -> dict[str, torch.Tensor]:
-    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+def _snapshot_parameters_on_device(
+    params: list[nn.Parameter],
+    buf: list[torch.Tensor] | None = None,
+) -> list[torch.Tensor]:
+    """Copy trainable parameters in-place on their resident device (no GPU->CPU sync or static buffer copies)."""
+    if buf is None:
+        return [p.detach().clone() for p in params]
+    with torch.no_grad():
+        for dst, src in zip(buf, params):
+            dst.copy_(src.detach())
+    return buf
 
 
-def _load_state_dict_cpu(model: nn.Module, state: dict[str, torch.Tensor], device: torch.device) -> None:
-    model.load_state_dict({k: v.to(device) for k, v in state.items()})
+def _restore_parameters_on_device(
+    params: list[nn.Parameter],
+    snapshot: list[torch.Tensor],
+) -> None:
+    """Restore trainable parameters in-place from an on-device parameter snapshot."""
+    with torch.no_grad():
+        for dst, src in zip(params, snapshot):
+            dst.copy_(src)
 
 
 def _train_dense_cppn_fullbatch(
@@ -650,14 +681,15 @@ def _train_dense_cppn_fullbatch(
         phase_lr: float,
         phase_eta_ratio: float,
     ) -> tuple[float, float, list[float], int]:
-        optimizer = torch.optim.Adam(model.parameters(), lr=phase_lr)
+        params = list(model.parameters())
+        optimizer = torch.optim.Adam(params, lr=phase_lr)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer,
             T_max=max(1, phase_steps),
             eta_min=phase_lr * phase_eta_ratio,
         )
         run_best_loss = float("inf")
-        run_best_state: dict[str, torch.Tensor] | None = None
+        run_best_params: list[torch.Tensor] | None = None
         history: list[float] = []
         steps_run = 0
         log_interval = max(1, phase_steps // 30)
@@ -671,7 +703,7 @@ def _train_dense_cppn_fullbatch(
 
             if loss_val < run_best_loss:
                 run_best_loss = loss_val
-                run_best_state = _copy_state_dict_cpu(model)
+                run_best_params = _snapshot_parameters_on_device(params, run_best_params)
 
             if step % log_interval == 0 or step == phase_steps - 1 or loss_val <= mse_stop_thresh:
                 history.append(loss_val)
@@ -681,12 +713,12 @@ def _train_dense_cppn_fullbatch(
 
             loss.backward()
             if grad_clip_norm > 0.0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
+                torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip_norm)
             optimizer.step()
             scheduler.step()
 
-        if run_best_state is not None:
-            _load_state_dict_cpu(model, run_best_state, target_img.device)
+        if run_best_params is not None:
+            _restore_parameters_on_device(params, run_best_params)
 
         with torch.no_grad():
             recon = model(render_size=render_size)
@@ -1022,14 +1054,28 @@ def sweep_layer_column(
     direction: torch.Tensor,
     deltas: Sequence[float] | torch.Tensor,
     render_size: int | None = None,
+    max_chunk_elements: int = 8_388_608,
 ) -> torch.Tensor:
     """Sweep column ``W_l[:, col_idx]`` along unit vector ``u in R^{out_dim}`` (non-mutating).
+
+    Computes prefix layers ``0 .. layer_idx - 1`` ONCE (``B = 1``), then applies
+    the perturbed column weights ``W_l[:, col_idx] + delta * u`` across all
+    ``S = len(deltas)`` steps in a single batched pass through suffix layers
+    ``layer_idx .. L - 1`` (chunked when ``S * P * max_width`` exceeds
+    ``max_chunk_elements`` to keep peak memory bounded).
 
     Returns:
         Rendered sweep frames of shape ``(len(deltas), 3, H, W)`` in ``[0, 1]``.
     """
-    if layer_idx < 0 or layer_idx >= len(model.layers):
-        raise IndexError(f"layer_idx={layer_idx} out of range for {len(model.layers)} layers.")
+    num_layers = len(model.layers)
+    if layer_idx < 0 or layer_idx >= num_layers:
+        raise IndexError(f"layer_idx={layer_idx} out of range for {num_layers} layers.")
+    is_layerized = isinstance(model, LayerizedCPPN)
+    if not is_layerized and not isinstance(model, ReLUCPPN):
+        raise TypeError(
+            f"Unsupported model type {type(model).__name__}; expected LayerizedCPPN or ReLUCPPN."
+        )
+
     layer = model.layers[layer_idx]
     assert isinstance(layer, nn.Linear)
     out_dim, in_dim = int(layer.weight.shape[0]), int(layer.weight.shape[1])
@@ -1042,23 +1088,78 @@ def sweep_layer_column(
     norm = float(torch.linalg.norm(u, ord=2).item())
     if norm <= 1e-12:
         raise ValueError("direction must have non-zero L2 norm.")
-    u = (u / norm).to(device=layer.weight.device, dtype=layer.weight.dtype)
+    dev = layer.weight.device
+    dtype = layer.weight.dtype
+    u = (u / norm).to(device=dev, dtype=dtype)
 
-    delta_list = [float(d) for d in (deltas.tolist() if isinstance(deltas, torch.Tensor) else deltas)]
-    if not delta_list:
+    if isinstance(deltas, torch.Tensor):
+        delta_t = deltas.detach().reshape(-1).to(device=dev, dtype=dtype)
+    else:
+        delta_list = [float(d) for d in deltas]
+        delta_t = torch.tensor(delta_list, device=dev, dtype=dtype)
+    num_steps = int(delta_t.numel())
+    if num_steps == 0:
         raise ValueError("deltas must be non-empty.")
 
-    orig_col = layer.weight[:, col_idx].detach().clone()
-    frames: list[torch.Tensor] = []
-    try:
-        for d in delta_list:
-            layer.weight[:, col_idx].copy_(orig_col + d * u)
-            img = model(render_size=render_size)[0].detach().cpu()
-            frames.append(img)
-    finally:
-        layer.weight[:, col_idx].copy_(orig_col)
+    size = model.renderer.cfg.render_size if render_size is None else int(render_size)
+    num_pixels = size * size
 
-    return torch.stack(frames, dim=0)
+    # 1. Prefix pass ONCE (B = 1) through layers 0 .. layer_idx - 1
+    h = model.renderer._get_grid(size)
+    if h.device != dev or h.dtype != dtype:
+        h = h.to(device=dev, dtype=dtype)
+    for idx in range(layer_idx):
+        pre_p = model.layers[idx](h)
+        if is_layerized:
+            h = model._apply_layer_activation_inplace(idx, pre_p)
+        else:
+            h = F.relu(pre_p)
+
+    # 2. Batched perturbed pass through layers layer_idx .. L - 1 (chunked for bounded memory)
+    max_suffix_width = max(int(model.layer_widths[i + 1]) for i in range(layer_idx, num_layers))
+    elems_per_step = max(1, num_pixels * max_suffix_width)
+    chunk_size = max(1, min(num_steps, int(max_chunk_elements) // elems_per_step))
+
+    base_w = layer.weight.detach()  # (out_dim, in_dim)
+    orig_col = base_w[:, col_idx]   # (out_dim,)
+    bias_row = layer.bias.detach().view(1, 1, out_dim)
+    u_row = u.unsqueeze(0)          # (1, out_dim)
+
+    frame_chunks: list[torch.Tensor] = []
+    for start in range(0, num_steps, chunk_size):
+        d_chunk = delta_t[start : start + chunk_size]  # (C,)
+        c = int(d_chunk.numel())
+
+        # Exact perturbed weight batch W_batch[s] = W + delta_s * u @ e_col^T
+        W_batch = base_w.unsqueeze(0).expand(c, out_dim, in_dim).clone()
+        W_batch[:, :, col_idx] = orig_col.unsqueeze(0) + d_chunk.unsqueeze(1) * u_row
+
+        h_exp = h.unsqueeze(0).expand(c, num_pixels, in_dim)
+        pre = torch.bmm(h_exp, W_batch.transpose(1, 2)) + bias_row  # (C, P, out_dim)
+        h_s = pre.reshape(c * num_pixels, out_dim)
+
+        if is_layerized:
+            h_s = model._apply_layer_activation_inplace(layer_idx, h_s)
+        elif layer_idx < num_layers - 1:
+            h_s = F.relu(h_s)
+
+        for idx in range(layer_idx + 1, num_layers):
+            h_s = model.layers[idx](h_s)
+            if is_layerized:
+                h_s = model._apply_layer_activation_inplace(idx, h_s)
+            elif idx < num_layers - 1:
+                h_s = F.relu(h_s)
+
+        raw_out = (
+            h_s.reshape(c, num_pixels, model.num_outputs)
+            .transpose(1, 2)
+            .reshape(c, model.num_outputs, size, size)
+        )
+        frame_chunks.append(model.renderer._map_color(raw_out).detach().cpu())
+
+    if len(frame_chunks) == 1:
+        return frame_chunks[0]
+    return torch.cat(frame_chunks, dim=0)
 
 
 @torch.no_grad()
@@ -1100,37 +1201,113 @@ def run_layer_column_sweeps(
     )
 
     base_img = model(render_size=size).detach()  # (1, 3, H, W)
-    z0 = F.normalize(encoder.encode(base_img).detach().float().cpu(), p=2, dim=-1)[0]
-    base_sym_energy, _ = _rgb_bilateral_symmetry_energy(base_img[0].cpu())
+    base_img_cpu = base_img[0].cpu()
+    base_sym_energy, _ = _rgb_bilateral_symmetry_energy(base_img_cpu)
 
-    per_sweep: list[LayerColumnSweepMetrics] = []
-    for s_idx, (layer_idx, col_idx, u) in enumerate(sampled):
-        frames = sweep_layer_column(
+    # Reuse base_img encoding & jitter_var for every delta == 0.0 slot across all sweeps
+    zero_mask = delta_t == 0.0
+    has_zero = bool(zero_mask.any().item())
+    nonzero_idx = (~zero_mask).nonzero(as_tuple=True)[0]
+    zero_idx = zero_mask.nonzero(as_tuple=True)[0]
+    num_steps = int(delta_t.shape[0])
+
+    if has_zero:
+        base_enc = encoder.encode_with_jitter(
+            base_img,
+            num_views=jitter_views,
+            max_shift_px=jitter_max_shift_px,
+        )
+        base_emb_cpu = base_enc.embeddings.detach().float().cpu()[0]
+        base_jit_cpu = (
+            base_enc.jitter_var.detach().float().cpu()[0]
+            if base_enc.jitter_var is not None
+            else None
+        )
+        z0 = F.normalize(base_emb_cpu.unsqueeze(0), p=2, dim=-1)[0]
+    else:
+        base_emb_cpu = None
+        base_jit_cpu = None
+        z0 = F.normalize(encoder.encode(base_img).detach().float().cpu(), p=2, dim=-1)[0]
+
+    # Render all sweeps via prefix-cached batched column sweeps and batch encoder calls
+    all_frames: list[torch.Tensor] = [
+        sweep_layer_column(
             model=model,
             layer_idx=layer_idx,
             col_idx=col_idx,
             direction=u,
             deltas=delta_t,
             render_size=size,
-        )  # (S, 3, H, W) on CPU
-
-        encoded = encoder.encode_with_jitter(
-            frames,
-            num_views=jitter_views,
-            max_shift_px=jitter_max_shift_px,
         )
-        m = compute_sweep_metrics(encoded.embeddings, encoded.jitter_var)
+        for layer_idx, col_idx, u in sampled
+    ]
 
-        z_unit = F.normalize(encoded.embeddings.detach().float().cpu(), p=2, dim=-1)
+    num_nonzero = int(nonzero_idx.numel())
+    if num_nonzero > 0:
+        nz_frames_all = torch.cat([fr.index_select(0, nonzero_idx) for fr in all_frames], dim=0)
+        enc_chunk_size = 64
+        nz_emb_parts: list[torch.Tensor] = []
+        nz_jit_parts: list[torch.Tensor] = []
+        has_jit = False
+        for start in range(0, int(nz_frames_all.shape[0]), enc_chunk_size):
+            batch_enc = encoder.encode_with_jitter(
+                nz_frames_all[start : start + enc_chunk_size],
+                num_views=jitter_views,
+                max_shift_px=jitter_max_shift_px,
+            )
+            nz_emb_parts.append(batch_enc.embeddings.detach().float().cpu())
+            if batch_enc.jitter_var is not None:
+                has_jit = True
+                nz_jit_parts.append(batch_enc.jitter_var.detach().float().cpu())
+        nz_embs_all = torch.cat(nz_emb_parts, dim=0)
+        nz_jits_all = torch.cat(nz_jit_parts, dim=0) if has_jit else None
+    else:
+        nz_embs_all = None
+        nz_jits_all = None
+
+    per_sweep: list[LayerColumnSweepMetrics] = []
+    for s_idx, ((layer_idx, col_idx, u), frames) in enumerate(zip(sampled, all_frames)):
+        if has_zero:
+            assert base_emb_cpu is not None
+            embed_dim = int(base_emb_cpu.shape[-1])
+            embs = torch.empty((num_steps, embed_dim), dtype=torch.float32)
+            embs[zero_idx] = base_emb_cpu
+            if num_nonzero > 0:
+                assert nz_embs_all is not None
+                embs[nonzero_idx] = nz_embs_all[s_idx * num_nonzero : (s_idx + 1) * num_nonzero]
+            if base_jit_cpu is not None or nz_jits_all is not None:
+                jits: torch.Tensor | None = torch.empty((num_steps,), dtype=torch.float32)
+                assert base_jit_cpu is not None
+                jits[zero_idx] = base_jit_cpu
+                if num_nonzero > 0:
+                    assert nz_jits_all is not None
+                    jits[nonzero_idx] = nz_jits_all[s_idx * num_nonzero : (s_idx + 1) * num_nonzero]
+            else:
+                jits = None
+        else:
+            assert nz_embs_all is not None
+            embs = nz_embs_all[s_idx * num_steps : (s_idx + 1) * num_steps]
+            jits = (
+                nz_jits_all[s_idx * num_steps : (s_idx + 1) * num_steps]
+                if nz_jits_all is not None
+                else None
+            )
+
+        m = compute_sweep_metrics(embs, jits)
+
+        z_unit = F.normalize(embs, p=2, dim=-1)
         cos_to_base = (z_unit @ z0).clamp(-1.0, 1.0)
         min_id_ret = float(cos_to_base.min().item())
         mean_id_ret = float(cos_to_base.mean().item())
         pixel_range = float((frames[-1] - frames[0]).abs().mean().item())
         # Also detect non-monotonic pixel excursions relative to base frame
-        max_pix_diff = float((frames - base_img[0].cpu().unsqueeze(0)).abs().mean(dim=(1, 2, 3)).max().item())
+        max_pix_diff = float((frames - base_img_cpu.unsqueeze(0)).abs().mean(dim=(1, 2, 3)).max().item())
         is_active = bool(max(pixel_range, max_pix_diff) > active_pixel_eps)
 
-        frame_syms = [_rgb_bilateral_symmetry_energy(frames[k])[0] for k in range(frames.shape[0])]
+        frame_syms = [
+            base_sym_energy if bool(zero_mask[k].item()) else _rgb_bilateral_symmetry_energy(frames[k])[0]
+            for k in range(frames.shape[0])
+        ]
         mean_sym = sum(frame_syms) / len(frame_syms)
         max_sym = max(frame_syms)
         sym_degs = [max(0.0, es - base_sym_energy) for es in frame_syms]
@@ -1285,7 +1462,21 @@ def _deduplicate_novel_maps(
     identity pass-through copies of inputs or earlier hidden neurons are excluded,
     matching Kumar et al. (2025) Fig. 5a / Fig. 11 green borders.
     """
-    seen_vecs: list[torch.Tensor] = []
+    max_k = int(seed_input_maps.shape[0]) + sum(int(lmap.shape[0]) for lmap in layer_maps)
+    if seed_input_maps.shape[0] > 0:
+        num_pixels = int(seed_input_maps[0].numel())
+        buf_device = seed_input_maps.device
+    else:
+        num_pixels = 0
+        buf_device = torch.device("cpu")
+        for lmap in layer_maps:
+            if lmap.shape[0] > 0:
+                num_pixels = int(lmap[0].numel())
+                buf_device = lmap.device
+                break
+
+    seen_buf = torch.empty((max_k, num_pixels), dtype=torch.float32, device=buf_device)
+    num_seen = 0
 
     def _normalize_vec(m: torch.Tensor) -> torch.Tensor | None:
         v = m.reshape(-1).float()
@@ -1301,7 +1492,8 @@ def _deduplicate_novel_maps(
     for idx in range(seed_input_maps.shape[0]):
         nv = _normalize_vec(seed_input_maps[idx])
         if nv is not None:
-            seen_vecs.append(nv)
+            seen_buf[num_seen].copy_(nv)
+            num_seen += 1
 
     novel_masks: list[torch.Tensor] = []
     per_layer_counts: list[int] = []
@@ -1315,14 +1507,14 @@ def _deduplicate_novel_maps(
             nv = _normalize_vec(lmap[j])
             if nv is None:
                 continue
-            if seen_vecs:
-                seen_mat = torch.stack(seen_vecs, dim=0)  # (K, P)
-                max_abs_rho = float((seen_mat @ nv).abs().max().item())
+            if num_seen > 0:
+                max_abs_rho = float((seen_buf[:num_seen] @ nv).abs().max().item())
             else:
                 max_abs_rho = 0.0
             if max_abs_rho <= corr_threshold:
                 mask_l[j] = True
-                seen_vecs.append(nv)
+                seen_buf[num_seen].copy_(nv)
+                num_seen += 1
                 count_l += 1
                 total_novel += 1
         novel_masks.append(mask_l)

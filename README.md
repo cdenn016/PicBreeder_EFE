@@ -71,7 +71,7 @@ pip install -e ".[dev]"
 
 ### Run Unit & Integration Tests
 ```bash
-pytest  # 112/112 unit & integration tests
+pytest  # 136/136 unit & integration tests
 ```
 
 ### Phase 3: Mandatory Observer Sanity Checks
@@ -521,6 +521,21 @@ Run the resumable overnight CPU suite (**5 regimes × 5 seeds × 500 generations
 python scripts/run_overnight_cpu.py --seeds 42 137 256 512 1024 --generations 500 --render-size 112 --pop-size 48 --num-parents 12 --jitter-views 1 --threads 12 --resume
 ```
 
+### Performance Optimizations
+Core rendering, weight/layer-column UFR diagnostics, long-horizon archive telemetry, and the interactive explorer include drop-in CPU/GPU optimizations verified for numerical parity in [`tests/test_wave3_perf.py`](tests/test_wave3_perf.py):
+
+| Component / Optimization | Before | After | Speedup / Impact |
+| :--- | ---: | ---: | :--- |
+| **`CPPNRenderer.render_batch`** (`B=48, 112×112`, deep `28.1N/17D` pop) | `2,119.5 ms` | **`122.2 ms`** | **`17.3×`** (depth-ordered layout, 0 GPU→CPU syncs, diff $\le 1.01\times 10^{-6}$) |
+| **`sweep_single_weight` via `render_weight_batch`** (`S=21, 112×112`) | `428.1 ms` | **`31.0 ms`** | **`13.8×`** (zero-clone batched weights, single topo sort; `sweep_weight_direction` `2.37×`) |
+| **Prefix-cached `sweep_layer_column`** (`L=12, mid=6, S=17, 112×112`) | `185.9 / 83.7 ms` | **`32.4 / 23.3 ms`** | **`5.74×`** (`LayerizedCPPN`) / **`3.59×`** (`ReLUCPPN`), batched suffix `bmm` |
+| **`IncrementalArchiveStats` Telemetry** (Gen-2000, `N=24,000`, DINOv2+CLIP) | `227.0 ms` | **`44.4 ms`** | **`5.1×`** (doubling buffer, `float64` Chan covariance, zero-copy revisit) |
+| **Web Explorer Per-Gen PNG Cache** (`12 × 112px` hybrid grid) | `42.2 ms` | **`0.47 / 0.58 ms`** | **`90.1×`** (`/star`) / **`73.0×`** (`/lambda`), 0 PIL PNG re-encodes |
+| **Shared `CLIPTextModelWithProjection` Cache** (`CLIPTextEncoderCache`) | `151.3M` params / load | **`63.4M` params** | **58% fewer params**, 0 redundant vision-tower loads (`max_abs_diff = 0.0`) |
+| **Lazy `transformers` Import & Colab T4 CUDA FP16 Fallback** (`encoder/*.py`) | Eager load / BF16-only | **Deferred / Auto AMP** | Zero HF import overhead on pure CPPN workflows; automatic **CUDA FP16** fallback on T4/V100/P100 |
+
+Additional zero-overhead fast paths include `@lru_cache` sub-pixel shift grids, DINOv2-only cached preseeds across cascading bursts, zero-clone rejection checks in `MultiNicheBranchingArchive.insert`, single-view CLIP scoring when `use_eot=False`, winner-only DINOv2 encoding when `lambda_epi=0.0`, and on-device parameter snapshots during dense twin training.
+
 ---
 
 ## 17. LaTeX Preprint
@@ -551,9 +566,34 @@ EFE_Picbreeder/
 ├── PHASE12B_PICBREEDER_BASIS_REPORT.md # Phase 12B Picbreeder-exact [-1, 1] basis evaluation report
 ├── PHASE12C_CASCADING_REPORT.md      # Phase 12C closed-loop cascading exaptation report
 ├── pyproject.toml                    # Package metadata & dependencies
+├── LICENSE                           # MIT License
+├── CITATION.cff                      # Machine-readable citation metadata
 ├── configs/                          # YAML experiment configs (RFF-BLR, Picbreeder-exact, Semantic Branching, RND, baselines)
 ├── notebooks/                        # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)
 ├── src/efe_picbreeder/               # Core package (cppn, encoder, observer, engine, diagnostics, app)
 ├── scripts/                          # CLI runners (evolution, sanity checks, ablations, phases 5-12C, overnight CPU, explorer)
-└── tests/                            # Pytest suite (112 tests)
+└── tests/                            # Pytest suite (136 tests)
 ```
+
+---
+
+## 19. Citation
+
+If you use this software or experimental suite in your research, please cite it using [`CITATION.cff`](CITATION.cff):
+
+```bibtex
+@software{efe_picbreeder_2026,
+  author  = {cdenn016},
+  title   = {EFE-Picbreeder: Expected Free Energy (BALD)-Driven Automated Picbreeder},
+  year    = {2026},
+  version = {0.1.0},
+  url     = {https://github.com/cdenn016/PicBreeder_EFE},
+  license = {MIT}
+}
+```
+
+---
+
+## 20. License
+
+This project is released under the **MIT License** — see [`LICENSE`](LICENSE) for details.

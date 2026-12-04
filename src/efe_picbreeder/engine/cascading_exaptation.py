@@ -59,13 +59,10 @@ from efe_picbreeder.cppn import (
 from efe_picbreeder.diagnostics import (
     RunLogger,
     compute_cppn_complexity,
-    effective_rank,
-    koleo_entropy,
-    mean_pairwise_cosine_distance,
-    revisit_rate,
     save_generation_grid,
     save_summary_dashboard,
 )
+from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
 from efe_picbreeder.encoder import BaseEncoder, EncodedBatch, MultiBackboneEncoder
 from efe_picbreeder.engine.branching_archive import (
     MultiNicheBranchingArchive,
@@ -85,9 +82,10 @@ from efe_picbreeder.observer.semantic_efe import (
     ABSTRACT_CONTROL_PROMPTS_10,
     CONCRETE_CONCEPT_LABELS_64,
     CONCRETE_CONCEPT_PROMPTS_64,
+    EoTSemanticBatchDetails,
     EoTSemanticEfeObserver,
-    _extract_clip_view_embeddings,
-    compute_eot_pragmatic_utility,
+    _extract_dino_subbatch,
+    get_clip_text_encoder_cache,
 )
 
 
@@ -796,15 +794,11 @@ class CascadingExaptationRunner:
             max_frontier_size=resolved_frontier,
         )
 
-        # Pre-seed outer DINOv2 RFF-BLR on trivial stimuli
+        self._cached_trivial_dino_batch: EncodedBatch | None = None
+
+        # Pre-seed outer DINOv2 RFF-BLR on trivial stimuli (DINOv2 only; cached for bursts)
         if cfg.observer.preseed_trivial:
-            trivial_imgs = make_trivial_stimuli(
-                render_size=cfg.cppn.render_size,
-                device=self.device,
-                seed=cfg.evolution.seed,
-            )
-            trivial_batch = self._encode_images(trivial_imgs)
-            self.observer.preseed(trivial_batch)
+            self.observer.preseed(self._get_cached_trivial_dino_batch())
 
         self._config_dict = cfg.to_dict()
         self._config_dict["cascading"] = self.casc_cfg.to_dict()
@@ -826,12 +820,17 @@ class CascadingExaptationRunner:
         self._last_burst_gen: int = -10_000
         self._last_injected_pop_count: int = 0
 
-        # Evaluation & archive telemetry
+        # Evaluation & incremental archive telemetry
         self.total_outer_evals: int = 0
         self.total_burst_evals: int = 0
-        self._archive_dino_embeddings: list[torch.Tensor] = []
-        self._archive_clip_embeddings: list[torch.Tensor] = []
-        self._archive_gens: list[int] = []
+        self._dino_archive = IncrementalArchiveStats(
+            dim=int(getattr(self.encoder, "dino_dim", self.observer.dino_dim)),
+            initial_capacity=256,
+        )
+        self._clip_archive = IncrementalArchiveStats(
+            dim=int(getattr(self.encoder, "clip_dim", self.observer.clip_dim)),
+            initial_capacity=256,
+        )
         self._all_winner_margins: list[float] = []
         self._all_winner_u_eot: list[float] = []
         self._all_winner_u_var: list[float] = []
@@ -840,18 +839,97 @@ class CascadingExaptationRunner:
     def total_evals(self) -> int:
         return int(self.total_outer_evals + self.total_burst_evals)
 
-    def _encode_images(self, images: torch.Tensor) -> EncodedBatch:
+    def _encode_with_encoder(self, enc: BaseEncoder, images: torch.Tensor) -> EncodedBatch:
         use_jitter = (
             self.cfg.encoder.jitter_views >= 1
             and self.cfg.encoder.jitter_max_shift_px > 0.0
         )
         if use_jitter:
-            return self.encoder.encode_with_jitter(
+            return enc.encode_with_jitter(
                 images,
                 num_views=self.cfg.encoder.jitter_views,
                 max_shift_px=self.cfg.encoder.jitter_max_shift_px,
             )
-        return self.encoder.encode_with_jitter(images, num_views=0, max_shift_px=0.0)
+        return enc.encode_with_jitter(images, num_views=0, max_shift_px=0.0)
+
+    def _encode_images(self, images: torch.Tensor) -> EncodedBatch:
+        return self._encode_with_encoder(self.encoder, images)
+
+    def _get_cached_trivial_dino_batch(self) -> EncodedBatch:
+        """Encode trivial stimuli through DINOv2 once and cache across all cascading bursts."""
+        if self._cached_trivial_dino_batch is None:
+            trivial_imgs = make_trivial_stimuli(
+                render_size=self.cfg.cppn.render_size,
+                device=self.device,
+                seed=self.cfg.evolution.seed,
+            )
+            dino_sub = getattr(self.encoder, "dinov2", None)
+            if isinstance(dino_sub, BaseEncoder):
+                self._cached_trivial_dino_batch = self._encode_with_encoder(dino_sub, trivial_imgs)
+            else:
+                trivial_enc = self._encode_images(trivial_imgs)
+                self._cached_trivial_dino_batch = _extract_dino_subbatch(
+                    trivial_enc, int(self.observer.dino_dim)
+                )
+        return self._cached_trivial_dino_batch
+
+    def _encode_and_score_population(
+        self, images: torch.Tensor
+    ) -> tuple[EncodedBatch | None, EoTSemanticBatchDetails, float, float, bool]:
+        """Encode population images and score with ``EoTSemanticEfeObserver``.
+
+        Applies fast paths for ``use_eot=False`` (single-view CLIP) and
+        ``lambda_epi == 0.0`` (skip full-pop DINOv2; encode only ``M`` winners).
+        """
+        dino_sub = getattr(self.encoder, "dinov2", None)
+        clip_sub = getattr(self.encoder, "clip", None)
+        can_split = (
+            isinstance(dino_sub, BaseEncoder)
+            and isinstance(clip_sub, BaseEncoder)
+            and isinstance(self.observer, EoTSemanticEfeObserver)
+        )
+        use_eot = bool(getattr(self.observer, "use_eot", True))
+        skip_dino = float(getattr(self.observer, "lambda_epi", 1.0)) == 0.0
+
+        if not can_split or (use_eot and not skip_dino):
+            t0 = time.perf_counter()
+            encoded = self._encode_images(images)
+            encode_ms = (time.perf_counter() - t0) * 1000.0
+            t0 = time.perf_counter()
+            details = self.observer.score_detailed(encoded)
+            score_ms = (time.perf_counter() - t0) * 1000.0
+            return encoded, details, encode_ms, score_ms, False
+
+        use_jitter = (
+            self.cfg.encoder.jitter_views >= 1
+            and self.cfg.encoder.jitter_max_shift_px > 0.0
+        )
+        t0 = time.perf_counter()
+        if use_eot and use_jitter:
+            clip_batch = clip_sub.encode_with_jitter(
+                images,
+                num_views=self.cfg.encoder.jitter_views,
+                max_shift_px=self.cfg.encoder.jitter_max_shift_px,
+            )
+            clip_views = (
+                clip_batch.view_embeddings
+                if clip_batch.view_embeddings is not None
+                else clip_batch.embeddings.unsqueeze(1)
+            )
+        else:
+            clip_views = clip_sub.encode(images).unsqueeze(1)
+
+        dino_batch: EncodedBatch | None
+        if skip_dino:
+            dino_batch = None
+        else:
+            dino_batch = self._encode_with_encoder(dino_sub, images)
+        encode_ms = (time.perf_counter() - t0) * 1000.0
+
+        t0 = time.perf_counter()
+        details = self.observer.score_split(dino_batch=dino_batch, clip_views=clip_views)
+        score_ms = (time.perf_counter() - t0) * 1000.0
+        return dino_batch, details, encode_ms, score_ms, skip_dino
 
     def _get_or_create_critic(self, target_concept: str) -> DetailAwareEoTCritic:
         if target_concept in self._critics_cache:
@@ -860,7 +938,7 @@ class CascadingExaptationRunner:
             critic = self._critic_factory(target_concept)
         else:
             if self._text_cache is None:
-                self._text_cache = CLIPTextEncoderCache(
+                self._text_cache = get_clip_text_encoder_cache(
                     model_name=self.clip_model_name,
                     device=self.device,
                 )
@@ -967,6 +1045,11 @@ class CascadingExaptationRunner:
         burst_res = burst_runner.run(
             stepping_stone=source_stone,
             run_name=f"burst_{burst_id:02d}_g{gen:03d}_{target_concept.replace(' ', '_')}",
+            preseed_dino_batch=(
+                self._get_cached_trivial_dino_batch()
+                if self.casc_cfg.burst_preseed_trivial
+                else None
+            ),
         )
         burst_evals = int(self.casc_cfg.burst_generations * self.casc_cfg.burst_pop_size)
         self.total_burst_evals += burst_evals
@@ -1006,28 +1089,16 @@ class CascadingExaptationRunner:
         outer_dino = elite_det.dino_embeddings[0]
         outer_clip = elite_det.clip_embeddings[0]
 
-        # Specific target-concept margin under outer 64-concept bank
+        # Specific target-concept margin under outer 64-concept bank (reusing obj_sims_mean/abs_sims_mean)
         target_margin = outer_eot_margin
-        if target_concept in self.observer.concept_labels:
+        if (
+            target_concept in self.observer.concept_labels
+            and elite_det.obj_sims_mean is not None
+            and elite_det.abs_sims_mean is not None
+        ):
             t_idx = self.observer.concept_labels.index(target_concept)
-            dino_dim = int(getattr(self.encoder, "dino_dim"))
-            clip_dim = int(getattr(self.encoder, "clip_dim"))
-            clip_views = _extract_clip_view_embeddings(elite_enc, dino_dim, clip_dim)
-            if self.observer.use_eot:
-                prag_views = clip_views
-                effective_gamma_amb = self.gamma_amb
-            else:
-                prag_views = clip_views[:, :1, :]
-                effective_gamma_amb = 0.0
-            eot_out = compute_eot_pragmatic_utility(
-                prag_views.to(self.observer.device),
-                self.observer.object_text_embeds,
-                self.observer.abstract_text_embeds,
-                tau=self.tau,
-                gamma_amb=effective_gamma_amb,
-            )
-            target_sim = float(eot_out["obj_sims_mean"][0, t_idx].item())
-            max_abs = float(eot_out["abs_sims_mean"][0].max().item())
+            target_sim = float(elite_det.obj_sims_mean[0, t_idx].item())
+            max_abs = float(elite_det.abs_sims_mean[0].max().item())
             target_margin = target_sim - max_abs
 
         # Inject refined elite into the global MultiNicheBranchingArchive
@@ -1359,42 +1430,45 @@ class CascadingExaptationRunner:
             render_ms = (time.perf_counter() - t0) * 1000.0
             self.total_outer_evals += len(self.population)
 
-            # 2. Encode with spatial jitter (base + V shifted views)
-            t0 = time.perf_counter()
-            encoded = self._encode_images(images)
-            encode_ms = (time.perf_counter() - t0) * 1000.0
-
-            # 3. Score with outer EoT-Hardened Semantic EFE Observer
-            t0 = time.perf_counter()
-            details = self.observer.score_detailed(encoded)
+            # 2-3. Encode (with fast paths for use_eot=False / lambda_epi=0.0) & score
+            encoded_for_update, details, encode_ms, score_ms, deferred_dino = (
+                self._encode_and_score_population(images)
+            )
             scores = details.scores
 
             # 4. Scale-invariant Boltzmann Gumbel-top-M parent selection
+            t_post0 = time.perf_counter()
             sel = boltzmann_select(scores.score, self.cfg.selection, generator=self.torch_gen)
             winner_idx = sel.parent_indices
+            winner_set = set(winner_idx)
+
+            # When lambda_epi == 0.0 skipped full-pop DINOv2 encoding, encode only the M winners
+            if deferred_dino:
+                t_enc_w0 = time.perf_counter()
+                dino_sub = getattr(self.encoder, "dinov2")
+                winner_dino_dev = dino_sub.encode(images[winner_idx])
+                encode_ms += (time.perf_counter() - t_enc_w0) * 1000.0
+                winner_dino = winner_dino_dev.detach().float().cpu()
+                details.dino_embeddings[winner_idx] = winner_dino
+                update_batch = EncodedBatch(embeddings=winner_dino_dev)
+                update_indices: list[int] | None = None
+            else:
+                winner_dino = details.dino_embeddings[winner_idx]
+                assert encoded_for_update is not None
+                update_batch = encoded_for_update
+                update_indices = winner_idx
 
             # 5. Revisit rate on DINOv2 embeddings BEFORE appending current winners
-            winner_dino = details.dino_embeddings[winner_idx]
             winner_clip = details.clip_embeddings[winner_idx]
-            arch_dino_prev = (
-                torch.cat(self._archive_dino_embeddings, dim=0)
-                if self._archive_dino_embeddings
-                else None
-            )
-            rev_rate = revisit_rate(
+            rev_rate = self._dino_archive.revisit_rate(
                 current_embeddings=winner_dino,
-                archive_embeddings=arch_dino_prev,
-                archive_gens=self._archive_gens,
                 current_gen=gen,
                 min_gen_gap=self.cfg.diagnostics.revisit_min_gen_gap,
                 cos_threshold=self.cfg.diagnostics.revisit_cos_threshold,
             )
 
-            self._archive_dino_embeddings.append(winner_dino)
-            self._archive_clip_embeddings.append(winner_clip)
-            self._archive_gens.extend([gen] * int(winner_dino.shape[0]))
-            full_dino = torch.cat(self._archive_dino_embeddings, dim=0)
-            full_clip = torch.cat(self._archive_clip_embeddings, dim=0)
+            self._dino_archive.append(winner_dino, gen=gen)
+            self._clip_archive.append(winner_clip, gen=gen)
 
             # 6. Update Multi-Niche Branching Archive + record cross-concept cascades
             candidate_indices = set(winner_idx)
@@ -1416,7 +1490,11 @@ class CascadingExaptationRunner:
                     u_eot=c_u_eot,
                     bald_score=float(details.raw_bald[idx].item()),
                     generation=gen,
-                    dino_embedding=details.dino_embeddings[idx],
+                    dino_embedding=(
+                        details.dino_embeddings[idx]
+                        if (not deferred_dino or idx in winner_set)
+                        else None
+                    ),
                     clip_embedding=details.clip_embeddings[idx],
                 )
                 if res["new_concept"]:
@@ -1447,8 +1525,8 @@ class CascadingExaptationRunner:
                 self._all_winner_u_var.append(float(details.u_var[idx].item()))
 
             # 7. Online posterior update on selected winners
-            obs_stats = self.observer.update(encoded, winner_idx, generation=gen)
-            observer_ms = (time.perf_counter() - t0) * 1000.0
+            obs_stats = self.observer.update(update_batch, update_indices, generation=gen)
+            observer_ms = score_ms + (time.perf_counter() - t_post0) * 1000.0
 
             # 8. Automatic Opportunistic Burst Trigger (only if outer gens remain to receive feedback)
             burst_triggered_concept: str | None = None
@@ -1477,11 +1555,11 @@ class CascadingExaptationRunner:
             epi_t = scores.epistemic.detach().float().cpu()
             alea_t = scores.aleatoric.detach().float().cpu()
 
-            dino_erank = effective_rank(full_dino)
-            dino_koleo = koleo_entropy(full_dino)
-            dino_cos = mean_pairwise_cosine_distance(full_dino)
-            clip_erank = effective_rank(full_clip)
-            clip_koleo = koleo_entropy(full_clip)
+            dino_erank = self._dino_archive.effective_rank()
+            dino_koleo = self._dino_archive.koleo_entropy()
+            dino_cos = self._dino_archive.mean_pairwise_cosine_distance()
+            clip_erank = self._clip_archive.effective_rank()
+            clip_koleo = self._clip_archive.koleo_entropy()
 
             winner_margins = details.eot_margin[winner_idx]
             winner_pos_frac = float((winner_margins > 0.0).float().mean().item())
@@ -1543,7 +1621,7 @@ class CascadingExaptationRunner:
                 "clip_effective_rank": clip_erank,
                 "clip_koleo_entropy": clip_koleo,
                 "revisit_rate": rev_rate,
-                "archive_size": int(full_dino.shape[0]),
+                "archive_size": int(self._dino_archive.n),
                 "winner_eot_margin_mean": float(winner_margins.mean().item()),
                 "winner_eot_margin_max": float(winner_margins.max().item()),
                 "winner_positive_margin_frac": winner_pos_frac,
@@ -1607,9 +1685,9 @@ class CascadingExaptationRunner:
                         "speciator": self.speciator.state_dict(),
                         "observer": self.observer.state_dict(),
                         "archive": self.archive.state_dict(),
-                        "archive_dino_embeddings": full_dino,
-                        "archive_clip_embeddings": full_clip,
-                        "archive_gens": list(self._archive_gens),
+                        "archive_dino_embeddings": self._dino_archive.archive_tensor().clone(),
+                        "archive_clip_embeddings": self._clip_archive.archive_tensor().clone(),
+                        "archive_gens": self._dino_archive.gens_list(),
                         "all_winner_margins": list(self._all_winner_margins),
                         "all_winner_u_eot": list(self._all_winner_u_eot),
                         "all_winner_u_var": list(self._all_winner_u_var),

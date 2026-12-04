@@ -334,29 +334,80 @@ def compute_eot_pragmatic_utility(
     }
 
 
+class CLIPTextEncoderCache:
+    """Shared frozen CLIP text-only encoder with per-prompt embedding cache.
+
+    Loads ``CLIPTextModelWithProjection`` + ``CLIPTokenizer`` (omitting the vision
+    tower entirely, saving ~350 MB RAM/VRAM per load) and caches L2-normalized CPU
+    text embeddings across repeated concept/template queries.
+    """
+
+    def __init__(
+        self,
+        model_name: str = "openai/clip-vit-base-patch32",
+        device: str | torch.device = "cpu",
+    ) -> None:
+        from transformers import CLIPTextModelWithProjection, CLIPTokenizer
+
+        self.model_name = str(model_name)
+        self.device = torch.device(device)
+        self.tokenizer = CLIPTokenizer.from_pretrained(self.model_name)
+        self.model = CLIPTextModelWithProjection.from_pretrained(self.model_name)
+        self.model.eval()
+        for p in self.model.parameters():
+            p.requires_grad_(False)
+        self.model.to(self.device)
+        self._cache: dict[str, torch.Tensor] = {}
+
+    @torch.no_grad()
+    def encode_texts(self, prompts: Sequence[str]) -> torch.Tensor:
+        """Encode ``prompts`` into L2-normalized ``(K, D)`` float32 CPU tensors."""
+        prompt_list = [str(p) for p in prompts]
+        if not prompt_list:
+            raise ValueError("prompts must be non-empty.")
+        missing = [p for p in dict.fromkeys(prompt_list) if p not in self._cache]
+        if missing:
+            inputs = self.tokenizer(
+                missing,
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+            )
+            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            out = self.model(**inputs)
+            feats = out.text_embeds if hasattr(out, "text_embeds") else out[0]
+            feats_norm = F.normalize(feats.float(), p=2, dim=-1, eps=1e-12).detach().cpu()
+            for idx, text in enumerate(missing):
+                self._cache[text] = feats_norm[idx]
+        return torch.stack([self._cache[p] for p in prompt_list], dim=0)
+
+
+_GLOBAL_CLIP_TEXT_CACHE: dict[tuple[str, str], CLIPTextEncoderCache] = {}
+
+
+def get_clip_text_encoder_cache(
+    model_name: str = "openai/clip-vit-base-patch32",
+    device: str | torch.device = "cpu",
+) -> CLIPTextEncoderCache:
+    """Return a process-wide cached ``CLIPTextEncoderCache`` for ``(model_name, device)``."""
+    dev = torch.device(device)
+    key = (str(model_name), str(dev))
+    cache = _GLOBAL_CLIP_TEXT_CACHE.get(key)
+    if cache is None:
+        cache = CLIPTextEncoderCache(model_name=model_name, device=dev)
+        _GLOBAL_CLIP_TEXT_CACHE[key] = cache
+    return cache
+
+
 @torch.no_grad()
 def encode_clip_text_prototypes(
     prompts: Sequence[str],
     model_name: str = "openai/clip-vit-base-patch32",
     device: str | torch.device = "cpu",
 ) -> torch.Tensor:
-    """Encode a list of text prompts with frozen CLIP into ``(K, D)`` unit vectors."""
-    from transformers import CLIPModel, CLIPProcessor
-
-    dev = torch.device(device)
-    processor = CLIPProcessor.from_pretrained(model_name)
-    model = CLIPModel.from_pretrained(model_name)
-    model.eval()
-    for p in model.parameters():
-        p.requires_grad_(False)
-    model.to(dev)
-
-    inputs = processor(text=list(prompts), return_tensors="pt", padding=True, truncation=True)
-    inputs = {k: v.to(dev) for k, v in inputs.items()}
-    feats = model.get_text_features(**inputs)
-    if not isinstance(feats, torch.Tensor):
-        feats = feats.text_embeds if hasattr(feats, "text_embeds") else feats.pooler_output
-    return F.normalize(feats.float(), p=2, dim=-1, eps=1e-12).detach().cpu()
+    """Encode a list of text prompts with frozen text-only CLIP into ``(K, D)`` unit vectors."""
+    cache = get_clip_text_encoder_cache(model_name=model_name, device=device)
+    return cache.encode_texts(prompts)
 
 
 def _extract_dino_subbatch(batch: EncodedBatch, dino_dim: int) -> EncodedBatch:
@@ -408,6 +459,8 @@ class EoTSemanticBatchDetails:
     max_abs_sim: torch.Tensor
     dino_embeddings: torch.Tensor
     clip_embeddings: torch.Tensor
+    obj_sims_mean: torch.Tensor | None = None
+    abs_sims_mean: torch.Tensor | None = None
 
 
 class EoTSemanticEfeObserver(BaseObserver):
@@ -447,7 +500,6 @@ class EoTSemanticEfeObserver(BaseObserver):
         use_eot: bool = True,
     ) -> None:
         self.dino_dim = int(dino_dim)
-        self.clip_dim = int(clip_dim)
         self.lambda_epi = float(lambda_epi)
         self.lambda_prag = float(lambda_prag)
         self.use_eot = bool(use_eot)
@@ -460,6 +512,11 @@ class EoTSemanticEfeObserver(BaseObserver):
             p=2,
             dim=-1,
             eps=1e-12,
+        )
+        self.clip_dim = (
+            int(self.object_text_embeds.shape[-1])
+            if self.object_text_embeds.ndim == 2 and int(self.object_text_embeds.shape[-1]) > 0
+            else int(clip_dim)
         )
         self.abstract_text_embeds = F.normalize(
             abstract_text_embeds.detach().to(device=self.device, dtype=torch.float32),
@@ -531,21 +588,61 @@ class EoTSemanticEfeObserver(BaseObserver):
         return self.rff_observer.preseed(dino_batch)
 
     @torch.no_grad()
-    def score_detailed(self, batch: EncodedBatch) -> EoTSemanticBatchDetails:
-        """Score a batch and return full per-candidate epistemic & EoT semantic diagnostics."""
-        out_device = batch.embeddings.device
-        out_dtype = batch.embeddings.dtype
+    def score_split(
+        self,
+        dino_batch: EncodedBatch | None,
+        clip_views: torch.Tensor,
+        out_device: torch.device | None = None,
+        out_dtype: torch.dtype | None = None,
+    ) -> EoTSemanticBatchDetails:
+        """Score pre-split DINOv2 and CLIP view embeddings without redundant backbone passes.
 
-        dino_batch = _extract_dino_subbatch(batch, self.dino_dim)
-        rff_scores = self.rff_observer.score(dino_batch)
+        When ``self.lambda_epi == 0.0`` and ``dino_batch is None``, skips the DINOv2
+        RFF-BLR forward pass entirely (callers can lazily encode only selected winners
+        for archive telemetry).
+        """
+        if clip_views.ndim == 2:
+            clip_views_3d = clip_views.unsqueeze(1)
+        elif clip_views.ndim == 3:
+            clip_views_3d = clip_views
+        else:
+            raise ValueError(
+                f"Expected 2D or 3D clip_views, got shape {tuple(clip_views.shape)}"
+            )
+        clip_views_norm = F.normalize(clip_views_3d.float(), p=2, dim=-1, eps=1e-12)
+        batch_size = int(clip_views_norm.shape[0])
 
-        clip_views = _extract_clip_view_embeddings(batch, self.dino_dim, self.clip_dim)
+        resolved_device = (
+            out_device
+            if out_device is not None
+            else (dino_batch.embeddings.device if dino_batch is not None else clip_views_norm.device)
+        )
+        resolved_dtype = (
+            out_dtype
+            if out_dtype is not None
+            else (dino_batch.embeddings.dtype if dino_batch is not None else clip_views_norm.dtype)
+        )
+
+        if dino_batch is not None:
+            rff_scores = self.rff_observer.score(dino_batch)
+            raw_bald = rff_scores.score.detach().to(device=self.device, dtype=torch.float32)
+            epistemic_t = rff_scores.epistemic.to(device=resolved_device, dtype=resolved_dtype)
+            aleatoric_t = rff_scores.aleatoric.to(device=resolved_device, dtype=resolved_dtype)
+            dino_embs_cpu = dino_batch.embeddings.detach().float().cpu()
+        else:
+            if self.lambda_epi != 0.0:
+                raise ValueError("dino_batch must be provided when lambda_epi != 0.0.")
+            raw_bald = torch.zeros(batch_size, device=self.device, dtype=torch.float32)
+            epistemic_t = torch.zeros(batch_size, device=resolved_device, dtype=resolved_dtype)
+            aleatoric_t = torch.zeros(batch_size, device=resolved_device, dtype=resolved_dtype)
+            dino_embs_cpu = torch.zeros((batch_size, self.dino_dim), dtype=torch.float32)
+
         if self.use_eot:
-            prag_views = clip_views
+            prag_views = clip_views_norm
             effective_gamma_amb = self.gamma_amb
         else:
             # Ablation mode: evaluate pragmatic score on only the single unperturbed view
-            prag_views = clip_views[:, :1, :]
+            prag_views = clip_views_norm[:, :1, :]
             effective_gamma_amb = 0.0
 
         eot_out = compute_eot_pragmatic_utility(
@@ -556,17 +653,16 @@ class EoTSemanticEfeObserver(BaseObserver):
             gamma_amb=effective_gamma_amb,
         )
 
-        raw_bald = rff_scores.score.detach().to(device=self.device, dtype=torch.float32)
         u_eot = eot_out["u_eot"].detach().to(device=self.device, dtype=torch.float32)
         u_mean = eot_out["u_mean"].detach().to(device=self.device, dtype=torch.float32)
         u_var = eot_out["u_var"].detach().to(device=self.device, dtype=torch.float32)
         eot_margin = eot_out["eot_margin"].detach().to(device=self.device, dtype=torch.float32)
 
-        bald_z = zscore_1d(raw_bald)
         u_eot_z = zscore_1d(u_eot)
         if self.lambda_epi == 0.0:
             neg_efe = self.lambda_prag * u_eot_z
         else:
+            bald_z = zscore_1d(raw_bald)
             neg_efe = self.lambda_epi * bald_z + self.lambda_prag * u_eot_z
 
         best_idx = eot_out["best_obj_idx"].detach().cpu()
@@ -588,9 +684,9 @@ class EoTSemanticEfeObserver(BaseObserver):
         }
 
         obs_scores = ObserverScores(
-            score=neg_efe.to(device=out_device, dtype=out_dtype),
-            epistemic=rff_scores.epistemic.to(device=out_device, dtype=out_dtype),
-            aleatoric=rff_scores.aleatoric.to(device=out_device, dtype=out_dtype),
+            score=neg_efe.to(device=resolved_device, dtype=resolved_dtype),
+            epistemic=epistemic_t,
+            aleatoric=aleatoric_t,
         )
         details = EoTSemanticBatchDetails(
             scores=obs_scores,
@@ -603,11 +699,25 @@ class EoTSemanticEfeObserver(BaseObserver):
             best_concept_labels=best_labels,
             max_obj_sim=eot_out["max_obj_sim"].detach().float().cpu(),
             max_abs_sim=eot_out["max_abs_sim"].detach().float().cpu(),
-            dino_embeddings=dino_batch.embeddings.detach().float().cpu(),
-            clip_embeddings=clip_views[:, 0, :].detach().float().cpu(),
+            dino_embeddings=dino_embs_cpu,
+            clip_embeddings=clip_views_norm[:, 0, :].detach().float().cpu(),
+            obj_sims_mean=eot_out["obj_sims_mean"].detach().float().cpu(),
+            abs_sims_mean=eot_out["abs_sims_mean"].detach().float().cpu(),
         )
         self.last_details = details
         return details
+
+    @torch.no_grad()
+    def score_detailed(self, batch: EncodedBatch) -> EoTSemanticBatchDetails:
+        """Score a batch and return full per-candidate epistemic & EoT semantic diagnostics."""
+        dino_batch = _extract_dino_subbatch(batch, self.dino_dim)
+        clip_views = _extract_clip_view_embeddings(batch, self.dino_dim, self.clip_dim)
+        return self.score_split(
+            dino_batch=dino_batch,
+            clip_views=clip_views,
+            out_device=batch.embeddings.device,
+            out_dtype=batch.embeddings.dtype,
+        )
 
     @torch.no_grad()
     def score(self, batch: EncodedBatch) -> ObserverScores:

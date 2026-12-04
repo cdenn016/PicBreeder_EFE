@@ -32,14 +32,11 @@ from efe_picbreeder.cppn import (
 from efe_picbreeder.diagnostics import (
     RunLogger,
     compute_cppn_complexity,
-    effective_rank,
-    koleo_entropy,
-    mean_pairwise_cosine_distance,
-    revisit_rate,
     save_generation_grid,
     save_lineage_tree,
     save_summary_dashboard,
 )
+from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
 from efe_picbreeder.encoder import (
     BaseEncoder,
     CLIPEncoder,
@@ -278,7 +275,12 @@ class EvolutionRunner:
                 device=self.device,
                 seed=cfg.evolution.seed,
             )
-            trivial_batch = self._encode_images(trivial_imgs)
+            # When using EoTSemanticEfeObserver with a dual encoder, preseed via DINOv2 only
+            dino_sub = getattr(self.encoder, "dinov2", None)
+            if hasattr(self.observer, "rff_observer") and isinstance(dino_sub, BaseEncoder):
+                trivial_batch = self._encode_with_encoder(dino_sub, trivial_imgs)
+            else:
+                trivial_batch = self._encode_images(trivial_imgs)
             self.observer.preseed(trivial_batch)
 
         out_dir = (
@@ -295,23 +297,25 @@ class EvolutionRunner:
             for _ in range(cfg.evolution.pop_size)
         ]
 
-        # Winner archive for cumulative coverage and revisit diagnostics
-        self._archive_embeddings: list[torch.Tensor] = []
-        self._archive_gens: list[int] = []
+        # Incremental winner archive for O(1)-append coverage and revisit diagnostics
+        self._archive_stats = IncrementalArchiveStats(dim=self.encoder.dim, initial_capacity=256)
 
-    def _encode_images(self, images: torch.Tensor) -> EncodedBatch:
+    def _encode_with_encoder(self, enc: BaseEncoder, images: torch.Tensor) -> EncodedBatch:
         use_jitter = (
             self.cfg.encoder.alpha_jit > 0.0
             and self.cfg.encoder.jitter_views >= 1
             and self.cfg.encoder.jitter_max_shift_px > 0.0
         )
         if use_jitter:
-            return self.encoder.encode_with_jitter(
+            return enc.encode_with_jitter(
                 images,
                 num_views=self.cfg.encoder.jitter_views,
                 max_shift_px=self.cfg.encoder.jitter_max_shift_px,
             )
-        return self.encoder.encode_with_jitter(images, num_views=1, max_shift_px=0.0)
+        return enc.encode_with_jitter(images, num_views=1, max_shift_px=0.0)
+
+    def _encode_images(self, images: torch.Tensor) -> EncodedBatch:
+        return self._encode_with_encoder(self.encoder, images)
 
     def run(self, verbose: bool = True, on_generation_end: Any = None) -> dict[str, Any]:
         """Run evolution for ``cfg.evolution.generations`` generations."""
@@ -345,26 +349,14 @@ class EvolutionRunner:
 
             # 5. Revisit rate against >min_gen_gap old archive BEFORE appending current winners
             winner_z = encoded.embeddings[winner_idx].detach().cpu()
-            if self._archive_embeddings:
-                arch_tensor = torch.cat(self._archive_embeddings, dim=0)
-            else:
-                arch_tensor = None
-            rev_rate = revisit_rate(
+            rev_rate = self._archive_stats.revisit_rate(
                 current_embeddings=winner_z,
-                archive_embeddings=arch_tensor,
-                archive_gens=self._archive_gens,
                 current_gen=gen,
                 min_gen_gap=self.cfg.diagnostics.revisit_min_gen_gap,
                 cos_threshold=self.cfg.diagnostics.revisit_cos_threshold,
             )
 
-            self._archive_embeddings.append(winner_z)
-            self._archive_gens.extend([gen] * int(winner_z.shape[0]))
-            full_arch = (
-                torch.cat([arch_tensor, winner_z], dim=0)
-                if arch_tensor is not None
-                else winner_z
-            )
+            self._archive_stats.append(winner_z, gen=gen)
 
             # 6. Online posterior update on selected winners O_{S_t}
             obs_stats = self.observer.update(encoded, winner_idx, generation=gen)
@@ -378,9 +370,9 @@ class EvolutionRunner:
             epi_t = scores.epistemic.detach().float().cpu()
             alea_t = scores.aleatoric.detach().float().cpu()
 
-            cov_erank = effective_rank(full_arch)
-            cov_koleo = koleo_entropy(full_arch)
-            cov_cos = mean_pairwise_cosine_distance(full_arch)
+            cov_erank = self._archive_stats.effective_rank()
+            cov_koleo = self._archive_stats.koleo_entropy()
+            cov_cos = self._archive_stats.mean_pairwise_cosine_distance()
 
             wall_s = time.perf_counter() - t_run_start
             record: dict[str, Any] = {
@@ -409,7 +401,7 @@ class EvolutionRunner:
                 "koleo_entropy": cov_koleo,
                 "pairwise_cos_dist": cov_cos,
                 "revisit_rate": rev_rate,
-                "archive_size": int(full_arch.shape[0]),
+                "archive_size": int(self._archive_stats.n),
             }
             for k, v in obs_stats.items():
                 record[k] = float(v)
@@ -478,8 +470,8 @@ class EvolutionRunner:
                         "tracker": self.tracker.state_dict(),
                         "speciator": self.speciator.state_dict(),
                         "observer": self.observer.state_dict(),
-                        "archive_embeddings": full_arch,
-                        "archive_gens": list(self._archive_gens),
+                        "archive_embeddings": self._archive_stats.archive_tensor().clone(),
+                        "archive_gens": self._archive_stats.gens_list(),
                     },
                 )
 

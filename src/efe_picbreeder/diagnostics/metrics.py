@@ -25,10 +25,34 @@ All embedding-space metrics operate on L2-normalized perceptual embeddings
 from __future__ import annotations
 
 import math
+import threading
 from typing import Any, Sequence
 
 import torch
 import torch.nn.functional as F
+
+_EIGVALSH_THREAD_LOCK = threading.Lock()
+
+
+@torch.no_grad()
+def _cpu_eigvalsh_fast(sym_matrix: torch.Tensor) -> torch.Tensor:
+    """Compute eigenvalues of a small symmetric CPU matrix without OpenMP contention.
+
+    On multi-core CPUs (notably Windows/MKL), multi-threaded ``dsyevd`` on small
+    ``<= 1024 x 1024`` matrices suffers severe OpenMP barrier contention (~7x slower
+    than single-threaded). Temporarily running with 1 thread under a lock avoids
+    contention while preserving exact ``float64`` accuracy.
+    """
+    if sym_matrix.device.type == "cpu" and sym_matrix.shape[0] <= 1024:
+        with _EIGVALSH_THREAD_LOCK:
+            prev_threads = torch.get_num_threads()
+            if prev_threads > 1:
+                torch.set_num_threads(1)
+                try:
+                    return torch.linalg.eigvalsh(sym_matrix)
+                finally:
+                    torch.set_num_threads(prev_threads)
+    return torch.linalg.eigvalsh(sym_matrix)
 
 
 @torch.no_grad()
@@ -58,12 +82,13 @@ def koleo_entropy(
     n = int(embeddings.shape[0])
     if n < 2:
         return 0.0
-    z = F.normalize(embeddings.float(), p=2, dim=-1, eps=1e-12)
     if n > max_samples:
         # Deterministic strided subsample preserving early-to-late coverage
-        idx = torch.linspace(0, n - 1, steps=max_samples, device=z.device).long()
-        z = z.index_select(0, idx)
-        n = max_samples
+        idx = torch.linspace(0, n - 1, steps=max_samples, device=embeddings.device).long()
+        sub = embeddings.index_select(0, idx)
+    else:
+        sub = embeddings
+    z = F.normalize(sub.float(), p=2, dim=-1, eps=1e-12)
 
     # Pairwise Euclidean distance via cosine similarity: ||z_i - z_j||^2 = 2 - 2 z_i^T z_j
     sim = z @ z.T
@@ -198,3 +223,267 @@ def compute_cppn_complexity(genomes: Sequence[Any], num_activations: int = 7) ->
         "max_depth": max(depths),
         "activation_hist": act_hist,
     }
+
+
+class IncrementalArchiveStats:
+    """Pre-allocated doubling CPU archive buffer with running float64 sufficient statistics.
+
+    Eliminates O(G^2) per-generation ``torch.cat`` copies and full ``(N, d)`` SVD calls:
+      - Maintains a contiguous float32 CPU buffer that doubles in capacity on overflow
+        and exposes a zero-copy view ``archive_tensor() -> self._buf[:self._n]``.
+      - Maintains exact ``float64`` running centered scatter ``M2 = Z_c^T Z_c`` via
+        Chan's parallel batch covariance update (zero catastrophic cancellation,
+        ``O(M d^2)`` per generation) alongside ``sum_vec`` (``S1``) and ``sum_outer``
+        (``S2 = Z^T Z``).
+      - Computes ``effective_rank()`` via symmetric ``eigvalsh`` matching
+        ``effective_rank(Z)`` to ``< 1e-4`` independent of archive size ``N``.
+      - Computes ``mean_pairwise_cosine_distance()`` in ``O(d)`` time and
+        ``koleo_entropy()`` / ``revisit_rate()`` directly on pre-normalized slices
+        without copying the full archive.
+    """
+
+    def __init__(self, dim: int, initial_capacity: int = 256) -> None:
+        if int(dim) < 1:
+            raise ValueError(f"dim must be >= 1, got {dim}")
+        self.dim: int = int(dim)
+        cap = max(1, int(initial_capacity))
+
+        self._buf: torch.Tensor = torch.empty((cap, self.dim), dtype=torch.float32)
+        self._norm_buf: torch.Tensor = torch.empty((cap, self.dim), dtype=torch.float32)
+        self._gens_buf: torch.Tensor = torch.empty((cap,), dtype=torch.int64)
+        self._n: int = 0
+        self._has_gens: bool = False
+        self._gens_monotonic: bool = True
+
+        # Exact float64 sufficient statistics
+        self._mean: torch.Tensor = torch.zeros(self.dim, dtype=torch.float64)
+        self._m2: torch.Tensor = torch.zeros((self.dim, self.dim), dtype=torch.float64)
+        self._sum_vec: torch.Tensor = torch.zeros(self.dim, dtype=torch.float64)
+        self._sum_norm_vec: torch.Tensor = torch.zeros(self.dim, dtype=torch.float64)
+
+    @property
+    def n(self) -> int:
+        return self._n
+
+    def __len__(self) -> int:
+        return self._n
+
+    @property
+    def capacity(self) -> int:
+        return int(self._buf.shape[0])
+
+    @property
+    def sum_vec(self) -> torch.Tensor:
+        """Running float64 sum ``S1 = sum_i z_i`` of shape ``(dim,)``."""
+        return self._sum_vec
+
+    @property
+    def sum_outer(self) -> torch.Tensor:
+        """Exact float64 uncentered Gram ``S2 = Z^T Z`` of shape ``(dim, dim)``."""
+        if self._n == 0:
+            return torch.zeros((self.dim, self.dim), dtype=torch.float64)
+        return self._m2 + float(self._n) * torch.outer(self._mean, self._mean)
+
+    def _ensure_capacity(self, required: int) -> None:
+        cap = int(self._buf.shape[0])
+        if required <= cap:
+            return
+        new_cap = cap
+        while new_cap < required:
+            new_cap *= 2
+        new_buf = torch.empty((new_cap, self.dim), dtype=torch.float32)
+        new_norm = torch.empty((new_cap, self.dim), dtype=torch.float32)
+        new_gens = torch.empty((new_cap,), dtype=torch.int64)
+        if self._n > 0:
+            new_buf[: self._n].copy_(self._buf[: self._n])
+            new_norm[: self._n].copy_(self._norm_buf[: self._n])
+            new_gens[: self._n].copy_(self._gens_buf[: self._n])
+        self._buf = new_buf
+        self._norm_buf = new_norm
+        self._gens_buf = new_gens
+
+    @torch.no_grad()
+    def append(
+        self,
+        embeddings: torch.Tensor,
+        gen: int | Sequence[int] | torch.Tensor | None = None,
+    ) -> None:
+        """Append a batch of ``(M, dim)`` (or single ``(dim,)``) embeddings."""
+        x = embeddings.detach().to(device="cpu", dtype=torch.float32)
+        if x.ndim == 1:
+            x = x.unsqueeze(0)
+        if x.ndim != 2 or int(x.shape[1]) != self.dim:
+            raise ValueError(
+                f"Expected embeddings of shape (M, {self.dim}), got {tuple(x.shape)}."
+            )
+        m = int(x.shape[0])
+        if m == 0:
+            return
+
+        self._ensure_capacity(self._n + m)
+        start = self._n
+        end = start + m
+
+        self._buf[start:end].copy_(x)
+        x_norm = F.normalize(x, p=2, dim=-1, eps=1e-12)
+        self._norm_buf[start:end].copy_(x_norm)
+
+        if gen is not None:
+            if not self._has_gens and start > 0:
+                self._gens_buf[:start].fill_(0)
+                self._gens_monotonic = False
+            self._has_gens = True
+            if isinstance(gen, int):
+                self._gens_buf[start:end].fill_(gen)
+                if start > 0 and gen < int(self._gens_buf[start - 1].item()):
+                    self._gens_monotonic = False
+            else:
+                g_t = (
+                    gen.detach().to(device="cpu", dtype=torch.int64).reshape(-1)
+                    if isinstance(gen, torch.Tensor)
+                    else torch.tensor(list(gen), dtype=torch.int64)
+                )
+                if int(g_t.numel()) != m:
+                    raise ValueError(f"Expected {m} generation indices, got {int(g_t.numel())}.")
+                self._gens_buf[start:end].copy_(g_t)
+                if start > 0 and int(g_t[0].item()) < int(self._gens_buf[start - 1].item()):
+                    self._gens_monotonic = False
+                if m > 1 and not bool((g_t[1:] >= g_t[:-1]).all().item()):
+                    self._gens_monotonic = False
+
+        # Chan's parallel batch covariance update in float64 (zero cancellation drift)
+        x64 = x.double()
+        batch_sum = x64.sum(dim=0)
+        batch_mean = batch_sum / float(m)
+        xc = x64 - batch_mean
+        m2_b = xc.T @ xc
+
+        if self._n == 0:
+            self._mean = batch_mean
+            self._m2 = m2_b
+        else:
+            n_a = float(self._n)
+            n_b = float(m)
+            n_new = n_a + n_b
+            delta = batch_mean - self._mean
+            self._mean = self._mean + delta * (n_b / n_new)
+            self._m2 = self._m2 + m2_b + torch.outer(delta, delta) * (n_a * n_b / n_new)
+
+        self._sum_vec = self._sum_vec + batch_sum
+        self._sum_norm_vec = self._sum_norm_vec + x_norm.double().sum(dim=0)
+        self._n = end
+
+    def archive_tensor(self) -> torch.Tensor:
+        """Return a zero-copy ``(n, dim)`` float32 CPU view of archived embeddings."""
+        return self._buf[: self._n]
+
+    def normalized_tensor(self) -> torch.Tensor:
+        """Return a zero-copy ``(n, dim)`` float32 CPU view of L2-normalized embeddings."""
+        return self._norm_buf[: self._n]
+
+    def gens_tensor(self) -> torch.Tensor:
+        """Return a zero-copy ``(n,)`` int64 CPU view of archived generation indices."""
+        return self._gens_buf[: self._n]
+
+    def gens_list(self) -> list[int]:
+        """Return archived generation indices as a Python list."""
+        if not self._has_gens or self._n == 0:
+            return []
+        return self._gens_buf[: self._n].tolist()
+
+    def reset(self) -> None:
+        """Clear all archived entries and reset sufficient statistics (retaining capacity)."""
+        self._n = 0
+        self._has_gens = False
+        self._gens_monotonic = True
+        self._mean.zero_()
+        self._m2.zero_()
+        self._sum_vec.zero_()
+        self._sum_norm_vec.zero_()
+
+    @torch.no_grad()
+    def load_from_tensor(
+        self,
+        embeddings: torch.Tensor,
+        gens: Sequence[int] | torch.Tensor | None = None,
+    ) -> None:
+        """Reset and bulk-load archived embeddings (e.g. when resuming from checkpoint)."""
+        self.reset()
+        if embeddings is not None and int(embeddings.shape[0]) > 0:
+            self.append(embeddings, gen=gens)
+
+    @torch.no_grad()
+    def effective_rank(self, eps: float = 1e-12) -> float:
+        """Compute exact archive covariance effective rank in O(min(N, d)^3) time."""
+        if self._n < 2:
+            return 1.0
+        if self._n < self.dim:
+            zc = self._buf[: self._n].double() - self._mean
+            gram = zc @ zc.T
+        else:
+            gram = 0.5 * (self._m2 + self._m2.T)
+        eigvals = _cpu_eigvalsh_fast(gram).clamp(min=0.0)
+        total = float(eigvals.sum().item())
+        if total <= eps:
+            return 1.0
+        p = eigvals / total
+        p = p[p > eps]
+        spectral_entropy = -float((p * torch.log(p)).sum().item())
+        return float(math.exp(spectral_entropy))
+
+    @torch.no_grad()
+    def mean_pairwise_cosine_distance(self) -> float:
+        """Compute exact mean pairwise cosine distance in O(d) time."""
+        if self._n < 2:
+            return 0.0
+        sum_all_dots = float(self._sum_norm_vec.dot(self._sum_norm_vec).item())
+        mean_cos_sim = (sum_all_dots - self._n) / (self._n * (self._n - 1))
+        return float(max(0.0, 1.0 - mean_cos_sim))
+
+    @torch.no_grad()
+    def koleo_entropy(self, eps: float = 1e-6, max_samples: int = 2048) -> float:
+        """Compute KoLeo nearest-neighbor entropy without copying the full buffer."""
+        if self._n < 2:
+            return 0.0
+        if self._n > max_samples:
+            idx = torch.linspace(0, self._n - 1, steps=max_samples).long()
+            z = self._norm_buf.index_select(0, idx)
+        else:
+            z = self._norm_buf[: self._n]
+        sim = z @ z.T
+        dist_sq = (2.0 - 2.0 * sim).clamp(min=0.0)
+        dist_sq.fill_diagonal_(float("inf"))
+        min_dist = dist_sq.min(dim=1).values.sqrt()
+        return float(torch.log(min_dist + eps).mean().item())
+
+    @torch.no_grad()
+    def revisit_rate(
+        self,
+        current_embeddings: torch.Tensor,
+        current_gen: int,
+        min_gen_gap: int = 20,
+        cos_threshold: float = 0.95,
+    ) -> float:
+        """Compute revisit rate against archived entries with ``gen <= current_gen - min_gen_gap``."""
+        if self._n == 0 or not self._has_gens or int(current_embeddings.shape[0]) == 0:
+            return 0.0
+        cutoff_gen = int(current_gen) - int(min_gen_gap)
+        gens_view = self._gens_buf[: self._n]
+        if self._gens_monotonic:
+            cutoff = int(torch.searchsorted(gens_view, cutoff_gen, right=True).item())
+            if cutoff <= 0:
+                return 0.0
+            old_z = self._norm_buf[:cutoff]
+        else:
+            old_mask = gens_view <= cutoff_gen
+            if not bool(old_mask.any().item()):
+                return 0.0
+            old_z = self._norm_buf[: self._n][old_mask]
+        cur_z = F.normalize(
+            current_embeddings.detach().to(device="cpu", dtype=torch.float32),
+            p=2,
+            dim=-1,
+            eps=1e-12,
+        )
+        max_sim = (cur_z @ old_z.T).max(dim=1).values
+        return float((max_sim > cos_threshold).float().mean().item())

@@ -73,25 +73,25 @@ def sweep_single_weight(
         Rendered sweep frames of shape ``(len(deltas), 3, H, W)`` in ``[0, 1]``.
     """
     enabled = get_sorted_enabled_connections(genome)
-    if conn_idx < 0 or conn_idx >= len(enabled):
+    num_enabled = len(enabled)
+    if conn_idx < 0 or conn_idx >= num_enabled:
         raise IndexError(
-            f"conn_idx={conn_idx} out of range for genome with {len(enabled)} enabled connections."
+            f"conn_idx={conn_idx} out of range for genome with {num_enabled} enabled connections."
         )
 
-    delta_list = [float(d) for d in (deltas.tolist() if isinstance(deltas, torch.Tensor) else deltas)]
-    if not delta_list:
+    if isinstance(deltas, torch.Tensor):
+        delta_t = deltas.detach().to(dtype=torch.float32, device="cpu").reshape(-1)
+    else:
+        delta_t = torch.tensor([float(d) for d in deltas], dtype=torch.float32)
+    num_steps = int(delta_t.numel())
+    if num_steps == 0:
         raise ValueError("deltas must be non-empty.")
 
-    target_innov = enabled[conn_idx].innovation_id
-    base_weight = enabled[conn_idx].weight
+    base_weights = torch.tensor([float(c.weight) for c in enabled], dtype=torch.float32)
+    weights_batch = base_weights.unsqueeze(0).repeat(num_steps, 1)  # (S, E)
+    weights_batch[:, conn_idx] = base_weights[conn_idx] + delta_t
 
-    mutated: list[Genome] = []
-    for d in delta_list:
-        g_copy = genome.clone()
-        g_copy.connections[target_innov].weight = base_weight + d
-        mutated.append(g_copy)
-
-    return renderer.render_batch(mutated, render_size=render_size)
+    return renderer.render_weight_batch(genome, weights_batch, render_size=render_size)
 
 
 @dataclass
@@ -315,31 +315,36 @@ def analyze_genome_weight_space(
     if num_enabled == 0:
         raise ValueError(f"Genome {genome.genome_id} has no enabled connections.")
 
-    # Base image jitter
-    base_img = renderer.render_batch([genome], render_size=render_size)
+    base_weights = torch.tensor([float(c.weight) for c in enabled], dtype=torch.float32)
+
+    # Base image + jitter (reused across all sweeps for any delta == 0.0 slot)
+    base_img = renderer.render_weight_batch(genome, base_weights.unsqueeze(0), render_size=render_size)
     base_enc = encoder.encode_with_jitter(
         base_img,
         num_views=jitter_views,
         max_shift_px=jitter_max_shift_px,
     )
-    base_jitter = float(base_enc.jitter_var[0].item()) if base_enc.jitter_var is not None else 0.0
+    base_emb_cpu = base_enc.embeddings.detach().float().cpu()[0]
+    base_jit_cpu = (
+        base_enc.jitter_var.detach().float().cpu()[0]
+        if base_enc.jitter_var is not None
+        else None
+    )
+    base_jitter = float(base_jit_cpu.item()) if base_jit_cpu is not None else 0.0
+    base_img_cpu = base_img[0].detach().cpu()
 
-    # 1. Endpoint screen over all enabled connections
+    # 1. Endpoint screen over all enabled connections (0 genome clones, 1 topo sort per chunk)
     d_low = float(delta_t[0].item())
     d_high = float(delta_t[-1].item())
-    endpoint_genomes: list[Genome] = []
-    for conn in enabled:
-        g_lo = genome.clone()
-        g_lo.connections[conn.innovation_id].weight = conn.weight + d_low
-        g_hi = genome.clone()
-        g_hi.connections[conn.innovation_id].weight = conn.weight + d_high
-        endpoint_genomes.append(g_lo)
-        endpoint_genomes.append(g_hi)
+    endpoint_weights = base_weights.unsqueeze(0).repeat(2 * num_enabled, 1)
+    conn_ar = torch.arange(num_enabled, dtype=torch.long)
+    endpoint_weights[2 * conn_ar, conn_ar] = base_weights + d_low
+    endpoint_weights[2 * conn_ar + 1, conn_ar] = base_weights + d_high
 
     endpoint_embs: list[torch.Tensor] = []
-    for start in range(0, len(endpoint_genomes), screen_batch_size):
-        chunk = endpoint_genomes[start : start + screen_batch_size]
-        imgs = renderer.render_batch(chunk, render_size=render_size)
+    for start in range(0, 2 * num_enabled, screen_batch_size):
+        w_chunk = endpoint_weights[start : start + screen_batch_size]
+        imgs = renderer.render_weight_batch(genome, w_chunk, render_size=render_size)
         z = encoder.encode(imgs).detach().float().cpu()
         endpoint_embs.append(z)
     z_end = torch.cat(endpoint_embs, dim=0).view(num_enabled, 2, -1)
@@ -350,24 +355,102 @@ def analyze_genome_weight_space(
     num_active = len(active_indices)
     selected_indices = active_indices[:top_k] if active_indices else ranked_indices[: min(top_k, num_enabled)]
 
-    # 2. Full sweep + spatial jitter on top-k active connections
+    # 2. Full sweep + spatial jitter on top-k active connections (reuse base_enc for delta == 0.0)
+    num_steps = int(delta_t.shape[0])
+    zero_mask = delta_t == 0.0
+    has_zero = bool(zero_mask.any().item())
+    zero_idx = zero_mask.nonzero(as_tuple=True)[0]
+    nonzero_idx = (~zero_mask).nonzero(as_tuple=True)[0]
+    nz_deltas = delta_t[nonzero_idx]
+    num_nonzero = int(nonzero_idx.numel())
+    idx_to_nz_pos = {int(orig_i): pos for pos, orig_i in enumerate(nonzero_idx.tolist())}
+
+    num_sel = len(selected_indices)
+    first_frames: list[torch.Tensor] = [base_img_cpu] * num_sel
+    last_frames: list[torch.Tensor] = [base_img_cpu] * num_sel
+
+    if num_nonzero > 0 and num_sel > 0:
+        # Build all (num_sel * num_nonzero, num_enabled) weight rows with 0 genome clones
+        all_w_rows = base_weights.unsqueeze(0).repeat(num_sel * num_nonzero, 1)
+        for k_pos, conn_idx in enumerate(selected_indices):
+            row_start = k_pos * num_nonzero
+            all_w_rows[row_start : row_start + num_nonzero, conn_idx] = (
+                base_weights[conn_idx] + nz_deltas
+            )
+
+        # Track which global row indices are needed for endpoint pixel_range
+        first_pos_in_nz = idx_to_nz_pos.get(0, -1)
+        last_pos_in_nz = idx_to_nz_pos.get(num_steps - 1, -1)
+
+        nz_emb_parts: list[torch.Tensor] = []
+        nz_jit_parts: list[torch.Tensor] = []
+        has_jit = False
+        total_rows = num_sel * num_nonzero
+        for start in range(0, total_rows, screen_batch_size):
+            end = min(total_rows, start + screen_batch_size)
+            imgs = renderer.render_weight_batch(
+                genome,
+                all_w_rows[start:end],
+                render_size=render_size,
+            )
+            encoded = encoder.encode_with_jitter(
+                imgs,
+                num_views=jitter_views,
+                max_shift_px=jitter_max_shift_px,
+            )
+            nz_emb_parts.append(encoded.embeddings.detach().float().cpu())
+            if encoded.jitter_var is not None:
+                has_jit = True
+                nz_jit_parts.append(encoded.jitter_var.detach().float().cpu())
+
+            # Extract only first/last endpoint frames falling inside this chunk
+            for k_pos in range(num_sel):
+                base_off = k_pos * num_nonzero
+                if first_pos_in_nz >= 0:
+                    g_row = base_off + first_pos_in_nz
+                    if start <= g_row < end:
+                        first_frames[k_pos] = imgs[g_row - start].detach().cpu()
+                if last_pos_in_nz >= 0:
+                    g_row = base_off + last_pos_in_nz
+                    if start <= g_row < end:
+                        last_frames[k_pos] = imgs[g_row - start].detach().cpu()
+
+        nz_embs_all = torch.cat(nz_emb_parts, dim=0)
+        nz_jits_all = torch.cat(nz_jit_parts, dim=0) if has_jit else None
+    else:
+        nz_embs_all = None
+        nz_jits_all = None
+
+    embed_dim = int(base_emb_cpu.shape[-1])
     per_weight: list[WeightSweepMetrics] = []
-    for conn_idx in selected_indices:
+    for k_pos, conn_idx in enumerate(selected_indices):
         conn = enabled[conn_idx]
-        frames = sweep_single_weight(
-            genome=genome,
-            conn_idx=conn_idx,
-            deltas=delta_t,
-            renderer=renderer,
-            render_size=render_size,
-        )
-        encoded = encoder.encode_with_jitter(
-            frames,
-            num_views=jitter_views,
-            max_shift_px=jitter_max_shift_px,
-        )
-        m = compute_sweep_metrics(encoded.embeddings, encoded.jitter_var)
-        pixel_range = float((frames[-1] - frames[0]).abs().mean().item())
+        if has_zero:
+            embs = torch.empty((num_steps, embed_dim), dtype=torch.float32)
+            embs[zero_idx] = base_emb_cpu
+            if num_nonzero > 0:
+                assert nz_embs_all is not None
+                embs[nonzero_idx] = nz_embs_all[k_pos * num_nonzero : (k_pos + 1) * num_nonzero]
+            if base_jit_cpu is not None or nz_jits_all is not None:
+                jits: torch.Tensor | None = torch.empty((num_steps,), dtype=torch.float32)
+                assert base_jit_cpu is not None
+                jits[zero_idx] = base_jit_cpu
+                if num_nonzero > 0:
+                    assert nz_jits_all is not None
+                    jits[nonzero_idx] = nz_jits_all[k_pos * num_nonzero : (k_pos + 1) * num_nonzero]
+            else:
+                jits = None
+        else:
+            assert nz_embs_all is not None
+            embs = nz_embs_all[k_pos * num_steps : (k_pos + 1) * num_steps]
+            jits = (
+                nz_jits_all[k_pos * num_steps : (k_pos + 1) * num_steps]
+                if nz_jits_all is not None
+                else None
+            )
+
+        m = compute_sweep_metrics(embs, jits)
+        pixel_range = float((last_frames[k_pos] - first_frames[k_pos]).abs().mean().item())
         per_weight.append(
             WeightSweepMetrics(
                 conn_idx=conn_idx,

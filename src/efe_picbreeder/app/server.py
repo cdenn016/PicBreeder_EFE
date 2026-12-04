@@ -216,6 +216,9 @@ class ExplorerState:
         self._lock = threading.Lock()
         self._ckpt_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._weight_info_cache: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
+        self._hybrid_image_version: int = 0
+        self._hybrid_b64_cache_key: tuple[int, int, tuple[int, ...]] | None = None
+        self._hybrid_b64_cache: dict[int, str] = {}
 
     def is_hybrid_initialized(self) -> bool:
         with self._lock:
@@ -364,19 +367,16 @@ class ExplorerState:
             enabled = get_sorted_enabled_connections(genome)
 
             # Fast batched endpoint sensitivity screen at 64x64: ||img(+2) - img(-2)||_1
-            endpoint_genomes: list[Genome] = []
-            for conn in enabled:
-                g_lo = genome.clone()
-                g_lo.connections[conn.innovation_id].weight = conn.weight - 2.0
-                g_hi = genome.clone()
-                g_hi.connections[conn.innovation_id].weight = conn.weight + 2.0
-                endpoint_genomes.append(g_lo)
-                endpoint_genomes.append(g_hi)
-
             sensitivities: list[tuple[float, int]] = []
-            if endpoint_genomes:
-                imgs = renderer.render_batch(endpoint_genomes, render_size=64).detach().cpu()
-                imgs_pair = imgs.view(len(enabled), 2, 3, 64, 64)
+            num_enabled = len(enabled)
+            if num_enabled > 0:
+                base_weights = torch.tensor([float(c.weight) for c in enabled], dtype=torch.float32)
+                endpoint_weights = base_weights.unsqueeze(0).repeat(2 * num_enabled, 1)
+                conn_ar = torch.arange(num_enabled, dtype=torch.long)
+                endpoint_weights[2 * conn_ar, conn_ar] = base_weights - 2.0
+                endpoint_weights[2 * conn_ar + 1, conn_ar] = base_weights + 2.0
+                imgs = renderer.render_weight_batch(genome, endpoint_weights, render_size=64).detach().cpu()
+                imgs_pair = imgs.view(num_enabled, 2, 3, 64, 64)
                 diffs = (imgs_pair[:, 1] - imgs_pair[:, 0]).abs().mean(dim=(1, 2, 3))
                 for c_idx, val in enumerate(diffs.tolist()):
                     sensitivities.append((float(val), c_idx))
@@ -442,27 +442,42 @@ class ExplorerState:
             if idx < 0 or idx >= len(population):
                 raise IndexError(f"genome_idx {idx} out of range [0, {len(population) - 1}].")
 
-            genome = population[idx].clone()
+            genome = population[idx]
             enabled = get_sorted_enabled_connections(genome)
+            weights = torch.tensor([float(c.weight) for c in enabled], dtype=torch.float32)
             for c_idx, d_val in validated_deltas.items():
                 if 0 <= c_idx < len(enabled):
-                    innov = enabled[c_idx].innovation_id
                     d_clamped = max(-5.0, min(5.0, d_val))
-                    genome.connections[innov].weight += d_clamped
+                    weights[c_idx] = weights[c_idx] + d_clamped
 
             renderer: CPPNRenderer = entry["renderer"]
-            img = renderer.render_batch([genome], render_size=render_size)[0]
+            img = renderer.render_weight_batch(genome, weights.unsqueeze(0), render_size=render_size)[0]
             return tensor_to_png_bytes(img)
 
     # ------------------------------------------------------------------
     # Tab 2: Hybrid Human + EFE Picbreeder
     # ------------------------------------------------------------------
+    def _invalidate_hybrid_b64_cache(self) -> None:
+        self._hybrid_image_version += 1
+        self._hybrid_b64_cache_key = None
+        self._hybrid_b64_cache.clear()
+
     def _hybrid_state_with_images(self) -> dict[str, Any]:
         summary = self.session.get_state_summary()
+        genome_ids = tuple(int(cand["genome_id"]) for cand in summary["candidates"])
+        cache_key = (int(summary["generation"]), self._hybrid_image_version, genome_ids)
+        if self._hybrid_b64_cache_key != cache_key:
+            b64_map: dict[int, str] = {}
+            for cand in summary["candidates"]:
+                idx = int(cand["index"])
+                png_bytes = self.session.render_candidate_png(idx)
+                b64 = base64.b64encode(png_bytes).decode("ascii")
+                b64_map[idx] = f"data:image/png;base64,{b64}"
+            self._hybrid_b64_cache = b64_map
+            self._hybrid_b64_cache_key = cache_key
+
         for cand in summary["candidates"]:
-            png_bytes = self.session.render_candidate_png(cand["index"])
-            b64 = base64.b64encode(png_bytes).decode("ascii")
-            cand["image_b64"] = f"data:image/png;base64,{b64}"
+            cand["image_b64"] = self._hybrid_b64_cache[int(cand["index"])]
         return summary
 
     def get_hybrid_state(self) -> dict[str, Any]:
@@ -488,6 +503,7 @@ class ExplorerState:
         lam = _validate_finite_float(lambda_prag, "lambda_prag") if lambda_prag is not None else None
         with self._lock:
             self.session.step(starred_indices=starred_indices, lambda_prag=lam)
+            self._invalidate_hybrid_b64_cache()
             return self._hybrid_state_with_images()
 
     def hybrid_clear_prefs(self) -> dict[str, Any]:
@@ -498,6 +514,7 @@ class ExplorerState:
     def hybrid_reset(self, seed: int | None = None) -> dict[str, Any]:
         with self._lock:
             self.session.reset(seed=seed)
+            self._invalidate_hybrid_b64_cache()
             return self._hybrid_state_with_images()
 
     def hybrid_candidate_png(self, index: int, size: int = 256) -> bytes:

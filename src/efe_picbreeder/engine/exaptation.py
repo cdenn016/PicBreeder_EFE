@@ -53,13 +53,15 @@ from efe_picbreeder.cppn import (
     crossover,
     mutate_genome,
 )
-from efe_picbreeder.encoder.base import BaseEncoder
+from efe_picbreeder.encoder.base import BaseEncoder, EncodedBatch
 from efe_picbreeder.encoder.multi import MultiBackboneEncoder
 from efe_picbreeder.engine.runner import make_trivial_stimuli
 from efe_picbreeder.observer.rff_blr import RffBlrObserver
 from efe_picbreeder.observer.semantic_efe import (
+    CLIPTextEncoderCache,
     _extract_clip_view_embeddings,
     _extract_dino_subbatch,
+    get_clip_text_encoder_cache,
     zscore_1d,
 )
 
@@ -95,51 +97,6 @@ def build_detail_positive_prompts(
     if not clean:
         raise ValueError("target concept must be a non-empty string.")
     return tuple(tmpl.format(concept=clean) for tmpl in templates)
-
-
-class CLIPTextEncoderCache:
-    """Shared frozen CLIP text encoder with per-prompt embedding cache.
-
-    Avoids repeatedly loading ``CLIPModel`` across multiple exaptation bursts.
-    """
-
-    def __init__(
-        self,
-        model_name: str = "openai/clip-vit-base-patch16",
-        device: str | torch.device = "cpu",
-    ) -> None:
-        from transformers import CLIPModel, CLIPProcessor
-
-        self.model_name = str(model_name)
-        self.device = torch.device(device)
-        self.processor = CLIPProcessor.from_pretrained(self.model_name)
-        self.model = CLIPModel.from_pretrained(self.model_name)
-        self.model.eval()
-        for p in self.model.parameters():
-            p.requires_grad_(False)
-        self.model.to(self.device)
-        self._cache: dict[str, torch.Tensor] = {}
-
-    @torch.no_grad()
-    def encode_texts(self, prompts: Sequence[str]) -> torch.Tensor:
-        """Encode ``prompts`` into L2-normalized ``(K, D)`` float32 CPU tensors."""
-        prompt_list = [str(p) for p in prompts]
-        missing = [p for p in dict.fromkeys(prompt_list) if p not in self._cache]
-        if missing:
-            inputs = self.processor(
-                text=missing,
-                return_tensors="pt",
-                padding=True,
-                truncation=True,
-            )
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
-            feats = self.model.get_text_features(**inputs)
-            if not isinstance(feats, torch.Tensor):
-                feats = feats.text_embeds if hasattr(feats, "text_embeds") else feats.pooler_output
-            feats_norm = F.normalize(feats.float(), p=2, dim=-1, eps=1e-12).detach().cpu()
-            for idx, text in enumerate(missing):
-                self._cache[text] = feats_norm[idx]
-        return torch.stack([self._cache[p] for p in prompt_list], dim=0)
 
 
 # ---------------------------------------------------------------------------
@@ -234,7 +191,11 @@ class DetailAwareEoTCritic:
         """Construct a ``DetailAwareEoTCritic`` using frozen CLIP text prototypes."""
         pos_prompts = build_detail_positive_prompts(target_concept, templates=positive_templates)
         neg_prompts = tuple(negative_prompts)
-        cache = text_cache if text_cache is not None else CLIPTextEncoderCache(model_name=model_name, device=device)
+        cache = (
+            text_cache
+            if text_cache is not None
+            else get_clip_text_encoder_cache(model_name=model_name, device=device)
+        )
         pos_embeds = cache.encode_texts(pos_prompts)
         neg_embeds = cache.encode_texts(neg_prompts)
         return cls(
@@ -832,6 +793,7 @@ class ExaptationBurstRunner:
         stepping_stone: Genome | None = None,
         run_name: str | None = None,
         progress_callback: Any | None = None,
+        preseed_dino_batch: EncodedBatch | None = None,
     ) -> ExaptationBurstResult:
         """Execute the 120-gen isolated Exaptation Burst (or From-Scratch Control)."""
         t0 = time.perf_counter()
@@ -866,17 +828,29 @@ class ExaptationBurstRunner:
             device=self.device,
         )
         if self.cfg.preseed_trivial:
-            trivial_imgs = make_trivial_stimuli(
-                render_size=self.cfg.render_size,
-                device=self.device,
-                seed=self.cfg.seed,
-            )
-            trivial_enc = self.encoder.encode_with_jitter(
-                trivial_imgs,
-                num_views=self.cfg.jitter_views,
-                max_shift_px=self.cfg.jitter_max_shift_px,
-            )
-            clade_observer.preseed(_extract_dino_subbatch(trivial_enc, self.dino_dim))
+            if preseed_dino_batch is not None:
+                clade_observer.preseed(preseed_dino_batch)
+            else:
+                trivial_imgs = make_trivial_stimuli(
+                    render_size=self.cfg.render_size,
+                    device=self.device,
+                    seed=self.cfg.seed,
+                )
+                dino_sub = getattr(self.encoder, "dinov2", None)
+                if isinstance(dino_sub, BaseEncoder):
+                    trivial_dino = dino_sub.encode_with_jitter(
+                        trivial_imgs,
+                        num_views=self.cfg.jitter_views,
+                        max_shift_px=self.cfg.jitter_max_shift_px,
+                    )
+                else:
+                    trivial_enc = self.encoder.encode_with_jitter(
+                        trivial_imgs,
+                        num_views=self.cfg.jitter_views,
+                        max_shift_px=self.cfg.jitter_max_shift_px,
+                    )
+                    trivial_dino = _extract_dino_subbatch(trivial_enc, self.dino_dim)
+                clade_observer.preseed(trivial_dino)
 
         population, tracker = self._build_initial_population(stepping_stone, rng)
         speciator = Speciator(self.burst_neat_cfg)
