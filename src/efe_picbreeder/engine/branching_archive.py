@@ -37,6 +37,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from efe_picbreeder.config import (
     ExperimentConfig,
@@ -61,6 +62,7 @@ from efe_picbreeder.diagnostics import (
 )
 from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
 from efe_picbreeder.encoder import BaseEncoder, EncodedBatch, MultiBackboneEncoder
+from efe_picbreeder.engine.exaptation import MultiConceptDetailScorer
 from efe_picbreeder.engine.runner import make_trivial_stimuli
 from efe_picbreeder.observer.semantic_efe import (
     ABSTRACT_CONTROL_LABELS_10,
@@ -88,6 +90,7 @@ class NicheEntry:
     branch_uses: int = 0
     dino_embedding: torch.Tensor | None = field(default=None, repr=False)
     clip_embedding: torch.Tensor | None = field(default=None, repr=False)
+    u_detail_eot: float | None = None
 
     def __post_init__(self) -> None:
         if self.num_nodes <= 0:
@@ -96,12 +99,14 @@ class NicheEntry:
             self.num_conns = len(self.genome.enabled_connections())
 
     def to_meta_dict(self) -> dict[str, Any]:
+        u_det = getattr(self, "u_detail_eot", None)
         return {
             "genome_id": self.genome.genome_id,
             "parent_ids": list(self.genome.parent_ids),
             "concept_label": self.concept_label,
             "eot_margin": float(self.eot_margin),
             "u_eot": float(self.u_eot),
+            "u_detail_eot": float(u_det) if u_det is not None else None,
             "bald_score": float(self.bald_score),
             "generation": int(self.generation),
             "source": self.source,
@@ -115,7 +120,14 @@ class MultiNicheBranchingArchive:
     """Multi-niche concept archive + epistemic frontier pool for Picbreeder branching.
 
     - Concept niches: keyed by concrete concept label when ``eot_margin > margin_threshold``.
-      Each niche keeps up to ``elites_per_niche`` highest-``eot_margin`` elites.
+      Each niche keeps up to ``elites_per_niche`` top elites ranked by either
+      ``rank_by="eot_margin"`` (legacy default: ``(eot_margin, u_eot)``) or
+      ``rank_by="u_detail_eot"`` (anti-silhouette detail-aware ranking
+      ``(u_detail_eot, eot_margin, u_eot)``, applied 100% symmetrically to every
+      candidate inserted from outer evolution or bursts).
+    - Optional phenotypic deduplication (``dedup_cos_threshold``): prevents identical
+      outer-elitism clones (which receive fresh ``genome_id``s every generation) from
+      filling multiple slots in a niche bucket and evicting distinct elites.
     - Frontier pool: keeps up to ``max_frontier_size`` highest-``bald_score`` stepping-stone
       genomes regardless of margin, preserving open-ended pre-object stepping stones.
     - Branching: ``sample_branch_parents(k, rng)`` prioritizes under-explored niches
@@ -127,10 +139,24 @@ class MultiNicheBranchingArchive:
         margin_threshold: float = 0.0,
         elites_per_niche: int = 3,
         max_frontier_size: int = 64,
+        rank_by: str = "eot_margin",
+        dedup_cos_threshold: float | None = None,
     ) -> None:
+        if rank_by not in ("eot_margin", "u_detail_eot"):
+            raise ValueError(
+                f"rank_by must be 'eot_margin' or 'u_detail_eot', got {rank_by!r}"
+            )
+        if dedup_cos_threshold is not None and not (0.0 < float(dedup_cos_threshold) <= 1.0):
+            raise ValueError(
+                f"dedup_cos_threshold must be in (0, 1] or None, got {dedup_cos_threshold!r}"
+            )
         self.margin_threshold = float(margin_threshold)
         self.elites_per_niche = max(1, int(elites_per_niche))
         self.max_frontier_size = max(1, int(max_frontier_size))
+        self.rank_by: str = str(rank_by)
+        self.dedup_cos_threshold: float | None = (
+            float(dedup_cos_threshold) if dedup_cos_threshold is not None else None
+        )
 
         self.niches: dict[str, list[NicheEntry]] = {}
         self.frontier_pool: list[NicheEntry] = []
@@ -138,6 +164,24 @@ class MultiNicheBranchingArchive:
         self.niche_discovery_gen: dict[str, int] = {}
         self.total_insertions: int = 0
         self.total_branches: int = 0
+
+    def _rank_key(
+        self,
+        eot_margin: float,
+        u_eot: float,
+        u_detail_eot: float | None,
+    ) -> tuple[float, float, float]:
+        d_val = float(u_detail_eot) if u_detail_eot is not None else float("-inf")
+        if self.rank_by == "u_detail_eot":
+            return (d_val, float(eot_margin), float(u_eot))
+        return (float(eot_margin), float(u_eot), d_val)
+
+    def _entry_rank_key(self, entry: NicheEntry) -> tuple[float, float, float]:
+        return self._rank_key(
+            eot_margin=entry.eot_margin,
+            u_eot=entry.u_eot,
+            u_detail_eot=getattr(entry, "u_detail_eot", None),
+        )
 
     @property
     def num_niches(self) -> int:
@@ -157,26 +201,65 @@ class MultiNicheBranchingArchive:
         generation: int,
         dino_embedding: torch.Tensor | None = None,
         clip_embedding: torch.Tensor | None = None,
+        u_detail_eot: float | None = None,
     ) -> dict[str, bool]:
         """Consider a candidate genome for concept-niche and/or epistemic-frontier archiving."""
         self.total_insertions += 1
         m_val = float(eot_margin)
         u_val = float(u_eot)
         b_val = float(bald_score)
+        d_val = float(u_detail_eot) if u_detail_eot is not None else None
         gid = genome.genome_id
+        cand_key = self._rank_key(m_val, u_val, d_val)
+
+        clip_unit: torch.Tensor | None = None
+        if self.dedup_cos_threshold is not None and clip_embedding is not None:
+            clip_unit = F.normalize(
+                clip_embedding.detach().float().cpu().reshape(-1),
+                p=2,
+                dim=-1,
+                eps=1e-12,
+            )
 
         # 1. Check niche eligibility BEFORE cloning genome or copying embeddings
         will_add_niche = False
         new_concept = False
+        niche_replace_idx: int | None = None
         if m_val > self.margin_threshold:
             bucket = self.niches.get(concept_label)
             if bucket is None:
                 will_add_niche = True
                 new_concept = True
             elif all(e.genome.genome_id != gid for e in bucket):
-                if len(bucket) < self.elites_per_niche or (m_val, u_val) > (
-                    bucket[-1].eot_margin,
-                    bucket[-1].u_eot,
+                dup_idx: int | None = None
+                dup_cos: float = -1.0
+                if self.dedup_cos_threshold is not None and clip_unit is not None:
+                    for b_idx, existing in enumerate(bucket):
+                        if existing.clip_embedding is not None:
+                            ex_unit = F.normalize(
+                                existing.clip_embedding.detach().float().cpu().reshape(-1),
+                                p=2,
+                                dim=-1,
+                                eps=1e-12,
+                            )
+                            cos_val = float(torch.dot(clip_unit, ex_unit).item())
+                            if cos_val >= self.dedup_cos_threshold and cos_val > dup_cos:
+                                dup_cos = cos_val
+                                dup_idx = b_idx
+
+                if dup_idx is not None:
+                    ex_key = self._entry_rank_key(bucket[dup_idx])
+                    # For pixel-identical clones (cos >= 0.9995 on unperturbed view 0), require a
+                    # small improvement above 1px jitter noise so elitism clones do not churn slots.
+                    if dup_cos >= 0.9995:
+                        better = cand_key[0] > ex_key[0] + 5e-4
+                    else:
+                        better = cand_key > ex_key
+                    if better:
+                        will_add_niche = True
+                        niche_replace_idx = dup_idx
+                elif len(bucket) < self.elites_per_niche or cand_key > self._entry_rank_key(
+                    bucket[-1]
                 ):
                     will_add_niche = True
 
@@ -224,12 +307,15 @@ class MultiNicheBranchingArchive:
                 source="niche",
                 dino_embedding=dino_cpu,
                 clip_embedding=clip_cpu,
+                u_detail_eot=d_val,
             )
-            if len(bucket) < self.elites_per_niche:
+            if niche_replace_idx is not None:
+                bucket[niche_replace_idx] = entry
+            elif len(bucket) < self.elites_per_niche:
                 bucket.append(entry)
             else:
                 bucket[-1] = entry
-            bucket.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
+            bucket.sort(key=self._entry_rank_key, reverse=True)
             niche_added = True
 
         frontier_added = False
@@ -244,6 +330,7 @@ class MultiNicheBranchingArchive:
                 source="frontier",
                 dino_embedding=dino_cpu,
                 clip_embedding=clip_cpu,
+                u_detail_eot=d_val,
             )
             if len(self.frontier_pool) < self.max_frontier_size:
                 self.frontier_pool.append(f_entry)
@@ -322,15 +409,15 @@ class MultiNicheBranchingArchive:
         return selected
 
     def get_top_diverse_elites(self, max_items: int = 16) -> list[NicheEntry]:
-        """Return #1 elite per discovered concept niche (sorted by EoT margin),
-        supplemented by highest-margin frontier elites if fewer than ``max_items`` niches exist.
+        """Return #1 elite per discovered concept niche (sorted by archive rank metric),
+        supplemented by runner-up niche elites and frontier elites if fewer than ``max_items`` niches exist.
         """
         results: list[NicheEntry] = []
         seen_ids: set[int] = set()
 
         # Best single elite per distinct concept niche
         niche_bests = [bucket[0] for bucket in self.niches.values() if bucket]
-        niche_bests.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
+        niche_bests.sort(key=self._entry_rank_key, reverse=True)
         for entry in niche_bests:
             if len(results) >= max_items:
                 break
@@ -343,7 +430,7 @@ class MultiNicheBranchingArchive:
             runner_ups: list[NicheEntry] = []
             for bucket in self.niches.values():
                 runner_ups.extend(bucket[1:])
-            runner_ups.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
+            runner_ups.sort(key=self._entry_rank_key, reverse=True)
             for entry in runner_ups:
                 if len(results) >= max_items:
                     break
@@ -351,10 +438,10 @@ class MultiNicheBranchingArchive:
                     results.append(entry)
                     seen_ids.add(entry.genome.genome_id)
 
-        # Finally supplement from epistemic frontier pool sorted by EoT margin
+        # Finally supplement from epistemic frontier pool sorted by archive rank metric
         if len(results) < max_items:
             frontier_sorted = sorted(
-                self.frontier_pool, key=lambda e: (e.eot_margin, e.u_eot), reverse=True
+                self.frontier_pool, key=self._entry_rank_key, reverse=True
             )
             for entry in frontier_sorted:
                 if len(results) >= max_items:
@@ -367,15 +454,25 @@ class MultiNicheBranchingArchive:
 
     def summary(self) -> dict[str, Any]:
         niche_summary = {}
-        for concept, bucket in sorted(
+        ordered_items = sorted(
             self.niches.items(),
-            key=lambda kv: (-kv[1][0].eot_margin if kv[1] else 0.0, kv[0]),
-        ):
+            key=lambda kv: (
+                tuple(-x for x in self._entry_rank_key(kv[1][0]))
+                if kv[1]
+                else (float("inf"), float("inf"), float("inf")),
+                kv[0],
+            ),
+        )
+        for concept, bucket in ordered_items:
+            if not bucket:
+                continue
             top = bucket[0]
+            top_u_det = getattr(top, "u_detail_eot", None)
             niche_summary[concept] = {
                 "count": len(bucket),
                 "top_eot_margin": float(top.eot_margin),
                 "top_u_eot": float(top.u_eot),
+                "top_u_detail_eot": float(top_u_det) if top_u_det is not None else None,
                 "top_gen": int(top.generation),
                 "discovery_gen": int(self.niche_discovery_gen.get(concept, top.generation)),
                 "branch_count": int(self.branch_counts.get(concept, 0)),
@@ -384,6 +481,8 @@ class MultiNicheBranchingArchive:
             }
         return {
             "margin_threshold": self.margin_threshold,
+            "rank_by": self.rank_by,
+            "dedup_cos_threshold": self.dedup_cos_threshold,
             "num_niches": self.num_niches,
             "total_niche_elites": self.total_niche_elites,
             "frontier_size": len(self.frontier_pool),
@@ -398,6 +497,8 @@ class MultiNicheBranchingArchive:
             "margin_threshold": self.margin_threshold,
             "elites_per_niche": self.elites_per_niche,
             "max_frontier_size": self.max_frontier_size,
+            "rank_by": self.rank_by,
+            "dedup_cos_threshold": self.dedup_cos_threshold,
             "niches": self.niches,
             "frontier_pool": self.frontier_pool,
             "branch_counts": dict(self.branch_counts),
@@ -410,8 +511,19 @@ class MultiNicheBranchingArchive:
         self.margin_threshold = float(state["margin_threshold"])
         self.elites_per_niche = int(state["elites_per_niche"])
         self.max_frontier_size = int(state["max_frontier_size"])
+        self.rank_by = str(state.get("rank_by", "eot_margin"))
+        dedup_raw = state.get("dedup_cos_threshold", None)
+        self.dedup_cos_threshold = float(dedup_raw) if dedup_raw is not None else None
         self.niches = state["niches"]
         self.frontier_pool = state["frontier_pool"]
+        # Backfill u_detail_eot=None for legacy unpickled NicheEntry objects
+        for bucket in self.niches.values():
+            for entry in bucket:
+                if not hasattr(entry, "u_detail_eot"):
+                    entry.u_detail_eot = None
+        for entry in self.frontier_pool:
+            if not hasattr(entry, "u_detail_eot"):
+                entry.u_detail_eot = None
         self.branch_counts = dict(state["branch_counts"])
         self.niche_discovery_gen = dict(state["niche_discovery_gen"])
         self.total_insertions = int(state["total_insertions"])
@@ -515,6 +627,9 @@ class BranchingEvolutionRunner:
         branch_children_per_parent: int | None = None,
         encoder: BaseEncoder | None = None,
         observer: EoTSemanticEfeObserver | None = None,
+        detail_scorer: MultiConceptDetailScorer | None = None,
+        archive_rank_by: str | None = None,
+        archive_dedup_cos_threshold: float | None = None,
         resume: bool = False,
     ) -> None:
         self.cfg = cfg
@@ -605,10 +720,27 @@ class BranchingEvolutionRunner:
                 device=self.device,
             )
 
+        self.detail_scorer: MultiConceptDetailScorer | None = detail_scorer
+        resolved_rank_by = (
+            str(archive_rank_by)
+            if archive_rank_by is not None
+            else ("u_detail_eot" if self.detail_scorer is not None else "eot_margin")
+        )
+        if resolved_rank_by == "u_detail_eot" and self.detail_scorer is None:
+            clip_name = str(getattr(self.encoder, "clip_model_name", "openai/clip-vit-base-patch32"))
+            self.detail_scorer = MultiConceptDetailScorer.from_clip_cache(
+                concept_labels=self.observer.concept_labels,
+                model_name=clip_name,
+                device=self.device,
+                gamma_amb=self.gamma_amb,
+            )
+
         self.archive = MultiNicheBranchingArchive(
             margin_threshold=resolved_margin,
             elites_per_niche=resolved_elites,
             max_frontier_size=resolved_frontier,
+            rank_by=resolved_rank_by,
+            dedup_cos_threshold=archive_dedup_cos_threshold,
         )
 
         self._dino_archive = IncrementalArchiveStats(
@@ -1039,8 +1171,24 @@ class BranchingEvolutionRunner:
                 if float(details.eot_margin[idx].item()) > self.archive.margin_threshold:
                     candidate_indices.add(idx)
 
+            cand_list = sorted(candidate_indices)
+            cand_u_detail: dict[int, float] = {}
+            if self.detail_scorer is not None and cand_list:
+                clip_views_src = (
+                    details.clip_view_embeddings
+                    if details.clip_view_embeddings is not None
+                    else details.clip_embeddings.unsqueeze(1)
+                )
+                u_det_t = self.detail_scorer.score_selected_concepts(
+                    clip_view_embeds=clip_views_src[cand_list],
+                    concept_labels=[details.best_concept_labels[i] for i in cand_list],
+                    images=images[cand_list],
+                )
+                for pos, idx in enumerate(cand_list):
+                    cand_u_detail[idx] = float(u_det_t[pos].item())
+
             new_concepts_this_gen = 0
-            for idx in sorted(candidate_indices):
+            for idx in cand_list:
                 res = self.archive.insert(
                     genome=self.population[idx],
                     concept_label=details.best_concept_labels[idx],
@@ -1054,6 +1202,7 @@ class BranchingEvolutionRunner:
                         else None
                     ),
                     clip_embedding=details.clip_embeddings[idx],
+                    u_detail_eot=cand_u_detail.get(idx),
                 )
                 if res["new_concept"]:
                     new_concepts_this_gen += 1

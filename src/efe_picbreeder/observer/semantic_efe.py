@@ -461,6 +461,7 @@ class EoTSemanticBatchDetails:
     clip_embeddings: torch.Tensor
     obj_sims_mean: torch.Tensor | None = None
     abs_sims_mean: torch.Tensor | None = None
+    clip_view_embeddings: torch.Tensor | None = None
 
 
 class EoTSemanticEfeObserver(BaseObserver):
@@ -703,6 +704,7 @@ class EoTSemanticEfeObserver(BaseObserver):
             clip_embeddings=clip_views_norm[:, 0, :].detach().float().cpu(),
             obj_sims_mean=eot_out["obj_sims_mean"].detach().float().cpu(),
             abs_sims_mean=eot_out["abs_sims_mean"].detach().float().cpu(),
+            clip_view_embeddings=prag_views.detach().float().cpu(),
         )
         self.last_details = details
         return details

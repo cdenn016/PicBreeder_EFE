@@ -110,6 +110,7 @@ from efe_picbreeder.engine.cascading_exaptation import (
 from efe_picbreeder.engine.exaptation import (
     CLIPTextEncoderCache,
     DetailAwareEoTCritic,
+    MultiConceptDetailScorer,
 )
 from efe_picbreeder.observer.semantic_efe import (
     ABSTRACT_CONTROL_LABELS_10,
@@ -702,10 +703,31 @@ def _extract_cascade_accounting(casc_summary: dict[str, Any]) -> dict[str, Any]:
                 final_top_late_b4_b6_outer.append(concept)
 
     gains = [float(ev.get("u_detail_eot_gain", 0.0)) for ev in burst_events]
+    burst_top1_exact_retained = 0
+    burst_top1_lineage_retained = 0
+    burst_positive_top1_lineage_retained = 0
+    for ev in burst_events:
+        tgt = str(ev.get("target_concept", ""))
+        rgid = int(ev.get("refined_genome_id", -1))
+        lin = niche_lin.get(tgt, {})
+        top_gid = int(lin.get("top_genome_id", -2))
+        top_tags = list(lin.get("top_ancestry_burst_tags", []))
+        is_exact = top_gid == rgid
+        is_lin = is_exact or (tgt in top_tags)
+        if is_exact:
+            burst_top1_exact_retained += 1
+        if is_lin:
+            burst_top1_lineage_retained += 1
+            if float(ev.get("u_detail_eot_gain", 0.0)) > 0.0:
+                burst_positive_top1_lineage_retained += 1
+
     return {
         "burst_triggered_count": burst_triggered_count,
         "burst_reinjected_count": burst_reinjected_archive_count,
         "burst_reinjected_archive_count": burst_reinjected_archive_count,
+        "burst_top1_exact_retained": burst_top1_exact_retained,
+        "burst_top1_lineage_retained": burst_top1_lineage_retained,
+        "burst_positive_top1_lineage_retained": burst_positive_top1_lineage_retained,
         "burst_reinjected_pop_bursts": burst_reinjected_pop_bursts,
         "burst_reinjected_pop_genomes": burst_reinjected_pop_genomes,
         "outer_cross_concept_cascades": num_all_time_outer,
@@ -1198,20 +1220,21 @@ def render_cascading_lineage_graph_5seed(
     )
 
     n_seeds = len(seeds)
+    sd_key = "std_sample" if n_seeds > 1 else "std"
     outer_casc_mean = cascade_only_stats["outer_cross_concept_cascades"]["mean"]
-    outer_casc_std = cascade_only_stats["outer_cross_concept_cascades"]["std"]
+    outer_casc_std = cascade_only_stats["outer_cross_concept_cascades"][sd_key]
     fin_top_outer_mean = cascade_only_stats["final_top_outer_cross_concept_cascades"]["mean"]
-    fin_top_outer_std = cascade_only_stats["final_top_outer_cross_concept_cascades"]["std"]
+    fin_top_outer_std = cascade_only_stats["final_top_outer_cross_concept_cascades"][sd_key]
     in_burst_mean = cascade_only_stats["in_burst_concept_shifts"]["mean"]
     chains_mean = cascade_only_stats["burst_to_burst_chains"]["mean"]
     bursts_mean = cascade_only_stats["burst_triggered_count"]["mean"]
 
     fig.suptitle(
-        f"Phase 12C ({n_seeds}-Seed Matched-Budget): Closed-Loop Cascading Lineage Graph & Paired Delta Summary\n"
+        f"Phase 12C ({n_seeds}-Seed Matched-Budget, Symmetric Archive): Lineage Graph & Paired Delta Summary\n"
         f"{bursts_mean:.1f} Bursts/Seed  ·  {outer_casc_mean:.1f}±{outer_casc_std:.1f} All-Time Outer Cascades  ·  "
         f"{fin_top_outer_mean:.1f}±{fin_top_outer_std:.1f} Final #1 Outer Cascades  ·  "
         f"{chains_mean:.1f} Burst-to-Burst Chains  ·  {in_burst_mean:.1f} In-Burst Shifts/Seed",
-        fontsize=13.5,
+        fontsize=13.2,
         color="#f0f6fc",
         fontweight="bold",
         y=0.968,
@@ -1387,7 +1410,7 @@ def render_cascading_lineage_graph_5seed(
     sub_b = outer_gs[0, 1].subgridspec(
         3,
         2,
-        height_ratios=[0.17, 1.0, 1.0],
+        height_ratios=[0.24, 1.0, 1.0],
         wspace=0.34,
         hspace=0.72,
     )
@@ -1399,16 +1422,26 @@ def render_cascading_lineage_graph_5seed(
     ]
     seed_palette = ["#38bdf8", "#a78bfa", "#34d399", "#fb923c", "#f472b6"]
 
+    eval_counts = [
+        int(seed_summaries[s]["matched_eval_budget"]["cascading_efe_evals"]) for s in seeds
+    ]
+    if len(set(eval_counts)) == 1:
+        budget_lbl = f"Matched {eval_counts[0]:,} Evals"
+    else:
+        e_arr = np.asarray(eval_counts, dtype=np.float64)
+        e_sd = float(e_arr.std(ddof=1)) if e_arr.size > 1 else 0.0
+        budget_lbl = f"Matched {e_arr.mean():,.0f}±{e_sd:.0f} Evals ({n_seeds}/{n_seeds} Exact)"
+
     ax_bh = fig.add_subplot(sub_b[0, :])
     ax_bh.set_facecolor("#0d1117")
     ax_bh.axis("off")
     ax_bh.text(
         0.50,
-        0.74,
-        f"B. {n_seeds}-Seed Paired Head-to-Head Comparisons (Matched 17,760 Evals)",
+        0.84,
+        f"B. {n_seeds}-Seed Paired Head-to-Head Comparisons ({budget_lbl})",
         ha="center",
         va="center",
-        fontsize=10.4,
+        fontsize=10.1,
         color="#e2e8f0",
         fontweight="bold",
         transform=ax_bh.transAxes,
@@ -1420,7 +1453,7 @@ def render_cascading_lineage_graph_5seed(
     ax_bh.legend(
         handles=seed_handles,
         loc="lower center",
-        bbox_to_anchor=(0.50, -0.22),
+        bbox_to_anchor=(0.50, -0.05),
         ncol=len(seeds),
         frameon=False,
         labelcolor="#cbd5e1",
@@ -1435,8 +1468,8 @@ def render_cascading_lineage_graph_5seed(
         ps = paired_stats[mkey]
         f_vals = ps["flat_branching"]["values"]
         c_vals = ps["cascading_efe"]["values"]
-        f_m, f_sd = ps["flat_branching"]["mean"], ps["flat_branching"]["std"]
-        c_m, c_sd = ps["cascading_efe"]["mean"], ps["cascading_efe"]["std"]
+        f_m, f_sd = ps["flat_branching"]["mean"], ps["flat_branching"][sd_key]
+        c_m, c_sd = ps["cascading_efe"]["mean"], ps["cascading_efe"][sd_key]
 
         for si, (fv, cv) in enumerate(zip(f_vals, c_vals)):
             col = seed_palette[si % len(seed_palette)]
@@ -1595,14 +1628,15 @@ def render_cascading_lineage_graph_5seed(
             casc_curves.append(np.interp(eval_grid, cx, cy))
             desc_curves.append(np.interp(eval_grid, cx, cd))
 
+    traj_ddof = 1 if n_seeds > 1 else 0
     if flat_curves:
         f_arr = np.vstack(flat_curves)
-        f_mu, f_sd = f_arr.mean(axis=0), f_arr.std(axis=0, ddof=0)
+        f_mu, f_sd = f_arr.mean(axis=0), f_arr.std(axis=0, ddof=traj_ddof)
         ax_d.plot(eval_grid, f_mu, color="#94a3b8", lw=2.1, ls="--", label="Flat Branching Niches")
         ax_d.fill_between(eval_grid, f_mu - f_sd, f_mu + f_sd, color="#94a3b8", alpha=0.18)
     if casc_curves:
         c_arr = np.vstack(casc_curves)
-        c_mu, c_sd = c_arr.mean(axis=0), c_arr.std(axis=0, ddof=0)
+        c_mu, c_sd = c_arr.mean(axis=0), c_arr.std(axis=0, ddof=traj_ddof)
         ax_d.plot(eval_grid, c_mu, color="#38bdf8", lw=2.3, label="Cascading EFE Niches")
         ax_d.fill_between(eval_grid, c_mu - c_sd, c_mu + c_sd, color="#38bdf8", alpha=0.20)
 
@@ -1614,7 +1648,7 @@ def render_cascading_lineage_graph_5seed(
     ax_d2 = ax_d.twinx()
     if desc_curves:
         d_arr = np.vstack(desc_curves)
-        d_mu, d_sd = d_arr.mean(axis=0), d_arr.std(axis=0, ddof=0)
+        d_mu, d_sd = d_arr.mean(axis=0), d_arr.std(axis=0, ddof=traj_ddof)
         ax_d2.plot(eval_grid, d_mu, color="#34d399", lw=1.9, alpha=0.90, label="Pop Burst Descendants (%)")
         ax_d2.fill_between(
             eval_grid,
@@ -1672,6 +1706,7 @@ def run_single_seed(
     obj_text_embeds: torch.Tensor,
     abs_text_embeds: torch.Tensor,
     critics_cache: dict[str, DetailAwareEoTCritic],
+    detail_scorer: MultiConceptDetailScorer | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
     """Run (or resume) BOTH arms for a single seed, uniformly evaluate, UFR-audit, and save seed_summary.json."""
     seed_dir = out_dir / f"seed_{seed}"
@@ -1756,6 +1791,11 @@ def run_single_seed(
         casc_obs = _make_fresh_outer_observer(
             obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=seed, device=device
         )
+        dedup_cos = (
+            float(args.archive_dedup_cos)
+            if args.archive_dedup_cos is not None and float(args.archive_dedup_cos) > 0.0
+            else None
+        )
         casc_runner = CascadingExaptationRunner(
             cfg=casc_exp_cfg,
             output_dir=casc_dir,
@@ -1763,6 +1803,9 @@ def run_single_seed(
             encoder=encoder,
             observer=casc_obs,
             text_cache=text_cache,
+            detail_scorer=detail_scorer,
+            archive_rank_by=args.archive_rank_by,
+            archive_dedup_cos_threshold=dedup_cos,
         )
         casc_summary = casc_runner.run(verbose=True, render_showcase=True, showcase_tile_size=256)
         casc_archive = casc_runner.archive
@@ -1817,11 +1860,19 @@ def run_single_seed(
         flat_obs = _make_fresh_outer_observer(
             obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=seed, device=device
         )
+        dedup_cos = (
+            float(args.archive_dedup_cos)
+            if args.archive_dedup_cos is not None and float(args.archive_dedup_cos) > 0.0
+            else None
+        )
         flat_runner = BranchingEvolutionRunner(
             cfg=flat_exp_cfg,
             output_dir=flat_dir,
             encoder=encoder,
             observer=flat_obs,
+            detail_scorer=detail_scorer,
+            archive_rank_by=args.archive_rank_by,
+            archive_dedup_cos_threshold=dedup_cos,
             resume=not args.force,
         )
         flat_summary = flat_runner.run(verbose=True, render_showcase=True, showcase_tile_size=256)
@@ -2146,6 +2197,9 @@ CASCADE_ONLY_KEYS: tuple[str, ...] = (
     "burst_triggered_count",
     "burst_reinjected_count",
     "burst_reinjected_archive_count",
+    "burst_top1_exact_retained",
+    "burst_top1_lineage_retained",
+    "burst_positive_top1_lineage_retained",
     "burst_reinjected_pop_bursts",
     "burst_reinjected_pop_genomes",
     "outer_cross_concept_cascades",
@@ -2184,13 +2238,16 @@ def _write_summary_csv(
         "higher_is_better",
         "flat_mean",
         "flat_std",
+        "flat_std_sample",
         "flat_min",
         "flat_max",
         "casc_mean",
         "casc_std",
+        "casc_std_sample",
         "casc_min",
         "casc_max",
         "mean_diff",
+        "std_diff_sample",
         "pct_delta",
         "ratio",
         "casc_wins",
@@ -2213,13 +2270,16 @@ def _write_summary_csv(
                 "higher_is_better": st["higher_is_better"],
                 "flat_mean": f_s["mean"],
                 "flat_std": f_s["std"],
+                "flat_std_sample": f_s.get("std_sample", f_s["std"]),
                 "flat_min": f_s["min"],
                 "flat_max": f_s["max"],
                 "casc_mean": c_s["mean"],
                 "casc_std": c_s["std"],
+                "casc_std_sample": c_s.get("std_sample", c_s["std"]),
                 "casc_min": c_s["min"],
                 "casc_max": c_s["max"],
                 "mean_diff": st["mean_diff"],
+                "std_diff_sample": st.get("std_diff_sample", st.get("std_diff", 0.0)),
                 "pct_delta": "" if st["pct_delta"] is None else st["pct_delta"],
                 "ratio": "" if st["ratio"] is None else st["ratio"],
                 "casc_wins": st["directional_casc_wins"],
@@ -2243,13 +2303,16 @@ def _write_summary_csv(
             "higher_is_better": "",
             "flat_mean": 0.0,
             "flat_std": 0.0,
+            "flat_std_sample": 0.0,
             "flat_min": 0.0,
             "flat_max": 0.0,
             "casc_mean": st["mean"],
             "casc_std": st["std"],
+            "casc_std_sample": st.get("std_sample", st["std"]),
             "casc_min": st["min"],
             "casc_max": st["max"],
             "mean_diff": st["mean"],
+            "std_diff_sample": st.get("std_sample", st["std"]),
             "pct_delta": "",
             "ratio": "",
             "casc_wins": "",
@@ -2329,7 +2392,7 @@ def aggregate_5seed_results(
     # Cascading-only accounting stats across all 5 seeds
     cascade_only_stats: dict[str, dict[str, Any]] = {}
     for ckey in CASCADE_ONLY_KEYS:
-        vals = [float(seed_summaries[s]["cascade_accounting"][ckey]) for s in seeds]
+        vals = [float(seed_summaries[s]["cascade_accounting"].get(ckey, 0.0)) for s in seeds]
         cascade_only_stats[ckey] = _summarize_array(vals, seeds)
 
     # Paired burst-concept wins aggregated across all bursts of all seeds
@@ -2345,9 +2408,48 @@ def aggregate_5seed_results(
                 if float(delta) > 0.0:
                     casc_burst_concept_wins += 1
 
+    # Aggregate burst #1 retention across all seeds (exact #1, improved descendant #1, or zero-gain tie preserved)
+    total_bursts_all = 0
+    total_pos_bursts_all = 0
+    total_top1_exact = 0
+    total_top1_lineage = 0
+    total_top1_effective = 0
+    total_pos_top1_lineage = 0
+    for s in seeds:
+        s_lin = seed_summaries[s].get("cascade_analysis", {}).get("niche_lineage_map", {})
+        for ev in seed_summaries[s].get("burst_events", []):
+            total_bursts_all += 1
+            tgt = str(ev.get("target_concept", ""))
+            rgid = int(ev.get("refined_genome_id", -1))
+            sgid = int(ev.get("source_genome_id", -1))
+            gain = float(ev.get("u_detail_eot_gain", 0.0))
+            lin = s_lin.get(tgt, {})
+            top_gid = int(lin.get("top_genome_id", -2))
+            top_tags = list(lin.get("top_ancestry_burst_tags", []))
+            is_exact = top_gid == rgid
+            is_lin = is_exact or (tgt in top_tags)
+            is_zero_tie = (gain <= 0.0) and (top_gid == sgid)
+            if gain > 0.0:
+                total_pos_bursts_all += 1
+                if is_lin:
+                    total_pos_top1_lineage += 1
+            if is_exact:
+                total_top1_exact += 1
+            if is_lin:
+                total_top1_lineage += 1
+            if is_lin or is_zero_tie:
+                total_top1_effective += 1
+
     budget_check = {
         "all_exact_budget_match": all(
             bool(seed_summaries[s]["matched_eval_budget"]["exact_budget_match"]) for s in seeds
+        ),
+        "total_evals_all_runs": int(
+            sum(
+                int(seed_summaries[s]["matched_eval_budget"]["flat_branching_evals"])
+                + int(seed_summaries[s]["matched_eval_budget"]["cascading_efe_evals"])
+                for s in seeds
+            )
         ),
         "per_seed": {
             str(s): seed_summaries[s]["matched_eval_budget"] for s in seeds
@@ -2360,6 +2462,22 @@ def aggregate_5seed_results(
         "ufr_paired_stats": ufr_paired_stats,
         "ufr_pooled_elites": pooled_ufr,
         "cascade_only_stats": cascade_only_stats,
+        "burst_retention_aggregate": {
+            "total_bursts": total_bursts_all,
+            "positive_gain_bursts": total_pos_bursts_all,
+            "top1_exact_retained": total_top1_exact,
+            "top1_lineage_retained": total_top1_lineage,
+            "top1_effective_retained": total_top1_effective,
+            "top1_effective_retention_rate": (
+                float(total_top1_effective / total_bursts_all) if total_bursts_all > 0 else 0.0
+            ),
+            "positive_top1_lineage_retained": total_pos_top1_lineage,
+            "positive_top1_retention_rate": (
+                float(total_pos_top1_lineage / total_pos_bursts_all)
+                if total_pos_bursts_all > 0
+                else 0.0
+            ),
+        },
         "paired_burst_concepts_aggregate": {
             "total_compared_burst_concepts": total_paired_bursts,
             "casc_wins": casc_burst_concept_wins,
@@ -2402,12 +2520,26 @@ def main() -> None:
     parser.add_argument("--burst-threshold", type=float, default=0.022)
     parser.add_argument("--min-burst-gen", type=int, default=20)
     parser.add_argument("--burst-cooldown", type=int, default=20)
+    parser.add_argument(
+        "--archive-rank-by",
+        type=str,
+        choices=("u_detail_eot", "eot_margin"),
+        default="u_detail_eot",
+        help="Symmetric niche archive ranking metric used by BOTH flat_branching and cascading_efe.",
+    )
+    parser.add_argument(
+        "--archive-dedup-cos",
+        type=float,
+        default=0.995,
+        help="Symmetric intra-niche CLIP cosine deduplication threshold for BOTH arms (<=0 disables).",
+    )
     parser.add_argument("--num-threads", "--threads", dest="num_threads", type=int, default=3)
     parser.add_argument("--poster-seed", type=int, default=42)
     parser.add_argument("--poster-tile-size", type=int, default=512)
     parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--replot-only", action="store_true", help="Reload saved seed_summary.json files, re-aggregate stats, and re-render figures.")
+    parser.add_argument("--resume", action="store_true", help="Reuse completed seed_summary.json files without re-running finished seeds.")
     parser.add_argument("--force", action="store_true", help="Ignore cached per-seed results and re-run.")
     args = parser.parse_args()
 
@@ -2450,12 +2582,28 @@ def main() -> None:
     seed_summaries: dict[int, dict[str, Any]] = {}
     trajectories: dict[int, dict[str, list[dict[str, Any]]]] = {}
 
-    if args.replot_only:
+    all_cached_ready = (
+        not args.force
+        and not args.eval_only
+        and all(
+            (out_dir / f"seed_{s}" / "seed_summary.json").exists()
+            and int(
+                json.loads((out_dir / f"seed_{s}" / "seed_summary.json").read_text(encoding="utf-8")).get(
+                    "schema_version", 0
+                )
+            )
+            == SEED_SUMMARY_SCHEMA_VERSION
+            for s in seeds
+        )
+    )
+
+    if args.replot_only or (args.resume and all_cached_ready):
         for seed in seeds:
             seed_dir = out_dir / f"seed_{seed}"
             seed_summary_path = seed_dir / "seed_summary.json"
             if not seed_summary_path.exists():
-                raise FileNotFoundError(f"--replot-only missing {seed_summary_path}")
+                raise FileNotFoundError(f"--replot-only/--resume missing {seed_summary_path}")
+            print(f"[Phase 12C] Reusing completed seed_{seed} from {_to_repo_rel_posix(seed_summary_path)}", flush=True)
             seed_summaries[seed] = json.loads(seed_summary_path.read_text(encoding="utf-8"))
             trajectories[seed] = {
                 "cascading_efe": _load_jsonl(seed_dir / "cascading_efe" / "metrics.jsonl"),
@@ -2473,6 +2621,18 @@ def main() -> None:
         text_cache = CLIPTextEncoderCache(model_name=CLIP_MODEL, device=device)
         obj_text_embeds = text_cache.encode_texts(CONCRETE_CONCEPT_PROMPTS_64)
         abs_text_embeds = text_cache.encode_texts(ABSTRACT_CONTROL_PROMPTS_10)
+        detail_scorer: MultiConceptDetailScorer | None = None
+        if args.archive_rank_by == "u_detail_eot":
+            detail_scorer = MultiConceptDetailScorer.from_clip_cache(
+                concept_labels=CONCRETE_CONCEPT_LABELS_64,
+                model_name=CLIP_MODEL,
+                device=device,
+                text_cache=text_cache,
+                gamma_amb=50.0,
+                brightness_reg_weight=0.15,
+                min_brightness=0.08,
+                min_contrast=0.05,
+            )
         critics_cache: dict[str, DetailAwareEoTCritic] = {}
 
         for seed in seeds:
@@ -2486,6 +2646,7 @@ def main() -> None:
                 obj_text_embeds=obj_text_embeds,
                 abs_text_embeds=abs_text_embeds,
                 critics_cache=critics_cache,
+                detail_scorer=detail_scorer,
             )
             seed_summaries[seed] = s_res
             trajectories[seed] = s_traj
@@ -2582,6 +2743,12 @@ def main() -> None:
             "burst_threshold": float(args.burst_threshold),
             "min_burst_gen": int(args.min_burst_gen),
             "burst_cooldown": int(args.burst_cooldown),
+            "archive_rank_by": str(args.archive_rank_by),
+            "archive_dedup_cos": (
+                float(args.archive_dedup_cos)
+                if args.archive_dedup_cos is not None and float(args.archive_dedup_cos) > 0.0
+                else None
+            ),
         },
         "total_wall_time_s": cum_seed_wall,
         "cumulative_seed_wall_time_s": cum_seed_wall,
@@ -2592,6 +2759,7 @@ def main() -> None:
         "ufr_paired_stats": agg["ufr_paired_stats"],
         "ufr_pooled_elites": agg["ufr_pooled_elites"],
         "cascade_only_stats": agg["cascade_only_stats"],
+        "burst_retention_aggregate": agg["burst_retention_aggregate"],
         "paired_burst_concepts_aggregate": agg["paired_burst_concepts_aggregate"],
         "per_seed": {
             str(s): {
@@ -2629,11 +2797,13 @@ def main() -> None:
     summary_out = out_dir / "summary.json"
     summary_out.write_text(json.dumps(combined_summary, indent=2), encoding="utf-8")
 
-    # Crisp final scoreboard
+    # Crisp final scoreboard (sample ddof=1 SD when n_seeds > 1)
     ps = agg["paired_stats"]
     cs = agg["cascade_only_stats"]
+    br = agg["burst_retention_aggregate"]
+    sd_k = "std_sample" if len(seeds) > 1 else "std"
     print("\n" + "=" * 86)
-    print(f"PHASE 12C {len(seeds)}-SEED MATCHED-BUDGET HEAD-TO-HEAD SUMMARY")
+    print(f"PHASE 12C {len(seeds)}-SEED MATCHED-BUDGET HEAD-TO-HEAD SUMMARY (ddof={'1' if len(seeds) > 1 else '0'})")
     print("=" * 86)
     for mkey, label in (
         ("archive_max_u_detail_eot", "Max u_detail_eot"),
@@ -2648,8 +2818,8 @@ def main() -> None:
         ("mean_late_revisit_rate", "Late Revisit Rate"),
     ):
         st = ps[mkey]
-        fm, fsd = st["flat_branching"]["mean"], st["flat_branching"]["std"]
-        cm, csd = st["cascading_efe"]["mean"], st["cascading_efe"]["std"]
+        fm, fsd = st["flat_branching"]["mean"], st["flat_branching"][sd_k]
+        cm, csd = st["cascading_efe"]["mean"], st["cascading_efe"][sd_k]
         pct = f"{st['pct_delta']:+.1f}%" if st["pct_delta"] is not None else "n/a"
         print(
             f"  {label:25s}: Casc {cm:+.4f}±{csd:.4f} vs Flat {fm:+.4f}±{fsd:.4f} "
@@ -2657,12 +2827,12 @@ def main() -> None:
         )
     print("-" * 86)
     print(
-        f"  Bursts Triggered={cs['burst_triggered_count']['mean']:.2f}±{cs['burst_triggered_count']['std']:.2f} | "
-        f"Re-Injected={cs['burst_reinjected_count']['mean']:.2f} | "
-        f"Outer Cascades (All-Time)={cs['outer_cross_concept_cascades']['mean']:.1f}±{cs['outer_cross_concept_cascades']['std']:.1f} | "
-        f"Final #1 Outer={cs['final_top_outer_cross_concept_cascades']['mean']:.1f}±{cs['final_top_outer_cross_concept_cascades']['std']:.1f} | "
-        f"In-Burst Shifts={cs['in_burst_concept_shifts']['mean']:.2f}±{cs['in_burst_concept_shifts']['std']:.2f} | "
-        f"Chains={cs['burst_to_burst_chains']['mean']:.1f}±{cs['burst_to_burst_chains']['std']:.1f}"
+        f"  Bursts Triggered={cs['burst_triggered_count']['mean']:.2f}±{cs['burst_triggered_count'][sd_k]:.2f} | "
+        f"Burst #1 Retained={br['top1_effective_retained']}/{br['total_bursts']} ({br['top1_effective_retention_rate']*100:.1f}%) | "
+        f"Outer Cascades (All-Time)={cs['outer_cross_concept_cascades']['mean']:.1f}±{cs['outer_cross_concept_cascades'][sd_k]:.1f} | "
+        f"Final #1 Outer={cs['final_top_outer_cross_concept_cascades']['mean']:.1f}±{cs['final_top_outer_cross_concept_cascades'][sd_k]:.1f} | "
+        f"In-Burst Shifts={cs['in_burst_concept_shifts']['mean']:.2f}±{cs['in_burst_concept_shifts'][sd_k]:.2f} | "
+        f"Chains={cs['burst_to_burst_chains']['mean']:.1f}±{cs['burst_to_burst_chains'][sd_k]:.1f}"
     )
     print(f"  Exact Budget Match All Seeds: {agg['budget_verification']['all_exact_budget_match']}")
     print(f"  Saved: {_to_repo_rel_posix(summary_out)}")

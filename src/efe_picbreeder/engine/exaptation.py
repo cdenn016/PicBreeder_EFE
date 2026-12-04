@@ -289,6 +289,253 @@ class DetailAwareEoTCritic:
         )
 
 
+class MultiConceptDetailScorer:
+    """Zero-vision-overhead vectorized ``u_detail_eot`` bank across all concepts.
+
+    Precomputes the un-renormalized mean of the L2-normalized positive detail
+    prompt embeddings ``t_bar_k^+ = (1/P) sum_p t_{k,p}^+`` for every concept ``k``
+    together with the shared ``ANTI_SILHOUETTE_NEGATIVE_PROMPTS`` embeddings once
+    from ``CLIPTextEncoderCache``. Because cosine similarity is linear in the
+    right argument, ``<z_v, t_bar_k^+>`` equals ``(1/P) sum_p cos(z_v, t_{k,p}^+)``
+    to float32 machine precision (``~3e-8``), allowing ``MultiNicheBranchingArchive``
+    to rank and retain elites by ``u_detail_eot`` symmetrically for BOTH flat
+    branching and cascading exaptation with **zero extra image-encoder passes**
+    (``<0.1 ms`` per generation).
+    """
+
+    def __init__(
+        self,
+        concept_labels: Sequence[str],
+        pos_mean_embeds: torch.Tensor,
+        neg_text_embeds: torch.Tensor,
+        gamma_amb: float = 50.0,
+        brightness_reg_weight: float = 0.15,
+        min_brightness: float = 0.08,
+        min_contrast: float = 0.05,
+        text_cache: CLIPTextEncoderCache | None = None,
+        positive_templates: Sequence[str] = DETAIL_POSITIVE_TEMPLATES,
+    ) -> None:
+        if gamma_amb < 0.0:
+            raise ValueError(f"gamma_amb must be non-negative, got {gamma_amb}")
+        if brightness_reg_weight < 0.0:
+            raise ValueError(
+                f"brightness_reg_weight must be non-negative, got {brightness_reg_weight}"
+            )
+        if pos_mean_embeds.ndim != 2 or pos_mean_embeds.shape[0] != len(concept_labels):
+            raise ValueError(
+                f"pos_mean_embeds shape {tuple(pos_mean_embeds.shape)} must match "
+                f"len(concept_labels)={len(concept_labels)}"
+            )
+        if neg_text_embeds.ndim not in (2, 3) or neg_text_embeds.shape[-2] < 1:
+            raise ValueError(
+                f"neg_text_embeds must be 2D (N, D) or 3D (K, N, D), got {tuple(neg_text_embeds.shape)}"
+            )
+        if neg_text_embeds.ndim == 3 and neg_text_embeds.shape[0] != len(concept_labels):
+            raise ValueError(
+                f"3D neg_text_embeds leading dim {neg_text_embeds.shape[0]} must match "
+                f"len(concept_labels)={len(concept_labels)}"
+            )
+        if pos_mean_embeds.shape[1] != neg_text_embeds.shape[-1]:
+            raise ValueError(
+                f"Embedding dim mismatch: pos={pos_mean_embeds.shape[1]} "
+                f"vs neg={neg_text_embeds.shape[-1]}"
+            )
+
+        self.concept_labels: list[str] = [str(c) for c in concept_labels]
+        self._label_to_idx: dict[str, int] = {c: i for i, c in enumerate(self.concept_labels)}
+        # Keep pos_mean_embeds un-renormalized so dot(z, pos_mean) == mean_p dot(z, t_p^+) exactly.
+        self.pos_mean_embeds = pos_mean_embeds.detach().float().cpu().clone()
+        self.neg_text_embeds = F.normalize(
+            neg_text_embeds.detach().float().cpu(), p=2, dim=-1, eps=1e-12
+        )
+        self.gamma_amb = float(gamma_amb)
+        self.brightness_reg_weight = float(brightness_reg_weight)
+        self.min_brightness = float(min_brightness)
+        self.min_contrast = float(min_contrast)
+        self._text_cache = text_cache
+        self._positive_templates = tuple(positive_templates)
+
+    @classmethod
+    def from_clip_cache(
+        cls,
+        concept_labels: Sequence[str],
+        model_name: str = "openai/clip-vit-base-patch32",
+        device: str | torch.device = "cpu",
+        text_cache: CLIPTextEncoderCache | None = None,
+        positive_templates: Sequence[str] = DETAIL_POSITIVE_TEMPLATES,
+        negative_prompts: Sequence[str] = ANTI_SILHOUETTE_NEGATIVE_PROMPTS,
+        gamma_amb: float = 50.0,
+        brightness_reg_weight: float = 0.15,
+        min_brightness: float = 0.08,
+        min_contrast: float = 0.05,
+    ) -> MultiConceptDetailScorer:
+        """Precompute the vectorized detail-aware text bank once via ``CLIPTextEncoderCache``."""
+        cache = (
+            text_cache
+            if text_cache is not None
+            else get_clip_text_encoder_cache(model_name=model_name, device=device)
+        )
+        labels = [str(c) for c in concept_labels]
+        templates = tuple(positive_templates)
+        all_pos_prompts: list[str] = []
+        for label in labels:
+            all_pos_prompts.extend(build_detail_positive_prompts(label, templates=templates))
+        pos_all = cache.encode_texts(all_pos_prompts)  # (K * P, D), L2-normalized per prompt
+        pos_mean = pos_all.reshape(len(labels), len(templates), -1).mean(dim=1)  # (K, D)
+        neg_embeds = cache.encode_texts(tuple(negative_prompts))  # (N, D)
+        return cls(
+            concept_labels=labels,
+            pos_mean_embeds=pos_mean,
+            neg_text_embeds=neg_embeds,
+            gamma_amb=gamma_amb,
+            brightness_reg_weight=brightness_reg_weight,
+            min_brightness=min_brightness,
+            min_contrast=min_contrast,
+            text_cache=cache,
+            positive_templates=templates,
+        )
+
+    @classmethod
+    def from_critic_factory(
+        cls,
+        concept_labels: Sequence[str],
+        critic_factory: Any,
+    ) -> MultiConceptDetailScorer:
+        """Build a vectorized detail bank from a ``critic_factory(concept) -> DetailAwareEoTCritic``."""
+        labels = [str(c) for c in concept_labels]
+        if not labels:
+            raise ValueError("concept_labels must be non-empty.")
+        critics = [critic_factory(c) for c in labels]
+        pos_mean = torch.stack([cr.pos_text_embeds.float().mean(dim=0) for cr in critics], dim=0)
+        first = critics[0]
+        # Share 2D negatives if all critics use identical negative banks, else keep 3D (K, N, D).
+        same_neg = all(
+            cr.neg_text_embeds.shape == first.neg_text_embeds.shape
+            and torch.allclose(cr.neg_text_embeds.float(), first.neg_text_embeds.float(), atol=1e-6)
+            for cr in critics[1:]
+        )
+        if same_neg:
+            neg_embeds = first.neg_text_embeds.float()
+        else:
+            neg_embeds = torch.stack([cr.neg_text_embeds.float() for cr in critics], dim=0)
+        return cls(
+            concept_labels=labels,
+            pos_mean_embeds=pos_mean,
+            neg_text_embeds=neg_embeds,
+            gamma_amb=first.gamma_amb,
+            brightness_reg_weight=first.brightness_reg_weight,
+            min_brightness=first.min_brightness,
+            min_contrast=first.min_contrast,
+            text_cache=None,
+        )
+
+    def _ensure_concept_index(self, label: str) -> int:
+        key = str(label)
+        idx = self._label_to_idx.get(key)
+        if idx is not None:
+            return idx
+        if self._text_cache is None:
+            raise KeyError(
+                f"Concept {key!r} not in MultiConceptDetailScorer bank and no text_cache attached."
+            )
+        pos_prompts = build_detail_positive_prompts(key, templates=self._positive_templates)
+        pos_mean_vec = self._text_cache.encode_texts(pos_prompts).mean(dim=0, keepdim=True)
+        idx = len(self.concept_labels)
+        self.concept_labels.append(key)
+        self._label_to_idx[key] = idx
+        self.pos_mean_embeds = torch.cat((self.pos_mean_embeds, pos_mean_vec.float().cpu()), dim=0)
+        return idx
+
+    def compute_visibility_regularization(self, images: torch.Tensor) -> torch.Tensor:
+        """Identical visibility floor regularizer to ``DetailAwareEoTCritic``."""
+        x = images.detach().float().clamp(0.0, 1.0)
+        if x.ndim != 4 or x.shape[1] != 3:
+            raise ValueError(f"Expected (B, 3, H, W) images, got {tuple(x.shape)}")
+        lum = 0.299 * x[:, 0] + 0.587 * x[:, 1] + 0.114 * x[:, 2]
+        mean_lum = lum.mean(dim=(1, 2))
+        std_lum = lum.std(dim=(1, 2), unbiased=False)
+        dark_pen = F.relu(self.min_brightness - mean_lum)
+        flat_pen = F.relu(self.min_contrast - std_lum)
+        return -self.brightness_reg_weight * (dark_pen + flat_pen)
+
+    @torch.no_grad()
+    def score_selected_concepts(
+        self,
+        clip_view_embeds: torch.Tensor,
+        concept_labels: Sequence[str],
+        images: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute exact ``u_detail_eot`` for each candidate's assigned concept label.
+
+        Args:
+            clip_view_embeds: ``(B, V_total, D)`` or ``(B, D)`` CLIP embeddings.
+            concept_labels: Length-``B`` sequence of target concept labels.
+            images: Optional ``(B, 3, H, W)`` RGB images in ``[0, 1]`` for the
+                gentle dark/flat visibility floor regularizer.
+
+        Returns:
+            ``(B,)`` float32 CPU tensor of exact ``u_detail_eot`` scores.
+        """
+        if clip_view_embeds.ndim == 2:
+            views = clip_view_embeds.unsqueeze(1)
+        elif clip_view_embeds.ndim == 3:
+            views = clip_view_embeds
+        else:
+            raise ValueError(
+                f"Expected 2D or 3D clip_view_embeds, got shape {tuple(clip_view_embeds.shape)}"
+            )
+        batch_size = int(views.shape[0])
+        if len(concept_labels) != batch_size:
+            raise ValueError(
+                f"len(concept_labels)={len(concept_labels)} != batch_size={batch_size}"
+            )
+        if batch_size == 0:
+            return torch.empty(0, dtype=torch.float32)
+
+        idxs = torch.tensor(
+            [self._ensure_concept_index(c) for c in concept_labels], dtype=torch.long
+        )
+        z = F.normalize(views.detach().float().cpu(), p=2, dim=-1, eps=1e-12)  # (B, V, D)
+        t_pos = self.pos_mean_embeds[idxs]  # (B, D)
+        t_neg = self.neg_text_embeds  # (N, D)
+
+        pos_score_views = (z * t_pos.unsqueeze(1)).sum(dim=-1)  # (B, V)
+        if t_neg.ndim == 2:
+            neg_score_views = torch.matmul(z, t_neg.T).max(dim=-1).values  # (B, V)
+        else:
+            t_neg_sel = t_neg[idxs]  # (B, N, D)
+            neg_score_views = torch.einsum("bvd,bnd->bvn", z, t_neg_sel).max(dim=-1).values  # (B, V)
+        detail_margin_views = pos_score_views - neg_score_views  # (B, V)
+
+        raw_detail_margin = detail_margin_views.mean(dim=1)  # (B,)
+        if detail_margin_views.shape[1] > 1:
+            u_var = detail_margin_views.var(dim=1, unbiased=False)
+        else:
+            u_var = torch.zeros_like(raw_detail_margin)
+
+        if images is not None and self.brightness_reg_weight > 0.0:
+            vis_reg = self.compute_visibility_regularization(images).cpu()
+        else:
+            vis_reg = torch.zeros_like(raw_detail_margin)
+
+        return raw_detail_margin - self.gamma_amb * u_var + vis_reg
+
+    @torch.no_grad()
+    def score_concept(
+        self,
+        clip_view_embeds: torch.Tensor,
+        concept_label: str,
+        images: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Compute exact ``u_detail_eot`` for a batch against a single ``concept_label``."""
+        batch_size = int(clip_view_embeds.shape[0])
+        return self.score_selected_concepts(
+            clip_view_embeds=clip_view_embeds,
+            concept_labels=[str(concept_label)] * batch_size,
+            images=images,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Exaptation Burst Configuration, Records & Runner
 # ---------------------------------------------------------------------------

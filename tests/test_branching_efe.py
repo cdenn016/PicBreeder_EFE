@@ -471,3 +471,155 @@ def test_default_observer_toggles_are_backwards_compatible() -> None:
     d2 = obs_explicit.score_detailed(batch)
     assert torch.allclose(d1.scores.score, d2.scores.score, atol=1e-7)
     assert torch.allclose(d1.u_eot, d2.u_eot, atol=1e-7)
+
+
+def test_archive_detail_ranking_and_clone_deduplication() -> None:
+    """Symmetric u_detail_eot archive ranking prevents silhouettes/clones from demoting detailed elites."""
+    cppn_cfg = CPPNConfig(render_size=24, color_mode="hsv")
+    tracker = InnovationTracker(initial_node_id=cppn_cfg.num_inputs + cppn_cfg.num_outputs)
+    rng = random.Random(777)
+
+    archive = MultiNicheBranchingArchive(
+        margin_threshold=0.0,
+        elites_per_niche=3,
+        max_frontier_size=8,
+        rank_by="u_detail_eot",
+        dedup_cos_threshold=0.995,
+    )
+
+    # Distinct unit CLIP embeddings for distinct phenotypes
+    gen = torch.Generator().manual_seed(101)
+    q, _ = torch.linalg.qr(torch.randn((16, 6), generator=gen))
+    embs = F.normalize(q.T, p=2, dim=-1)
+
+    g_detail = create_initial_genome(cppn_cfg, tracker, rng)
+    g_sil1 = create_initial_genome(cppn_cfg, tracker, rng)
+    g_sil1_clone = g_sil1.clone(new_genome_id=tracker.next_genome_id(), parent_ids=(g_sil1.genome_id,))
+    g_sil2 = create_initial_genome(cppn_cfg, tracker, rng)
+    g_sil3 = create_initial_genome(cppn_cfg, tracker, rng)
+    g_better_detail = create_initial_genome(cppn_cfg, tracker, rng)
+
+    # Insert high-detail elite with moderate broad margin
+    r_det = archive.insert(
+        g_detail, "eye", eot_margin=0.025, u_eot=0.010, bald_score=0.5,
+        generation=10, clip_embedding=embs[0], u_detail_eot=0.042,
+    )
+    assert r_det["niche_added"] and r_det["new_concept"]
+
+    # Insert three higher-broad-margin silhouettes with lower u_detail_eot
+    archive.insert(
+        g_sil1, "eye", eot_margin=0.048, u_eot=0.020, bald_score=0.6,
+        generation=15, clip_embedding=embs[1], u_detail_eot=-0.002,
+    )
+    # Pixel-identical elitism clone of g_sil1 (cos=1.0) with +0.0002 jitter fluctuation must NOT flood slot 3
+    r_clone = archive.insert(
+        g_sil1_clone, "eye", eot_margin=0.049, u_eot=0.021, bald_score=0.6,
+        generation=16, clip_embedding=embs[1].clone(), u_detail_eot=-0.0018,
+    )
+    assert not r_clone["niche_added"]
+    assert len(archive.niches["eye"]) == 2
+
+    archive.insert(
+        g_sil2, "eye", eot_margin=0.046, u_eot=0.019, bald_score=0.5,
+        generation=17, clip_embedding=embs[2], u_detail_eot=0.012,
+    )
+    archive.insert(
+        g_sil3, "eye", eot_margin=0.045, u_eot=0.018, bald_score=0.5,
+        generation=18, clip_embedding=embs[3], u_detail_eot=0.005,
+    )
+
+    # High-detail elite MUST remain #1 (bucket[0]), never evicted or demoted by silhouettes!
+    bucket = archive.niches["eye"]
+    assert len(bucket) == 3
+    assert bucket[0].genome.genome_id == g_detail.genome_id
+    assert [e.genome.genome_id for e in bucket] == [
+        g_detail.genome_id, g_sil2.genome_id, g_sil3.genome_id,
+    ]
+
+    # A genuinely higher-detail candidate overtakes #1 cleanly even with lower broad margin
+    r_better = archive.insert(
+        g_better_detail, "eye", eot_margin=0.018, u_eot=0.008, bald_score=0.4,
+        generation=25, clip_embedding=embs[4], u_detail_eot=0.055,
+    )
+    assert r_better["niche_added"]
+    assert archive.niches["eye"][0].genome.genome_id == g_better_detail.genome_id
+    assert archive.niches["eye"][1].genome.genome_id == g_detail.genome_id
+
+    # Second niche with lower u_detail_eot but higher broad margin sorts AFTER "eye" in get_top_diverse_elites
+    g_other = create_initial_genome(cppn_cfg, tracker, rng)
+    archive.insert(
+        g_other, "moon", eot_margin=0.090, u_eot=0.040, bald_score=0.5,
+        generation=20, clip_embedding=embs[5], u_detail_eot=0.010,
+    )
+    top_div = archive.get_top_diverse_elites(max_items=2)
+    assert [e.concept_label for e in top_div] == ["eye", "moon"]
+
+    # Round-trip state_dict and legacy checkpoint compatibility
+    state = archive.state_dict()
+    restored = MultiNicheBranchingArchive()
+    restored.load_state_dict(state)
+    assert restored.rank_by == "u_detail_eot"
+    assert restored.dedup_cos_threshold == 0.995
+    assert restored.niches["eye"][0].u_detail_eot == 0.055
+
+    legacy_state = {k: v for k, v in state.items() if k not in ("rank_by", "dedup_cos_threshold")}
+    legacy_restored = MultiNicheBranchingArchive()
+    legacy_restored.load_state_dict(legacy_state)
+    assert legacy_restored.rank_by == "eot_margin"
+    assert legacy_restored.dedup_cos_threshold is None
+
+
+def test_multi_concept_detail_scorer_matches_critic_exact() -> None:
+    """Vectorized MultiConceptDetailScorer must match DetailAwareEoTCritic to float32 machine epsilon."""
+    from efe_picbreeder.engine.exaptation import DetailAwareEoTCritic, MultiConceptDetailScorer
+
+    gen = torch.Generator().manual_seed(314)
+    clip_dim = 32
+    concepts = ("eye", "sword", "heart", "violin")
+    neg_shared = F.normalize(torch.randn((8, clip_dim), generator=gen), p=2, dim=-1)
+
+    critics: dict[str, DetailAwareEoTCritic] = {}
+    pos_means = []
+    for c in concepts:
+        pos = F.normalize(torch.randn((4, clip_dim), generator=gen), p=2, dim=-1)
+        critics[c] = DetailAwareEoTCritic(
+            target_concept=c,
+            pos_text_embeds=pos,
+            neg_text_embeds=neg_shared,
+            gamma_amb=50.0,
+            brightness_reg_weight=0.15,
+            min_brightness=0.08,
+            min_contrast=0.05,
+        )
+        pos_means.append(pos.mean(dim=0))
+
+    scorer_2d = MultiConceptDetailScorer(
+        concept_labels=concepts,
+        pos_mean_embeds=torch.stack(pos_means, dim=0),
+        neg_text_embeds=neg_shared,
+        gamma_amb=50.0,
+        brightness_reg_weight=0.15,
+        min_brightness=0.08,
+        min_contrast=0.05,
+    )
+    scorer_factory = MultiConceptDetailScorer.from_critic_factory(
+        concept_labels=concepts,
+        critic_factory=lambda c: critics[c],
+    )
+
+    clip_views = F.normalize(torch.randn((4, 2, clip_dim), generator=gen), p=2, dim=-1)
+    # Include both normal and dark/flat images to test visibility regularizer parity too
+    images = torch.rand((4, 3, 24, 24), generator=gen)
+    images[1] *= 0.03  # dark/flat image
+
+    vec_2d = scorer_2d.score_selected_concepts(clip_views, concepts, images=images)
+    vec_fac = scorer_factory.score_selected_concepts(clip_views, concepts, images=images)
+    ref = torch.tensor(
+        [
+            float(critics[c].score_clip_views(clip_views[i : i + 1], images=images[i : i + 1]).u_detail_eot[0].item())
+            for i, c in enumerate(concepts)
+        ],
+        dtype=torch.float32,
+    )
+    assert torch.allclose(vec_2d, ref, atol=1e-6)
+    assert torch.allclose(vec_fac, ref, atol=1e-6)

@@ -71,7 +71,7 @@ pip install -e ".[dev]"
 
 ### Run Unit & Integration Tests
 ```bash
-pytest  # 136/136 unit & integration tests
+pytest  # 140/140 unit & integration tests
 ```
 
 ### Phase 3: Mandatory Observer Sanity Checks
@@ -130,8 +130,8 @@ python scripts/run_object_ufr_showdown.py
 # Phase 12B: Picbreeder-Exact [-1, 1] Basis (picbreeder_hsv, r=1.4, no abs) + 300-Gen Branching + 80-Gen Bursts
 python scripts/run_picbreeder_basis_branching.py
 
-# Phase 12C: 5-Seed Closed-Loop Cascading Exaptation vs. Matched-Budget (17,760 evals/arm/seed, 177,600 total) Flat Branching Control
-python scripts/run_cascading_exaptation.py --seeds 42 137 256 512 1024 --num-threads 3 --output-dir outputs/phase12_cascading_5seed
+# Phase 12C: 5-Seed Closed-Loop Cascading Exaptation vs. Matched-Budget (17,568 ± 429 evals/arm/seed, 175,680 total) Flat Branching Control
+python scripts/run_cascading_exaptation.py --seeds 42 137 256 512 1024 --num-threads 3 --archive-rank-by u_detail_eot --archive-dedup-cos 0.995 --output-dir outputs/phase12_cascading_5seed
 ```
 
 ### Phase 4: Controlled Multi-Seed Ablation Suite
@@ -485,25 +485,26 @@ Testing Kumar et al. (2025, App. A.1–A.2)'s zero-centered `[-1, 1]` basis agai
 
 ![Phase 12B Picbreeder Basis Exapted Poster](outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png)
 
-### 15.3 Phase 12C: 5-Seed Closed-Loop Cascading Exaptation (`17,760` Matched Evals / Arm / Seed)
-Closing the Two-Timescale Active Inference loop automatically (`src/efe_picbreeder/engine/cascading_exaptation.py`, CLI [`scripts/run_cascading_exaptation.py`](scripts/run_cascading_exaptation.py)) on the post-Wave-1 codebase across **5 matched seeds (`[42, 137, 256, 512, 1024]`, 10 runs, `177,600` total evaluations)**, comparing **250 outer gens + 6 automatic 40-gen bursts** (`cascading_efe`) against a **370-gen flat branching control** (`flat_branching`) at an exact matched budget of **`17,760 == 17,760` evaluations/seed** (`mean ± sample SD [ddof=1, n=5]` computed directly from raw per-seed arrays; full analysis in [PHASE12C_CASCADING_REPORT.md](PHASE12C_CASCADING_REPORT.md), raw summary in [`outputs/phase12_cascading_5seed/summary.json`](outputs/phase12_cascading_5seed/summary.json) and [`summary.csv`](outputs/phase12_cascading_5seed/summary.csv)):
+### 15.3 Phase 12C: 5-Seed Closed-Loop Cascading Exaptation (`17,568 ± 429` Matched Evals / Arm / Seed)
+Closing the Two-Timescale Active Inference loop automatically (`src/efe_picbreeder/engine/cascading_exaptation.py`, CLI [`scripts/run_cascading_exaptation.py`](scripts/run_cascading_exaptation.py)) across **5 matched seeds (`[42, 137, 256, 512, 1024]`, 10 runs, `175,680` total evaluations)** under a **100% symmetric detail-aware archive** (`MultiConceptDetailScorer` ranking both arms identically by `u_detail_eot` in `<0.1 ms`/gen with zero extra vision passes + phenotype cosine deduplication at `0.995`, removing any asymmetric burst re-injection privilege), comparing **250 outer gens + 5–6 automatic 40-gen bursts** (`cascading_efe`: 6 bursts = `17,760` evals on Seeds `42, 137, 256, 1024`; 5 bursts by gen 250 = `16,800` evals on Seed `512`) against a **350–370-gen flat branching control** (`flat_branching`: `370` gens on 4 seeds, `350` gens on Seed `512`) at an **exact matched budget on 5/5 seeds** (`[17760, 17760, 17760, 16800, 17760]` → **`17,568 ± 429`** evals/arm/seed; `mean ± sample SD [ddof=1, n=5]` computed directly from raw per-seed floats; full analysis in [PHASE12C_CASCADING_REPORT.md](PHASE12C_CASCADING_REPORT.md), raw summary in [`outputs/phase12_cascading_5seed/summary.json`](outputs/phase12_cascading_5seed/summary.json) and [`summary.csv`](outputs/phase12_cascading_5seed/summary.csv)):
 
-| Metric (5-Seed `mean ± SD [ddof=1]`, Exact `17,760` Evals/Arm/Seed) | `flat_branching` (370g, 0 Bursts) | **`cascading_efe`** (250g + 6 Bursts) | Delta & Paired Wins |
+| Metric (5-Seed `mean ± SD [ddof=1]`, Exact `17,568 ± 429` Evals/Arm/Seed) | `flat_branching` (350–370g, 0 Bursts) | **`cascading_efe`** (250g + 5–6 Bursts) | Delta & Paired Wins |
 | :--- | ---: | ---: | :--- |
-| **Archive Max `u_detail_eot` ($\uparrow$)** | `+0.0539 ± 0.0047` | **`+0.0566 ± 0.0136`** | **`+4.97%`** (`3/5`) |
-| **Top-8 / Top-16 Mean `u_detail_eot` ($\uparrow$)** | `+0.0340 ± 0.0014` / `+0.0269 ± 0.0015` | **`+0.0364 ± 0.0067`** / **`+0.0273 ± 0.0054`** | **`+7.03%`** (`3/5`) / **`+1.47%`** (`3/5`) |
-| **Paired Burst-Targeted Concepts (All 5 Seeds)** | — | **`28/30` bursts positive** (`+0.0242 ± 0.0058`) | Beats Flat **`25/29` (`86.2%`)** |
-| **Post-Fix Outer Cross-Concept Cascades (All-Time / `#1`)** | `0` / `0` | **`41.8 ± 4.6`** / **`34.6 ± 6.5`** (`80.1%`) | **`5/5`** (`0.0` `#1` in-burst shifts) |
-| **Non-B1 `#1` Outer Cascades (B2–B6 / B4–B6) & Chains** | `0` / `0` | **`31.2 ± 7.9`** (`20.6 ± 11.0`) / **`4.0 ± 3.4`** (`20`) | `5/5` / `4/5` |
-| **In-Burst Concept Shifts (Separated Post-Wave-1)** | `0` | **`0.6 ± 0.9`** (`3/30` bursts; `0.0 ± 0.0` `#1`) | Cleanly isolated |
-| **Mean Late Revisit Rate ($\Delta t \ge 10$, $\downarrow$)** | `0.00074 ± 0.00034` | **`0.00014 ± 0.00019`** | **`−81.25%`** (`5.33×` ↓, `4/5`, CI < 0) |
-| **2v-Pos Niches / Matched-3k DINO & CLIP eRank** | **`47.0 ± 2.1`** / **`109.00 ± 1.43` & `60.63 ± 2.53`** | `43.0 ± 3.4` / `104.75 ± 2.83` & `56.65 ± 2.36` | `−8.5%` / `−3.9% & −6.6%` *(breadth trade-off)* |
-| **Top-3 UFR Novel Latent Map Fraction (15 Elites/Arm, $\uparrow$)** | `18.92% ± 2.95%` | **`26.09% ± 3.14%`** | **`+37.91%`** (**`5/5`**, `p=0.0625`, CI > 0) |
-| **Top-3 UFR Active Col-Sweep Straightness ($\uparrow$)** | `0.1858 ± 0.0303` | **`0.2299 ± 0.0651`** | **`+23.72%`** (**`4/5`**, CI > 0) |
-| **Top-3 UFR Active Mid-Sweep Jitter ($\downarrow$)** | `0.00736 ± 0.00277` | **`0.00401 ± 0.00076`** | **`−45.56%`** (**`1.84×` ↓**, `4/5`, CI < 0) |
-| **Top-3 UFR Anti-Bloat (`Hidden N / Active E / Depth / Params`, $\downarrow$)** | `12.0 ± 5.4 / 38.5 ± 16.9 / 6.6 ± 1.8 / 546.9 ± 417.0` | **`6.1 ± 1.0 / 25.1 ± 5.1 / 4.9 ± 0.9 / 208.7 ± 50.5`** | **`−49.4%` (`5/5`) / `−34.8%` / `−26.3%` / `2.62×` ↓** |
+| **Archive Max `u_detail_eot` ($\uparrow$)** | `+0.0520 ± 0.0099` | **`+0.0660 ± 0.0104`** | **`+27.00%`** (`1.270×`, **`5/5`**, `p_two=0.0625`, CI > 0) |
+| **Top-8 / Top-16 Mean `u_detail_eot` ($\uparrow$)** | `+0.0355 ± 0.0037` / `+0.0295 ± 0.0027` | **`+0.0425 ± 0.0049`** / **`+0.0325 ± 0.0031`** | **`+19.75%`** (**`5/5`**) / **`+10.10%`** (**`5/5`**), `p_two=0.0625` |
+| **Archive Max Broad 2v EoT Margin ($\uparrow$)** | `+0.0442 ± 0.0087` | **`+0.0570 ± 0.0055`** | **`+29.14%`** (`1.291×`, **`5/5`**, `p_two=0.0625`, CI > 0) |
+| **Burst `#1` Retention & Paired Burst-Concept Wins** | — | **`29/29` (`100.0%`)** `#1` retained *(was `16/28 = 57.1%`)* | Beats Flat **`28/28` (`100.0%`)**, `Δ = +0.0192 ± 0.0140` |
+| **Post-Fix Outer Cross-Concept Cascades (All-Time / `#1`)** | `0` / `0` | **`37.4 ± 9.2`** / **`30.2 ± 12.7`** (`73.7%`) | **`5/5`** (`0.0` `#1` in-burst contamination) |
+| **Non-B1 `#1` Outer Cascades (B2–B6 / B4–B6) & Chains** | `0` / `0` | **`21.4 ± 12.3`** (`11.4 ± 11.2`) / **`3.4 ± 2.7`** (`17`) | **`5/5`** / **`5/5`** |
+| **In-Burst Concept Shifts (Separated Post-Wave-1)** | `0` | **`0.60 ± 0.55`** (`3/29` bursts; `0.0 ± 0.0` `#1`) | Cleanly isolated |
+| **Wall Time / Seed & Mean Late Revisit ($\Delta t \ge 10$, $\downarrow$)** | `410.1 ± 53.4 s` / `0.00042 ± 0.00068` | **`401.7 ± 51.4 s`** / **`0.00021 ± 0.00031`** | **`−2.04%`** (**`5/5`**, `p_two=0.0625`) / **`−50.00%`** (`0.0` on 3/5) |
+| **Matched-3k CLIP & DINO eRank / 2v-Pos Niches** | `59.31 ± 2.34` & **`107.73 ± 0.78`** / **`44.6 ± 2.6`** | **`59.73 ± 3.16`** & `105.53 ± 2.27` / `40.6 ± 5.4` | **`+0.71%`** *(CLIP gap gone)* / `−2.04%` / `−8.97%` *(breadth cost)* |
+| **2v EoT Survival (All) & `#1` Sub-Pixel Drop ($\downarrow$)** | **`100.00% ± 0.00%`** / `0.00036 ± 0.00035` | `99.63% ± 0.51%` / **`0.00023 ± 0.00032`** | `−0.37%` / **`−36.63%`** (`4/5`) |
+| **Top-3 UFR Novel Latent Map Fraction (15 Elites/Arm, $\uparrow$)** | `16.68% ± 2.70%` | **`20.95% ± 4.83%`** | **`+25.62%`** (`1.256×`, **`4/5`**) |
+| **Top-3 UFR Straightness ($\uparrow$) / Mid-Jitter ($\downarrow$) / Min ID ($\uparrow$)** | `0.2066 ± 0.0307` / `0.00600 ± 0.00233` / `0.7651 ± 0.0460` | **`0.2342 ± 0.0623`** / **`0.00458 ± 0.00169`** / **`0.8011 ± 0.0404`** | **`+13.33%`** (`3/5`) / **`−23.59%`** (`3/5`) / **`+4.70%`** (`4/5`, CI > 0) |
+| **Top-3 UFR Compactness (`Hidden N / Active E / Depth / Params`, $\downarrow$)** | `9.40 ± 3.19 / 31.87 ± 10.87 / 6.13 ± 1.54 / 436.5 ± 177.6` | **`7.07 ± 1.88 / 25.47 ± 4.02 / 5.13 ± 0.99 / 240.7 ± 112.0`** | **`−24.82%`** (`4/5`) / `−20.08%` / `−16.30%` / **`−44.84%`** (CI < 0) |
 
-- **Clean Post-Fix Cascading Exaptation & UFR Anti-Bloat:** After separating rare in-burst concept shifts (`3/30` bursts total; **`0.0`** final `#1` shift elites), **`34.6 ± 6.5`** final `#1` archive elites/seed (`80.1%` of occupied niches; **`31.2 ± 7.9`** strictly excluding Burst #1) are verified outer-loop cross-concept descendants of earlier burst-refined ancestors across **`20`** multi-hop burst-to-burst chains. Across all `30` bursts, `28/30` improved `u_detail_eot` and beat Flat on **`25/29` (`86.2%`)** paired burst-targeted concepts (archive-wide Top-8 `u_detail_eot` leads `+16.8%–25.6%` on 3/5 seeds while Seed 137 reveals an archive broad-margin eviction dip). Most decisively, across all 30 lossless `LayerizedCPPN` audits ($\le 3.76\times 10^{-6}$), `cascading_efe` cuts hidden nodes in half (**`−49.4%`, 5/5**), trims dense parameters **`2.62×`**, boosts UFR novel map efficiency **`+37.9%` (5/5)**, lifts sweep straightness **`+23.7%` (4/5)**, and cuts mid-sweep jitter **`1.84×` (4/5)**, while paying a modest `−4.0`-niche / `−3.9%` DINOv2 eRank breadth cost for the `32.4%` burst budget.
+- **Symmetric Archive Fix, 5/5 Quality Sweep & UFR Compactness:** Applying identical zero-vision-overhead `MultiConceptDetailScorer` ranking (`u_detail_eot`, `<0.1 ms`/gen) and phenotype cosine deduplication (`0.995`) to **both** arms improved `flat_branching` symmetrically (Top-8 `+0.0340 → +0.0355`, Top-16 `+0.0269 → +0.0295`), raised `cascading_efe` burst `#1` retention from `16/28 (57.1%)` to **`29/29 (100.0%)`**, lifted paired burst-concept wins to **`28/28 (100.0%)`**, and produced a **unanimous `5/5` sweep (`p_two = 0.0625`, all 95% CIs > 0)** across Archive Max `u_detail_eot` (**`+27.00%`**, `1.270×`), Top-8 Mean (**`+19.75%`**), Top-16 Mean (**`+10.10%`**), and Archive Max Broad EoT (**`+29.14%`**), while eliminating the Matched-3,000 CLIP eRank gap (`59.73` vs. `59.31`, **`+0.71%`**) and running **`−2.04%` faster** on `5/5` seeds. Outer cross-concept exaptation remains cleanly verified (`37.4 ± 9.2` all-time / `30.2 ± 12.7` final `#1` outer cascades/seed across `17` burst-to-burst chains on `5/5` seeds, with `0` `#1` in-burst contamination), and across all `30/30` lossless Kumar `LayerizedCPPN` audits (worst max diff $5.66\times 10^{-6}$), `cascading_efe` stays markedly leaner (**`−44.84%`** dense params, **`−24.82%`** hidden nodes, **`+25.62%`** novel UFR efficiency) while candidly trading `−4.0` 2v-positive niches (`40.6` vs. `44.6`, `−8.97%`) for the `~31.7%` burst budget.
 - **Phase 12C 5-Seed Artifacts:** [Phase 12C Report](PHASE12C_CASCADING_REPORT.md) · [Seed 42 Cascading vs. Flat 512×512 Comparison](outputs/phase12_cascading_5seed/cascading_vs_flat_512.png) · [5-Seed Lineage Graph & Paired Slopegraphs](outputs/phase12_cascading_5seed/cascading_lineage_graph.png) · [Summary JSON](outputs/phase12_cascading_5seed/summary.json) · [Summary CSV](outputs/phase12_cascading_5seed/summary.csv)
 
 ![Phase 12C 5-Seed Cascading vs Flat Comparison](outputs/phase12_cascading_5seed/cascading_vs_flat_512.png)
@@ -552,13 +553,13 @@ Core rendering, weight/layer-column UFR diagnostics, long-horizon archive teleme
 | **Shared `CLIPTextModelWithProjection` Cache** (`CLIPTextEncoderCache`) | `151.3M` params / load | **`63.4M` params** | **58% fewer params**, 0 redundant vision-tower loads (`max_abs_diff = 0.0`) |
 | **Lazy `transformers` Import & Colab T4 CUDA FP16 Fallback** (`encoder/*.py`) | Eager load / BF16-only | **Deferred / Auto AMP** | Zero HF import overhead on pure CPPN workflows; automatic **CUDA FP16** fallback on T4/V100/P100 |
 
-Additional zero-overhead fast paths include `@lru_cache` sub-pixel shift grids, DINOv2-only cached preseeds across cascading bursts, zero-clone rejection checks in `MultiNicheBranchingArchive.insert`, single-view CLIP scoring when `use_eot=False`, winner-only DINOv2 encoding when `lambda_epi=0.0`, and on-device parameter snapshots during dense twin training.
+Additional zero-overhead fast paths include `@lru_cache` sub-pixel shift grids, zero-vision-overhead `MultiConceptDetailScorer` (`<0.1 ms`/gen), DINOv2-only cached preseeds across cascading bursts, zero-clone rejection checks in `MultiNicheBranchingArchive.insert`, single-view CLIP scoring when `use_eot=False`, winner-only DINOv2 encoding when `lambda_epi=0.0`, and on-device parameter snapshots during dense twin training.
 
 ---
 
 ## 17. LaTeX Preprint
 
-The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–12C (derivations, 5-seed core ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, 5-seed Phase 9 goal-free semantic emergence, Phase 10B–E 2,000-gen `ViT-B/16` scaling & 5-seed orthogonal ablation, Phase 11 two-timescale exaptation bursts, and Phase 12A–C recognizable object UFR showdown, Picbreeder-exact basis, and 5-seed closed-loop cascading exaptation — **633,600** evaluations across the four core 5-seed benchmark suites) are maintained separately as a companion preprint and are available on request (with all reproducible code, configs, metrics, and figures included directly in this repository).
+The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–12C (derivations, 5-seed core ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, 5-seed Phase 9 goal-free semantic emergence, Phase 10B–E 2,000-gen `ViT-B/16` scaling & 5-seed orthogonal ablation, Phase 11 two-timescale exaptation bursts, and Phase 12A–C recognizable object UFR showdown, Picbreeder-exact basis, and 5-seed closed-loop cascading exaptation — **631,680** evaluations across the four core 5-seed benchmark suites: `240,000 + 72,000 + 144,000 + 175,680`) are maintained separately as a companion preprint and are available on request (with all reproducible code, configs, metrics, and figures included directly in this repository).
 
 ---
 
@@ -590,7 +591,7 @@ EFE_Picbreeder/
 ├── notebooks/                        # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)
 ├── src/efe_picbreeder/               # Core package (cppn, encoder, observer, engine, diagnostics, app)
 ├── scripts/                          # CLI runners (evolution, sanity checks, ablations, phases 5-12C, overnight CPU, explorer)
-└── tests/                            # Pytest suite (136 tests)
+└── tests/                            # Pytest suite (140 tests)
 ```
 
 ---

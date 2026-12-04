@@ -75,6 +75,7 @@ from efe_picbreeder.engine.exaptation import (
     ExaptationBurstConfig,
     ExaptationBurstResult,
     ExaptationBurstRunner,
+    MultiConceptDetailScorer,
 )
 from efe_picbreeder.engine.runner import make_trivial_stimuli
 from efe_picbreeder.observer.semantic_efe import (
@@ -557,10 +558,12 @@ class CascadeLineageTracker:
                 if self.is_burst_refined(egid):
                     bucket_has_burst_refined = True
 
+            top_u_det = getattr(top_entry, "u_detail_eot", None)
             niche_lineage_map[concept] = {
                 "top_genome_id": top_gid,
                 "top_generation": int(top_entry.generation),
                 "top_eot_margin": float(top_entry.eot_margin),
+                "top_u_detail_eot": float(top_u_det) if top_u_det is not None else None,
                 "top_is_burst_refined": bool(top_is_burst),
                 "top_cascade_source_concept": top_src,
                 "top_ancestry_burst_tags": top_tags,
@@ -688,6 +691,9 @@ class CascadingExaptationRunner:
         observer: EoTSemanticEfeObserver | None = None,
         text_cache: CLIPTextEncoderCache | None = None,
         critic_factory: Callable[[str], DetailAwareEoTCritic] | None = None,
+        detail_scorer: MultiConceptDetailScorer | None = None,
+        archive_rank_by: str | None = None,
+        archive_dedup_cos_threshold: float | None = None,
     ) -> None:
         self.cfg = cfg
         self.casc_cfg = cascading_cfg if cascading_cfg is not None else CascadingConfig()
@@ -787,11 +793,41 @@ class CascadingExaptationRunner:
         self._text_cache = text_cache
         self._critic_factory = critic_factory
         self._critics_cache: dict[str, DetailAwareEoTCritic] = {}
+        self.detail_scorer: MultiConceptDetailScorer | None = detail_scorer
+        resolved_rank_by = (
+            str(archive_rank_by)
+            if archive_rank_by is not None
+            else ("u_detail_eot" if self.detail_scorer is not None else "eot_margin")
+        )
+        if resolved_rank_by == "u_detail_eot" and self.detail_scorer is None:
+            if self._critic_factory is not None:
+                self.detail_scorer = MultiConceptDetailScorer.from_critic_factory(
+                    concept_labels=self.observer.concept_labels,
+                    critic_factory=self._critic_factory,
+                )
+            else:
+                if self._text_cache is None:
+                    self._text_cache = get_clip_text_encoder_cache(
+                        model_name=self.clip_model_name,
+                        device=self.device,
+                    )
+                self.detail_scorer = MultiConceptDetailScorer.from_clip_cache(
+                    concept_labels=self.observer.concept_labels,
+                    model_name=self.clip_model_name,
+                    device=self.device,
+                    text_cache=self._text_cache,
+                    gamma_amb=self.casc_cfg.burst_gamma_amb,
+                    brightness_reg_weight=self.casc_cfg.burst_brightness_reg_weight,
+                    min_brightness=self.casc_cfg.burst_min_brightness,
+                    min_contrast=self.casc_cfg.burst_min_contrast,
+                )
 
         self.archive = MultiNicheBranchingArchive(
             margin_threshold=resolved_margin,
             elites_per_niche=resolved_elites,
             max_frontier_size=resolved_frontier,
+            rank_by=resolved_rank_by,
+            dedup_cos_threshold=archive_dedup_cos_threshold,
         )
 
         self._cached_trivial_dino_batch: EncodedBatch | None = None
@@ -974,7 +1010,10 @@ class CascadingExaptationRunner:
             if not bucket or concept in self.bursted_concepts:
                 continue
             top = bucket[0]
-            val = self._entry_trigger_value(top)
+            # Check threshold across the niche bucket (so a niche that crossed the broad
+            # discovery threshold still triggers even when bucket[0] is ranked by u_detail_eot),
+            # while starting the refinement burst from the top-ranked stepping stone bucket[0].
+            val = max(self._entry_trigger_value(e) for e in bucket)
             if val >= self.casc_cfg.burst_threshold:
                 if best_choice is None or (val, top.eot_margin, top.u_eot) > (
                     best_choice[2],
@@ -1101,8 +1140,28 @@ class CascadingExaptationRunner:
             max_abs = float(elite_det.abs_sims_mean[0].max().item())
             target_margin = target_sim - max_abs
 
-        # Inject refined elite into the global MultiNicheBranchingArchive
-        injected_into_archive = False
+        # Compute u_detail_eot under the exact same vectorized scorer used for outer candidates
+        elite_clip_views = (
+            elite_det.clip_view_embeddings
+            if elite_det.clip_view_embeddings is not None
+            else outer_clip.unsqueeze(0).unsqueeze(1)
+        )
+        target_u_detail: float | None = None
+        if self.detail_scorer is not None:
+            target_u_detail = float(
+                self.detail_scorer.score_concept(
+                    clip_view_embeds=elite_clip_views,
+                    concept_label=target_concept,
+                    images=elite_img,
+                )[0].item()
+            )
+        elif self.archive.rank_by == "u_detail_eot":
+            target_u_detail = float(
+                critic.score_clip_views(elite_clip_views, images=elite_img).u_detail_eot[0].item()
+            )
+
+        # Inject refined elite into the global MultiNicheBranchingArchive using the exact same
+        # symmetric archive.insert() ranking & entry rules as outer evolution (zero special casing).
         ins_target = self.archive.insert(
             genome=rebased_elite,
             concept_label=target_concept,
@@ -1112,31 +1171,9 @@ class CascadingExaptationRunner:
             generation=gen,
             dino_embedding=outer_dino,
             clip_embedding=outer_clip,
+            u_detail_eot=target_u_detail,
         )
-        if ins_target["niche_added"]:
-            injected_into_archive = True
-        elif target_margin > self.archive.margin_threshold and burst_res.u_detail_eot_gain > 0.0:
-            # Ensure a detail-improved positive-margin burst elite is retained in its target niche
-            bucket = self.archive.niches.setdefault(target_concept, [])
-            if all(e.genome.genome_id != rebased_elite.genome_id for e in bucket):
-                entry = NicheEntry(
-                    genome=rebased_elite.clone(),
-                    concept_label=target_concept,
-                    eot_margin=float(target_margin),
-                    u_eot=float(outer_u_eot),
-                    bald_score=float(outer_bald),
-                    generation=int(gen),
-                    source="niche",
-                    dino_embedding=outer_dino.detach().float().cpu().clone(),
-                    clip_embedding=outer_clip.detach().float().cpu().clone(),
-                )
-                attach_lineage_attributes(entry.genome, self.lineage.records[rebased_elite.genome_id])
-                if len(bucket) < self.archive.elites_per_niche:
-                    bucket.append(entry)
-                else:
-                    bucket[-1] = entry
-                bucket.sort(key=lambda e: (e.eot_margin, e.u_eot), reverse=True)
-                injected_into_archive = True
+        injected_into_archive = bool(ins_target["niche_added"])
 
         # Ensure lineage attributes are mirrored on archived copy inside target niche
         for entry in self.archive.niches.get(target_concept, ()):
@@ -1145,6 +1182,15 @@ class CascadingExaptationRunner:
 
         # Also check if burst elite shifted outer argmax to another positive-margin concept
         if outer_best_concept != target_concept and outer_eot_margin > self.archive.margin_threshold:
+            other_u_detail: float | None = None
+            if self.detail_scorer is not None:
+                other_u_detail = float(
+                    self.detail_scorer.score_concept(
+                        clip_view_embeds=elite_clip_views,
+                        concept_label=outer_best_concept,
+                        images=elite_img,
+                    )[0].item()
+                )
             ins_other = self.archive.insert(
                 genome=rebased_elite,
                 concept_label=outer_best_concept,
@@ -1154,6 +1200,7 @@ class CascadingExaptationRunner:
                 generation=gen,
                 dino_embedding=outer_dino,
                 clip_embedding=outer_clip,
+                u_detail_eot=other_u_detail,
             )
             if ins_other["niche_added"]:
                 for entry in self.archive.niches.get(outer_best_concept, ()):
@@ -1476,9 +1523,25 @@ class CascadingExaptationRunner:
                 if float(details.eot_margin[idx].item()) > self.archive.margin_threshold:
                     candidate_indices.add(idx)
 
+            cand_list = sorted(candidate_indices)
+            cand_u_detail: dict[int, float] = {}
+            if self.detail_scorer is not None and cand_list:
+                clip_views_src = (
+                    details.clip_view_embeddings
+                    if details.clip_view_embeddings is not None
+                    else details.clip_embeddings.unsqueeze(1)
+                )
+                u_det_t = self.detail_scorer.score_selected_concepts(
+                    clip_view_embeds=clip_views_src[cand_list],
+                    concept_labels=[details.best_concept_labels[i] for i in cand_list],
+                    images=images[cand_list],
+                )
+                for pos, idx in enumerate(cand_list):
+                    cand_u_detail[idx] = float(u_det_t[pos].item())
+
             new_concepts_this_gen = 0
             cascade_events_this_gen = 0
-            for idx in sorted(candidate_indices):
+            for idx in cand_list:
                 genome = self.population[idx]
                 c_label = details.best_concept_labels[idx]
                 c_margin = float(details.eot_margin[idx].item())
@@ -1496,6 +1559,7 @@ class CascadingExaptationRunner:
                         else None
                     ),
                     clip_embedding=details.clip_embeddings[idx],
+                    u_detail_eot=cand_u_detail.get(idx),
                 )
                 if res["new_concept"]:
                     new_concepts_this_gen += 1
