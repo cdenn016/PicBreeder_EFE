@@ -50,6 +50,9 @@ outputs/**/bursts/
 !outputs/kumar_alignment/*.png
 !outputs/semantic_emergence/summary.json
 !outputs/semantic_emergence/*.png
+!outputs/semantic_emergence_5seed/summary.json
+!outputs/semantic_emergence_5seed/summary.csv
+!outputs/semantic_emergence_5seed/*.png
 !outputs/phase10_branching*/summary.json
 !outputs/phase10_branching*/analysis_*.json
 !outputs/phase10_branching*/branching_showcase_512.png
@@ -59,6 +62,10 @@ outputs/**/bursts/
 !outputs/phase10_ablation/summary.csv
 !outputs/phase10_ablation/phase10_ablation_curves.png
 !outputs/phase10_ablation/phase10_ablation_showcases_seed42.png
+!outputs/phase10_ablation_5seed/summary.json
+!outputs/phase10_ablation_5seed/summary.csv
+!outputs/phase10_ablation_5seed/phase10_ablation_curves.png
+!outputs/phase10_ablation_5seed/phase10_ablation_showcases_seed42.png
 !outputs/phase11_exaptation/summary.json
 !outputs/phase11_exaptation/*.png
 !outputs/phase11_exaptation/*.gif
@@ -72,6 +79,9 @@ outputs/**/bursts/
 !outputs/phase12_picbreeder_basis/refined_512/*.png
 !outputs/phase12_cascading/summary.json
 !outputs/phase12_cascading/*.png
+!outputs/phase12_cascading_5seed/summary.json
+!outputs/phase12_cascading_5seed/summary.csv
+!outputs/phase12_cascading_5seed/*.png
 
 # Ignore raw per-gen grids, plots, metrics, and checkpoints inside phase10-12 runs
 outputs/phase10_branching*/grids/
@@ -86,13 +96,20 @@ outputs/phase10_ablation/runs/
 outputs/phase10_ablation/control_a_no_bald/
 outputs/phase10_ablation/control_b_no_eot/
 outputs/phase10_ablation/full_eot_efe/
+outputs/phase10_ablation_5seed/runs/
+outputs/phase10_ablation_5seed/control_a_no_bald/
+outputs/phase10_ablation_5seed/control_b_no_eot/
+outputs/phase10_ablation_5seed/full_eot_efe/
 outputs/semantic_emergence/runs/
+outputs/semantic_emergence_5seed/runs/
+outputs/semantic_emergence_5seed/per_seed/
 outputs/phase12_picbreeder_basis/grids/
 outputs/phase12_picbreeder_basis/plots/
 outputs/phase12_picbreeder_basis/metrics.jsonl
 outputs/phase12_picbreeder_basis/config.json
 outputs/phase12_cascading/cascading_efe/
 outputs/phase12_cascading/flat_branching/
+outputs/phase12_cascading_5seed/seed_*/
 
 # OS & IDE files
 .DS_Store

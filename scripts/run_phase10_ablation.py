@@ -1,34 +1,77 @@
-"""Phase 10E Controlled 3-Seed Ablation: Isolating BALD Epistemic Value & EoT Pragmatic Hardening.
+"""Phase 10E Controlled Multi-Seed Ablation: Isolating BALD Epistemic Value & EoT Pragmatic Hardening.
 
-Runs a matched 3-regime x 3-seed ([42, 137, 256]) x 200-generation controlled
-ablation on CPU (ViT-B/32, 112x112, pop_size=48, M=12, HSV, cpu_bf16=True,
-jitter_views=1, 12 physical CPU threads) on the exact same 64-concept
+Runs a matched 3-regime x N-seed (default 5 seeds: [42, 137, 256, 512, 1024]) x
+200-generation controlled ablation on CPU (ViT-B/32, 112x112, pop_size=48, M=12,
+HSV, cpu_bf16=True, jitter_views=1) on the exact same 64-concept
 MultiNicheBranchingArchive:
 
   1. control_a_no_bald : lambda_epi=0.0, lambda_prag=1.0, use_eot=True,  gamma_amb=50.0
-     (64-concept Innovation-Engines / MAP-Elites branching baseline without BALD)
+     (64-concept Innovation-Engines / MAP-Elites branching baseline without BALD;
+      benefits from Wave 3 8x DINOv2 population-skip fast path)
   2. control_b_no_eot  : lambda_epi=1.0, lambda_prag=1.0, use_eot=False, gamma_amb=0.0
-     (BALD + 64-concept branching without EoT pragmatic hardening)
+     (BALD + 64-concept branching without EoT pragmatic hardening;
+      benefits from Wave 3 2x single-view CLIP fast path)
   3. full_eot_efe      : lambda_epi=1.0, lambda_prag=1.0, use_eot=True,  gamma_amb=50.0
      (Full Phase 10 EoT-Hardened Semantic EFE + Multi-Niche Branching)
 
 All 3 regimes are evaluated uniformly at completion using:
-  - The exact same 2-view EoT evaluator (and 5-view EoT jitter stress test)
+  - The exact same 2-view EoT evaluator (jitter_views=1, gamma_amb=50.0)
+  - Out-of-sample 5-view EoT spatial-jitter stress test (jitter_views=5)
+  - Multi-scale native CPPN resolution invariance audit (64x64, 112x112, 224x224)
+  - Detail-aware anti-silhouette EoT critic (u_detail_eot) & raw Top-1 exploit ratios
+  - Top-8 visual clone clustering (DINOv2 & CLIP pairwise similarity / connected components)
   - DINOv2 & CLIP archive eRank / KoLeo, late revisit rate, and CPPN complexity
   - Kumar-exact Phase 8 LayerizedCPPN UFR audit on Top-3 diverse elites per run
-    (9 elites per regime, 27 total)
+    (15 elites per regime across 5 seeds, 45 total)
 
-Outputs saved into outputs/phase10_ablation/:
+Outputs saved into --output-dir (default outputs/phase10_ablation_5seed/):
   - <regime>/seed_<seed>/ (checkpoints, metrics.jsonl, summary.json, uniform_eval.json)
-  - summary.json & summary.csv (per-run + 3-seed mean +/- std + paired seed win counts)
-  - phase10_ablation_curves.png (4-panel publication figure)
+  - summary.json & summary.csv (per-run + N-seed mean +/- std + paired win counts,
+    exact two-sided sign-flip permutation p-values, and 10,000-resample bootstrap 95% CIs)
+  - phase10_ablation_curves.png (4-panel publication figure with N-seed mean +/- 1 SD)
   - phase10_ablation_showcases_seed42.png (3-row x 8-col 256x256 elite comparison)
 
+All saved paths are strictly repo-relative POSIX paths.
+
 Usage:
-    python scripts/run_phase10_ablation.py --resume
+    python scripts/run_phase10_ablation.py --seeds 42 137 256 512 1024 --generations 200 \
+        --output-dir outputs/phase10_ablation_5seed --num-threads 3 --resume
 """
 
 from __future__ import annotations
+
+import os
+import sys
+
+
+def _preconfigure_thread_env(argv: list[str]) -> int | None:
+    """Pin BLAS/OpenMP thread environment variables BEFORE importing numpy/torch."""
+    requested: int | None = None
+    for idx, tok in enumerate(argv):
+        if tok in ("--num-threads", "--threads") and idx + 1 < len(argv):
+            try:
+                requested = int(argv[idx + 1])
+            except ValueError:
+                requested = None
+        elif tok.startswith("--num-threads=") or tok.startswith("--threads="):
+            try:
+                requested = int(tok.split("=", 1)[1])
+            except ValueError:
+                requested = None
+
+    if requested is not None and requested > 0:
+        t_str = str(requested)
+        os.environ["OMP_NUM_THREADS"] = t_str
+        os.environ["MKL_NUM_THREADS"] = t_str
+        os.environ["OPENBLAS_NUM_THREADS"] = t_str
+        os.environ["NUMEXPR_NUM_THREADS"] = t_str
+    else:
+        for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+            os.environ.setdefault(var, "3")
+    return requested
+
+
+_PRECONFIGURED_THREADS = _preconfigure_thread_env(sys.argv[1:])
 
 import argparse
 import copy
@@ -59,15 +102,21 @@ from efe_picbreeder.engine.branching_archive import (
     MultiNicheBranchingArchive,
     NicheEntry,
 )
+from efe_picbreeder.engine.exaptation import DetailAwareEoTCritic
 from efe_picbreeder.observer.semantic_efe import (
     ABSTRACT_CONTROL_LABELS_10,
     ABSTRACT_CONTROL_PROMPTS_10,
     CONCRETE_CONCEPT_LABELS_64,
     CONCRETE_CONCEPT_PROMPTS_64,
     EoTSemanticEfeObserver,
+    compute_broad_log_odds,
     compute_eot_pragmatic_utility,
     encode_clip_text_prototypes,
+    get_clip_text_encoder_cache,
 )
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+UNIFORM_EVAL_SCHEMA_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -122,6 +171,53 @@ REGIMES: tuple[AblationRegime, ...] = (
 REGIME_BY_KEY: dict[str, AblationRegime] = {r.key: r for r in REGIMES}
 
 
+def _to_repo_rel_posix(path: Path | str) -> str:
+    """Convert any path inside REPO_ROOT to a clean repo-relative POSIX path."""
+    p = Path(path)
+    try:
+        resolved = p.resolve() if not p.is_absolute() else p.resolve()
+        rel = resolved.relative_to(REPO_ROOT.resolve())
+        return rel.as_posix()
+    except ValueError:
+        return p.as_posix()
+
+
+def _sanitize_run_json_paths(run_dir: Path) -> None:
+    """Ensure per-seed summary.json and config.json contain only repo-relative POSIX paths."""
+    summary_path = run_dir / "summary.json"
+    if summary_path.exists():
+        try:
+            data = json.loads(summary_path.read_text(encoding="utf-8"))
+            changed = False
+            if "output_dir" in data and data["output_dir"] is not None:
+                rel_out = _to_repo_rel_posix(run_dir)
+                if data["output_dir"] != rel_out:
+                    data["output_dir"] = rel_out
+                    changed = True
+            if data.get("showcase_path"):
+                rel_sc = _to_repo_rel_posix(data["showcase_path"])
+                if data["showcase_path"] != rel_sc:
+                    data["showcase_path"] = rel_sc
+                    changed = True
+            if changed:
+                summary_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    cfg_path = run_dir / "config.json"
+    if cfg_path.exists():
+        try:
+            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            diag = cfg_data.get("diagnostics")
+            if isinstance(diag, dict) and diag.get("output_dir"):
+                rel_diag = _to_repo_rel_posix(diag["output_dir"])
+                if diag["output_dir"] != rel_diag:
+                    diag["output_dir"] = rel_diag
+                    cfg_path.write_text(json.dumps(cfg_data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+
 def _canonicalize_for_renderer(genome: Genome) -> Genome:
     """Merge duplicate enabled (in_id, out_id) edges additively to match CPPNRenderer and LayerizedCPPN."""
     g = genome.clone()
@@ -157,7 +253,7 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
 def _find_latest_checkpoint(run_dir: Path) -> Path:
     ckpts = sorted((run_dir / "checkpoints").glob("gen_*.pt"))
     if not ckpts:
-        raise FileNotFoundError(f"No checkpoints found in {run_dir / 'checkpoints'}")
+        raise FileNotFoundError(f"No checkpoints found in {_to_repo_rel_posix(run_dir / 'checkpoints')}")
     return ckpts[-1]
 
 
@@ -171,9 +267,6 @@ def _is_run_complete(run_dir: Path, target_generations: int) -> bool:
         return int(summary.get("generations", 0)) >= target_generations and final_gen >= target_generations - 1
     except Exception:
         return False
-
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _cppn_cfg_from_ckpt(ckpt: dict[str, Any], **overrides: Any) -> CPPNConfig:
@@ -220,6 +313,28 @@ def _build_run_config(
     return cfg
 
 
+def _count_connected_components(sim_matrix: np.ndarray, threshold: float) -> int:
+    """Count connected components in an undirected similarity graph (edge iff sim >= threshold)."""
+    n = int(sim_matrix.shape[0])
+    if n == 0:
+        return 0
+    adj = sim_matrix >= float(threshold)
+    visited = [False] * n
+    comps = 0
+    for i in range(n):
+        if not visited[i]:
+            comps += 1
+            stack = [i]
+            visited[i] = True
+            while stack:
+                u = stack.pop()
+                for v in range(n):
+                    if adj[u, v] and not visited[v]:
+                        visited[v] = True
+                        stack.append(v)
+    return comps
+
+
 @torch.no_grad()
 def _uniform_clip_eot_eval(
     genomes: Sequence[Genome],
@@ -232,10 +347,11 @@ def _uniform_clip_eot_eval(
     tau: float = 20.0,
     gamma_amb: float = 50.0,
     batch_size: int = 32,
+    return_views_and_images: bool = False,
 ) -> dict[str, Any]:
     """Evaluate a list of genomes uniformly under exact CLIP EoT (and single-view view-0)."""
     if not genomes:
-        return {
+        out: dict[str, Any] = {
             "eot_margin": [],
             "single_margin": [],
             "u_eot": [],
@@ -245,6 +361,10 @@ def _uniform_clip_eot_eval(
             "best_concept_labels": [],
             "clip_embeds": torch.empty((0, encoder.clip_dim)),
         }
+        if return_views_and_images:
+            out["clip_views"] = torch.empty((0, jitter_views + 1, encoder.clip_dim))
+            out["images_112"] = torch.empty((0, 3, 112, 112))
+        return out
 
     eot_margins: list[float] = []
     single_margins: list[float] = []
@@ -253,6 +373,8 @@ def _uniform_clip_eot_eval(
     u_vars: list[float] = []
     best_idxs: list[int] = []
     clip_embs_list: list[torch.Tensor] = []
+    clip_views_list: list[torch.Tensor] = []
+    images_list: list[torch.Tensor] = []
 
     for start in range(0, len(genomes), batch_size):
         chunk = list(genomes[start : start + batch_size])
@@ -281,9 +403,12 @@ def _uniform_clip_eot_eval(
         u_vars.extend(eot["u_var"].detach().float().cpu().tolist())
         best_idxs.extend([int(i) for i in eot["best_obj_idx"].detach().cpu().tolist()])
         clip_embs_list.append(views[:, 0, :].detach().float().cpu())
+        if return_views_and_images:
+            clip_views_list.append(views.detach().float().cpu())
+            images_list.append(imgs.detach().float().cpu())
 
     labels = [CONCRETE_CONCEPT_LABELS_64[i] for i in best_idxs]
-    return {
+    result: dict[str, Any] = {
         "eot_margin": eot_margins,
         "single_margin": single_margins,
         "u_eot": u_eots,
@@ -292,6 +417,97 @@ def _uniform_clip_eot_eval(
         "best_concept_idx": best_idxs,
         "best_concept_labels": labels,
         "clip_embeds": torch.cat(clip_embs_list, dim=0),
+    }
+    if return_views_and_images:
+        result["clip_views"] = torch.cat(clip_views_list, dim=0)
+        result["images_112"] = torch.cat(images_list, dim=0)
+    return result
+
+
+@torch.no_grad()
+def _uniform_multiscale_clip_eval(
+    genomes: Sequence[Genome],
+    renderer: CPPNRenderer,
+    encoder: MultiBackboneEncoder,
+    obj_embeds: torch.Tensor,
+    abs_embeds: torch.Tensor,
+    render_sizes: Sequence[int] = (64, 224),
+    tau: float = 20.0,
+    batch_size: int = 32,
+) -> dict[int, list[float]]:
+    """Evaluate single-view CLIP objectness margin across native CPPN render resolutions."""
+    margins_by_size: dict[int, list[float]] = {int(sz): [] for sz in render_sizes}
+    if not genomes:
+        return margins_by_size
+    for sz in render_sizes:
+        sz_int = int(sz)
+        for start in range(0, len(genomes), batch_size):
+            chunk = list(genomes[start : start + batch_size])
+            imgs = renderer.render_batch(chunk, render_size=sz_int)
+            z_clip = F.normalize(encoder.clip.encode(imgs).float(), p=2, dim=-1, eps=1e-12)
+            out = compute_broad_log_odds(
+                z_clip=z_clip,
+                object_text_embeds=obj_embeds,
+                abstract_text_embeds=abs_embeds,
+                tau=tau,
+            )
+            margins_by_size[sz_int].extend(out["margin"].detach().float().cpu().tolist())
+    return margins_by_size
+
+
+@torch.no_grad()
+def _score_detail_critic_per_item(
+    concept_labels: Sequence[str],
+    clip_views: torch.Tensor,
+    images_112: torch.Tensor,
+    critic_cache: dict[str, DetailAwareEoTCritic],
+    text_cache: Any,
+    clip_model_name: str = "openai/clip-vit-base-patch32",
+    gamma_amb: float = 50.0,
+    device: torch.device | str = "cpu",
+) -> dict[str, list[float]]:
+    """Evaluate each elite under its assigned concept's DetailAwareEoTCritic (u_detail_eot)."""
+    n = len(concept_labels)
+    if n == 0:
+        return {"u_detail_eot": [], "raw_detail_margin": [], "visibility_reg": []}
+
+    u_detail = [0.0] * n
+    raw_detail = [0.0] * n
+    vis_reg = [0.0] * n
+
+    # Group indices by concept label for batched critic scoring
+    by_concept: dict[str, list[int]] = {}
+    for idx, label in enumerate(concept_labels):
+        by_concept.setdefault(str(label), []).append(idx)
+
+    for label, idxs in by_concept.items():
+        critic = critic_cache.get(label)
+        if critic is None:
+            critic = DetailAwareEoTCritic.from_clip(
+                target_concept=label,
+                model_name=clip_model_name,
+                device=device,
+                text_cache=text_cache,
+                gamma_amb=gamma_amb,
+            )
+            critic_cache[label] = critic
+        idx_t = torch.tensor(idxs, dtype=torch.long)
+        out = critic.score_clip_views(
+            clip_view_embeds=clip_views[idx_t],
+            images=images_112[idx_t],
+        )
+        ud_vals = out.u_detail_eot.detach().float().cpu().tolist()
+        rd_vals = out.raw_detail_margin.detach().float().cpu().tolist()
+        vr_vals = out.visibility_reg.detach().float().cpu().tolist()
+        for local_i, global_i in enumerate(idxs):
+            u_detail[global_i] = float(ud_vals[local_i])
+            raw_detail[global_i] = float(rd_vals[local_i])
+            vis_reg[global_i] = float(vr_vals[local_i])
+
+    return {
+        "u_detail_eot": u_detail,
+        "raw_detail_margin": raw_detail,
+        "visibility_reg": vis_reg,
     }
 
 
@@ -303,16 +519,21 @@ def evaluate_run_uniformly(
     encoder: MultiBackboneEncoder,
     obj_embeds: torch.Tensor,
     abs_embeds: torch.Tensor,
+    critic_cache: dict[str, DetailAwareEoTCritic],
+    text_cache: Any,
     ufr_sweeps: int = 16,
     force_reval: bool = False,
     device: torch.device | str = "cpu",
 ) -> dict[str, Any]:
-    """Run uniform 2-view EoT, 5-view EoT stress test, and Top-3 Kumar UFR audit on one run."""
+    """Run uniform 2-view EoT, 5-view EoT, multi-scale, u_detail_eot, clone & Kumar UFR audits."""
     eval_path = run_dir / "uniform_eval.json"
     if eval_path.exists() and not force_reval:
         try:
             cached = json.loads(eval_path.read_text(encoding="utf-8"))
-            if cached.get("schema_version") == 1 and len(cached.get("top3_ufr_audits", [])) >= 1:
+            if (
+                cached.get("schema_version") == UNIFORM_EVAL_SCHEMA_VERSION
+                and len(cached.get("top3_ufr_audits", [])) >= 1
+            ):
                 print(f"  [cached uniform eval] {regime.key} seed={seed}", flush=True)
                 return cached
         except Exception:
@@ -356,6 +577,7 @@ def evaluate_run_uniformly(
         max_shift_px=1.0,
         tau=20.0,
         gamma_amb=50.0,
+        return_views_and_images=True,
     )
     # Uniform 5-view EoT stress test (base + 4 diagonal subpixel shifts, gamma_amb=50)
     ev5 = _uniform_clip_eot_eval(
@@ -368,12 +590,40 @@ def evaluate_run_uniformly(
         max_shift_px=1.0,
         tau=20.0,
         gamma_amb=50.0,
+        return_views_and_images=False,
+    )
+    # Uniform Multi-Scale resolution audit (native 64x64 and 224x224 vs 112x112 single-view)
+    ev_ms = _uniform_multiscale_clip_eval(
+        genomes=all_eval_genomes,
+        renderer=renderer,
+        encoder=encoder,
+        obj_embeds=obj_embeds,
+        abs_embeds=abs_embeds,
+        render_sizes=(64, 224),
+        tau=20.0,
+    )
+    # Detail-aware anti-silhouette EoT critic (u_detail_eot) on each elite's uniform concept label
+    ev_detail = _score_detail_critic_per_item(
+        concept_labels=ev2["best_concept_labels"],
+        clip_views=ev2["clip_views"],
+        images_112=ev2["images_112"],
+        critic_cache=critic_cache,
+        text_cache=text_cache,
+        clip_model_name="openai/clip-vit-base-patch32",
+        gamma_amb=50.0,
+        device=device,
     )
 
     n_niche = len(niche_entries)
     evaluated_items: list[dict[str, Any]] = []
     for idx, entry in enumerate(all_eval_entries):
         g = entry.genome
+        m112 = float(ev2["single_margin"][idx])
+        m64 = float(ev_ms[64][idx])
+        m224 = float(ev_ms[224][idx])
+        ms_mean = (m64 + m112 + m224) / 3.0
+        ms_worst_other = min(m64, m224)
+        ms_min = min(m64, m112, m224)
         evaluated_items.append(
             {
                 "idx": idx,
@@ -388,16 +638,24 @@ def evaluate_run_uniformly(
                 "max_depth": int(g.max_depth),
                 "uniform_concept_label": ev2["best_concept_labels"][idx],
                 "uniform_eot_margin": float(ev2["eot_margin"][idx]),
-                "uniform_single_margin": float(ev2["single_margin"][idx]),
+                "uniform_single_margin": m112,
                 "uniform_u_eot": float(ev2["u_eot"][idx]),
                 "uniform_u_mean": float(ev2["u_mean"][idx]),
                 "uniform_u_var": float(ev2["u_var"][idx]),
-                "margin_drop_2view": float(ev2["single_margin"][idx] - ev2["eot_margin"][idx]),
+                "margin_drop_2view": float(m112 - ev2["eot_margin"][idx]),
                 "stress_5view_eot_margin": float(ev5["eot_margin"][idx]),
                 "stress_5view_u_eot": float(ev5["u_eot"][idx]),
                 "stress_5view_u_var": float(ev5["u_var"][idx]),
                 "stress_5view_concept_label": ev5["best_concept_labels"][idx],
-                "stress_5view_margin_drop": float(ev2["single_margin"][idx] - ev5["eot_margin"][idx]),
+                "stress_5view_margin_drop": float(m112 - ev5["eot_margin"][idx]),
+                "multiscale_margin_64": m64,
+                "multiscale_margin_224": m224,
+                "multiscale_min_margin": ms_min,
+                "multiscale_drop_mean": float(m112 - ms_mean),
+                "multiscale_drop_worst": float(m112 - ms_worst_other),
+                "u_detail_eot": float(ev_detail["u_detail_eot"][idx]),
+                "raw_detail_margin": float(ev_detail["raw_detail_margin"][idx]),
+                "visibility_reg": float(ev_detail["visibility_reg"][idx]),
             }
         )
 
@@ -453,6 +711,63 @@ def evaluate_run_uniformly(
 
     top8_items = top_diverse[:8]
 
+    # Top-8 Visual Clone Collapse & Diversity Quantification (DINOv2 & CLIP space)
+    top8_idxs = [d["idx"] for d in top8_items]
+    if len(top8_idxs) >= 2:
+        top8_imgs = ev2["images_112"][top8_idxs].to(device)
+        top8_dino = F.normalize(
+            encoder.dinov2.encode(top8_imgs).detach().float().cpu(), p=2, dim=-1, eps=1e-12
+        )
+        top8_clip = F.normalize(ev2["clip_embeds"][top8_idxs].float(), p=2, dim=-1, eps=1e-12)
+        sim_d = (top8_dino @ top8_dino.T).numpy()
+        sim_c = (top8_clip @ top8_clip.T).numpy()
+        tri_mask = np.triu(np.ones((len(top8_idxs), len(top8_idxs)), dtype=bool), k=1)
+        top8_unique_visual_clusters = int(_count_connected_components(sim_d, 0.70))
+        top8_visual_clone_count = int(len(top8_idxs) - top8_unique_visual_clusters)
+        top8_unique_dino_080 = int(_count_connected_components(sim_d, 0.80))
+        top8_unique_dino_085 = int(_count_connected_components(sim_d, 0.85))
+        top8_unique_clip_090 = int(_count_connected_components(sim_c, 0.90))
+        top8_mean_pairwise_dino_cos = float(sim_d[tri_mask].mean())
+        top8_max_pairwise_dino_cos = float(sim_d[tri_mask].max())
+        top8_mean_pairwise_clip_cos = float(sim_c[tri_mask].mean())
+        top8_dino_erank = float(effective_rank(top8_dino))
+        top8_clip_erank = float(effective_rank(top8_clip))
+    else:
+        top8_unique_visual_clusters = len(top8_idxs)
+        top8_visual_clone_count = 0
+        top8_unique_dino_080 = len(top8_idxs)
+        top8_unique_dino_085 = len(top8_idxs)
+        top8_unique_clip_090 = len(top8_idxs)
+        top8_mean_pairwise_dino_cos = 0.0
+        top8_max_pairwise_dino_cos = 0.0
+        top8_mean_pairwise_clip_cos = 0.0
+        top8_dino_erank = 0.0
+        top8_clip_erank = 0.0
+
+    # Raw Top-1 Exploit Ratios (highest raw single-view margin elite in archive)
+    pool_for_top1 = niche_items if niche_items else evaluated_items
+    if pool_for_top1:
+        raw_top1 = max(pool_for_top1, key=lambda d: d["uniform_single_margin"])
+        raw_top1_single = float(raw_top1["uniform_single_margin"])
+        raw_top1_eot2 = float(raw_top1["uniform_eot_margin"])
+        raw_top1_eot5 = float(raw_top1["stress_5view_eot_margin"])
+        raw_top1_ms_drop = float(raw_top1["multiscale_drop_worst"])
+        raw_top1_u_detail = float(raw_top1["u_detail_eot"])
+        denom = max(abs(raw_top1_single), 1e-8)
+        raw_top1_exploit_ratio_2v = float((raw_top1_single - raw_top1_eot2) / denom)
+        raw_top1_exploit_ratio_5v = float((raw_top1_single - raw_top1_eot5) / denom)
+        raw_top1_exploit_ratio_ms = float(raw_top1_ms_drop / denom)
+        raw_top1_detail_exploit_flag = 1.0 if raw_top1_u_detail <= 0.0 else 0.0
+    else:
+        raw_top1_single = 0.0
+        raw_top1_eot2 = 0.0
+        raw_top1_eot5 = 0.0
+        raw_top1_u_detail = 0.0
+        raw_top1_exploit_ratio_2v = 0.0
+        raw_top1_exploit_ratio_5v = 0.0
+        raw_top1_exploit_ratio_ms = 0.0
+        raw_top1_detail_exploit_flag = 0.0
+
     # Select Top-3 diverse elites for Kumar-exact LayerizedCPPN UFR audit
     # Prefer distinct concepts with >=1 hidden node so LayerizedCPPN has hidden layers to audit
     top3_candidates = [d for d in top_diverse if d["num_hidden_nodes"] >= 1]
@@ -465,8 +780,7 @@ def evaluate_run_uniformly(
     # Niche-elite DINOv2 & CLIP eRank across top-1 elite of each uniform-EoT niche
     niche_top_idxs = [d["idx"] for d in uniform_niches_2v.values()]
     if len(niche_top_idxs) >= 2:
-        niche_top_genomes = [all_eval_genomes[i] for i in niche_top_idxs]
-        niche_top_imgs = renderer.render_batch(niche_top_genomes, render_size=112)
+        niche_top_imgs = ev2["images_112"][niche_top_idxs].to(device)
         niche_top_dino = encoder.dinov2.encode(niche_top_imgs).detach().float().cpu()
         niche_top_clip = ev2["clip_embeds"][niche_top_idxs]
         niche_elites_dino_erank = float(effective_rank(niche_top_dino))
@@ -509,6 +823,8 @@ def evaluate_run_uniformly(
             seed=seed * 10 + rank,
         )
         rec = audit.to_dict()
+        rec["col_sweep_sym_preservation"] = float(audit.sweep_report.mean_sym_preservation)
+        rec["col_sweep_sym_degradation"] = float(audit.sweep_report.mean_sym_degradation)
         rec["regime"] = regime.key
         rec["seed"] = int(seed)
         rec["rank"] = int(rank)
@@ -516,6 +832,7 @@ def evaluate_run_uniformly(
         rec["uniform_eot_margin"] = float(item["uniform_eot_margin"])
         rec["uniform_u_eot"] = float(item["uniform_u_eot"])
         rec["uniform_u_var"] = float(item["uniform_u_var"])
+        rec["u_detail_eot"] = float(item["u_detail_eot"])
         rec["generation"] = int(item["generation"])
         ufr_records.append(rec)
 
@@ -527,6 +844,7 @@ def evaluate_run_uniformly(
 
     niche_top_margins_2v = [d["uniform_eot_margin"] for d in uniform_niches_2v.values()]
     niche_top_u_eots_2v = [d["uniform_u_eot"] for d in uniform_niches_2v.values()]
+    niche_top_u_detail = [d["u_detail_eot"] for d in uniform_niches_2v.values()]
     niche_all_uvars_2v = [d["uniform_u_var"] for d in niche_items]
     niche_all_drops_2v = [d["margin_drop_2view"] for d in niche_items]
     niche_all_pos_2v = [1.0 if d["uniform_eot_margin"] > 0.0 else 0.0 for d in niche_items]
@@ -534,6 +852,10 @@ def evaluate_run_uniformly(
     niche_all_uvars_5v = [d["stress_5view_u_var"] for d in niche_items]
     niche_all_margins_5v = [d["stress_5view_eot_margin"] for d in niche_items]
     niche_all_drops_5v = [d["stress_5view_margin_drop"] for d in niche_items]
+    niche_all_ms_pos = [1.0 if d["multiscale_min_margin"] > 0.0 else 0.0 for d in niche_items]
+    niche_all_ms_drop_mean = [d["multiscale_drop_mean"] for d in niche_items]
+    niche_all_ms_drop_worst = [d["multiscale_drop_worst"] for d in niche_items]
+    niche_all_u_detail = [d["u_detail_eot"] for d in niche_items]
 
     ufr_mean: dict[str, float] = {}
     for k in (
@@ -553,6 +875,7 @@ def evaluate_run_uniformly(
         "col_sweep_active_mid_jitter",
         "col_sweep_min_id_retention",
         "col_sweep_sym_energy",
+        "col_sweep_sym_preservation",
     ):
         vals = [float(r[k]) for r in ufr_records]
         ufr_mean[k] = float(max(vals)) if k == "layerize_max_abs_diff" else _safe_mean(vals)
@@ -561,10 +884,12 @@ def evaluate_run_uniformly(
     div_sum = summary["diversity_stats"]
     comp_sum = summary["complexity_stats"]
 
+    pos_2v_frac = _safe_mean(niche_all_pos_2v)
     result = {
-        "schema_version": 1,
+        "schema_version": UNIFORM_EVAL_SCHEMA_VERSION,
         "regime": regime.key,
         "seed": int(seed),
+        "run_dir": _to_repo_rel_posix(run_dir),
         "wall_time_s": float(summary["total_wall_time_s"]),
         "eval_time_s": float(time.perf_counter() - t0),
         "metrics": {
@@ -573,7 +898,8 @@ def evaluate_run_uniformly(
             "raw_total_niche_elites": int(arch_sum["total_niche_elites"]),
             "total_branches": int(arch_sum["total_branches"]),
             "uniform_eot_num_niches": int(len(uniform_niches_2v)),
-            "uniform_eot_positive_elite_frac": _safe_mean(niche_all_pos_2v),
+            "uniform_eot_positive_elite_frac": pos_2v_frac,
+            "archive_2v_false_positive_rate": float(1.0 - pos_2v_frac),
             "uniform_archive_max_eot_margin": _safe_max([d["uniform_eot_margin"] for d in evaluated_items]),
             "uniform_archive_mean_top_niche_eot_margin": _safe_mean(niche_top_margins_2v),
             "uniform_archive_top8_mean_eot_margin": _safe_mean([d["uniform_eot_margin"] for d in top8_items]),
@@ -581,6 +907,7 @@ def evaluate_run_uniformly(
             "uniform_archive_mean_u_var": _safe_mean(niche_all_uvars_2v),
             "uniform_archive_max_u_var": _safe_max(niche_all_uvars_2v),
             "uniform_archive_margin_drop_2view": _safe_mean(niche_all_drops_2v),
+            "top8_margin_drop_2view": _safe_mean([d["margin_drop_2view"] for d in top8_items]),
             # 5-view EoT jitter stress test
             "stress_5view_num_niches": int(len(uniform_niches_5v)),
             "stress_5view_pos_elite_frac": _safe_mean(niche_all_pos_5v),
@@ -588,6 +915,39 @@ def evaluate_run_uniformly(
             "stress_5view_top8_mean_eot_margin": _safe_mean([d["stress_5view_eot_margin"] for d in top8_items]),
             "stress_5view_mean_u_var": _safe_mean(niche_all_uvars_5v),
             "stress_5view_margin_drop": _safe_mean(niche_all_drops_5v),
+            "top8_margin_drop_5view": _safe_mean([d["stress_5view_margin_drop"] for d in top8_items]),
+            # Multi-scale native resolution invariance audit (64, 112, 224)
+            "multiscale_pos_elite_frac": _safe_mean(niche_all_ms_pos),
+            "multiscale_margin_drop_mean": _safe_mean(niche_all_ms_drop_mean),
+            "multiscale_margin_drop_worst": _safe_mean(niche_all_ms_drop_worst),
+            "top8_multiscale_margin_drop_worst": _safe_mean([d["multiscale_drop_worst"] for d in top8_items]),
+            "top8_multiscale_pos_frac": _safe_mean([1.0 if d["multiscale_min_margin"] > 0.0 else 0.0 for d in top8_items]),
+            # Detail-aware anti-silhouette EoT critic (u_detail_eot) & raw Top-1 exploit ratios
+            "top8_mean_u_detail_eot": _safe_mean([d["u_detail_eot"] for d in top8_items]),
+            "top8_max_u_detail_eot": _safe_max([d["u_detail_eot"] for d in top8_items]),
+            "top8_pos_u_detail_eot_frac": _safe_mean([1.0 if d["u_detail_eot"] > 0.0 else 0.0 for d in top8_items]),
+            "top8_detail_exploit_frac": _safe_mean([1.0 if d["u_detail_eot"] <= 0.0 else 0.0 for d in top8_items]),
+            "archive_top_niche_mean_u_detail_eot": _safe_mean(niche_top_u_detail),
+            "archive_all_niche_mean_u_detail_eot": _safe_mean(niche_all_u_detail),
+            "raw_top1_single_margin": raw_top1_single,
+            "raw_top1_eot_margin_2v": raw_top1_eot2,
+            "raw_top1_eot_margin_5v": raw_top1_eot5,
+            "raw_top1_u_detail_eot": raw_top1_u_detail,
+            "raw_top1_exploit_ratio_2v": raw_top1_exploit_ratio_2v,
+            "raw_top1_exploit_ratio_5v": raw_top1_exploit_ratio_5v,
+            "raw_top1_exploit_ratio_ms": raw_top1_exploit_ratio_ms,
+            "raw_top1_detail_exploit_flag": raw_top1_detail_exploit_flag,
+            # Top-8 visual clone collapse & diversity
+            "top8_unique_visual_clusters": top8_unique_visual_clusters,
+            "top8_visual_clone_count": top8_visual_clone_count,
+            "top8_unique_dino_080": top8_unique_dino_080,
+            "top8_unique_dino_085": top8_unique_dino_085,
+            "top8_unique_clip_090": top8_unique_clip_090,
+            "top8_mean_pairwise_dino_cos": top8_mean_pairwise_dino_cos,
+            "top8_max_pairwise_dino_cos": top8_max_pairwise_dino_cos,
+            "top8_mean_pairwise_clip_cos": top8_mean_pairwise_clip_cos,
+            "top8_dino_erank": top8_dino_erank,
+            "top8_clip_erank": top8_clip_erank,
             # Uniform final-population EoT quality
             "uniform_final_pop_eot_margin_mean": float(pop_margins.mean()) if pop_margins.size else 0.0,
             "uniform_final_pop_pos_frac": float((pop_margins > 0.0).mean()) if pop_margins.size else 0.0,
@@ -609,15 +969,21 @@ def evaluate_run_uniformly(
             "final_active_species": int(comp_sum["final_active_species"]),
             # Per-run Top-3 Kumar UFR summary
             "ufr_max_abs_diff": float(ufr_mean["layerize_max_abs_diff"]),
+            "ufr_num_nodes": float(ufr_mean["num_nodes"]),
+            "ufr_num_hidden_nodes": float(ufr_mean["num_hidden_nodes"]),
+            "ufr_num_enabled_conns": float(ufr_mean["num_enabled_conns"]),
+            "ufr_max_depth": float(ufr_mean["max_depth"]),
             "ufr_novel_map_fraction": float(ufr_mean["novel_map_fraction"]),
             "ufr_num_novel_maps": float(ufr_mean["num_novel_maps"]),
             "ufr_raw_hidden_sym": float(ufr_mean["raw_active_hidden_sym_energy"]),
             "ufr_pca_hidden_sym": float(ufr_mean["pca_active_hidden_sym_energy"]),
             "ufr_output_sym": float(ufr_mean["output_sym_energy"]),
+            "ufr_col_sweep_straightness": float(ufr_mean["col_sweep_straightness"]),
             "ufr_col_sweep_active_straightness": float(ufr_mean["col_sweep_active_straightness"]),
             "ufr_col_sweep_active_mid_jitter": float(ufr_mean["col_sweep_active_mid_jitter"]),
             "ufr_col_sweep_min_id_retention": float(ufr_mean["col_sweep_min_id_retention"]),
             "ufr_col_sweep_sym_energy": float(ufr_mean["col_sweep_sym_energy"]),
+            "ufr_col_sweep_sym_preservation": float(ufr_mean["col_sweep_sym_preservation"]),
         },
         "uniform_discovered_concepts": sorted(uniform_niches_2v.keys()),
         "top8_diverse_elites": top8_items,
@@ -628,13 +994,16 @@ def evaluate_run_uniformly(
     print(
         f"  [uniform eval done in {result['eval_time_s']:.1f}s] {regime.key} seed={seed}: "
         f"niches={result['metrics']['uniform_eot_num_niches']} (raw={result['metrics']['raw_num_niches']}), "
+        f"2vSurv={result['metrics']['uniform_eot_positive_elite_frac']*100:.1f}%, "
         f"top8_EoT={result['metrics']['uniform_archive_top8_mean_eot_margin']:+.4f}, "
-        f"uVar2v={result['metrics']['uniform_archive_mean_u_var']:.2e}, "
+        f"top8_uDet={result['metrics']['top8_mean_u_detail_eot']:+.4f}, "
+        f"top8_clust={result['metrics']['top8_unique_visual_clusters']}/8, "
         f"DINO_eRank={result['metrics']['final_dino_erank']:.1f}, "
         f"CLIP_eRank={result['metrics']['final_clip_erank']:.1f}, "
         f"rev={result['metrics']['mean_late_revisit_rate']:.4f}, "
-        f"UFR_id={result['metrics']['ufr_col_sweep_min_id_retention']:.3f}, "
-        f"UFR_jit={result['metrics']['ufr_col_sweep_active_mid_jitter']:.4f}",
+        f"UFR_nov={result['metrics']['ufr_novel_map_fraction']*100:.1f}%, "
+        f"UFR_str={result['metrics']['ufr_col_sweep_active_straightness']:.3f}, "
+        f"UFR_symP={result['metrics']['ufr_col_sweep_sym_preservation']:.3f}",
         flush=True,
     )
     return result
@@ -645,6 +1014,7 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "raw_num_niches": True,
     "uniform_eot_num_niches": True,
     "uniform_eot_positive_elite_frac": True,
+    "archive_2v_false_positive_rate": False,
     "uniform_archive_max_eot_margin": True,
     "uniform_archive_mean_top_niche_eot_margin": True,
     "uniform_archive_top8_mean_eot_margin": True,
@@ -652,12 +1022,39 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "uniform_archive_mean_u_var": False,
     "uniform_archive_max_u_var": False,
     "uniform_archive_margin_drop_2view": False,
+    "top8_margin_drop_2view": False,
     "stress_5view_num_niches": True,
     "stress_5view_pos_elite_frac": True,
     "stress_5view_mean_eot_margin": True,
     "stress_5view_top8_mean_eot_margin": True,
     "stress_5view_mean_u_var": False,
     "stress_5view_margin_drop": False,
+    "top8_margin_drop_5view": False,
+    "multiscale_pos_elite_frac": True,
+    "multiscale_margin_drop_mean": False,
+    "multiscale_margin_drop_worst": False,
+    "top8_multiscale_margin_drop_worst": False,
+    "top8_multiscale_pos_frac": True,
+    "top8_mean_u_detail_eot": True,
+    "top8_max_u_detail_eot": True,
+    "top8_pos_u_detail_eot_frac": True,
+    "top8_detail_exploit_frac": False,
+    "archive_top_niche_mean_u_detail_eot": True,
+    "archive_all_niche_mean_u_detail_eot": True,
+    "raw_top1_exploit_ratio_2v": False,
+    "raw_top1_exploit_ratio_5v": False,
+    "raw_top1_exploit_ratio_ms": False,
+    "raw_top1_detail_exploit_flag": False,
+    "top8_unique_visual_clusters": True,
+    "top8_visual_clone_count": False,
+    "top8_unique_dino_080": True,
+    "top8_unique_dino_085": True,
+    "top8_unique_clip_090": True,
+    "top8_mean_pairwise_dino_cos": False,
+    "top8_max_pairwise_dino_cos": False,
+    "top8_mean_pairwise_clip_cos": False,
+    "top8_dino_erank": True,
+    "top8_clip_erank": True,
     "uniform_final_pop_eot_margin_mean": True,
     "uniform_final_pop_pos_frac": True,
     "uniform_final_pop_u_var_mean": False,
@@ -671,12 +1068,66 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "final_mean_nodes": True,
     "final_mean_conns": True,
     "final_mean_depth": True,
+    "ufr_num_nodes": False,
+    "ufr_num_enabled_conns": False,
+    "ufr_max_depth": False,
     "ufr_novel_map_fraction": True,
     "ufr_num_novel_maps": True,
+    "ufr_raw_hidden_sym": False,
+    "ufr_pca_hidden_sym": False,
+    "ufr_output_sym": False,
+    "ufr_col_sweep_straightness": True,
     "ufr_col_sweep_active_straightness": True,
     "ufr_col_sweep_active_mid_jitter": False,
     "ufr_col_sweep_min_id_retention": True,
+    "ufr_col_sweep_sym_energy": False,
+    "ufr_col_sweep_sym_preservation": True,
 }
+
+
+def _exact_paired_sign_flip_pvalue(deltas: np.ndarray) -> float:
+    """Exact two-sided paired sign-flip permutation p-value over all 2^n sign flips."""
+    d = np.asarray(deltas, dtype=np.float64).reshape(-1)
+    n = int(d.size)
+    if n == 0:
+        return 1.0
+    obs = abs(float(d.sum()))
+    tol = 1e-12 * max(1.0, obs)
+    if n <= 20:
+        total = 1 << n
+        extreme = 0
+        for mask in range(total):
+            s = 0.0
+            for i in range(n):
+                s += d[i] if (mask & (1 << i)) else -d[i]
+            if abs(s) >= obs - tol:
+                extreme += 1
+        return float(extreme) / float(total)
+    rng = np.random.default_rng(202605)
+    signs = rng.choice([-1.0, 1.0], size=(100_000, n))
+    sums = np.abs((signs * d[None, :]).sum(axis=1))
+    return float((sums >= obs - tol).mean())
+
+
+def _paired_bootstrap_ci(
+    deltas: np.ndarray,
+    n_resamples: int = 10_000,
+    alpha: float = 0.05,
+    seed: int = 202605,
+) -> list[float]:
+    """10,000-resample paired bootstrap percentile 95% CI on mean difference."""
+    d = np.asarray(deltas, dtype=np.float64).reshape(-1)
+    n = int(d.size)
+    if n == 0:
+        return [0.0, 0.0]
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(int(n_resamples), n))
+    boot_means = d[idx].mean(axis=1)
+    lo, hi = np.percentile(
+        boot_means,
+        [100.0 * (alpha / 2.0), 100.0 * (1.0 - alpha / 2.0)],
+    )
+    return [float(lo), float(hi)]
 
 
 def aggregate_results(
@@ -685,10 +1136,13 @@ def aggregate_results(
     seeds: Sequence[int],
     generations: int,
     output_dir: Path,
+    curves_path: Path,
+    showcase_path: Path,
 ) -> dict[str, Any]:
-    """Aggregate per-run metrics into 3-seed mean +/- std, paired win counts, JSON & CSV."""
+    """Aggregate per-run metrics into N-seed stats, paired tests, JSON & CSV (repo-relative paths)."""
     sample_metrics = next(iter(eval_results.values()))["metrics"]
     metric_keys = list(sample_metrics.keys())
+    n_seeds = len(seeds)
 
     regime_agg: dict[str, dict[str, Any]] = {}
     for regime in REGIMES:
@@ -702,14 +1156,29 @@ def aggregate_results(
                 "std_sample": float(arr.std(ddof=1)) if arr.size > 1 else 0.0,
                 "min": float(arr.min()),
                 "max": float(arr.max()),
+                "values": [float(v) for v in vals],
                 "per_seed": {str(s): float(v) for s, v in zip(seeds, vals)},
             }
 
-        # Aggregate all 9 UFR elites directly across the 3 seeds (3 elites/seed x 3 seeds = 9 elites)
+        wall_vals = np.asarray(
+            [float(eval_results[(regime.key, s)]["wall_time_s"]) for s in seeds],
+            dtype=np.float64,
+        )
+        per_metric["wall_time_s"] = {
+            "mean": float(wall_vals.mean()),
+            "std": float(wall_vals.std(ddof=0)),
+            "std_sample": float(wall_vals.std(ddof=1)) if wall_vals.size > 1 else 0.0,
+            "min": float(wall_vals.min()),
+            "max": float(wall_vals.max()),
+            "values": [float(v) for v in wall_vals.tolist()],
+            "per_seed": {str(s): float(v) for s, v in zip(seeds, wall_vals.tolist())},
+        }
+
+        # Aggregate all 3*N UFR elites directly across all seeds (15 elites/regime for 5 seeds)
         all_ufr_elites: list[dict[str, Any]] = []
         for s in seeds:
             all_ufr_elites.extend(eval_results[(regime.key, s)]["top3_ufr_audits"])
-        ufr_9elite_agg: dict[str, dict[str, float]] = {}
+        ufr_pooled_agg: dict[str, dict[str, float]] = {}
         ufr_keys = (
             "layerize_max_abs_diff",
             "num_nodes",
@@ -727,16 +1196,19 @@ def aggregate_results(
             "col_sweep_active_mid_jitter",
             "col_sweep_min_id_retention",
             "col_sweep_sym_energy",
+            "col_sweep_sym_preservation",
         )
         for uk in ufr_keys:
             uvals = np.asarray([float(e[uk]) for e in all_ufr_elites], dtype=np.float64)
-            ufr_9elite_agg[uk] = {
+            ufr_pooled_agg[uk] = {
                 "mean": float(uvals.mean()) if uvals.size else 0.0,
                 "std": float(uvals.std(ddof=0)) if uvals.size else 0.0,
+                "std_sample": float(uvals.std(ddof=1)) if uvals.size > 1 else 0.0,
                 "max": float(uvals.max()) if uvals.size else 0.0,
                 "min": float(uvals.min()) if uvals.size else 0.0,
             }
 
+        ufr_count_key = f"ufr_{len(all_ufr_elites)}elite_summary"
         regime_agg[regime.key] = {
             "short_label": regime.short_label,
             "display_label": regime.display_label,
@@ -747,42 +1219,81 @@ def aggregate_results(
                 "gamma_amb": regime.gamma_amb,
             },
             "metrics": per_metric,
-            "ufr_9elite_summary": ufr_9elite_agg,
-            "ufr_9elites": all_ufr_elites,
+            "ufr_elites_count": len(all_ufr_elites),
+            "ufr_pooled_summary": ufr_pooled_agg,
+            ufr_count_key: ufr_pooled_agg,
+            "ufr_elites": all_ufr_elites,
         }
 
-    # Paired seed win counts: Full EoT-EFE vs Control A, Full EoT-EFE vs Control B, Control B vs Control A
+    # Paired seed comparisons: win counts, exact 2^n sign-flip permutation p, 10k bootstrap 95% CI
     paired: dict[str, dict[str, Any]] = {}
     comparisons = (
         ("full_vs_control_a", "full_eot_efe", "control_a_no_bald"),
         ("full_vs_control_b", "full_eot_efe", "control_b_no_eot"),
         ("control_b_vs_control_a", "control_b_no_eot", "control_a_no_bald"),
     )
-    for comp_name, lhs_key, rhs_key in comparisons:
+    for comp_idx, (comp_name, lhs_key, rhs_key) in enumerate(comparisons):
         comp_dict: dict[str, Any] = {}
-        for k, higher_better in METRIC_HIGHER_IS_BETTER.items():
+        for m_idx, (k, higher_better) in enumerate(METRIC_HIGHER_IS_BETTER.items()):
             if k not in sample_metrics:
                 continue
             wins = 0
+            losses = 0
             ties = 0
+            lhs_vals: list[float] = []
+            rhs_vals: list[float] = []
             deltas: list[float] = []
             for s in seeds:
                 lv = float(eval_results[(lhs_key, s)]["metrics"][k])
                 rv = float(eval_results[(rhs_key, s)]["metrics"][k])
+                lhs_vals.append(lv)
+                rhs_vals.append(rv)
                 deltas.append(lv - rv)
                 if abs(lv - rv) <= 1e-12:
                     ties += 1
                 elif (lv > rv) if higher_better else (lv < rv):
                     wins += 1
+                else:
+                    losses += 1
+            l_arr = np.asarray(lhs_vals, dtype=np.float64)
+            r_arr = np.asarray(rhs_vals, dtype=np.float64)
             d_arr = np.asarray(deltas, dtype=np.float64)
+            lhs_mean = float(l_arr.mean())
+            rhs_mean = float(r_arr.mean())
+            raw_ratio = float(lhs_mean / rhs_mean) if abs(rhs_mean) > 1e-12 else None
+            inv_ratio = float(rhs_mean / lhs_mean) if abs(lhs_mean) > 1e-12 else None
+            pct_delta = (
+                float(100.0 * (lhs_mean - rhs_mean) / abs(rhs_mean))
+                if abs(rhs_mean) > 1e-12
+                else None
+            )
+            perm_p = _exact_paired_sign_flip_pvalue(d_arr)
+            boot_ci = _paired_bootstrap_ci(
+                d_arr,
+                n_resamples=10_000,
+                alpha=0.05,
+                seed=202605 + comp_idx * 1000 + m_idx,
+            )
             comp_dict[k] = {
                 "wins": int(wins),
+                "losses": int(losses),
                 "ties": int(ties),
-                "total_seeds": len(seeds),
+                "total_seeds": n_seeds,
                 "higher_is_better": higher_better,
+                "lhs_mean": lhs_mean,
+                "rhs_mean": rhs_mean,
                 "mean_delta": float(d_arr.mean()),
                 "std_delta": float(d_arr.std(ddof=0)),
+                "std_delta_sample": float(d_arr.std(ddof=1)) if d_arr.size > 1 else 0.0,
+                "raw_ratio": raw_ratio,
+                "inverse_ratio": inv_ratio,
+                "pct_delta": pct_delta,
+                "perm_p_two_sided": perm_p,
+                "perm_num_flips": (1 << n_seeds) if n_seeds <= 20 else 100_000,
+                "bootstrap_95ci": boot_ci,
+                "bootstrap_resamples": 10_000,
                 "per_seed_delta": {str(s): float(d) for s, d in zip(seeds, deltas)},
+                "deltas": [float(d) for d in deltas],
             }
         paired[comp_name] = comp_dict
 
@@ -800,7 +1311,7 @@ def aggregate_results(
     for regime in REGIMES:
         traj_agg[regime.key] = {}
         for field in traj_fields:
-            mat = np.zeros((len(seeds), generations), dtype=np.float64)
+            mat = np.zeros((n_seeds, generations), dtype=np.float64)
             for s_idx, s in enumerate(seeds):
                 recs = trajectories[(regime.key, s)]
                 by_gen = {int(r["gen"]): float(r.get(field, 0.0)) for r in recs}
@@ -812,12 +1323,39 @@ def aggregate_results(
             traj_agg[regime.key][field] = {
                 "mean": mat.mean(axis=0).tolist(),
                 "std": mat.std(axis=0, ddof=0).tolist(),
+                "std_sample": mat.std(axis=0, ddof=1).tolist() if n_seeds > 1 else [0.0] * generations,
             }
+
+    summary_json_path = output_dir / "summary.json"
+    csv_path = output_dir / "summary.csv"
 
     full_summary = {
         "experiment": "phase10e_controlled_ablation",
+        "schema_version": UNIFORM_EVAL_SCHEMA_VERSION,
         "generations": int(generations),
+        "num_seeds": n_seeds,
         "seeds": list(seeds),
+        "protocol": {
+            "clip_model": "openai/clip-vit-base-patch32",
+            "dinov2_model": "facebook/dinov2-small",
+            "render_size": 112,
+            "pop_size": 48,
+            "num_parents": 12,
+            "color_mode": "hsv",
+            "cpu_bf16": True,
+            "jitter_views": 1,
+            "jitter_max_shift_px": 1.0,
+            "std_ddof_primary": 0,
+            "bootstrap_resamples": 10_000,
+            "perm_test": f"exact_two_sided_sign_flip_2^{n_seeds}",
+        },
+        "artifacts": {
+            "output_dir": _to_repo_rel_posix(output_dir),
+            "summary_json": _to_repo_rel_posix(summary_json_path),
+            "summary_csv": _to_repo_rel_posix(csv_path),
+            "curves_png": _to_repo_rel_posix(curves_path),
+            "showcase_png": _to_repo_rel_posix(showcase_path),
+        },
         "regimes": regime_agg,
         "paired_comparisons": paired,
         "per_run": {
@@ -828,11 +1366,9 @@ def aggregate_results(
         "trajectories": traj_agg,
     }
 
-    summary_json_path = output_dir / "summary.json"
     summary_json_path.write_text(json.dumps(full_summary, indent=2), encoding="utf-8")
 
-    # Write flat summary.csv (per-run rows + mean/std aggregate rows)
-    csv_path = output_dir / "summary.csv"
+    # Write flat summary.csv (per-run rows + mean/std/std_sample/min/max aggregate rows)
     fieldnames = ["row_type", "regime", "seed", "wall_time_s"] + metric_keys
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
@@ -850,27 +1386,18 @@ def aggregate_results(
                     row[k] = ev["metrics"][k]
                 writer.writerow(row)
         for regime in REGIMES:
-            mean_row: dict[str, Any] = {
-                "row_type": "mean",
-                "regime": regime.key,
-                "seed": "all",
-                "wall_time_s": round(
-                    float(np.mean([eval_results[(regime.key, s)]["wall_time_s"] for s in seeds])), 2
-                ),
-            }
-            std_row: dict[str, Any] = {
-                "row_type": "std",
-                "regime": regime.key,
-                "seed": "all",
-                "wall_time_s": round(
-                    float(np.std([eval_results[(regime.key, s)]["wall_time_s"] for s in seeds], ddof=0)), 2
-                ),
-            }
-            for k in metric_keys:
-                mean_row[k] = regime_agg[regime.key]["metrics"][k]["mean"]
-                std_row[k] = regime_agg[regime.key]["metrics"][k]["std"]
-            writer.writerow(mean_row)
-            writer.writerow(std_row)
+            for stat_name in ("mean", "std", "std_sample", "min", "max"):
+                agg_row: dict[str, Any] = {
+                    "row_type": stat_name,
+                    "regime": regime.key,
+                    "seed": "all",
+                    "wall_time_s": round(
+                        float(regime_agg[regime.key]["metrics"]["wall_time_s"][stat_name]), 2
+                    ),
+                }
+                for k in metric_keys:
+                    agg_row[k] = regime_agg[regime.key]["metrics"][k][stat_name]
+                writer.writerow(agg_row)
 
     return full_summary
 
@@ -879,10 +1406,12 @@ def generate_ablation_curves_figure(
     summary: dict[str, Any],
     save_path: Path,
 ) -> Path:
-    """Generate publication-grade 4-panel Phase 10E ablation figure with 3-seed mean +/- std."""
+    """Generate publication-grade 4-panel Phase 10E ablation figure with N-seed mean +/- 1 SD."""
     gens = np.arange(int(summary["generations"]))
+    n_seeds = len(summary["seeds"])
     trajs = summary["trajectories"]
     regimes_data = summary["regimes"]
+    n_ufr_elites = int(next(iter(regimes_data.values())).get("ufr_elites_count", 3 * n_seeds))
 
     plt.rcParams.update(
         {
@@ -890,13 +1419,13 @@ def generate_ablation_curves_figure(
             "axes.titlesize": 11.5,
             "axes.titleweight": "bold",
             "axes.labelsize": 10,
-            "legend.fontsize": 8.8,
+            "legend.fontsize": 8.6,
             "xtick.labelsize": 9,
             "ytick.labelsize": 9,
         }
     )
 
-    fig, axes = plt.subplots(2, 2, figsize=(14.5, 10.2), dpi=180, facecolor="white")
+    fig, axes = plt.subplots(2, 2, figsize=(14.8, 10.4), dpi=180, facecolor="white")
     ax_niche, ax_erank, ax_rev, ax_ufr = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
 
     # --- Panel A: Positive Niches Discovered over Generations ---
@@ -907,14 +1436,13 @@ def generate_ablation_curves_figure(
         u_std = regimes_data[r.key]["metrics"]["uniform_eot_num_niches"]["std"]
         label = f"{r.short_label} (EoT-verified: {u_final:.1f}±{u_std:.1f})"
         ax_niche.plot(gens, m, color=r.color, lw=2.3, label=label)
-        ax_niche.fill_between(gens, np.maximum(0.0, m - s), m + s, color=r.color, alpha=0.18)
-        # Mark uniform EoT-verified final niche count at gen 199
+        ax_niche.fill_between(gens, np.maximum(0.0, m - s), m + s, color=r.color, alpha=0.16)
         ax_niche.scatter(
             [gens[-1]],
             [u_final],
             color=r.color,
             marker=r.marker,
-            s=58,
+            s=62,
             edgecolor="black",
             linewidth=0.9,
             zorder=5,
@@ -922,17 +1450,18 @@ def generate_ablation_curves_figure(
     ax_niche.set_title("A. Positive Concept Niches Discovered (of 64)")
     ax_niche.set_xlabel("Generation")
     ax_niche.set_ylabel("Distinct Positive Niches")
-    ax_niche.set_xlim(0, gens[-1] + 5)
+    ax_niche.set_xlim(0, gens[-1] + 6)
+    ax_niche.set_ylim(0.0, max(50.0, ax_niche.get_ylim()[1] * 1.12))
     ax_niche.grid(True, alpha=0.28, linestyle="--")
-    ax_niche.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.92)
+    ax_niche.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.94)
     ax_niche.text(
         0.98,
         0.04,
-        "Markers at gen 199 = uniform 2-view EoT-verified niches",
+        f"Markers at gen {gens[-1]} = uniform 2-view EoT-verified niches ({n_seeds}-seed mean ± 1 SD)",
         transform=ax_niche.transAxes,
         ha="right",
         va="bottom",
-        fontsize=8.0,
+        fontsize=7.9,
         color="#475569",
     )
 
@@ -942,21 +1471,21 @@ def generate_ablation_curves_figure(
         ds = np.asarray(trajs[r.key]["effective_rank"]["std"])
         cm = np.asarray(trajs[r.key]["clip_effective_rank"]["mean"])
         cs = np.asarray(trajs[r.key]["clip_effective_rank"]["std"])
-        ax_erank.plot(gens, dm, color=r.color, lw=2.3, linestyle="-", label=f"{r.short_label} — DINOv2 ({dm[-1]:.1f})")
-        ax_erank.fill_between(gens, dm - ds, dm + ds, color=r.color, alpha=0.16)
-        ax_erank.plot(gens, cm, color=r.color, lw=1.8, linestyle="--", label=f"{r.short_label} — CLIP ({cm[-1]:.1f})")
-        ax_erank.fill_between(gens, cm - cs, cm + cs, color=r.color, alpha=0.09)
+        ax_erank.plot(gens, dm, color=r.color, lw=2.3, linestyle="-", label=f"{r.short_label} — DINOv2 ({dm[-1]:.1f}±{ds[-1]:.1f})")
+        ax_erank.fill_between(gens, dm - ds, dm + ds, color=r.color, alpha=0.15)
+        ax_erank.plot(gens, cm, color=r.color, lw=1.8, linestyle="--", label=f"{r.short_label} — CLIP ({cm[-1]:.1f}±{cs[-1]:.1f})")
+        ax_erank.fill_between(gens, cm - cs, cm + cs, color=r.color, alpha=0.08)
     ax_erank.set_title("B. Archive Representation Diversity (DINOv2 & CLIP eRank)")
     ax_erank.set_xlabel("Generation")
     ax_erank.set_ylabel("Effective Rank (higher = broader exploration)")
     ax_erank.set_xlim(0, gens[-1])
     ax_erank.grid(True, alpha=0.28, linestyle="--")
-    ax_erank.legend(loc="lower right", ncol=1, fontsize=8.0, frameon=True, facecolor="white", framealpha=0.92)
+    ax_erank.legend(loc="lower right", ncol=1, fontsize=7.8, frameon=True, facecolor="white", framealpha=0.94)
 
     # --- Panel C: Late Revisit Rate & CPPN Complexity (Mean Nodes) ---
     ax_rev_r = ax_rev.twinx()
+    max_nodes_val = 14.0
     for r in REGIMES:
-        # Smooth revisit rate with 10-gen rolling window (from gen >= 10) for readability
         rm = np.asarray(trajs[r.key]["revisit_rate"]["mean"])
         rs = np.asarray(trajs[r.key]["revisit_rate"]["std"])
         late_mean = regimes_data[r.key]["metrics"]["mean_late_revisit_rate"]["mean"]
@@ -977,60 +1506,62 @@ def generate_ablation_curves_figure(
             np.maximum(0.0, rm_smooth[10:] - rs_smooth[10:]),
             rm_smooth[10:] + rs_smooth[10:],
             color=r.color,
-            alpha=0.16,
+            alpha=0.14,
         )
 
         nm = np.asarray(trajs[r.key]["mean_nodes"]["mean"])
         ns = np.asarray(trajs[r.key]["mean_nodes"]["std"])
+        max_nodes_val = max(max_nodes_val, float(np.max(nm + ns)))
         ax_rev_r.plot(
             gens,
             nm,
             color=r.color,
             lw=1.7,
             linestyle=":",
-            label=f"{r.short_label} Nodes ({nm[-1]:.1f})",
+            label=f"{r.short_label} Nodes ({nm[-1]:.1f}±{ns[-1]:.1f})",
         )
-        ax_rev_r.fill_between(gens, nm - ns, nm + ns, color=r.color, alpha=0.07)
+        ax_rev_r.fill_between(gens, nm - ns, nm + ns, color=r.color, alpha=0.05)
 
     ax_rev.set_title("C. Late Revisit Rate (solid) & CPPN Nodes (dotted)")
     ax_rev.set_xlabel("Generation")
-    ax_rev.set_ylabel("DINOv2 Revisit Rate (lower = less mode collapse)")
+    ax_rev.set_ylabel("DINOv2 Revisit Rate (lower = less collapse)")
     ax_rev_r.set_ylabel("Mean CPPN Nodes (dotted)")
     ax_rev.set_xlim(0, gens[-1])
     max_rev_y = max(
-        0.15,
-        max(float(np.max(trajs[r.key]["revisit_rate"]["mean"][10:])) * 1.35 for r in REGIMES),
+        0.22,
+        max(float(np.max(trajs[r.key]["revisit_rate"]["mean"][10:])) * 1.55 for r in REGIMES),
     )
     ax_rev.set_ylim(0.0, min(1.05, max_rev_y))
+    ax_rev_r.set_ylim(8.0, max(22.0, max_nodes_val * 1.25))
     ax_rev.grid(True, alpha=0.28, linestyle="--")
 
-    # Combine legends cleanly outside/top of Panel C
     h1, l1 = ax_rev.get_legend_handles_labels()
     h2, l2 = ax_rev_r.get_legend_handles_labels()
     ax_rev.legend(
         h1 + h2,
         l1 + l2,
         loc="upper left",
-        fontsize=7.6,
+        fontsize=7.4,
         frameon=True,
         facecolor="white",
-        framealpha=0.90,
+        framealpha=0.94,
         ncol=1,
     )
 
-    # --- Panel D: LayerizedCPPN Kumar-Exact UFR Bar Comparison (9 elites/regime) ---
+    # --- Panel D: LayerizedCPPN Kumar-Exact UFR Bar Comparison (3*N elites/regime) ---
     ufr_specs = [
         ("novel_map_fraction", "Novel Maps\n(frac)", 1.0),
         ("col_sweep_active_straightness", "Col-Sweep\nStraightness", 1.0),
-        ("col_sweep_min_id_retention", "Min ID\nRetention", 1.0),
+        ("col_sweep_sym_preservation", "Symmetry\nPreserv.", 1.0),
         ("col_sweep_active_mid_jitter", "Mid-Sweep\nJitter (×100)", 100.0),
     ]
     x = np.arange(len(ufr_specs))
     width = 0.25
+    top_y = 1.0
     for idx, r in enumerate(REGIMES):
-        u9 = regimes_data[r.key]["ufr_9elite_summary"]
-        means = [u9[k]["mean"] * scale for k, _, scale in ufr_specs]
-        stds = [u9[k]["std"] * scale for k, _, scale in ufr_specs]
+        up = regimes_data[r.key]["ufr_pooled_summary"]
+        means = [up[k]["mean"] * scale for k, _, scale in ufr_specs]
+        stds = [up[k]["std"] * scale for k, _, scale in ufr_specs]
         offset = (idx - 1) * width
         bars = ax_ufr.bar(
             x + offset,
@@ -1045,9 +1576,11 @@ def generate_ablation_curves_figure(
             label=r.short_label,
         )
         for bar, val, err in zip(bars, means, stds):
+            y_pos = bar.get_height() + err + 0.03
+            top_y = max(top_y, y_pos + 0.14)
             ax_ufr.text(
                 bar.get_x() + bar.get_width() / 2.0,
-                bar.get_height() + err + 0.025,
+                y_pos,
                 f"{val:.2f}",
                 ha="center",
                 va="bottom",
@@ -1056,16 +1589,16 @@ def generate_ablation_curves_figure(
                 fontweight="bold",
             )
 
-    ax_ufr.set_title("D. LayerizedCPPN UFR Audit (Top-3 × 3 Seeds = 9 Elites)")
+    ax_ufr.set_title(f"D. LayerizedCPPN UFR Audit (Top-3 × {n_seeds} Seeds = {n_ufr_elites} Elites)")
     ax_ufr.set_xticks(x)
     ax_ufr.set_xticklabels([lbl for _, lbl, _ in ufr_specs])
-    ax_ufr.set_ylabel("Metric Value (mean ± std across 9 elites)")
-    ax_ufr.set_ylim(0.0, max(1.25, ax_ufr.get_ylim()[1] * 1.15))
+    ax_ufr.set_ylabel(f"Metric Value (mean ± 1 SD across {n_ufr_elites} elites)")
+    ax_ufr.set_ylim(0.0, max(1.30, top_y * 1.15))
     ax_ufr.grid(True, axis="y", alpha=0.28, linestyle="--")
-    ax_ufr.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.92)
+    ax_ufr.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.94)
 
     fig.suptitle(
-        "Phase 10E Controlled 3-Seed Ablation (200 Gens, ViT-B/32, 64-Concept Multi-Niche Archive)\n"
+        f"Phase 10E Controlled {n_seeds}-Seed Ablation ({summary['generations']} Gens, ViT-B/32, 64-Concept Multi-Niche Archive)\n"
         "Isolating BALD Epistemic Value (Control A) and EoT Pragmatic Hardening (Control B)",
         fontsize=13.5,
         fontweight="bold",
@@ -1092,7 +1625,7 @@ def generate_seed42_showcase_figure(
     fig, axes = plt.subplots(
         len(REGIMES),
         top_k,
-        figsize=(top_k * 2.55 + 0.9, len(REGIMES) * 3.15 + 1.0),
+        figsize=(top_k * 2.60 + 1.1, len(REGIMES) * 3.30 + 1.05),
         dpi=150,
         facecolor="#0f1117",
         squeeze=False,
@@ -1106,7 +1639,6 @@ def generate_seed42_showcase_figure(
         archive = MultiNicheBranchingArchive()
         archive.load_state_dict(ckpt["archive"])
 
-        # Index all genomes in archive by genome_id
         genome_map: dict[int, Genome] = {}
         for bucket in archive.niches.values():
             for e in bucket:
@@ -1129,11 +1661,14 @@ def generate_seed42_showcase_figure(
                 img_np = img.detach().float().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy()
                 ax.imshow(img_np, interpolation="bilinear")
                 margin = float(item["uniform_eot_margin"])
+                u_det = float(item.get("u_detail_eot", 0.0))
                 sign = "+" if margin >= 0 else ""
+                dsign = "+" if u_det >= 0 else ""
                 ax.set_title(
                     f"#{col_idx + 1} {item['uniform_concept_label']}\n"
-                    f"EoT {sign}{margin:.3f} | g{item['generation']} | {item['num_nodes']}N/{item['num_conns']}E",
-                    fontsize=8.2,
+                    f"EoT {sign}{margin:.3f} | uDet {dsign}{u_det:.3f}\n"
+                    f"g{item['generation']} | {item['num_nodes']}N/{item['num_conns']}E",
+                    fontsize=7.9,
                     color="#f1f5f9",
                     fontweight="bold" if margin > 0 else "normal",
                     pad=4,
@@ -1152,9 +1687,10 @@ def generate_seed42_showcase_figure(
                     f"{r.short_label}\n"
                     f"EoT niches: {m['uniform_eot_num_niches']}\n"
                     f"DINO eRank: {m['final_dino_erank']:.1f}\n"
-                    f"Rev: {m['mean_late_revisit_rate']:.3f}",
+                    f"Rev: {m['mean_late_revisit_rate']:.3f}\n"
+                    f"Top-8 Clust: {m['top8_unique_visual_clusters']}/8",
                     color="#f8fafc",
-                    fontsize=9.2,
+                    fontsize=8.8,
                     fontweight="bold",
                     labelpad=8,
                 )
@@ -1164,7 +1700,7 @@ def generate_seed42_showcase_figure(
         fontsize=13.5,
         color="#f8fafc",
         fontweight="bold",
-        y=0.985,
+        y=0.988,
     )
     fig.tight_layout(rect=(0.01, 0.0, 1.0, 0.955))
     save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1173,15 +1709,38 @@ def generate_seed42_showcase_figure(
     return save_path
 
 
+def _parse_seeds_list(raw_seeds: Sequence[str]) -> list[int]:
+    """Accept both space-separated (`--seeds 42 137 256`) and comma-separated (`--seeds 42,137`)."""
+    out: list[int] = []
+    for item in raw_seeds:
+        for tok in str(item).split(","):
+            tok = tok.strip()
+            if tok:
+                out.append(int(tok))
+    return out
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run Phase 10E 3-seed x 3-regime 200-gen controlled ablation."
+        description="Run Phase 10E controlled multi-seed x 3-regime 200-gen ablation."
     )
     parser.add_argument("--config", type=str, default="configs/semantic_branching_efe.yaml")
-    parser.add_argument("--output-dir", type=str, default="outputs/phase10_ablation")
+    parser.add_argument("--output-dir", type=str, default="outputs/phase10_ablation_5seed")
     parser.add_argument("--generations", type=int, default=200)
-    parser.add_argument("--seeds", type=str, default="42,137,256")
-    parser.add_argument("--threads", type=int, default=12)
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        default=["42", "137", "256", "512", "1024"],
+        help="Seeds (space-separated or comma-separated, e.g. --seeds 42 137 256 512 1024).",
+    )
+    parser.add_argument(
+        "--num-threads",
+        "--threads",
+        dest="num_threads",
+        type=int,
+        default=3,
+        help="CPU intra-op thread count (interop pinned to 1).",
+    )
     parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     parser.add_argument("--ufr-sweeps", type=int, default=16)
     parser.add_argument("--resume", action="store_true", help="Resume completed/partial runs.")
@@ -1193,8 +1752,12 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     device = resolve_device(args.device)
-    if device.type == "cpu" and args.threads and args.threads > 0:
-        torch.set_num_threads(int(args.threads))
+    if device.type == "cpu" and args.num_threads and args.num_threads > 0:
+        torch.set_num_threads(int(args.num_threads))
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            pass
 
     cfg_path = Path(args.config)
     if not cfg_path.is_absolute() and not cfg_path.exists():
@@ -1203,17 +1766,17 @@ def main() -> None:
     if not output_dir.is_absolute():
         output_dir = REPO_ROOT / output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
-    seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+    seeds = _parse_seeds_list(args.seeds)
     base_cfg = load_config(cfg_path)
 
     t_all = time.perf_counter()
     print(
-        f"=== Phase 10E Controlled Ablation ===\n"
-        f"Output dir  : {output_dir}\n"
+        f"=== Phase 10E Controlled {len(seeds)}-Seed Ablation ===\n"
+        f"Output dir  : {_to_repo_rel_posix(output_dir)}\n"
         f"Device      : {device}\n"
         f"Generations : {args.generations}\n"
         f"Seeds       : {seeds}\n"
-        f"Threads     : {torch.get_num_threads()}\n"
+        f"Threads     : intra={torch.get_num_threads()} interop={torch.get_num_interop_threads()}\n"
         f"Regimes     : {[r.key for r in REGIMES]}",
         flush=True,
     )
@@ -1239,8 +1802,13 @@ def main() -> None:
         model_name="openai/clip-vit-base-patch32",
         device=device,
     )
+    text_cache = get_clip_text_encoder_cache(
+        model_name="openai/clip-vit-base-patch32",
+        device=device,
+    )
+    critic_cache: dict[str, DetailAwareEoTCritic] = {}
 
-    # Execute all 3 regimes x 3 seeds (interleaved by seed so Seed 42 finishes early across all 3 regimes)
+    # Execute all 3 regimes x N seeds (interleaved by seed so Seed 42 finishes early across all 3 regimes)
     total_runs = len(seeds) * len(REGIMES)
     completed_count = 0
     eval_results: dict[tuple[str, int], dict[str, Any]] = {}
@@ -1251,9 +1819,11 @@ def main() -> None:
             completed_count += 1
             run_dir = output_dir / regime.key / f"seed_{seed}"
             run_dir.mkdir(parents=True, exist_ok=True)
+            rel_run_dir = Path(_to_repo_rel_posix(run_dir))
 
             if not args.eval_only:
                 if args.resume and _is_run_complete(run_dir, args.generations):
+                    _sanitize_run_json_paths(run_dir)
                     print(
                         f"\n[{completed_count}/{total_runs}] SKIP already complete: {regime.key} seed={seed}",
                         flush=True,
@@ -1298,7 +1868,7 @@ def main() -> None:
 
                     runner = BranchingEvolutionRunner(
                         cfg=cfg,
-                        output_dir=run_dir,
+                        output_dir=rel_run_dir if (REPO_ROOT / rel_run_dir).resolve() == run_dir.resolve() and Path.cwd().resolve() == REPO_ROOT.resolve() else run_dir,
                         lambda_prag=regime.lambda_prag,
                         tau=cfg.observer.tau,
                         gamma_amb=regime.gamma_amb,
@@ -1316,8 +1886,9 @@ def main() -> None:
                         verbose=True,
                         render_showcase=False,
                     )
+                    _sanitize_run_json_paths(run_dir)
 
-            # Immediately run uniform EoT + Kumar UFR audit for this run
+            # Immediately run uniform 2v/5v EoT, multi-scale, u_detail_eot, clone & Kumar UFR audit
             eval_results[(regime.key, seed)] = evaluate_run_uniformly(
                 regime=regime,
                 seed=seed,
@@ -1325,30 +1896,35 @@ def main() -> None:
                 encoder=shared_encoder,
                 obj_embeds=obj_embeds,
                 abs_embeds=abs_embeds,
+                critic_cache=critic_cache,
+                text_cache=text_cache,
                 ufr_sweeps=args.ufr_sweeps,
                 force_reval=args.force_reval,
                 device=device,
             )
             trajectories[(regime.key, seed)] = _load_jsonl(run_dir / "metrics.jsonl")
 
+    curves_path = output_dir / "phase10_ablation_curves.png"
+    showcase_seed = 42 if 42 in seeds else seeds[0]
+    showcase_path = output_dir / f"phase10_ablation_showcases_seed{showcase_seed}.png"
+
     # Aggregate results -> summary.json & summary.csv
-    print("\nAggregating 3-seed x 3-regime results -> summary.json & summary.csv...", flush=True)
+    print(f"\nAggregating {len(seeds)}-seed x {len(REGIMES)}-regime results -> summary.json & summary.csv...", flush=True)
     full_summary = aggregate_results(
         eval_results=eval_results,
         trajectories=trajectories,
         seeds=seeds,
         generations=args.generations,
         output_dir=output_dir,
+        curves_path=curves_path,
+        showcase_path=showcase_path,
     )
 
     # Generate publication-grade figures
-    curves_path = output_dir / "phase10_ablation_curves.png"
-    print(f"Generating 4-panel ablation curves -> {curves_path}", flush=True)
+    print(f"Generating 4-panel ablation curves -> {_to_repo_rel_posix(curves_path)}", flush=True)
     generate_ablation_curves_figure(full_summary, curves_path)
 
-    showcase_seed = 42 if 42 in seeds else seeds[0]
-    showcase_path = output_dir / f"phase10_ablation_showcases_seed{showcase_seed}.png"
-    print(f"Generating Seed {showcase_seed} Top-8 256x256 showcase -> {showcase_path}", flush=True)
+    print(f"Generating Seed {showcase_seed} Top-8 256x256 showcase -> {_to_repo_rel_posix(showcase_path)}", flush=True)
     generate_seed42_showcase_figure(
         output_dir=output_dir,
         eval_results=eval_results,
@@ -1360,11 +1936,11 @@ def main() -> None:
     )
 
     total_elapsed = time.perf_counter() - t_all
-    print(f"\n=== Phase 10E Controlled Ablation Complete in {total_elapsed / 60.0:.2f} min ===", flush=True)
-    print(f"Summary JSON : {output_dir / 'summary.json'}", flush=True)
-    print(f"Summary CSV  : {output_dir / 'summary.csv'}", flush=True)
-    print(f"Curves PNG   : {curves_path}", flush=True)
-    print(f"Showcase PNG : {showcase_path}", flush=True)
+    print(f"\n=== Phase 10E Controlled {len(seeds)}-Seed Ablation Complete in {total_elapsed / 60.0:.2f} min ===", flush=True)
+    print(f"Summary JSON : {_to_repo_rel_posix(output_dir / 'summary.json')}", flush=True)
+    print(f"Summary CSV  : {_to_repo_rel_posix(output_dir / 'summary.csv')}", flush=True)
+    print(f"Curves PNG   : {_to_repo_rel_posix(curves_path)}", flush=True)
+    print(f"Showcase PNG : {_to_repo_rel_posix(showcase_path)}", flush=True)
 
 
 if __name__ == "__main__":

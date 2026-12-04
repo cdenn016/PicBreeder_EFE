@@ -1,37 +1,70 @@
-"""Phase 12C Experiment: Closed-Loop Cascading Exaptation vs. Matched-Budget Flat Branching.
+"""Phase 12C Experiment: 5-Seed Closed-Loop Cascading Exaptation vs. Matched-Budget Flat Branching.
 
-Runs a strict matched-evaluation-budget head-to-head comparison (seed=42, ViT-B/32,
-112x112, HSV, cpu_bf16=True, jitter_views=1, pop_size=48, M=12, torch threads=4):
+Runs a strict matched-evaluation-budget head-to-head comparison across 5 seeds
+([42, 137, 256, 512, 1024], ViT-B/32, 112x112, HSV, cpu_bf16=True, jitter_views=1,
+pop_size=48, M=12, pinned CPU threads=3):
 
   1. Treatment (``cascading_efe``):
      - 250 outer generations (12,000 evals) + up to 6 automatic 40-gen isolated
-       ExaptationBurstRunner bursts (6 * 40 * 24 = 5,760 evals) = 17,760 total evals!
+       ExaptationBurstRunner bursts (6 * 40 * 24 = 5,760 evals) = 17,760 total evals.
      - Automatic trigger whenever an unbursted niche crosses ``eot_margin >= 0.022``
        after warmup (gen >= 20), spaced by 20 outer gens cooldown.
      - Feeds polished burst elite back into BOTH global archive and next outer
-       breeding population, tracking exact cross-concept ``ancestry_burst_tags``.
+       breeding population, tracking exact post-fix outer cross-concept cascades
+       separately from in-burst concept shifts.
 
   2. Matched-Budget Control (``flat_branching``):
-     - Exact same outer ``BranchingEvolutionRunner`` for 370 outer generations
-       (370 * 48 = 17,760 total evals, 0 automatic bursts).
+     - Exact same outer ``BranchingEvolutionRunner`` for ``casc_total_evals // pop_size``
+       outer generations (370 * 48 = 17,760 total evals when 6 bursts trigger, 0 bursts).
 
-  3. Uniform Evaluation & Publication Visuals:
+  3. Uniform Evaluation, Paired Statistics & Publication Visuals:
      - Evaluates BOTH final archives uniformly under the same 2-view EoT broad-64
-       evaluator AND ``DetailAwareEoTCritic`` (ViT-B/32, 2-view EoT) + DINOv2/CLIP
+       evaluator (plus 5-view EoT stress check on all unique niche elites) AND
+       ``DetailAwareEoTCritic`` (ViT-B/32, 2-view EoT) + matched-N DINOv2/CLIP
        archive & niche-elite eRank + Kumar-exact ``LayerizedCPPN`` UFR audit on
-       Top-3 elites of each run.
+       Top-3 elites per seed (15 elites per arm).
+     - Computes exact paired 5-seed statistics from raw floats: mean +/- std,
+       paired seed win counts, exact two-sided sign-flip permutation p-values
+       (2^5 = 32), and 10,000-resample paired bootstrap 95% CIs.
      - Renders:
-       * ``outputs/phase12_cascading/cascading_vs_flat_512.png``
-       * ``outputs/phase12_cascading/cascading_lineage_graph.png``
-       * ``outputs/phase12_cascading/summary.json``
+       * ``outputs/phase12_cascading_5seed/cascading_vs_flat_512.png``
+       * ``outputs/phase12_cascading_5seed/cascading_lineage_graph.png``
+       * ``outputs/phase12_cascading_5seed/summary.json``
+       * ``outputs/phase12_cascading_5seed/summary.csv``
 
 Usage:
-    python scripts/run_cascading_exaptation.py
+    python scripts/run_cascading_exaptation.py --seeds 42 137 256 512 1024 \
+        --output-dir outputs/phase12_cascading_5seed --num-threads 3
 """
 
 from __future__ import annotations
 
 import argparse
+import os
+import sys
+
+
+def _preparse_num_threads(argv: list[str]) -> int:
+    """Parse --num-threads / --threads before importing NumPy/PyTorch so BLAS/OpenMP pin cleanly."""
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--num-threads", "--threads", dest="num_threads", type=int, default=3)
+    known, _ = pre.parse_known_args(argv)
+    return max(1, int(known.num_threads))
+
+
+_PINNED_THREADS = _preparse_num_threads(sys.argv[1:])
+for _env_var in (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ[_env_var] = str(_PINNED_THREADS)
+
+import csv
+import gc
+import itertools
 import json
 import math
 import time
@@ -44,6 +77,7 @@ import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from efe_picbreeder.config import (
     CPPNConfig,
@@ -84,12 +118,73 @@ from efe_picbreeder.observer.semantic_efe import (
     CONCRETE_CONCEPT_PROMPTS_64,
     EoTSemanticEfeObserver,
     _extract_clip_view_embeddings,
+    compute_eot_pragmatic_utility,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "phase12_cascading"
+DEFAULT_OUTPUT_DIR = Path("outputs/phase12_cascading_5seed")
+DEFAULT_SEEDS: tuple[int, ...] = (42, 137, 256, 512, 1024)
 DINOV2_MODEL = "facebook/dinov2-small"
 CLIP_MODEL = "openai/clip-vit-base-patch32"
+SEED_SUMMARY_SCHEMA_VERSION = 2
+
+
+# ---------------------------------------------------------------------------
+# Path Normalization & Hygiene Helpers (Repo-Relative POSIX Paths Only)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_repo_path(path: Path | str) -> Path:
+    p = Path(path)
+    return p if p.is_absolute() else (REPO_ROOT / p)
+
+
+def _to_repo_rel_posix(path: Path | str | None) -> str | None:
+    """Convert any local path inside the repository to a clean repo-relative POSIX path."""
+    if path is None:
+        return None
+    p = Path(path)
+    if not p.is_absolute():
+        p = REPO_ROOT / p
+    try:
+        return p.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    except ValueError:
+        return Path(path).as_posix()
+
+
+def _sanitize_json_paths(obj: Any) -> Any:
+    """Recursively normalize any repo path strings in a nested JSON object to repo-relative POSIX."""
+    repo_root_str = str(REPO_ROOT.resolve())
+    repo_root_posix = REPO_ROOT.resolve().as_posix()
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_paths(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_paths(v) for v in obj]
+    if isinstance(obj, str):
+        if repo_root_str in obj or repo_root_posix in obj:
+            rel = _to_repo_rel_posix(obj)
+            return rel if rel is not None else obj
+        if "\\" in obj and (obj.startswith("outputs\\") or obj.startswith("scripts\\")):
+            return obj.replace("\\", "/")
+    return obj
+
+
+def _sanitize_sub_run_files(run_dir: Path) -> None:
+    """Normalize saved path strings inside runner summary.json / config.json to repo-relative POSIX."""
+    for fname in ("summary.json", "config.json"):
+        fpath = run_dir / fname
+        if fpath.exists():
+            try:
+                data = json.loads(fpath.read_text(encoding="utf-8"))
+                cleaned = _sanitize_json_paths(data)
+                fpath.write_text(json.dumps(cleaned, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Genome & Config Helpers
+# ---------------------------------------------------------------------------
 
 
 def _canonicalize_for_renderer(genome: Genome) -> Genome:
@@ -117,7 +212,7 @@ def _build_experiment_config(
     pop_size: int = 48,
     num_parents: int = 12,
     seed: int = 42,
-    output_dir: str = "outputs/phase12_cascading",
+    output_dir: str = "outputs/phase12_cascading_5seed",
     exp_name: str = "run",
     grid_interval: int = 50,
     checkpoint_interval: int = 100,
@@ -205,6 +300,98 @@ def _make_fresh_outer_observer(
     )
 
 
+def _get_runner_archive_tensors(runner: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract DINOv2 and CLIP archive tensors from either IncrementalArchiveStats or legacy lists."""
+    if hasattr(runner, "_dino_archive") and hasattr(runner, "_clip_archive"):
+        return (
+            runner._dino_archive.archive_tensor().detach().float().cpu().clone(),
+            runner._clip_archive.archive_tensor().detach().float().cpu().clone(),
+        )
+    return (
+        torch.cat(runner._archive_dino_embeddings, dim=0).detach().float().cpu().clone(),
+        torch.cat(runner._archive_clip_embeddings, dim=0).detach().float().cpu().clone(),
+    )
+
+
+def _load_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Uniform Archive Evaluation & Post-Fix Cascade Accounting
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def _uniform_clip_eot_eval_all_elites(
+    genomes: Sequence[Genome],
+    renderer: CPPNRenderer,
+    encoder: MultiBackboneEncoder,
+    obj_embeds: torch.Tensor,
+    abs_embeds: torch.Tensor,
+    jitter_views: int = 1,
+    max_shift_px: float = 1.0,
+    tau: float = 20.0,
+    gamma_amb: float = 50.0,
+    batch_size: int = 32,
+) -> dict[str, float]:
+    """Evaluate all unique archived niche elites under uniform EoT to measure survival & subpixel drop."""
+    if not genomes:
+        return {
+            "count": 0,
+            "positive_frac": 0.0,
+            "mean_eot_margin": 0.0,
+            "mean_single_margin": 0.0,
+            "mean_subpixel_drop": 0.0,
+            "mean_u_var": 0.0,
+        }
+    eot_margins: list[float] = []
+    single_margins: list[float] = []
+    u_vars: list[float] = []
+
+    for start in range(0, len(genomes), batch_size):
+        chunk = list(genomes[start : start + batch_size])
+        imgs = renderer.render_batch(chunk, render_size=112)
+        enc_clip = encoder.clip.encode_with_jitter(
+            imgs,
+            num_views=jitter_views,
+            max_shift_px=max_shift_px,
+        )
+        views = enc_clip.view_embeddings
+        if views is None:
+            views = enc_clip.embeddings.unsqueeze(1)
+        views = F.normalize(views.float(), p=2, dim=-1, eps=1e-12)
+        eot = compute_eot_pragmatic_utility(
+            clip_view_embeds=views,
+            object_text_embeds=obj_embeds,
+            abstract_text_embeds=abs_embeds,
+            tau=tau,
+            gamma_amb=gamma_amb,
+        )
+        eot_margins.extend(eot["eot_margin"].detach().float().cpu().tolist())
+        single_margins.extend(eot["margin_views"][:, 0].detach().float().cpu().tolist())
+        u_vars.extend(eot["u_var"].detach().float().cpu().tolist())
+
+    eot_arr = np.asarray(eot_margins, dtype=np.float64)
+    single_arr = np.asarray(single_margins, dtype=np.float64)
+    uvar_arr = np.asarray(u_vars, dtype=np.float64)
+    drops = single_arr - eot_arr
+    return {
+        "count": int(eot_arr.size),
+        "positive_frac": float((eot_arr > 0.0).mean()),
+        "mean_eot_margin": float(eot_arr.mean()),
+        "mean_single_margin": float(single_arr.mean()),
+        "mean_subpixel_drop": float(drops.mean()),
+        "mean_u_var": float(uvar_arr.mean()),
+    }
+
+
 @torch.no_grad()
 def evaluate_archive_uniformly(
     archive: MultiNicheBranchingArchive,
@@ -215,8 +402,9 @@ def evaluate_archive_uniformly(
     critics_cache: dict[str, DetailAwareEoTCritic],
     lineage_map: dict[str, dict[str, Any]] | None = None,
     eval_seed: int = 999,
+    device: torch.device | str = "cpu",
 ) -> dict[str, Any]:
-    """Uniformly evaluate every niche's #1 elite under 2-view EoT broad-64 + DetailAwareEoTCritic."""
+    """Uniformly evaluate every niche's #1 elite + all unique niche elites under 2v/5v EoT & DetailAwareEoTCritic."""
     seed_everything(eval_seed)
 
     concepts = sorted(archive.niches.keys())
@@ -225,11 +413,37 @@ def evaluate_archive_uniformly(
             "num_niches_raw": 0,
             "num_niches_2v_positive": 0,
             "num_niches_detail_positive": 0,
+            "eot_2v_survival_top1_frac": 0.0,
+            "eot_2v_survival_all_elites_frac": 0.0,
+            "subpixel_drop_top1_mean": 0.0,
+            "subpixel_drop_all_elites_mean": 0.0,
+            "eot_5v_survival_all_elites_frac": 0.0,
+            "subpixel_drop_5v_all_elites_mean": 0.0,
+            "archive_max_eot_margin": 0.0,
+            "archive_mean_eot_margin": 0.0,
+            "archive_mean_u_var": 0.0,
+            "archive_max_u_detail_eot": 0.0,
+            "archive_mean_u_detail_eot": 0.0,
+            "archive_mean_raw_detail_margin": 0.0,
+            "top8_by_detail_mean_u_detail_eot": 0.0,
+            "top8_by_detail_mean_raw_detail_margin": 0.0,
+            "top8_by_detail_mean_eot_margin": 0.0,
+            "top16_by_detail_mean_u_detail_eot": 0.0,
+            "top16_by_detail_mean_raw_detail_margin": 0.0,
+            "top16_by_detail_mean_eot_margin": 0.0,
+            "top8_by_broad_mean_eot_margin": 0.0,
+            "top8_by_broad_mean_u_detail_eot": 0.0,
+            "top16_by_broad_mean_eot_margin": 0.0,
+            "top16_by_broad_mean_u_detail_eot": 0.0,
+            "niche_dino_erank": 0.0,
+            "niche_dino_koleo": 0.0,
+            "niche_clip_erank": 0.0,
+            "niche_clip_koleo": 0.0,
             "per_niche": [],
             "top8_by_detail": [],
+            "top16_by_detail": [],
             "top8_by_broad": [],
-            "niche_dino_erank": 0.0,
-            "niche_clip_erank": 0.0,
+            "top16_by_broad": [],
         }
 
     top_entries: list[NicheEntry] = [archive.niches[c][0] for c in concepts if archive.niches[c]]
@@ -241,6 +455,15 @@ def evaluate_archive_uniformly(
     broad_det = broad_observer.score_detailed(encoded)
     clip_views = _extract_clip_view_embeddings(encoded, encoder.dino_dim, encoder.clip_dim)
 
+    eot_views_out = compute_eot_pragmatic_utility(
+        clip_view_embeds=clip_views,
+        object_text_embeds=broad_observer.object_text_embeds,
+        abstract_text_embeds=broad_observer.abstract_text_embeds,
+        tau=broad_observer.tau,
+        gamma_amb=broad_observer.gamma_amb,
+    )
+    single_margins_top1 = eot_views_out["margin_views"][:, 0].detach().float().cpu()
+
     dino_embs = broad_det.dino_embeddings.detach().float().cpu()
     clip_embs = broad_det.clip_embeddings.detach().float().cpu()
 
@@ -251,7 +474,7 @@ def evaluate_archive_uniformly(
             critics_cache[concept] = DetailAwareEoTCritic.from_clip(
                 target_concept=concept,
                 model_name=CLIP_MODEL,
-                device="cpu",
+                device=device,
                 text_cache=text_cache,
                 gamma_amb=50.0,
                 brightness_reg_weight=0.15,
@@ -268,8 +491,9 @@ def evaluate_archive_uniformly(
             else f"neg_{neg_idx}"
         )
 
-        # Concept-specific margin on this niche's concept under broad-64
         broad_eot_margin = float(broad_det.eot_margin[idx].item())
+        single_margin = float(single_margins_top1[idx].item())
+        subpixel_drop = float(single_margin - broad_eot_margin)
         broad_u_eot = float(broad_det.u_eot[idx].item())
         broad_u_var = float(broad_det.u_var[idx].item())
         broad_best_label = str(broad_det.best_concept_labels[idx])
@@ -287,10 +511,13 @@ def evaluate_archive_uniformly(
                 "genome_id": int(entry.genome.genome_id),
                 "generation": int(entry.generation),
                 "num_nodes": int(len(entry.genome.nodes)),
+                "num_hidden_nodes": int(len(entry.genome.hidden_ids())),
                 "num_conns": int(len(entry.genome.enabled_connections())),
                 "max_depth": int(entry.genome.max_depth),
                 "archive_eot_margin": float(entry.eot_margin),
+                "uniform_single_margin": single_margin,
                 "uniform_eot_margin": broad_eot_margin,
+                "subpixel_drop_2view": subpixel_drop,
                 "uniform_u_eot": broad_u_eot,
                 "uniform_u_var": broad_u_var,
                 "uniform_best_concept": broad_best_label,
@@ -309,21 +536,76 @@ def evaluate_archive_uniformly(
             }
         )
 
-    by_detail = sorted(per_niche, key=lambda d: (d["u_detail_eot"], d["uniform_eot_margin"]), reverse=True)
-    by_broad = sorted(per_niche, key=lambda d: (d["uniform_eot_margin"], d["u_detail_eot"]), reverse=True)
+    # All unique archived niche elites: exact 2-view & 5-view EoT survival and subpixel drop
+    all_unique_niche_genomes: list[Genome] = []
+    seen_gids: set[int] = set()
+    for c in concepts:
+        for entry in archive.niches[c]:
+            gid = int(entry.genome.genome_id)
+            if gid not in seen_gids:
+                seen_gids.add(gid)
+                all_unique_niche_genomes.append(entry.genome)
+
+    seed_everything(eval_seed + 1)
+    all_elites_2v = _uniform_clip_eot_eval_all_elites(
+        genomes=all_unique_niche_genomes,
+        renderer=renderer,
+        encoder=encoder,
+        obj_embeds=broad_observer.object_text_embeds,
+        abs_embeds=broad_observer.abstract_text_embeds,
+        jitter_views=1,
+        max_shift_px=1.0,
+        tau=broad_observer.tau,
+        gamma_amb=broad_observer.gamma_amb,
+    )
+    seed_everything(eval_seed + 2)
+    all_elites_5v = _uniform_clip_eot_eval_all_elites(
+        genomes=all_unique_niche_genomes,
+        renderer=renderer,
+        encoder=encoder,
+        obj_embeds=broad_observer.object_text_embeds,
+        abs_embeds=broad_observer.abstract_text_embeds,
+        jitter_views=5,
+        max_shift_px=1.0,
+        tau=broad_observer.tau,
+        gamma_amb=broad_observer.gamma_amb,
+    )
+
+    by_detail = sorted(
+        per_niche,
+        key=lambda d: (d["u_detail_eot"], d["uniform_eot_margin"]),
+        reverse=True,
+    )
+    by_broad = sorted(
+        per_niche,
+        key=lambda d: (d["uniform_eot_margin"], d["u_detail_eot"]),
+        reverse=True,
+    )
 
     u_det_all = np.array([d["u_detail_eot"] for d in per_niche], dtype=np.float64)
     raw_det_all = np.array([d["raw_detail_margin"] for d in per_niche], dtype=np.float64)
     broad_m_all = np.array([d["uniform_eot_margin"] for d in per_niche], dtype=np.float64)
     broad_var_all = np.array([d["uniform_u_var"] for d in per_niche], dtype=np.float64)
+    drops_top1_all = np.array([d["subpixel_drop_2view"] for d in per_niche], dtype=np.float64)
 
     top8_det = by_detail[:8]
+    top16_det = by_detail[:16]
     top8_broad = by_broad[:8]
+    top16_broad = by_broad[:16]
+    num_pos_2v = int((broad_m_all > 0.0).sum())
 
     return {
         "num_niches_raw": len(per_niche),
-        "num_niches_2v_positive": int((broad_m_all > 0.0).sum()),
+        "num_niches_2v_positive": num_pos_2v,
         "num_niches_detail_positive": int((u_det_all > 0.0).sum()),
+        "eot_2v_survival_top1_frac": float(num_pos_2v / max(1, len(per_niche))),
+        "eot_2v_survival_all_elites_frac": float(all_elites_2v["positive_frac"]),
+        "subpixel_drop_top1_mean": float(drops_top1_all.mean()),
+        "subpixel_drop_all_elites_mean": float(all_elites_2v["mean_subpixel_drop"]),
+        "u_var_all_elites_mean": float(all_elites_2v["mean_u_var"]),
+        "all_unique_niche_elites_count": int(all_elites_2v["count"]),
+        "eot_5v_survival_all_elites_frac": float(all_elites_5v["positive_frac"]),
+        "subpixel_drop_5v_all_elites_mean": float(all_elites_5v["mean_subpixel_drop"]),
         "archive_mean_eot_margin": float(broad_m_all.mean()),
         "archive_max_eot_margin": float(broad_m_all.max()),
         "archive_mean_u_var": float(broad_var_all.mean()),
@@ -333,29 +615,145 @@ def evaluate_archive_uniformly(
         "top8_by_detail_mean_u_detail_eot": float(np.mean([d["u_detail_eot"] for d in top8_det])),
         "top8_by_detail_mean_raw_detail_margin": float(np.mean([d["raw_detail_margin"] for d in top8_det])),
         "top8_by_detail_mean_eot_margin": float(np.mean([d["uniform_eot_margin"] for d in top8_det])),
+        "top16_by_detail_mean_u_detail_eot": float(np.mean([d["u_detail_eot"] for d in top16_det])),
+        "top16_by_detail_mean_raw_detail_margin": float(np.mean([d["raw_detail_margin"] for d in top16_det])),
+        "top16_by_detail_mean_eot_margin": float(np.mean([d["uniform_eot_margin"] for d in top16_det])),
         "top8_by_broad_mean_eot_margin": float(np.mean([d["uniform_eot_margin"] for d in top8_broad])),
         "top8_by_broad_mean_u_detail_eot": float(np.mean([d["u_detail_eot"] for d in top8_broad])),
+        "top16_by_broad_mean_eot_margin": float(np.mean([d["uniform_eot_margin"] for d in top16_broad])),
+        "top16_by_broad_mean_u_detail_eot": float(np.mean([d["u_detail_eot"] for d in top16_broad])),
         "niche_dino_erank": float(effective_rank(dino_embs)),
         "niche_dino_koleo": float(koleo_entropy(dino_embs)),
         "niche_clip_erank": float(effective_rank(clip_embs)),
         "niche_clip_koleo": float(koleo_entropy(clip_embs)),
         "per_niche": per_niche,
         "top8_by_detail": top8_det,
+        "top16_by_detail": top16_det,
         "top8_by_broad": top8_broad,
+        "top16_by_broad": top16_broad,
+    }
+
+
+def _extract_cascade_accounting(casc_summary: dict[str, Any]) -> dict[str, Any]:
+    """Extract clean post-fix outer cross-concept cascades separately from in-burst shifts."""
+    burst_events = list(casc_summary.get("burst_events", []))
+    ca = dict(casc_summary.get("cascade_analysis", {}))
+    edges = list(ca.get("cross_concept_edges", []))
+    top_cross = dict(ca.get("final_top_cross_concept_niches", {}))
+    niche_lin = dict(ca.get("niche_lineage_map", {}))
+
+    burst_triggered_count = int(
+        casc_summary.get("eval_budget", {}).get("num_bursts_triggered", len(burst_events))
+    )
+    burst_reinjected_archive_count = sum(1 for ev in burst_events if bool(ev.get("injected_into_archive", False)))
+    burst_reinjected_pop_bursts = sum(1 for ev in burst_events if int(ev.get("injected_pop_count", 0)) > 0)
+    burst_reinjected_pop_genomes = sum(int(ev.get("injected_pop_count", 0)) for ev in burst_events)
+
+    # In-burst concept shifts (when a burst's refined elite switched outer argmax inside the burst itself)
+    in_burst_shift_records: list[dict[str, Any]] = []
+    for ev in burst_events:
+        tgt = str(ev.get("target_concept", ""))
+        best_c = str(ev.get("refined_outer_best_concept", tgt))
+        if best_c != tgt:
+            in_burst_shift_records.append(
+                {
+                    "burst_id": int(ev.get("burst_id", 0)),
+                    "outer_gen": int(ev.get("outer_gen", 0)),
+                    "target_concept": tgt,
+                    "refined_outer_best_concept": best_c,
+                    "refined_outer_eot_margin": float(ev.get("refined_outer_eot_margin", 0.0)),
+                }
+            )
+    in_burst_concept_shifts = len(in_burst_shift_records)
+    in_burst_positive_margin_shifts = sum(
+        1 for r in in_burst_shift_records if r["refined_outer_eot_margin"] > 0.0
+    )
+
+    in_burst_shift_edges = sum(1 for e in edges if int(e.get("in_burst_shift_count", 0)) > 0)
+    in_burst_shift_event_total = sum(int(e.get("in_burst_shift_count", 0)) for e in edges)
+    outer_cross_concept_edges = sum(1 for e in edges if int(e.get("outer_descendant_count", 0)) > 0)
+    outer_cross_concept_event_total = sum(int(e.get("outer_descendant_count", 0)) for e in edges)
+
+    num_all_time_cross = int(ca.get("num_all_time_cross_concept_niches", 0))
+    num_all_time_outer = int(ca.get("num_all_time_outer_cross_concept_niches", 0))
+    in_burst_only_target_niches = max(0, num_all_time_cross - num_all_time_outer)
+
+    # Separate final #1 elites that are pure in-burst shifts vs genuine outer cross-concept cascades
+    final_top_outer_concepts: list[str] = []
+    final_top_in_burst_shift_concepts: list[str] = []
+    b1_concept = str(burst_events[0]["target_concept"]) if burst_events else None
+    late_b4_b6_concepts = {str(ev["target_concept"]) for ev in burst_events[3:]}
+    final_top_non_b1_outer: list[str] = []
+    final_top_late_b4_b6_outer: list[str] = []
+
+    for concept, info in sorted(top_cross.items()):
+        lin = niche_lin.get(concept, {})
+        top_is_burst = bool(info.get("top_is_burst_refined", lin.get("top_is_burst_refined", False)))
+        top_src = lin.get("top_cascade_source_concept", None)
+        sources = list(info.get("sources", []))
+        is_pure_in_burst_shift = top_is_burst and (top_src is not None) and (top_src != concept)
+        if is_pure_in_burst_shift:
+            final_top_in_burst_shift_concepts.append(concept)
+        else:
+            final_top_outer_concepts.append(concept)
+            if any(s != b1_concept for s in sources):
+                final_top_non_b1_outer.append(concept)
+            if any(s in late_b4_b6_concepts for s in sources):
+                final_top_late_b4_b6_outer.append(concept)
+
+    gains = [float(ev.get("u_detail_eot_gain", 0.0)) for ev in burst_events]
+    return {
+        "burst_triggered_count": burst_triggered_count,
+        "burst_reinjected_count": burst_reinjected_archive_count,
+        "burst_reinjected_archive_count": burst_reinjected_archive_count,
+        "burst_reinjected_pop_bursts": burst_reinjected_pop_bursts,
+        "burst_reinjected_pop_genomes": burst_reinjected_pop_genomes,
+        "outer_cross_concept_cascades": num_all_time_outer,
+        "final_top_outer_cross_concept_cascades": len(final_top_outer_concepts),
+        "final_top_in_burst_shift_niches": len(final_top_in_burst_shift_concepts),
+        "final_top_cross_concept_niches": int(ca.get("num_final_top_cross_concept_niches", 0)),
+        "final_any_cross_concept_niches": int(ca.get("num_final_any_cross_concept_niches", 0)),
+        "all_time_cross_concept_niches": num_all_time_cross,
+        "in_burst_concept_shifts": in_burst_concept_shifts,
+        "in_burst_positive_margin_shifts": in_burst_positive_margin_shifts,
+        "in_burst_shift_edges": in_burst_shift_edges,
+        "in_burst_shift_event_total": in_burst_shift_event_total,
+        "in_burst_only_target_niches": in_burst_only_target_niches,
+        "outer_cross_concept_edges": outer_cross_concept_edges,
+        "outer_cross_concept_event_total": outer_cross_concept_event_total,
+        "burst_to_burst_chains": int(ca.get("num_burst_to_burst_chains", 0)),
+        "final_top_non_b1_outer_cascades": len(final_top_non_b1_outer),
+        "final_top_late_b4_b6_outer_cascades": len(final_top_late_b4_b6_outer),
+        "mean_burst_u_detail_gain": float(np.mean(gains)) if gains else 0.0,
+        "positive_gain_bursts_count": sum(1 for g in gains if g > 0.0),
+        "in_burst_shift_records": in_burst_shift_records,
+        "final_top_outer_concepts": final_top_outer_concepts,
+        "final_top_non_b1_outer_concepts": final_top_non_b1_outer,
+        "final_top_late_b4_b6_outer_concepts": final_top_late_b4_b6_outer,
     }
 
 
 def _audit_top3_ufr(
     archive: MultiNicheBranchingArchive,
-    top_items: Sequence[dict[str, Any]],
+    ranked_items: Sequence[dict[str, Any]],
     renderer: CPPNRenderer,
     encoder: MultiBackboneEncoder,
     seed: int = 42,
+    arm_name: str = "flat_branching",
+    arm_seed_offset: int = 100,
 ) -> dict[str, Any]:
-    """Run Kumar-exact LayerizedCPPN UFR audit on Top-3 diverse elites."""
+    """Run Kumar-exact LayerizedCPPN UFR audit on Top-3 diverse elites (ranked by u_detail_eot)."""
+    # Prefer elites with >= 1 hidden node so LayerizedCPPN audits internal hidden layers
+    candidates = [it for it in ranked_items if int(it.get("num_hidden_nodes", 1)) >= 1]
+    if len(candidates) < 3:
+        for it in ranked_items:
+            if it not in candidates:
+                candidates.append(it)
+    chosen = candidates[:3]
+
     audits = []
     per_elite: list[dict[str, Any]] = []
-    for rank, item in enumerate(top_items[:3], start=1):
+    for rank, item in enumerate(chosen, start=1):
         concept = item["concept_label"]
         genome = _canonicalize_for_renderer(archive.niches[concept][0].genome)
         audit = audit_genome_kumar_ufr(
@@ -368,11 +766,26 @@ def _audit_top3_ufr(
             delta_max=1.5,
             jitter_views=1,
             jitter_max_shift_px=1.0,
-            seed=seed + rank,
+            seed=int(seed) * 10 + int(arm_seed_offset) + rank,
         )
         audits.append(audit)
         d = audit.to_dict()
-        d["rank"] = rank
+        # Add exact symmetry preservation & active sweep metrics directly from sweep_report
+        sr = audit.sweep_report
+        d["symmetry_preservation"] = float(sr.active_mean_sym_preservation)
+        d["mean_sym_preservation"] = float(sr.mean_sym_preservation)
+        d["active_mean_sweep_sym_energy"] = float(sr.active_mean_sweep_sym_energy)
+        d["active_mean_min_id_retention"] = float(sr.active_mean_min_identity_retention)
+        d["mean_semantic_range"] = float(sr.mean_semantic_range)
+        # Explicit aliases matching Table 6 UFR schema
+        d["novel_fraction"] = float(audit.novel_map_fraction)
+        d["straightness"] = float(audit.col_sweep_active_straightness)
+        d["depth"] = int(audit.max_depth)
+        d["active_connections"] = int(audit.num_enabled_conns)
+        d["hidden_nodes"] = int(audit.num_hidden_nodes)
+        d["arm"] = arm_name
+        d["seed"] = int(seed)
+        d["rank"] = int(rank)
         d["concept_label"] = concept
         d["u_detail_eot"] = float(item["u_detail_eot"])
         d["uniform_eot_margin"] = float(item["uniform_eot_margin"])
@@ -380,13 +793,177 @@ def _audit_top3_ufr(
         d["cross_concept_sources"] = list(item.get("cross_concept_sources", []))
         per_elite.append(d)
 
+    # Seed-level mean across the Top-3 elites
+    seed_ufr_means: dict[str, float] = {}
+    ufr_metric_keys = (
+        "novel_fraction",
+        "num_novel_maps",
+        "straightness",
+        "col_sweep_straightness",
+        "symmetry_preservation",
+        "mean_sym_preservation",
+        "col_sweep_sym_energy",
+        "active_mean_sweep_sym_energy",
+        "raw_active_hidden_sym_energy",
+        "pca_active_hidden_sym_energy",
+        "output_sym_energy",
+        "col_sweep_active_mid_jitter",
+        "col_sweep_min_id_retention",
+        "active_mean_min_id_retention",
+        "mean_semantic_range",
+        "depth",
+        "active_connections",
+        "hidden_nodes",
+        "num_nodes",
+        "dense_num_parameters",
+    )
+    for k in ufr_metric_keys:
+        vals = [float(e[k]) for e in per_elite]
+        seed_ufr_means[k] = float(np.mean(vals)) if vals else 0.0
+    seed_ufr_means["layerize_max_abs_diff"] = max(
+        (float(e["layerize_max_abs_diff"]) for e in per_elite), default=0.0
+    )
+
     return {
         "per_elite": per_elite,
+        "seed_means": seed_ufr_means,
         "aggregate": summarize_ufr_audits(audits),
-        "worst_layerize_max_abs_diff": max(
-            (float(a.layerize_max_abs_diff) for a in audits), default=0.0
-        ),
+        "worst_layerize_max_abs_diff": float(seed_ufr_means["layerize_max_abs_diff"]),
     }
+
+
+# ---------------------------------------------------------------------------
+# Exact 5-Seed Paired Statistical Testing (Raw Floats)
+# ---------------------------------------------------------------------------
+
+
+def _exact_sign_flip_p_value(diffs: np.ndarray) -> float:
+    """Exact two-sided paired sign-flip permutation p-value over all 2^n sign assignments."""
+    d = np.asarray(diffs, dtype=np.float64).reshape(-1)
+    n = int(d.size)
+    if n == 0 or np.all(np.abs(d) <= 1e-12):
+        return 1.0
+    obs = abs(float(d.sum()))
+    tol = 1e-12 * max(1.0, obs)
+    extreme = 0
+    total = 1 << n
+    for signs in itertools.product((-1.0, 1.0), repeat=n):
+        s_vec = np.asarray(signs, dtype=np.float64)
+        stat = abs(float(np.dot(s_vec, d)))
+        if stat >= obs - tol:
+            extreme += 1
+    return float(extreme / total)
+
+
+def _paired_bootstrap_ci(
+    diffs: np.ndarray,
+    n_resamples: int = 10_000,
+    seed: int = 20261204,
+) -> dict[str, float]:
+    """Deterministic paired bootstrap 95% percentile CI on mean(casc - flat)."""
+    d = np.asarray(diffs, dtype=np.float64).reshape(-1)
+    n = int(d.size)
+    if n == 0:
+        return {
+            "ci95_low": 0.0,
+            "ci95_high": 0.0,
+            "boot_mean": 0.0,
+            "boot_std": 0.0,
+            "prob_gt_zero": 0.0,
+            "prob_lt_zero": 0.0,
+        }
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, n, size=(int(n_resamples), n))
+    boot_means = d[idx].mean(axis=1)
+    lo, hi = np.percentile(boot_means, [2.5, 97.5])
+    return {
+        "ci95_low": float(lo),
+        "ci95_high": float(hi),
+        "boot_mean": float(boot_means.mean()),
+        "boot_std": float(boot_means.std(ddof=0)),
+        "prob_gt_zero": float((boot_means > 0.0).mean()),
+        "prob_lt_zero": float((boot_means < 0.0).mean()),
+    }
+
+
+def _summarize_array(vals: Sequence[float], seeds: Sequence[int]) -> dict[str, Any]:
+    arr = np.asarray(vals, dtype=np.float64)
+    return {
+        "mean": float(arr.mean()) if arr.size else 0.0,
+        "std": float(arr.std(ddof=0)) if arr.size else 0.0,
+        "std_sample": float(arr.std(ddof=1)) if arr.size > 1 else 0.0,
+        "median": float(np.median(arr)) if arr.size else 0.0,
+        "min": float(arr.min()) if arr.size else 0.0,
+        "max": float(arr.max()) if arr.size else 0.0,
+        "per_seed": {str(int(s)): float(v) for s, v in zip(seeds, vals)},
+        "values": [float(v) for v in vals],
+    }
+
+
+def _paired_metric_stats(
+    casc_vals: Sequence[float],
+    flat_vals: Sequence[float],
+    seeds: Sequence[int],
+    higher_is_better: bool | None = True,
+    boot_seed: int = 20261204,
+) -> dict[str, Any]:
+    """Compute exact raw-float paired statistics comparing cascading_efe vs. flat_branching."""
+    c_arr = np.asarray(casc_vals, dtype=np.float64)
+    f_arr = np.asarray(flat_vals, dtype=np.float64)
+    diffs = c_arr - f_arr
+
+    c_mean = float(c_arr.mean())
+    f_mean = float(f_arr.mean())
+    mean_diff = float(diffs.mean())
+    pct_delta = (
+        float(100.0 * (c_mean - f_mean) / abs(f_mean))
+        if abs(f_mean) > 1e-15
+        else None
+    )
+    ratio = float(c_mean / f_mean) if abs(f_mean) > 1e-15 else None
+
+    tol = 1e-12
+    casc_gt = int(np.sum(diffs > tol))
+    flat_gt = int(np.sum(diffs < -tol))
+    ties = int(len(diffs) - casc_gt - flat_gt)
+
+    if higher_is_better is True:
+        dir_casc_wins, dir_flat_wins = casc_gt, flat_gt
+    elif higher_is_better is False:
+        dir_casc_wins, dir_flat_wins = flat_gt, casc_gt
+    else:
+        dir_casc_wins, dir_flat_wins = casc_gt, flat_gt
+
+    p_val = _exact_sign_flip_p_value(diffs)
+    boot = _paired_bootstrap_ci(diffs, n_resamples=10_000, seed=boot_seed)
+
+    return {
+        "higher_is_better": higher_is_better,
+        "flat_branching": _summarize_array(flat_vals, seeds),
+        "cascading_efe": _summarize_array(casc_vals, seeds),
+        "mean_diff": mean_diff,
+        "std_diff": float(diffs.std(ddof=0)),
+        "std_diff_sample": float(diffs.std(ddof=1)) if diffs.size > 1 else 0.0,
+        "diffs_per_seed": {str(int(s)): float(v) for s, v in zip(seeds, diffs)},
+        "pct_delta": pct_delta,
+        "ratio": ratio,
+        "casc_gt_flat": casc_gt,
+        "flat_gt_casc": flat_gt,
+        "ties": ties,
+        "directional_casc_wins": dir_casc_wins,
+        "directional_flat_wins": dir_flat_wins,
+        "directional_ties": ties,
+        "total_seeds": int(len(seeds)),
+        "win_str": f"{dir_casc_wins}/{len(seeds)}",
+        "sign_flip_p_value": p_val,
+        "bootstrap_95_ci": [boot["ci95_low"], boot["ci95_high"]],
+        "bootstrap": boot,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Publication Figures (Seed 42 512px Comparison + 5-Seed Lineage/Paired Summary)
+# ---------------------------------------------------------------------------
 
 
 @torch.no_grad()
@@ -397,11 +974,18 @@ def render_cascading_vs_flat_poster(
     casc_top8: Sequence[dict[str, Any]],
     flat_eval: dict[str, Any],
     casc_eval: dict[str, Any],
+    agg_paired: dict[str, Any] | None,
     renderer: CPPNRenderer,
     save_path: Path,
-    tile_size: int = 256,
+    seed_label: int = 42,
+    tile_size: int = 512,
+    num_seeds: int = 5,
+    total_evals: int = 17760,
+    outer_gens: int = 250,
+    flat_gens: int = 370,
+    num_bursts: int = 6,
 ) -> Path:
-    """Render side-by-side Top-8 256x256 elites of flat_branching vs. cascading_efe."""
+    """Render clean Seed 42 side-by-side 512px Top-8 elites comparison of Flat vs. Cascading."""
     save_path.parent.mkdir(parents=True, exist_ok=True)
     hi_renderer = CPPNRenderer(renderer.cfg, device=renderer.device)
 
@@ -416,39 +1000,50 @@ def render_cascading_vs_flat_poster(
     flat_imgs = _render_list(flat_archive, flat_top8)
     casc_imgs = _render_list(casc_archive, casc_top8)
 
-    fig = plt.figure(figsize=(15.5, 17.8), dpi=150, facecolor="#0d1117")
+    fig = plt.figure(figsize=(16.0, 18.6), dpi=160, facecolor="#0d1117")
     gs = fig.add_gridspec(
         nrows=5,
         ncols=4,
-        height_ratios=[1.0, 1.0, 0.24, 1.0, 1.0],
-        hspace=0.36,
+        height_ratios=[1.0, 1.0, 0.28, 1.0, 1.0],
+        hspace=0.38,
         wspace=0.14,
         left=0.03,
         right=0.97,
-        top=0.875,
-        bottom=0.03,
+        top=0.870,
+        bottom=0.025,
     )
 
+    subtitle_5s = ""
+    if agg_paired and "top8_by_detail_mean_u_detail_eot" in agg_paired:
+        p_t8 = agg_paired["top8_by_detail_mean_u_detail_eot"]
+        p_mx = agg_paired["archive_max_u_detail_eot"]
+        subtitle_5s = (
+            f"  ·  {num_seeds}-Seed Means: Top-8 {p_t8['cascading_efe']['mean']:+.4f} vs "
+            f"{p_t8['flat_branching']['mean']:+.4f} ({p_t8['win_str']}) · "
+            f"Max {p_mx['cascading_efe']['mean']:+.4f} vs {p_mx['flat_branching']['mean']:+.4f} ({p_mx['win_str']})"
+        )
+
     fig.suptitle(
-        "Phase 12C: Matched-Budget (17,760 Evals, ViT-B/32, Seed 42) — Top-8 Elites (256×256)\n"
-        "Ranked Uniformly by Anti-Silhouette Detail-Aware EoT Margin (u_detail_eot)",
-        fontsize=14.5,
+        f"Phase 12C: Matched-Budget ({total_evals:,} Evals, ViT-B/32, Seed {seed_label}) — Top-8 Elites ({tile_size}×{tile_size})\n"
+        f"Ranked Uniformly by u_detail_eot{subtitle_5s}",
+        fontsize=12.4,
         color="#f0f6fc",
         fontweight="bold",
-        y=0.972,
+        y=0.968,
     )
 
     # Top block banner: Flat Branching Control
     fig.text(
         0.50,
-        0.916,
-        f"CONTROL: Flat Branching (370 outer gens, 0 bursts, 17,760 evals)  |  "
-        f"Niches={flat_eval['num_niches_2v_positive']}  ·  "
-        f"Top-8 Mean u_detail={flat_eval['top8_by_detail_mean_u_detail_eot']:+.4f}  ·  "
-        f"Top-8 Broad EoT={flat_eval['top8_by_detail_mean_eot_margin']:+.4f}",
+        0.912,
+        f"CONTROL: Flat Branching ({flat_gens} outer gens, 0 bursts, {total_evals:,} evals)  |  "
+        f"Seed {seed_label}: Niches={flat_eval['num_niches_2v_positive']}  ·  "
+        f"Max u_det={flat_eval['archive_max_u_detail_eot']:+.4f}  ·  "
+        f"Top-8 u_det={flat_eval['top8_by_detail_mean_u_detail_eot']:+.4f}  ·  "
+        f"Top-16 u_det={flat_eval['top16_by_detail_mean_u_detail_eot']:+.4f}",
         ha="center",
         va="center",
-        fontsize=10.8,
+        fontsize=10.3,
         fontweight="bold",
         color="#cbd5e1",
         bbox=dict(boxstyle="round,pad=0.35", facecolor="#1e293b", edgecolor="#64748b", linewidth=1.2),
@@ -457,20 +1052,20 @@ def render_cascading_vs_flat_poster(
     # Bottom block banner: Cascading Exaptation Treatment
     fig.text(
         0.50,
-        0.464,
-        f"TREATMENT: Closed-Loop Cascading EFE (250 outer + 6 auto-bursts, 17,760 evals)  |  "
-        f"Niches={casc_eval['num_niches_2v_positive']}  ·  "
-        f"Top-8 Mean u_detail={casc_eval['top8_by_detail_mean_u_detail_eot']:+.4f}  ·  "
-        f"Top-8 Broad EoT={casc_eval['top8_by_detail_mean_eot_margin']:+.4f}",
+        0.456,
+        f"TREATMENT: Closed-Loop Cascading EFE ({outer_gens} outer + {num_bursts} auto-bursts, {total_evals:,} evals)  |  "
+        f"Seed {seed_label}: Niches={casc_eval['num_niches_2v_positive']}  ·  "
+        f"Max u_det={casc_eval['archive_max_u_detail_eot']:+.4f}  ·  "
+        f"Top-8 u_det={casc_eval['top8_by_detail_mean_u_detail_eot']:+.4f}  ·  "
+        f"Top-16 u_det={casc_eval['top16_by_detail_mean_u_detail_eot']:+.4f}",
         ha="center",
         va="center",
-        fontsize=10.8,
+        fontsize=10.3,
         fontweight="bold",
         color="#ecfeff",
         bbox=dict(boxstyle="round,pad=0.35", facecolor="#0f2937", edgecolor="#38bdf8", linewidth=1.4),
     )
 
-    # Hide spacer row
     for c in range(4):
         ax_sp = fig.add_subplot(gs[2, c])
         ax_sp.axis("off")
@@ -488,9 +1083,9 @@ def render_cascading_vs_flat_poster(
         nn = item["num_nodes"]
         ne = item["num_conns"]
 
-        badge_text = ""
-        badge_bg = "#334155"
-        badge_fg = "#e2e8f0"
+        badge_text = "FLAT"
+        badge_bg = "#1e293b"
+        badge_fg = "#94a3b8"
         border_col = "#475569"
         border_lw = 1.4
 
@@ -498,8 +1093,13 @@ def render_cascading_vs_flat_poster(
             cross_srcs = item.get("cross_concept_sources", [])
             is_br = item.get("is_burst_refined", False)
             anc = item.get("ancestry_burst_tags", [])
+            casc_src = item.get("cascade_source_concept", None)
             if is_br:
-                if cross_srcs:
+                if casc_src is not None and casc_src != concept:
+                    badge_text = f"IN-BURST SHIFT<-{casc_src}"
+                    badge_bg = "#78350f"
+                    border_col = "#f59e0b"
+                elif cross_srcs:
                     badge_text = f"BURST + CASC<-{','.join(cross_srcs[:2])}"
                     badge_bg = "#065f46"
                     border_col = "#10b981"
@@ -511,7 +1111,7 @@ def render_cascading_vs_flat_poster(
                 border_lw = 2.4
             elif cross_srcs:
                 src_lbl = ",".join(cross_srcs[:2]) + ("+" if len(cross_srcs) > 2 else "")
-                badge_text = f"CASCADE <- {src_lbl}"
+                badge_text = f"OUTER CASC <- {src_lbl}"
                 badge_bg = "#065f46"
                 badge_fg = "#d1fae5"
                 border_col = "#34d399"
@@ -528,16 +1128,11 @@ def render_cascading_vs_flat_poster(
                 badge_fg = "#94a3b8"
                 border_col = "#475569"
                 border_lw = 1.4
-        else:
-            badge_text = "FLAT"
-            badge_bg = "#1e293b"
-            badge_fg = "#94a3b8"
-            border_col = "#475569"
 
         ax.set_title(
             f"#{rank} {concept}  |  u_det={u_det:+.4f}\n"
             f"broad={b_m:+.4f} · g{gen} · {nn}N/{ne}E",
-            fontsize=9.3,
+            fontsize=9.2,
             color="#f1f5f9",
             fontweight="bold",
             pad=5,
@@ -549,7 +1144,7 @@ def render_cascading_vs_flat_poster(
             transform=ax.transAxes,
             ha="left",
             va="top",
-            fontsize=7.6,
+            fontsize=7.3,
             fontweight="bold",
             color=badge_fg,
             bbox=dict(boxstyle="round,pad=0.22", facecolor=badge_bg, edgecolor=border_col, alpha=0.92, lw=1.0),
@@ -570,121 +1165,123 @@ def render_cascading_vs_flat_poster(
         ax = fig.add_subplot(gs[r, c])
         _draw_tile(ax, casc_imgs[idx], casc_top8[idx], idx + 1, is_casc=True)
 
-    fig.savefig(save_path, dpi=150, facecolor=fig.get_facecolor())
+    fig.savefig(save_path, dpi=160, facecolor=fig.get_facecolor())
     plt.close(fig)
     return save_path
 
 
-def render_cascading_lineage_graph(
-    burst_events: Sequence[dict[str, Any]],
-    cascade_analysis: dict[str, Any],
-    flat_metrics: Sequence[dict[str, Any]],
-    casc_metrics: Sequence[dict[str, Any]],
+def render_cascading_lineage_graph_5seed(
+    seed42_summary: dict[str, Any],
+    seed_summaries: dict[int, dict[str, Any]],
+    trajectories: dict[int, dict[str, list[dict[str, Any]]]],
+    paired_stats: dict[str, Any],
+    cascade_only_stats: dict[str, Any],
+    seeds: Sequence[int],
     save_path: Path,
     pop_size: int = 48,
 ) -> Path:
-    """Render cascading lineage graph (bursts -> cross-concept niches) + matched-budget dynamics."""
+    """Render 4-panel 5-seed publication figure: Seed 42 lineage graph + 5-seed paired deltas & dynamics."""
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
-    fig = plt.figure(figsize=(17.0, 9.6), dpi=150, facecolor="#0d1117")
-    gs = fig.add_gridspec(
+    fig = plt.figure(figsize=(19.2, 12.6), dpi=160, facecolor="#0d1117")
+    outer_gs = fig.add_gridspec(
         nrows=2,
         ncols=2,
-        width_ratios=[1.35, 1.0],
-        height_ratios=[1.0, 1.0],
-        wspace=0.20,
-        hspace=0.30,
-        left=0.04,
-        right=0.97,
-        top=0.89,
-        bottom=0.07,
+        width_ratios=[1.18, 1.0],
+        height_ratios=[1.28, 1.0],
+        wspace=0.18,
+        hspace=0.32,
+        left=0.035,
+        right=0.965,
+        top=0.885,
+        bottom=0.055,
     )
 
-    n_bursts = len(burst_events)
-    n_top_cross = int(cascade_analysis.get("num_final_top_cross_concept_niches", 0))
-    n_any_cross = int(cascade_analysis.get("num_final_any_cross_concept_niches", 0))
-    n_all_cross = int(cascade_analysis.get("num_all_time_cross_concept_niches", 0))
-    n_chains = int(cascade_analysis.get("num_burst_to_burst_chains", 0))
+    n_seeds = len(seeds)
+    outer_casc_mean = cascade_only_stats["outer_cross_concept_cascades"]["mean"]
+    outer_casc_std = cascade_only_stats["outer_cross_concept_cascades"]["std"]
+    fin_top_outer_mean = cascade_only_stats["final_top_outer_cross_concept_cascades"]["mean"]
+    fin_top_outer_std = cascade_only_stats["final_top_outer_cross_concept_cascades"]["std"]
+    in_burst_mean = cascade_only_stats["in_burst_concept_shifts"]["mean"]
+    chains_mean = cascade_only_stats["burst_to_burst_chains"]["mean"]
+    bursts_mean = cascade_only_stats["burst_triggered_count"]["mean"]
 
     fig.suptitle(
-        f"Phase 12C: Closed-Loop Cascading Exaptation Lineage Graph & Matched-Budget Dynamics\n"
-        f"{n_bursts} Automatic Bursts  ·  {n_top_cross} Final #1-Elite Cross-Concept Niches  "
-        f"({n_any_cross} Any-Archive / {n_all_cross} All-Time)  ·  {n_chains} Burst-to-Burst Chains",
+        f"Phase 12C ({n_seeds}-Seed Matched-Budget): Closed-Loop Cascading Lineage Graph & Paired Delta Summary\n"
+        f"{bursts_mean:.1f} Bursts/Seed  ·  {outer_casc_mean:.1f}±{outer_casc_std:.1f} All-Time Outer Cascades  ·  "
+        f"{fin_top_outer_mean:.1f}±{fin_top_outer_std:.1f} Final #1 Outer Cascades  ·  "
+        f"{chains_mean:.1f} Burst-to-Burst Chains  ·  {in_burst_mean:.1f} In-Burst Shifts/Seed",
         fontsize=13.5,
         color="#f0f6fc",
         fontweight="bold",
-        y=0.965,
+        y=0.968,
     )
 
     # ------------------------------------------------------------------
-    # Panel A (Left, spans both rows): Burst -> Cross-Concept Lineage Graph
+    # Panel A (Top Left): Seed 42 Burst -> Outer Cross-Concept Lineage Graph
     # ------------------------------------------------------------------
-    ax_g = fig.add_subplot(gs[:, 0])
+    ax_g = fig.add_subplot(outer_gs[0, 0])
     ax_g.set_facecolor("#111827")
+    s42_bursts = seed42_summary.get("burst_events", [])
+    s42_ca = seed42_summary.get("cascade_analysis", {})
+    s42_acc = seed42_summary.get("cascade_accounting", {})
     ax_g.set_title(
-        "A. Automatic Exaptation Bursts & Downstream Cross-Concept Cascading Niches",
-        fontsize=11.0,
+        f"A. Seed {seed42_summary['seed']} Burst Hubs → Final #1 Outer Cross-Concept Cascades "
+        f"({s42_acc.get('final_top_outer_cross_concept_cascades', 0)} #1 Outer / "
+        f"{s42_acc.get('in_burst_concept_shifts', 0)} In-Burst Shifts)",
+        fontsize=10.6,
         color="#e2e8f0",
         fontweight="bold",
-        pad=10,
+        pad=8,
     )
 
-    by_src = cascade_analysis.get("by_burst_source", {})
-    top_cross_map = cascade_analysis.get("final_top_cross_concept_niches", {})
-    any_cross_map = cascade_analysis.get("final_any_cross_concept_niches", {})
-    chains = cascade_analysis.get("burst_to_burst_chains", [])
+    by_src = s42_ca.get("by_burst_source", {})
+    top_cross_map = s42_ca.get("final_top_cross_concept_niches", {})
+    niche_lin_map = s42_ca.get("niche_lineage_map", {})
+    chains = s42_ca.get("burst_to_burst_chains", [])
 
-    # Collect all downstream niches shown on right column (all final any-elite cross-concept niches)
-    downstream_concepts = sorted(
-        any_cross_map.keys(),
-        key=lambda c: (
-            not any_cross_map[c].get("top_has_cross_lineage", False),
-            -float(any_cross_map[c].get("top_eot_margin", 0.0)),
-            c,
-        ),
+    # Show top outer cross-concept #1 niches (up to 24 highest-margin so text never crowds!)
+    outer_top_concepts = []
+    for c, info in top_cross_map.items():
+        lin = niche_lin_map.get(c, {})
+        is_shift = bool(info.get("top_is_burst_refined", False)) and lin.get("top_cascade_source_concept") not in (None, c)
+        if not is_shift:
+            outer_top_concepts.append(c)
+    outer_top_concepts.sort(
+        key=lambda c: (-float(top_cross_map[c].get("top_eot_margin", 0.0)), c)
     )
+    shown_concepts = outer_top_concepts[:24]
+    extra_hidden = max(0, len(outer_top_concepts) - len(shown_concepts))
 
-    ax_g.set_xlim(-0.14, 1.18)
-    ax_g.set_ylim(-0.06, 1.06)
+    ax_g.set_xlim(-0.16, 1.20)
+    ax_g.set_ylim(-0.08, 1.06)
     ax_g.axis("off")
 
     burst_pos: dict[str, tuple[float, float]] = {}
-    if burst_events:
-        ys = np.linspace(0.92, 0.08, len(burst_events)) if len(burst_events) > 1 else [0.5]
-        for idx, ev in enumerate(burst_events):
+    if s42_bursts:
+        ys = np.linspace(0.92, 0.10, len(s42_bursts)) if len(s42_bursts) > 1 else [0.5]
+        for idx, ev in enumerate(s42_bursts):
             c = ev["target_concept"]
             x, y = 0.14, float(ys[idx])
             burst_pos[c] = (x, y)
-
             gain = float(ev["u_detail_eot_gain"])
-            gain_str = f"{ev['before_u_detail_eot']:+.3f}→{ev['after_u_detail_eot']:+.3f}"
             n_top_c = int(by_src.get(c, {}).get("num_final_top_cross", 0))
-            n_any_c = int(by_src.get(c, {}).get("num_final_any_cross", 0))
             src_tags = ev.get("source_ancestry_burst_tags", [])
             box_edge = "#f59e0b" if src_tags else "#38bdf8"
-            box_face = "#1e293b"
-
             ax_g.text(
                 x,
                 y,
-                f"B{ev['burst_id']} @ g{ev['outer_gen']}: {c}\n"
-                f"u_det {gain_str} ({gain:+.3f})\n"
-                f"cascades: {n_top_c} top / {n_any_c} arch",
+                f"B{ev['burst_id']} @g{ev['outer_gen']}: {c}\n"
+                f"Δu={gain:+.3f} · {n_top_c} #1 casc",
                 ha="center",
                 va="center",
-                fontsize=8.3,
+                fontsize=7.8,
                 color="#f8fafc",
                 fontweight="bold",
-                bbox=dict(
-                    boxstyle="round,pad=0.38",
-                    facecolor=box_face,
-                    edgecolor=box_edge,
-                    linewidth=2.0,
-                ),
+                bbox=dict(boxstyle="round,pad=0.30", facecolor="#1e293b", edgecolor=box_edge, linewidth=1.8),
                 zorder=5,
             )
 
-    # Draw burst-to-burst multi-hop chain arrows on the left arc
     for ch in chains:
         s_c = ch["source_burst_concept"]
         t_c = ch["target_burst_concept"]
@@ -693,310 +1290,437 @@ def render_cascading_lineage_graph(
             x2, y2 = burst_pos[t_c]
             ax_g.annotate(
                 "",
-                xy=(x2 - 0.165, y2),
-                xytext=(x1 - 0.165, y1),
-                arrowprops=dict(
-                    arrowstyle="-|>",
-                    color="#f59e0b",
-                    lw=2.1,
-                    connectionstyle="arc3,rad=0.32",
-                ),
+                xy=(x2 - 0.16, y2),
+                xytext=(x1 - 0.16, y1),
+                arrowprops=dict(arrowstyle="-|>", color="#f59e0b", lw=1.9, connectionstyle="arc3,rad=0.30"),
                 zorder=6,
             )
 
-    # Position downstream cascaded niches cleanly in 1 or 2 right-side columns
-    if downstream_concepts:
-        max_per_col = 20
-        if len(downstream_concepts) <= max_per_col:
-            cols = [downstream_concepts]
-            col_xs = [0.84]
-        else:
-            mid = math.ceil(len(downstream_concepts) / 2)
-            cols = [downstream_concepts[:mid], downstream_concepts[mid:]]
-            col_xs = [0.66, 0.99]
-
+    if shown_concepts:
+        mid = math.ceil(len(shown_concepts) / 2)
+        cols = [shown_concepts[:mid], shown_concepts[mid:]] if len(shown_concepts) > 12 else [shown_concepts]
+        col_xs = [0.68, 1.02] if len(cols) == 2 else [0.85]
+        b1_c = s42_bursts[0]["target_concept"] if s42_bursts else None
         dst_pos: dict[str, tuple[float, float]] = {}
         for col_idx, col_items in enumerate(cols):
             cx = col_xs[col_idx]
-            ys_d = np.linspace(0.95, 0.05, len(col_items)) if len(col_items) > 1 else [0.5]
+            ys_d = np.linspace(0.95, 0.08, len(col_items)) if len(col_items) > 1 else [0.5]
             for j, dst in enumerate(col_items):
                 dst_pos[dst] = (cx, float(ys_d[j]))
-                is_top = dst in top_cross_map
-                m_val = float(any_cross_map[dst]["top_eot_margin"])
-                edge_c = "#34d399" if is_top else "#0d9488"
-                face_c = "#064e3b" if is_top else "#134e4a"
-                txt_c = "#ecfdf5" if is_top else "#ccfbf1"
-                star = "★ " if is_top else "· "
+                srcs = top_cross_map[dst].get("sources", [])
+                has_late = any(s != b1_c for s in srcs)
+                m_val = float(top_cross_map[dst]["top_eot_margin"])
+                edge_c = "#34d399" if has_late else "#38bdf8"
+                face_c = "#064e3b" if has_late else "#0f2937"
+                star = "★ " if has_late else "· "
                 ax_g.text(
                     cx,
                     float(ys_d[j]),
                     f"{star}{dst} ({m_val:+.3f})",
                     ha="center",
                     va="center",
-                    fontsize=7.6 if len(downstream_concepts) > 16 else 8.4,
-                    color=txt_c,
-                    fontweight="bold" if is_top else "normal",
-                    bbox=dict(
-                        boxstyle="round,pad=0.22",
-                        facecolor=face_c,
-                        edgecolor=edge_c,
-                        linewidth=1.3 if is_top else 0.9,
-                    ),
+                    fontsize=7.3,
+                    color="#ecfdf5" if has_late else "#e0f2fe",
+                    fontweight="bold" if has_late else "normal",
+                    bbox=dict(boxstyle="round,pad=0.18", facecolor=face_c, edgecolor=edge_c, linewidth=1.1),
                     zorder=5,
                 )
 
-        # Connect burst hubs -> downstream niches
         palette = ["#38bdf8", "#a78bfa", "#f472b6", "#fb923c", "#4ade80", "#facc15"]
-        src_color = {ev["target_concept"]: palette[i % len(palette)] for i, ev in enumerate(burst_events)}
-        for dst, info in any_cross_map.items():
-            if dst not in dst_pos:
-                continue
+        src_color = {ev["target_concept"]: palette[i % len(palette)] for i, ev in enumerate(s42_bursts)}
+        for dst in shown_concepts:
             dx, dy = dst_pos[dst]
-            top_srcs = set(top_cross_map.get(dst, {}).get("sources", []))
-            for src in info.get("sources", []):
+            for src in top_cross_map[dst].get("sources", []):
                 if src not in burst_pos:
                     continue
                 sx, sy = burst_pos[src]
-                is_top_edge = src in top_srcs
-                col = src_color.get(src, "#34d399")
+                is_late_src = src != b1_c
                 ax_g.annotate(
                     "",
-                    xy=(dx - 0.11, dy),
-                    xytext=(sx + 0.16, sy),
+                    xy=(dx - 0.115, dy),
+                    xytext=(sx + 0.165, sy),
                     arrowprops=dict(
                         arrowstyle="-|>",
-                        color=col,
-                        lw=1.35 if is_top_edge else 0.8,
-                        ls="-" if is_top_edge else "--",
-                        alpha=0.78 if is_top_edge else 0.35,
-                        connectionstyle="arc3,rad=0.06",
+                        color=src_color.get(src, "#34d399"),
+                        lw=1.3 if is_late_src else 0.75,
+                        alpha=0.80 if is_late_src else 0.30,
+                        connectionstyle="arc3,rad=0.05",
                     ),
                     zorder=3,
                 )
-    else:
-        ax_g.text(
-            0.75,
-            0.5,
-            "No cross-concept cascading niches\ndescended from burst elites.",
-            ha="center",
-            va="center",
-            fontsize=10.5,
-            color="#94a3b8",
-            style="italic",
-        )
 
-    # Legend inside Panel A
-    legend_handles = [
-        mpatches.Patch(facecolor="#1e293b", edgecolor="#38bdf8", lw=1.8, label="Auto-Burst Hub (Root)"),
-        mpatches.Patch(facecolor="#1e293b", edgecolor="#f59e0b", lw=1.8, label="Auto-Burst Hub (Chained)"),
-        mpatches.Patch(facecolor="#064e3b", edgecolor="#34d399", lw=1.4, label="★ Final #1-Elite Cascade"),
-        mpatches.Patch(facecolor="#134e4a", edgecolor="#0d9488", lw=1.0, label="· Runner-Up Archive Cascade"),
+        if extra_hidden > 0:
+            ax_g.text(
+                0.85,
+                -0.02,
+                f"+ {extra_hidden} additional lower-margin #1 outer cascades (showing top {len(shown_concepts)})",
+                ha="center",
+                va="center",
+                fontsize=7.5,
+                color="#94a3b8",
+                style="italic",
+            )
+    else:
+        ax_g.text(0.75, 0.5, "No outer cross-concept cascades", ha="center", va="center", color="#94a3b8")
+
+    legend_a = [
+        mpatches.Patch(facecolor="#1e293b", edgecolor="#38bdf8", lw=1.6, label="Burst Hub (Root)"),
+        mpatches.Patch(facecolor="#1e293b", edgecolor="#f59e0b", lw=1.6, label="Burst Hub (Chained)"),
+        mpatches.Patch(facecolor="#064e3b", edgecolor="#34d399", lw=1.2, label="★ Late-Burst Cascade (B2–B6)"),
+        mpatches.Patch(facecolor="#0f2937", edgecolor="#38bdf8", lw=1.0, label="· B1-Only Outer Cascade"),
     ]
     ax_g.legend(
-        handles=legend_handles,
+        handles=legend_a,
         loc="lower center",
-        bbox_to_anchor=(0.5, -0.055),
+        bbox_to_anchor=(0.48, -0.095),
         ncol=2,
         frameon=True,
         facecolor="#0f172a",
         edgecolor="#334155",
         labelcolor="#e2e8f0",
-        fontsize=8.0,
+        fontsize=7.4,
     )
 
     # ------------------------------------------------------------------
-    # Panel B (Top Right): Per-Burst Detail-Aware Refinement Gains
+    # Panel B (Top Right): 2x2 Paired 5-Seed Slopegraphs (Flat vs Cascading)
     # ------------------------------------------------------------------
-    ax_b = fig.add_subplot(gs[0, 1])
-    ax_b.set_facecolor("#111827")
-    ax_b.set_title(
-        "B. Automatic 40-Gen Burst Detail Refinement (Before → After u_detail_eot)",
-        fontsize=10.3,
+    sub_b = outer_gs[0, 1].subgridspec(
+        3,
+        2,
+        height_ratios=[0.17, 1.0, 1.0],
+        wspace=0.34,
+        hspace=0.72,
+    )
+    slope_specs = [
+        ("archive_max_u_detail_eot", "Max u_detail_eot ↑", "{:+.4f}"),
+        ("top8_by_detail_mean_u_detail_eot", "Top-8 Mean u_detail_eot ↑", "{:+.4f}"),
+        ("top16_by_detail_mean_u_detail_eot", "Top-16 Mean u_detail_eot ↑", "{:+.4f}"),
+        ("num_niches_2v_positive", "2v-Positive Niches (of 64)", "{:.1f}"),
+    ]
+    seed_palette = ["#38bdf8", "#a78bfa", "#34d399", "#fb923c", "#f472b6"]
+
+    ax_bh = fig.add_subplot(sub_b[0, :])
+    ax_bh.set_facecolor("#0d1117")
+    ax_bh.axis("off")
+    ax_bh.text(
+        0.50,
+        0.74,
+        f"B. {n_seeds}-Seed Paired Head-to-Head Comparisons (Matched 17,760 Evals)",
+        ha="center",
+        va="center",
+        fontsize=10.4,
+        color="#e2e8f0",
+        fontweight="bold",
+        transform=ax_bh.transAxes,
+    )
+    seed_handles = [
+        plt.Line2D([0], [0], color=seed_palette[i % len(seed_palette)], lw=2.0, marker="o", markersize=4.5, label=f"S{s}")
+        for i, s in enumerate(seeds)
+    ]
+    ax_bh.legend(
+        handles=seed_handles,
+        loc="lower center",
+        bbox_to_anchor=(0.50, -0.22),
+        ncol=len(seeds),
+        frameon=False,
+        labelcolor="#cbd5e1",
+        fontsize=7.8,
+        handlelength=1.4,
+        columnspacing=1.0,
+    )
+
+    for idx_s, (mkey, mtitle, mfmt) in enumerate(slope_specs):
+        ax_s = fig.add_subplot(sub_b[1 + idx_s // 2, idx_s % 2])
+        ax_s.set_facecolor("#111827")
+        ps = paired_stats[mkey]
+        f_vals = ps["flat_branching"]["values"]
+        c_vals = ps["cascading_efe"]["values"]
+        f_m, f_sd = ps["flat_branching"]["mean"], ps["flat_branching"]["std"]
+        c_m, c_sd = ps["cascading_efe"]["mean"], ps["cascading_efe"]["std"]
+
+        for si, (fv, cv) in enumerate(zip(f_vals, c_vals)):
+            col = seed_palette[si % len(seed_palette)]
+            ax_s.plot([0, 1], [fv, cv], color=col, lw=1.6, alpha=0.82, marker="o", markersize=5.0, zorder=4)
+
+        ax_s.errorbar(
+            [-0.14],
+            [f_m],
+            yerr=[f_sd],
+            fmt="D",
+            color="#cbd5e1",
+            ecolor="#94a3b8",
+            capsize=4,
+            markersize=5.2,
+            lw=1.8,
+            zorder=5,
+        )
+        ax_s.errorbar(
+            [1.14],
+            [c_m],
+            yerr=[c_sd],
+            fmt="D",
+            color="#38bdf8",
+            ecolor="#38bdf8",
+            capsize=4,
+            markersize=5.2,
+            lw=1.8,
+            zorder=5,
+        )
+        pct = ps["pct_delta"]
+        pct_str = f"{pct:+.1f}%" if pct is not None else "n/a"
+        ax_s.set_title(
+            f"{mtitle}\n{pct_str} · {ps['win_str']} wins (p={ps['sign_flip_p_value']:.4f})",
+            fontsize=8.3,
+            color="#e2e8f0",
+            fontweight="bold",
+            pad=5,
+        )
+        ax_s.set_xticks([0, 1])
+        ax_s.set_xticklabels(
+            [f"Flat\n{mfmt.format(f_m)}", f"Casc\n{mfmt.format(c_m)}"],
+            fontsize=7.9,
+            color="#cbd5e1",
+        )
+        ax_s.set_xlim(-0.35, 1.35)
+        ax_s.tick_params(axis="y", colors="#cbd5e1", labelsize=7.7)
+        ax_s.grid(axis="y", color="#1f2937", ls="--", alpha=0.7)
+        for spine in ax_s.spines.values():
+            spine.set_edgecolor("#334155")
+
+    # ------------------------------------------------------------------
+    # Panel C (Bottom Left): Per-Seed Post-Fix Cascade vs In-Burst Accounting
+    # ------------------------------------------------------------------
+    ax_c = fig.add_subplot(outer_gs[1, 0])
+    ax_c.set_facecolor("#111827")
+    ax_c.set_title(
+        "C. Per-Seed Post-Fix Cascade Accounting: Outer Cross-Concept Cascades vs. In-Burst Shifts",
+        fontsize=10.4,
         color="#e2e8f0",
         fontweight="bold",
         pad=8,
     )
-    if burst_events:
-        labels_b = [f"B{ev['burst_id']}: {ev['target_concept']}\n(g{ev['outer_gen']})" for ev in burst_events]
-        before_vals = [float(ev["before_u_detail_eot"]) for ev in burst_events]
-        after_vals = [float(ev["after_u_detail_eot"]) for ev in burst_events]
-        x = np.arange(len(burst_events))
-        w = 0.36
-        ax_b.bar(x - w / 2, before_vals, width=w, color="#64748b", label="Before Burst (Stepping Stone)")
-        ax_b.bar(x + w / 2, after_vals, width=w, color="#38bdf8", label="After 40-Gen Burst (Refined)")
-        ax_b.axhline(0.0, color="#94a3b8", lw=0.9, ls="--", alpha=0.6)
-        for i, (bv, av) in enumerate(zip(before_vals, after_vals)):
-            ax_b.text(
-                i + w / 2,
-                av + (0.002 if av >= 0 else -0.004),
-                f"{av - bv:+.3f}",
+    x = np.arange(len(seeds))
+    w = 0.16
+    vals_all_outer = [seed_summaries[s]["cascade_accounting"]["outer_cross_concept_cascades"] for s in seeds]
+    vals_top_outer = [seed_summaries[s]["cascade_accounting"]["final_top_outer_cross_concept_cascades"] for s in seeds]
+    vals_non_b1 = [seed_summaries[s]["cascade_accounting"]["final_top_non_b1_outer_cascades"] for s in seeds]
+    vals_chains = [seed_summaries[s]["cascade_accounting"]["burst_to_burst_chains"] for s in seeds]
+    vals_in_burst = [seed_summaries[s]["cascade_accounting"]["in_burst_concept_shifts"] for s in seeds]
+
+    bars_spec = [
+        (-2 * w, vals_all_outer, "#38bdf8", "All-Time Outer Cascades"),
+        (-1 * w, vals_top_outer, "#34d399", "Final #1 Outer Cascades"),
+        (0.0, vals_non_b1, "#a78bfa", "Late-Burst (B2–B6) #1"),
+        (1 * w, vals_chains, "#f59e0b", "Burst→Burst Chains"),
+        (2 * w, vals_in_burst, "#ef4444", "In-Burst Shifts"),
+    ]
+    for offset, vals, col, lbl in bars_spec:
+        rects = ax_c.bar(x + offset, vals, width=w * 0.92, color=col, label=lbl, alpha=0.92)
+        for rect, v in zip(rects, vals):
+            ax_c.text(
+                rect.get_x() + rect.get_width() / 2.0,
+                v + 0.6,
+                str(int(v)),
                 ha="center",
-                va="bottom" if av >= 0 else "top",
-                fontsize=7.8,
-                color="#7dd3fc",
+                va="bottom",
+                fontsize=7.3,
+                color=col,
                 fontweight="bold",
             )
-        ax_b.set_xticks(x)
-        ax_b.set_xticklabels(labels_b, fontsize=8.0, color="#cbd5e1")
-        ax_b.set_ylabel("u_detail_eot (ViT-B/32)", fontsize=9.0, color="#cbd5e1")
-        ax_b.tick_params(axis="y", colors="#cbd5e1", labelsize=8.5)
-        ax_b.grid(axis="y", color="#1f2937", linestyle="--", alpha=0.7)
-        ax_b.legend(facecolor="#0f172a", edgecolor="#334155", labelcolor="#e2e8f0", fontsize=8.0)
-    else:
-        ax_b.text(0.5, 0.5, "No bursts triggered", ha="center", va="center", color="#94a3b8")
 
-    for spine in ax_b.spines.values():
+    ax_c.set_xticks(x)
+    ax_c.set_xticklabels(
+        [
+            f"Seed {s}\n({seed_summaries[s]['cascade_accounting']['burst_triggered_count']}B)"
+            for s in seeds
+        ],
+        fontsize=8.5,
+        color="#cbd5e1",
+    )
+    ax_c.set_ylabel("Count (Niches / Chains / Shifts)", fontsize=9.0, color="#cbd5e1")
+    ymax_c = max(max(vals_all_outer, default=1), max(vals_top_outer, default=1), 10)
+    ax_c.set_ylim(0, ymax_c * 1.25)
+    ax_c.tick_params(axis="y", colors="#cbd5e1", labelsize=8.4)
+    ax_c.grid(axis="y", color="#1f2937", ls="--", alpha=0.7)
+    ax_c.legend(
+        loc="upper right",
+        ncol=2,
+        facecolor="#0f172a",
+        edgecolor="#334155",
+        labelcolor="#e2e8f0",
+        fontsize=7.6,
+    )
+    for spine in ax_c.spines.values():
         spine.set_edgecolor("#334155")
 
     # ------------------------------------------------------------------
-    # Panel C (Bottom Right): Matched Cumulative Evaluations Trajectory
+    # Panel D (Bottom Right): 5-Seed Matched-Budget Trajectory (Mean ± 1 Std)
     # ------------------------------------------------------------------
-    ax_c = fig.add_subplot(gs[1, 1])
-    ax_c.set_facecolor("#111827")
-    ax_c.set_title(
-        "C. Matched-Evaluation Trajectory: Niches & Burst-Descendant Spread",
-        fontsize=10.3,
+    ax_d = fig.add_subplot(outer_gs[1, 1])
+    ax_d.set_facecolor("#111827")
+    ax_d.set_title(
+        f"D. {n_seeds}-Seed Matched-Evaluation Trajectory (Mean ± 1 Std): Niches & Burst Descendants",
+        fontsize=10.4,
         color="#e2e8f0",
         fontweight="bold",
         pad=8,
     )
 
-    flat_evals_x = [(int(m["gen"]) + 1) * int(pop_size) for m in flat_metrics]
-    flat_niches_y = [int(m["num_niches"]) for m in flat_metrics]
-
-    casc_evals_x = [int(m["total_evals"]) for m in casc_metrics]
-    casc_niches_y = [int(m["num_niches"]) for m in casc_metrics]
-    casc_desc_y = [100.0 * float(m.get("pop_burst_descendant_frac", 0.0)) for m in casc_metrics]
-
-    ax_c.plot(flat_evals_x, flat_niches_y, color="#94a3b8", lw=2.0, ls="--", label="Flat Branching Niches")
-    ax_c.plot(casc_evals_x, casc_niches_y, color="#38bdf8", lw=2.2, label="Cascading EFE Niches")
-    ax_c.set_xlabel("Cumulative CPPN Evaluations (Matched Budget)", fontsize=9.0, color="#cbd5e1")
-    ax_c.set_ylabel("Distinct Positive Niches (of 64)", fontsize=9.0, color="#38bdf8")
-    ax_c.tick_params(colors="#cbd5e1", labelsize=8.5)
-    ax_c.grid(color="#1f2937", linestyle="--", alpha=0.7)
-
-    # Mark burst trigger points on cumulative eval axis
-    for ev in burst_events:
-        g_ev = int(ev["outer_gen"])
-        if 0 <= g_ev < len(casc_evals_x):
-            ax_c.axvline(casc_evals_x[g_ev], color="#f59e0b", lw=1.0, ls=":", alpha=0.75)
-
-    ax_c2 = ax_c.twinx()
-    ax_c2.plot(
-        casc_evals_x,
-        casc_desc_y,
-        color="#34d399",
-        lw=1.7,
-        alpha=0.85,
-        label="Pop Burst-Descendant %",
+    max_eval = max(
+        (
+            max(
+                (int(m.get("total_evals", 0)) for m in trajectories[s]["cascading_efe"]),
+                default=0,
+            )
+            for s in seeds
+        ),
+        default=17760,
     )
-    ax_c2.set_ylabel("Outer Pop Burst Descendants (%)", fontsize=9.0, color="#34d399")
-    ax_c2.set_ylim(-3, 105)
-    ax_c2.tick_params(axis="y", colors="#34d399", labelsize=8.5)
+    eval_grid = np.linspace(float(pop_size), float(max(max_eval, pop_size)), num=120)
 
-    lines1, labels1 = ax_c.get_legend_handles_labels()
-    lines2, labels2 = ax_c2.get_legend_handles_labels()
-    ax_c.legend(
-        lines1 + lines2,
-        labels1 + labels2,
+    flat_curves = []
+    casc_curves = []
+    desc_curves = []
+    for s in seeds:
+        fm = trajectories[s]["flat_branching"]
+        cm = trajectories[s]["cascading_efe"]
+        if fm:
+            fx = np.array([(int(m["gen"]) + 1) * int(pop_size) for m in fm], dtype=np.float64)
+            fy = np.array([float(m["num_niches"]) for m in fm], dtype=np.float64)
+            flat_curves.append(np.interp(eval_grid, fx, fy))
+        if cm:
+            cx = np.array([float(m["total_evals"]) for m in cm], dtype=np.float64)
+            cy = np.array([float(m["num_niches"]) for m in cm], dtype=np.float64)
+            cd = np.array([100.0 * float(m.get("pop_burst_descendant_frac", 0.0)) for m in cm], dtype=np.float64)
+            casc_curves.append(np.interp(eval_grid, cx, cy))
+            desc_curves.append(np.interp(eval_grid, cx, cd))
+
+    if flat_curves:
+        f_arr = np.vstack(flat_curves)
+        f_mu, f_sd = f_arr.mean(axis=0), f_arr.std(axis=0, ddof=0)
+        ax_d.plot(eval_grid, f_mu, color="#94a3b8", lw=2.1, ls="--", label="Flat Branching Niches")
+        ax_d.fill_between(eval_grid, f_mu - f_sd, f_mu + f_sd, color="#94a3b8", alpha=0.18)
+    if casc_curves:
+        c_arr = np.vstack(casc_curves)
+        c_mu, c_sd = c_arr.mean(axis=0), c_arr.std(axis=0, ddof=0)
+        ax_d.plot(eval_grid, c_mu, color="#38bdf8", lw=2.3, label="Cascading EFE Niches")
+        ax_d.fill_between(eval_grid, c_mu - c_sd, c_mu + c_sd, color="#38bdf8", alpha=0.20)
+
+    ax_d.set_xlabel("Cumulative CPPN Evaluations (Exact Matched Budget)", fontsize=9.0, color="#cbd5e1")
+    ax_d.set_ylabel("Occupied Positive Niches (of 64)", fontsize=9.0, color="#38bdf8")
+    ax_d.tick_params(colors="#cbd5e1", labelsize=8.4)
+    ax_d.grid(color="#1f2937", ls="--", alpha=0.7)
+
+    ax_d2 = ax_d.twinx()
+    if desc_curves:
+        d_arr = np.vstack(desc_curves)
+        d_mu, d_sd = d_arr.mean(axis=0), d_arr.std(axis=0, ddof=0)
+        ax_d2.plot(eval_grid, d_mu, color="#34d399", lw=1.9, alpha=0.90, label="Pop Burst Descendants (%)")
+        ax_d2.fill_between(
+            eval_grid,
+            np.clip(d_mu - d_sd, 0.0, 100.0),
+            np.clip(d_mu + d_sd, 0.0, 100.0),
+            color="#34d399",
+            alpha=0.16,
+        )
+    ax_d2.set_ylabel("Outer Pop Burst Descendants (%)", fontsize=9.0, color="#34d399")
+    ax_d2.set_ylim(-3, 106)
+    ax_d2.tick_params(axis="y", colors="#34d399", labelsize=8.4)
+
+    l1, lb1 = ax_d.get_legend_handles_labels()
+    l2, lb2 = ax_d2.get_legend_handles_labels()
+    ax_d.legend(
+        l1 + l2,
+        lb1 + lb2,
         loc="lower right",
         facecolor="#0f172a",
         edgecolor="#334155",
         labelcolor="#e2e8f0",
         fontsize=7.8,
     )
-    for spine in ax_c.spines.values():
+    for spine in ax_d.spines.values():
         spine.set_edgecolor("#334155")
-    for spine in ax_c2.spines.values():
+    for spine in ax_d2.spines.values():
         spine.set_edgecolor("#334155")
 
-    fig.savefig(save_path, dpi=150, facecolor=fig.get_facecolor())
+    fig.savefig(save_path, dpi=160, facecolor=fig.get_facecolor())
     plt.close(fig)
     return save_path
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Phase 12C Matched-Budget Cascading Exaptation Experiment")
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--outer-gens", type=int, default=250)
-    parser.add_argument("--pop-size", type=int, default=48)
-    parser.add_argument("--num-parents", type=int, default=12)
-    parser.add_argument("--max-bursts", type=int, default=6)
-    parser.add_argument("--burst-gens", type=int, default=40)
-    parser.add_argument("--burst-pop", type=int, default=24)
-    parser.add_argument("--burst-parents", type=int, default=6)
-    parser.add_argument("--burst-threshold", type=float, default=0.022)
-    parser.add_argument("--min-burst-gen", type=int, default=20)
-    parser.add_argument("--burst-cooldown", type=int, default=20)
-    parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
-    parser.add_argument("--eval-only", action="store_true")
-    args = parser.parse_args()
+# ---------------------------------------------------------------------------
+# Per-Seed Execution & Resume Support
+# ---------------------------------------------------------------------------
 
-    # Validate matched-evaluation-budget divisibility BEFORE running expensive evolution
-    per_burst_evals = int(args.burst_gens) * int(args.burst_pop)
-    if args.max_bursts > 0 and per_burst_evals % int(args.pop_size) != 0:
-        raise ValueError(
-            f"Budget mismatch: each burst uses burst_gens * burst_pop = {per_burst_evals} evals, "
-            f"which is not divisible by pop_size={args.pop_size} for exact matched-budget flat control."
-        )
 
-    device = resolve_device(args.device)
-    if device.type == "cpu":
-        torch.set_num_threads(int(args.threads))
+def _load_archive_from_ckpt(ckpt_path: Path) -> tuple[MultiNicheBranchingArchive, torch.Tensor, torch.Tensor]:
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    archive = MultiNicheBranchingArchive()
+    archive.load_state_dict(ckpt["archive"])
+    dino = ckpt["archive_dino_embeddings"].detach().float().cpu()
+    clip = ckpt["archive_clip_embeddings"].detach().float().cpu()
+    return archive, dino, clip
+
+
+def run_single_seed(
+    seed: int,
+    args: argparse.Namespace,
+    out_dir: Path,
+    device: torch.device,
+    encoder: MultiBackboneEncoder,
+    text_cache: CLIPTextEncoderCache,
+    obj_text_embeds: torch.Tensor,
+    abs_text_embeds: torch.Tensor,
+    critics_cache: dict[str, DetailAwareEoTCritic],
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+    """Run (or resume) BOTH arms for a single seed, uniformly evaluate, UFR-audit, and save seed_summary.json."""
+    seed_dir = out_dir / f"seed_{seed}"
+    seed_dir.mkdir(parents=True, exist_ok=True)
+    casc_dir = seed_dir / "cascading_efe"
+    flat_dir = seed_dir / "flat_branching"
+    seed_summary_path = seed_dir / "seed_summary.json"
+
+    if (
+        not args.force
+        and not args.eval_only
+        and seed_summary_path.exists()
+    ):
         try:
-            torch.set_num_interop_threads(1)
-        except RuntimeError:
+            cached = json.loads(seed_summary_path.read_text(encoding="utf-8"))
+            if int(cached.get("schema_version", 0)) == SEED_SUMMARY_SCHEMA_VERSION:
+                print(f"[Phase 12C] Reusing completed seed_{seed} from {_to_repo_rel_posix(seed_summary_path)}", flush=True)
+                trajs = {
+                    "cascading_efe": _load_jsonl(casc_dir / "metrics.jsonl"),
+                    "flat_branching": _load_jsonl(flat_dir / "metrics.jsonl"),
+                }
+                return cached, trajs
+        except Exception:
             pass
 
-    out_dir: Path = args.output_dir
-    out_dir.mkdir(parents=True, exist_ok=True)
-    casc_dir = out_dir / "cascading_efe"
-    flat_dir = out_dir / "flat_branching"
-
-    t_all = time.perf_counter()
+    t_seed = time.perf_counter()
     print(
-        f"[Phase 12C] Starting Matched-Budget Cascading Exaptation Experiment "
-        f"(seed={args.seed}, device={device}, threads={args.threads}, cpu_bf16=True, ViT-B/32)",
+        f"\n{'=' * 78}\n"
+        f"[Phase 12C] SEED {seed} — Matched-Budget Cascading EFE vs. Flat Branching "
+        f"(threads={args.num_threads}, device={device}, cpu_bf16=True)\n"
+        f"{'=' * 78}",
         flush=True,
     )
 
-    # Load shared MultiBackboneEncoder & CLIP text embeddings ONCE
-    encoder = MultiBackboneEncoder(
-        dinov2_model_name=DINOV2_MODEL,
-        clip_model_name=CLIP_MODEL,
-        device=device,
-        dinov2_pooling="cls",
-        use_amp_bf16=True,
-        cpu_bf16=True,
-    )
-    text_cache = CLIPTextEncoderCache(model_name=CLIP_MODEL, device=device)
-    obj_text_embeds = text_cache.encode_texts(CONCRETE_CONCEPT_PROMPTS_64)
-    abs_text_embeds = text_cache.encode_texts(ABSTRACT_CONTROL_PROMPTS_10)
-
-    # ------------------------------------------------------------------
-    # 1. Treatment: Closed-Loop Cascading Exaptation (250 outer + 6x40 bursts)
-    # ------------------------------------------------------------------
+    # 1. Treatment: Cascading Exaptation
     casc_summary_path = casc_dir / "summary.json"
     casc_ckpt_path = casc_dir / "checkpoints" / f"gen_{args.outer_gens - 1:04d}.pt"
+    can_load_casc = (not args.force) and casc_summary_path.exists() and casc_ckpt_path.exists()
 
-    if args.eval_only and casc_summary_path.exists() and casc_ckpt_path.exists():
-        print(f"[Phase 12C] Loading cached cascading_efe from {casc_dir}", flush=True)
+    if can_load_casc:
+        print(f"[Seed {seed}] Loading completed cascading_efe from {_to_repo_rel_posix(casc_dir)}", flush=True)
         casc_summary = json.loads(casc_summary_path.read_text(encoding="utf-8"))
-        casc_ckpt = torch.load(casc_ckpt_path, map_location="cpu", weights_only=False)
-        casc_archive = MultiNicheBranchingArchive()
-        casc_archive.load_state_dict(casc_ckpt["archive"])
-        casc_full_dino = casc_ckpt["archive_dino_embeddings"]
-        casc_full_clip = casc_ckpt["archive_clip_embeddings"]
-        casc_metrics = [
-            json.loads(line)
-            for line in (casc_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        casc_archive, casc_full_dino, casc_full_clip = _load_archive_from_ckpt(casc_ckpt_path)
+        casc_metrics = _load_jsonl(casc_dir / "metrics.jsonl")
     else:
+        if args.eval_only:
+            raise FileNotFoundError(f"--eval-only specified but missing cascading outputs in {casc_dir}")
         print(
-            f"\n[Phase 12C] === RUN 1/2: Treatment (cascading_efe: {args.outer_gens} outer gens + "
+            f"[Seed {seed}] === ARM 1/2: Treatment cascading_efe ({args.outer_gens} outer gens + "
             f"up to {args.max_bursts} auto {args.burst_gens}-gen bursts) ===",
             flush=True,
         )
@@ -1004,11 +1728,11 @@ def main() -> None:
             generations=args.outer_gens,
             pop_size=args.pop_size,
             num_parents=args.num_parents,
-            seed=args.seed,
-            output_dir=str(out_dir),
+            seed=seed,
+            output_dir=_to_repo_rel_posix(seed_dir) or str(seed_dir),
             exp_name="cascading_efe",
             grid_interval=50,
-            checkpoint_interval=args.outer_gens,
+            checkpoint_interval=min(100, args.outer_gens),
             device=str(device),
         )
         casc_cfg = CascadingConfig(
@@ -1030,7 +1754,7 @@ def main() -> None:
             burst_inject_crossovers=2,
         )
         casc_obs = _make_fresh_outer_observer(
-            obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=args.seed, device=device
+            obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=seed, device=device
         )
         casc_runner = CascadingExaptationRunner(
             cfg=casc_exp_cfg,
@@ -1042,86 +1766,79 @@ def main() -> None:
         )
         casc_summary = casc_runner.run(verbose=True, render_showcase=True, showcase_tile_size=256)
         casc_archive = casc_runner.archive
-        casc_full_dino = torch.cat(casc_runner._archive_dino_embeddings, dim=0)
-        casc_full_clip = torch.cat(casc_runner._archive_clip_embeddings, dim=0)
+        casc_full_dino, casc_full_clip = _get_runner_archive_tensors(casc_runner)
         casc_metrics = casc_runner.logger.load_metrics()
+        _sanitize_sub_run_files(casc_dir)
+        casc_summary = json.loads(casc_summary_path.read_text(encoding="utf-8"))
 
     casc_total_evals = int(casc_summary["eval_budget"]["total_evals"])
-    matched_flat_gens = casc_total_evals // args.pop_size
-    assert matched_flat_gens * args.pop_size == casc_total_evals, (
-        f"Budget mismatch: {casc_total_evals} not divisible by pop_size={args.pop_size}"
-    )
+    matched_flat_gens = casc_total_evals // int(args.pop_size)
+    if matched_flat_gens * int(args.pop_size) != casc_total_evals:
+        raise ValueError(
+            f"Seed {seed} budget mismatch: casc_total_evals={casc_total_evals} "
+            f"not divisible by pop_size={args.pop_size}"
+        )
     print(
-        f"\n[Phase 12C] cascading_efe finished: total_evals={casc_total_evals} "
+        f"[Seed {seed}] cascading_efe total_evals={casc_total_evals} "
         f"(bursts={casc_summary['eval_budget']['num_bursts_triggered']}) -> "
-        f"Setting matched flat_branching control to EXACTLY {matched_flat_gens} gens "
-        f"({matched_flat_gens * args.pop_size} evals)!",
+        f"flat_branching matched to EXACTLY {matched_flat_gens} gens ({matched_flat_gens * args.pop_size} evals)",
         flush=True,
     )
 
-    # ------------------------------------------------------------------
-    # 2. Control: Matched-Budget Flat Branching (370 outer gens, 0 bursts)
-    # ------------------------------------------------------------------
+    # 2. Matched-Budget Control: Flat Branching
     flat_summary_path = flat_dir / "summary.json"
     flat_ckpt_path = flat_dir / "checkpoints" / f"gen_{matched_flat_gens - 1:04d}.pt"
+    can_load_flat = (not args.force) and flat_summary_path.exists() and flat_ckpt_path.exists()
 
-    if args.eval_only and flat_summary_path.exists() and flat_ckpt_path.exists():
-        print(f"[Phase 12C] Loading cached flat_branching from {flat_dir}", flush=True)
+    if can_load_flat:
+        print(f"[Seed {seed}] Loading completed flat_branching from {_to_repo_rel_posix(flat_dir)}", flush=True)
         flat_summary = json.loads(flat_summary_path.read_text(encoding="utf-8"))
-        flat_ckpt = torch.load(flat_ckpt_path, map_location="cpu", weights_only=False)
-        flat_archive = MultiNicheBranchingArchive()
-        flat_archive.load_state_dict(flat_ckpt["archive"])
-        flat_full_dino = flat_ckpt["archive_dino_embeddings"]
-        flat_full_clip = flat_ckpt["archive_clip_embeddings"]
-        flat_metrics = [
-            json.loads(line)
-            for line in (flat_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        flat_archive, flat_full_dino, flat_full_clip = _load_archive_from_ckpt(flat_ckpt_path)
+        flat_metrics = _load_jsonl(flat_dir / "metrics.jsonl")
     else:
+        if args.eval_only:
+            raise FileNotFoundError(f"--eval-only specified but missing flat outputs in {flat_dir}")
         print(
-            f"\n[Phase 12C] === RUN 2/2: Matched-Budget Control (flat_branching: {matched_flat_gens} gens, "
-            f"{matched_flat_gens * args.pop_size} evals, 0 bursts) ===",
+            f"[Seed {seed}] === ARM 2/2: Matched-Budget Control flat_branching "
+            f"({matched_flat_gens} gens, {matched_flat_gens * args.pop_size} evals, 0 bursts) ===",
             flush=True,
         )
         flat_exp_cfg = _build_experiment_config(
             generations=matched_flat_gens,
             pop_size=args.pop_size,
             num_parents=args.num_parents,
-            seed=args.seed,
-            output_dir=str(out_dir),
+            seed=seed,
+            output_dir=_to_repo_rel_posix(seed_dir) or str(seed_dir),
             exp_name="flat_branching",
             grid_interval=50,
-            checkpoint_interval=matched_flat_gens,
+            checkpoint_interval=min(100, matched_flat_gens),
             device=str(device),
         )
         flat_obs = _make_fresh_outer_observer(
-            obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=args.seed, device=device
+            obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=seed, device=device
         )
         flat_runner = BranchingEvolutionRunner(
             cfg=flat_exp_cfg,
             output_dir=flat_dir,
             encoder=encoder,
             observer=flat_obs,
-            resume=False,
+            resume=not args.force,
         )
         flat_summary = flat_runner.run(verbose=True, render_showcase=True, showcase_tile_size=256)
         flat_archive = flat_runner.archive
-        flat_full_dino = torch.cat(flat_runner._archive_dino_embeddings, dim=0)
-        flat_full_clip = torch.cat(flat_runner._archive_clip_embeddings, dim=0)
+        flat_full_dino, flat_full_clip = _get_runner_archive_tensors(flat_runner)
         flat_metrics = flat_runner.logger.load_metrics()
+        _sanitize_sub_run_files(flat_dir)
+        flat_summary = json.loads(flat_summary_path.read_text(encoding="utf-8"))
 
-    # ------------------------------------------------------------------
     # 3. Uniform Evaluation of BOTH Final Archives
-    # ------------------------------------------------------------------
-    print("\n[Phase 12C] Running uniform 2-view EoT + DetailAwareEoTCritic archive evaluation...", flush=True)
+    print(f"[Seed {seed}] Running uniform 2v/5v EoT + DetailAwareEoTCritic archive evaluation...", flush=True)
     eval_renderer = CPPNRenderer(CPPNConfig(render_size=112, color_mode="hsv"), device=device)
     eval_broad_obs = _make_fresh_outer_observer(
         obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=999, device=device
     )
-    critics_cache: dict[str, DetailAwareEoTCritic] = {}
-
     niche_lineage_map = casc_summary.get("cascade_analysis", {}).get("niche_lineage_map", {})
+
     flat_eval = evaluate_archive_uniformly(
         archive=flat_archive,
         renderer=eval_renderer,
@@ -1131,6 +1848,7 @@ def main() -> None:
         critics_cache=critics_cache,
         lineage_map=None,
         eval_seed=999,
+        device=device,
     )
     casc_eval = evaluate_archive_uniformly(
         archive=casc_archive,
@@ -1141,22 +1859,30 @@ def main() -> None:
         critics_cache=critics_cache,
         lineage_map=niche_lineage_map,
         eval_seed=999,
+        device=device,
     )
 
-    # Matched-sample-size eRank (controlled by cascading winner count)
+    # Matched-sample-size eRank (striding flat winners to exact cascading winner count, e.g. 3,000)
     n_casc_winners = int(casc_full_dino.shape[0])
+    if n_casc_winners > 0:
+        casc_matched_dino_erank = float(effective_rank(casc_full_dino))
+        casc_matched_clip_erank = float(effective_rank(casc_full_clip))
+    else:
+        casc_matched_dino_erank = 0.0
+        casc_matched_clip_erank = 0.0
     if n_casc_winners > 0 and flat_full_dino.shape[0] > 0:
-        flat_stride_idx = torch.linspace(0, flat_full_dino.shape[0] - 1, steps=n_casc_winners).round().long()
+        flat_stride_idx = (
+            torch.linspace(0, flat_full_dino.shape[0] - 1, steps=n_casc_winners).round().long()
+        )
         flat_matched_dino_erank = float(effective_rank(flat_full_dino[flat_stride_idx]))
         flat_matched_clip_erank = float(effective_rank(flat_full_clip[flat_stride_idx]))
     else:
         flat_matched_dino_erank = 0.0
         flat_matched_clip_erank = 0.0
 
-    # Paired concept comparison on burst-refined concepts & cascaded vs non-cascaded niches
+    # Paired concept comparison on burst-targeted concepts
     flat_by_c = {d["concept_label"]: d for d in flat_eval["per_niche"]}
     casc_by_c = {d["concept_label"]: d for d in casc_eval["per_niche"]}
-
     burst_concepts = [ev["target_concept"] for ev in casc_summary.get("burst_events", [])]
     paired_burst_concepts: list[dict[str, Any]] = []
     for c in burst_concepts:
@@ -1177,139 +1903,145 @@ def main() -> None:
             }
         )
 
-    # Compare cascaded cross-concept niches vs non-cascaded non-burst niches inside cascading_efe
-    casc_cross_rows = [
-        d for d in casc_eval["per_niche"] if d["cross_concept_sources"] and not d["is_burst_refined"]
-    ]
-    casc_non_burst_rows = [
-        d for d in casc_eval["per_niche"] if not d["ancestry_burst_tags"]
-    ]
-    casc_subgroup_stats = {
-        "cross_concept_descendant_niches_count": len(casc_cross_rows),
-        "cross_concept_mean_u_detail_eot": (
-            float(np.mean([d["u_detail_eot"] for d in casc_cross_rows])) if casc_cross_rows else 0.0
-        ),
-        "cross_concept_mean_eot_margin": (
-            float(np.mean([d["uniform_eot_margin"] for d in casc_cross_rows])) if casc_cross_rows else 0.0
-        ),
-        "non_burst_niches_count": len(casc_non_burst_rows),
-        "non_burst_mean_u_detail_eot": (
-            float(np.mean([d["u_detail_eot"] for d in casc_non_burst_rows])) if casc_non_burst_rows else 0.0
-        ),
-        "non_burst_mean_eot_margin": (
-            float(np.mean([d["uniform_eot_margin"] for d in casc_non_burst_rows])) if casc_non_burst_rows else 0.0
-        ),
+    # Post-fix cascade accounting
+    cascade_accounting = _extract_cascade_accounting(casc_summary)
+
+    # 4. Kumar-Exact LayerizedCPPN UFR Audit on Top-3 Elites of Both Arms
+    print(f"[Seed {seed}] Running Kumar-exact LayerizedCPPN UFR audit on Top-3 elites/arm...", flush=True)
+    flat_ufr = _audit_top3_ufr(
+        flat_archive,
+        flat_eval["top16_by_detail"],
+        eval_renderer,
+        encoder,
+        seed=seed,
+        arm_name="flat_branching",
+        arm_seed_offset=100,
+    )
+    casc_ufr = _audit_top3_ufr(
+        casc_archive,
+        casc_eval["top16_by_detail"],
+        eval_renderer,
+        encoder,
+        seed=seed,
+        arm_name="cascading_efe",
+        arm_seed_offset=200,
+    )
+
+    flat_total_evals = int(matched_flat_gens * int(args.pop_size))
+    seed_wall_s = float(time.perf_counter() - t_seed)
+
+    flat_head = {
+        "total_evals": flat_total_evals,
+        "wall_time_s": float(flat_summary["total_wall_time_s"]),
+        "num_niches_raw": int(flat_eval["num_niches_raw"]),
+        "num_niches_2v_positive": int(flat_eval["num_niches_2v_positive"]),
+        "num_niches_detail_positive": int(flat_eval["num_niches_detail_positive"]),
+        "eot_2v_survival_top1_frac": float(flat_eval["eot_2v_survival_top1_frac"]),
+        "eot_2v_survival_all_elites_frac": float(flat_eval["eot_2v_survival_all_elites_frac"]),
+        "subpixel_drop_top1_mean": float(flat_eval["subpixel_drop_top1_mean"]),
+        "subpixel_drop_all_elites_mean": float(flat_eval["subpixel_drop_all_elites_mean"]),
+        "eot_5v_survival_all_elites_frac": float(flat_eval["eot_5v_survival_all_elites_frac"]),
+        "subpixel_drop_5v_all_elites_mean": float(flat_eval["subpixel_drop_5v_all_elites_mean"]),
+        "archive_max_eot_margin": float(flat_eval["archive_max_eot_margin"]),
+        "archive_mean_eot_margin": float(flat_eval["archive_mean_eot_margin"]),
+        "archive_mean_u_var": float(flat_eval["archive_mean_u_var"]),
+        "archive_max_u_detail_eot": float(flat_eval["archive_max_u_detail_eot"]),
+        "archive_mean_u_detail_eot": float(flat_eval["archive_mean_u_detail_eot"]),
+        "top8_by_detail_mean_u_detail_eot": float(flat_eval["top8_by_detail_mean_u_detail_eot"]),
+        "top8_by_detail_mean_raw_detail_margin": float(flat_eval["top8_by_detail_mean_raw_detail_margin"]),
+        "top8_by_detail_mean_eot_margin": float(flat_eval["top8_by_detail_mean_eot_margin"]),
+        "top16_by_detail_mean_u_detail_eot": float(flat_eval["top16_by_detail_mean_u_detail_eot"]),
+        "top16_by_detail_mean_raw_detail_margin": float(flat_eval["top16_by_detail_mean_raw_detail_margin"]),
+        "top16_by_detail_mean_eot_margin": float(flat_eval["top16_by_detail_mean_eot_margin"]),
+        "top8_by_broad_mean_eot_margin": float(flat_eval["top8_by_broad_mean_eot_margin"]),
+        "top8_by_broad_mean_u_detail_eot": float(flat_eval["top8_by_broad_mean_u_detail_eot"]),
+        "top16_by_broad_mean_eot_margin": float(flat_eval["top16_by_broad_mean_eot_margin"]),
+        "top16_by_broad_mean_u_detail_eot": float(flat_eval["top16_by_broad_mean_u_detail_eot"]),
+        "final_dino_erank_all_winners": float(flat_summary["diversity_stats"]["final_dino_erank"]),
+        "final_clip_erank_all_winners": float(flat_summary["diversity_stats"]["final_clip_erank"]),
+        "matched_3000_dino_erank": float(flat_matched_dino_erank),
+        "matched_3000_clip_erank": float(flat_matched_clip_erank),
+        "niche_dino_erank": float(flat_eval["niche_dino_erank"]),
+        "niche_clip_erank": float(flat_eval["niche_clip_erank"]),
+        "mean_late_revisit_rate": float(flat_summary["diversity_stats"]["mean_late_revisit_rate"]),
+        "final_mean_nodes": float(flat_summary["complexity_stats"]["final_mean_nodes"]),
+        "final_mean_conns": float(flat_summary["complexity_stats"]["final_mean_conns"]),
+        "final_mean_depth": float(flat_summary["complexity_stats"]["final_mean_depth"]),
+        "burst_triggered_count": 0,
+        "burst_reinjected_count": 0,
+        "outer_cross_concept_cascades": 0,
+        "final_top_outer_cross_concept_cascades": 0,
+        "in_burst_concept_shifts": 0,
     }
 
-    # ------------------------------------------------------------------
-    # 4. Kumar-Exact LayerizedCPPN UFR Audit on Top-3 Elites of Both Runs
-    # ------------------------------------------------------------------
-    print("\n[Phase 12C] Running Kumar-exact LayerizedCPPN UFR audits on Top-3 elites of both runs...", flush=True)
-    flat_ufr = _audit_top3_ufr(flat_archive, flat_eval["top8_by_detail"], eval_renderer, encoder, seed=100)
-    casc_ufr = _audit_top3_ufr(casc_archive, casc_eval["top8_by_detail"], eval_renderer, encoder, seed=200)
+    casc_head = {
+        "total_evals": casc_total_evals,
+        "wall_time_s": float(casc_summary["total_wall_time_s"]),
+        "num_niches_raw": int(casc_eval["num_niches_raw"]),
+        "num_niches_2v_positive": int(casc_eval["num_niches_2v_positive"]),
+        "num_niches_detail_positive": int(casc_eval["num_niches_detail_positive"]),
+        "eot_2v_survival_top1_frac": float(casc_eval["eot_2v_survival_top1_frac"]),
+        "eot_2v_survival_all_elites_frac": float(casc_eval["eot_2v_survival_all_elites_frac"]),
+        "subpixel_drop_top1_mean": float(casc_eval["subpixel_drop_top1_mean"]),
+        "subpixel_drop_all_elites_mean": float(casc_eval["subpixel_drop_all_elites_mean"]),
+        "eot_5v_survival_all_elites_frac": float(casc_eval["eot_5v_survival_all_elites_frac"]),
+        "subpixel_drop_5v_all_elites_mean": float(casc_eval["subpixel_drop_5v_all_elites_mean"]),
+        "archive_max_eot_margin": float(casc_eval["archive_max_eot_margin"]),
+        "archive_mean_eot_margin": float(casc_eval["archive_mean_eot_margin"]),
+        "archive_mean_u_var": float(casc_eval["archive_mean_u_var"]),
+        "archive_max_u_detail_eot": float(casc_eval["archive_max_u_detail_eot"]),
+        "archive_mean_u_detail_eot": float(casc_eval["archive_mean_u_detail_eot"]),
+        "top8_by_detail_mean_u_detail_eot": float(casc_eval["top8_by_detail_mean_u_detail_eot"]),
+        "top8_by_detail_mean_raw_detail_margin": float(casc_eval["top8_by_detail_mean_raw_detail_margin"]),
+        "top8_by_detail_mean_eot_margin": float(casc_eval["top8_by_detail_mean_eot_margin"]),
+        "top16_by_detail_mean_u_detail_eot": float(casc_eval["top16_by_detail_mean_u_detail_eot"]),
+        "top16_by_detail_mean_raw_detail_margin": float(casc_eval["top16_by_detail_mean_raw_detail_margin"]),
+        "top16_by_detail_mean_eot_margin": float(casc_eval["top16_by_detail_mean_eot_margin"]),
+        "top8_by_broad_mean_eot_margin": float(casc_eval["top8_by_broad_mean_eot_margin"]),
+        "top8_by_broad_mean_u_detail_eot": float(casc_eval["top8_by_broad_mean_u_detail_eot"]),
+        "top16_by_broad_mean_eot_margin": float(casc_eval["top16_by_broad_mean_eot_margin"]),
+        "top16_by_broad_mean_u_detail_eot": float(casc_eval["top16_by_broad_mean_u_detail_eot"]),
+        "final_dino_erank_all_winners": float(casc_summary["diversity_stats"]["final_dino_erank"]),
+        "final_clip_erank_all_winners": float(casc_summary["diversity_stats"]["final_clip_erank"]),
+        "matched_3000_dino_erank": float(casc_matched_dino_erank),
+        "matched_3000_clip_erank": float(casc_matched_clip_erank),
+        "niche_dino_erank": float(casc_eval["niche_dino_erank"]),
+        "niche_clip_erank": float(casc_eval["niche_clip_erank"]),
+        "mean_late_revisit_rate": float(casc_summary["diversity_stats"]["mean_late_revisit_rate"]),
+        "final_mean_nodes": float(casc_summary["complexity_stats"]["final_mean_nodes"]),
+        "final_mean_conns": float(casc_summary["complexity_stats"]["final_mean_conns"]),
+        "final_mean_depth": float(casc_summary["complexity_stats"]["final_mean_depth"]),
+        "burst_triggered_count": int(cascade_accounting["burst_triggered_count"]),
+        "burst_reinjected_count": int(cascade_accounting["burst_reinjected_count"]),
+        "outer_cross_concept_cascades": int(cascade_accounting["outer_cross_concept_cascades"]),
+        "final_top_outer_cross_concept_cascades": int(
+            cascade_accounting["final_top_outer_cross_concept_cascades"]
+        ),
+        "in_burst_concept_shifts": int(cascade_accounting["in_burst_concept_shifts"]),
+    }
 
-    # ------------------------------------------------------------------
-    # 5. Render Publication Visuals
-    # ------------------------------------------------------------------
-    print("\n[Phase 12C] Rendering publication visuals...", flush=True)
-    poster_path = render_cascading_vs_flat_poster(
-        flat_archive=flat_archive,
-        casc_archive=casc_archive,
-        flat_top8=flat_eval["top8_by_detail"],
-        casc_top8=casc_eval["top8_by_detail"],
-        flat_eval=flat_eval,
-        casc_eval=casc_eval,
-        renderer=eval_renderer,
-        save_path=out_dir / "cascading_vs_flat_512.png",
-        tile_size=256,
-    )
-    lineage_path = render_cascading_lineage_graph(
-        burst_events=casc_summary.get("burst_events", []),
-        cascade_analysis=casc_summary.get("cascade_analysis", {}),
-        flat_metrics=flat_metrics,
-        casc_metrics=casc_metrics,
-        save_path=out_dir / "cascading_lineage_graph.png",
-        pop_size=args.pop_size,
-    )
-
-    # ------------------------------------------------------------------
-    # 6. Save Unified summary.json
-    # ------------------------------------------------------------------
-    total_wall = time.perf_counter() - t_all
-    combined_summary: dict[str, Any] = {
-        "experiment": "phase12c_cascading_exaptation",
-        "seed": int(args.seed),
-        "clip_model": CLIP_MODEL,
-        "dinov2_model": DINOV2_MODEL,
-        "render_size": 112,
-        "color_mode": "hsv",
-        "cpu_bf16": True,
-        "torch_num_threads": int(args.threads),
-        "total_wall_time_s": float(total_wall),
+    seed_result: dict[str, Any] = {
+        "schema_version": SEED_SUMMARY_SCHEMA_VERSION,
+        "seed": int(seed),
+        "seed_wall_time_s": seed_wall_s,
         "matched_eval_budget": {
-            "flat_branching_evals": int(matched_flat_gens * args.pop_size),
+            "flat_branching_evals": flat_total_evals,
             "flat_branching_outer_gens": int(matched_flat_gens),
-            "cascading_efe_evals": int(casc_total_evals),
+            "cascading_efe_evals": casc_total_evals,
             "cascading_efe_outer_gens": int(args.outer_gens),
             "cascading_efe_outer_evals": int(casc_summary["eval_budget"]["outer_evals"]),
             "cascading_efe_burst_evals": int(casc_summary["eval_budget"]["burst_evals"]),
             "cascading_efe_num_bursts": int(casc_summary["eval_budget"]["num_bursts_triggered"]),
-            "exact_budget_match": bool(matched_flat_gens * args.pop_size == casc_total_evals),
+            "exact_budget_match": bool(flat_total_evals == casc_total_evals),
         },
         "head_to_head": {
-            "flat_branching": {
-                "wall_time_s": float(flat_summary["total_wall_time_s"]),
-                "num_niches_2v_positive": flat_eval["num_niches_2v_positive"],
-                "num_niches_detail_positive": flat_eval["num_niches_detail_positive"],
-                "archive_max_eot_margin": flat_eval["archive_max_eot_margin"],
-                "archive_mean_eot_margin": flat_eval["archive_mean_eot_margin"],
-                "archive_max_u_detail_eot": flat_eval["archive_max_u_detail_eot"],
-                "archive_mean_u_detail_eot": flat_eval["archive_mean_u_detail_eot"],
-                "top8_by_detail_mean_u_detail_eot": flat_eval["top8_by_detail_mean_u_detail_eot"],
-                "top8_by_detail_mean_raw_detail_margin": flat_eval["top8_by_detail_mean_raw_detail_margin"],
-                "top8_by_detail_mean_eot_margin": flat_eval["top8_by_detail_mean_eot_margin"],
-                "top8_by_broad_mean_eot_margin": flat_eval["top8_by_broad_mean_eot_margin"],
-                "top8_by_broad_mean_u_detail_eot": flat_eval["top8_by_broad_mean_u_detail_eot"],
-                "final_dino_erank_all_winners": float(flat_summary["diversity_stats"]["final_dino_erank"]),
-                "final_clip_erank_all_winners": float(flat_summary["diversity_stats"]["final_clip_erank"]),
-                "matched_3000_dino_erank": flat_matched_dino_erank,
-                "matched_3000_clip_erank": flat_matched_clip_erank,
-                "niche_dino_erank": flat_eval["niche_dino_erank"],
-                "niche_clip_erank": flat_eval["niche_clip_erank"],
-                "mean_late_revisit_rate": float(flat_summary["diversity_stats"]["mean_late_revisit_rate"]),
-                "final_mean_nodes": float(flat_summary["complexity_stats"]["final_mean_nodes"]),
-                "final_mean_conns": float(flat_summary["complexity_stats"]["final_mean_conns"]),
-                "final_mean_depth": float(flat_summary["complexity_stats"]["final_mean_depth"]),
-            },
-            "cascading_efe": {
-                "wall_time_s": float(casc_summary["total_wall_time_s"]),
-                "num_niches_2v_positive": casc_eval["num_niches_2v_positive"],
-                "num_niches_detail_positive": casc_eval["num_niches_detail_positive"],
-                "archive_max_eot_margin": casc_eval["archive_max_eot_margin"],
-                "archive_mean_eot_margin": casc_eval["archive_mean_eot_margin"],
-                "archive_max_u_detail_eot": casc_eval["archive_max_u_detail_eot"],
-                "archive_mean_u_detail_eot": casc_eval["archive_mean_u_detail_eot"],
-                "top8_by_detail_mean_u_detail_eot": casc_eval["top8_by_detail_mean_u_detail_eot"],
-                "top8_by_detail_mean_raw_detail_margin": casc_eval["top8_by_detail_mean_raw_detail_margin"],
-                "top8_by_detail_mean_eot_margin": casc_eval["top8_by_detail_mean_eot_margin"],
-                "top8_by_broad_mean_eot_margin": casc_eval["top8_by_broad_mean_eot_margin"],
-                "top8_by_broad_mean_u_detail_eot": casc_eval["top8_by_broad_mean_u_detail_eot"],
-                "final_dino_erank_all_winners": float(casc_summary["diversity_stats"]["final_dino_erank"]),
-                "final_clip_erank_all_winners": float(casc_summary["diversity_stats"]["final_clip_erank"]),
-                "matched_3000_dino_erank": float(casc_summary["diversity_stats"]["final_dino_erank"]),
-                "matched_3000_clip_erank": float(casc_summary["diversity_stats"]["final_clip_erank"]),
-                "niche_dino_erank": casc_eval["niche_dino_erank"],
-                "niche_clip_erank": casc_eval["niche_clip_erank"],
-                "mean_late_revisit_rate": float(casc_summary["diversity_stats"]["mean_late_revisit_rate"]),
-                "final_mean_nodes": float(casc_summary["complexity_stats"]["final_mean_nodes"]),
-                "final_mean_conns": float(casc_summary["complexity_stats"]["final_mean_conns"]),
-                "final_mean_depth": float(casc_summary["complexity_stats"]["final_mean_depth"]),
-            },
+            "flat_branching": flat_head,
+            "cascading_efe": casc_head,
         },
+        "cascade_accounting": cascade_accounting,
         "burst_events": casc_summary.get("burst_events", []),
         "cascade_analysis": casc_summary.get("cascade_analysis", {}),
         "paired_burst_concepts": paired_burst_concepts,
-        "cascading_subgroup_stats": casc_subgroup_stats,
         "uniform_eval": {
             "flat_branching": flat_eval,
             "cascading_efe": casc_eval,
@@ -1319,43 +2051,625 @@ def main() -> None:
             "cascading_efe": casc_ufr,
         },
         "artifacts": {
-            "poster": str(poster_path),
-            "lineage_graph": str(lineage_path),
-            "cascading_summary": str(casc_summary_path),
-            "flat_summary": str(flat_summary_path),
+            "cascading_summary": _to_repo_rel_posix(casc_summary_path),
+            "flat_summary": _to_repo_rel_posix(flat_summary_path),
+            "cascading_ckpt": _to_repo_rel_posix(casc_ckpt_path),
+            "flat_ckpt": _to_repo_rel_posix(flat_ckpt_path),
+        },
+    }
+
+    seed_summary_path.write_text(json.dumps(seed_result, indent=2), encoding="utf-8")
+    print(
+        f"[Seed {seed} DONE in {seed_wall_s:.1f}s] "
+        f"Evals={casc_total_evals} (match={flat_total_evals == casc_total_evals}) | "
+        f"Max u_det: Casc {casc_head['archive_max_u_detail_eot']:+.4f} vs Flat {flat_head['archive_max_u_detail_eot']:+.4f} | "
+        f"Top8 u_det: {casc_head['top8_by_detail_mean_u_detail_eot']:+.4f} vs {flat_head['top8_by_detail_mean_u_detail_eot']:+.4f} | "
+        f"Top16 u_det: {casc_head['top16_by_detail_mean_u_detail_eot']:+.4f} vs {flat_head['top16_by_detail_mean_u_detail_eot']:+.4f} | "
+        f"Niches(2v+): {casc_head['num_niches_2v_positive']} vs {flat_head['num_niches_2v_positive']} | "
+        f"OuterCasc={cascade_accounting['outer_cross_concept_cascades']} (#1={cascade_accounting['final_top_outer_cross_concept_cascades']}) "
+        f"InBurstShift={cascade_accounting['in_burst_concept_shifts']}",
+        flush=True,
+    )
+
+    gc.collect()
+    return seed_result, {"cascading_efe": casc_metrics, "flat_branching": flat_metrics}
+
+
+# ---------------------------------------------------------------------------
+# Multi-Seed Aggregation & CSV Export
+# ---------------------------------------------------------------------------
+
+HEAD_METRICS_DIRECTION: dict[str, bool | None] = {
+    "archive_max_u_detail_eot": True,
+    "top8_by_detail_mean_u_detail_eot": True,
+    "top16_by_detail_mean_u_detail_eot": True,
+    "archive_mean_u_detail_eot": True,
+    "top8_by_detail_mean_raw_detail_margin": True,
+    "top16_by_detail_mean_raw_detail_margin": True,
+    "top8_by_detail_mean_eot_margin": True,
+    "top16_by_detail_mean_eot_margin": True,
+    "archive_max_eot_margin": True,
+    "archive_mean_eot_margin": True,
+    "top8_by_broad_mean_eot_margin": True,
+    "top16_by_broad_mean_eot_margin": True,
+    "top8_by_broad_mean_u_detail_eot": True,
+    "top16_by_broad_mean_u_detail_eot": True,
+    "num_niches_raw": True,
+    "num_niches_2v_positive": True,
+    "num_niches_detail_positive": True,
+    "eot_2v_survival_top1_frac": True,
+    "eot_2v_survival_all_elites_frac": True,
+    "subpixel_drop_top1_mean": False,
+    "subpixel_drop_all_elites_mean": False,
+    "eot_5v_survival_all_elites_frac": True,
+    "subpixel_drop_5v_all_elites_mean": False,
+    "archive_mean_u_var": False,
+    "matched_3000_dino_erank": True,
+    "matched_3000_clip_erank": True,
+    "final_dino_erank_all_winners": True,
+    "final_clip_erank_all_winners": True,
+    "niche_dino_erank": True,
+    "niche_clip_erank": True,
+    "mean_late_revisit_rate": False,
+    "final_mean_nodes": None,
+    "final_mean_conns": None,
+    "final_mean_depth": None,
+    "wall_time_s": False,
+    "total_evals": None,
+}
+
+UFR_METRICS_DIRECTION: dict[str, bool | None] = {
+    "novel_fraction": True,
+    "num_novel_maps": True,
+    "straightness": True,
+    "col_sweep_straightness": True,
+    "symmetry_preservation": True,
+    "mean_sym_preservation": True,
+    "col_sweep_sym_energy": False,
+    "active_mean_sweep_sym_energy": False,
+    "raw_active_hidden_sym_energy": False,
+    "pca_active_hidden_sym_energy": False,
+    "output_sym_energy": False,
+    "col_sweep_active_mid_jitter": False,
+    "col_sweep_min_id_retention": True,
+    "active_mean_min_id_retention": True,
+    "mean_semantic_range": None,
+    "depth": None,
+    "active_connections": None,
+    "hidden_nodes": None,
+    "num_nodes": None,
+    "dense_num_parameters": None,
+    "layerize_max_abs_diff": False,
+}
+
+CASCADE_ONLY_KEYS: tuple[str, ...] = (
+    "burst_triggered_count",
+    "burst_reinjected_count",
+    "burst_reinjected_archive_count",
+    "burst_reinjected_pop_bursts",
+    "burst_reinjected_pop_genomes",
+    "outer_cross_concept_cascades",
+    "final_top_outer_cross_concept_cascades",
+    "final_top_in_burst_shift_niches",
+    "final_top_cross_concept_niches",
+    "final_any_cross_concept_niches",
+    "all_time_cross_concept_niches",
+    "in_burst_concept_shifts",
+    "in_burst_positive_margin_shifts",
+    "in_burst_shift_edges",
+    "in_burst_shift_event_total",
+    "in_burst_only_target_niches",
+    "outer_cross_concept_edges",
+    "outer_cross_concept_event_total",
+    "burst_to_burst_chains",
+    "final_top_non_b1_outer_cascades",
+    "final_top_late_b4_b6_outer_cascades",
+    "mean_burst_u_detail_gain",
+    "positive_gain_bursts_count",
+)
+
+
+def _write_summary_csv(
+    csv_path: Path,
+    seeds: Sequence[int],
+    paired_stats: dict[str, dict[str, Any]],
+    ufr_paired_stats: dict[str, dict[str, Any]],
+    cascade_only_stats: dict[str, dict[str, Any]],
+) -> None:
+    seed_cols_flat = [f"flat_s{s}" for s in seeds]
+    seed_cols_casc = [f"casc_s{s}" for s in seeds]
+    fieldnames = [
+        "section",
+        "metric",
+        "higher_is_better",
+        "flat_mean",
+        "flat_std",
+        "flat_min",
+        "flat_max",
+        "casc_mean",
+        "casc_std",
+        "casc_min",
+        "casc_max",
+        "mean_diff",
+        "pct_delta",
+        "ratio",
+        "casc_wins",
+        "total_seeds",
+        "sign_flip_p_value",
+        "boot_ci95_low",
+        "boot_ci95_high",
+        *seed_cols_flat,
+        *seed_cols_casc,
+    ]
+    rows: list[dict[str, Any]] = []
+
+    def _append_paired(section: str, stats_map: dict[str, dict[str, Any]]) -> None:
+        for metric, st in stats_map.items():
+            f_s = st["flat_branching"]
+            c_s = st["cascading_efe"]
+            row: dict[str, Any] = {
+                "section": section,
+                "metric": metric,
+                "higher_is_better": st["higher_is_better"],
+                "flat_mean": f_s["mean"],
+                "flat_std": f_s["std"],
+                "flat_min": f_s["min"],
+                "flat_max": f_s["max"],
+                "casc_mean": c_s["mean"],
+                "casc_std": c_s["std"],
+                "casc_min": c_s["min"],
+                "casc_max": c_s["max"],
+                "mean_diff": st["mean_diff"],
+                "pct_delta": "" if st["pct_delta"] is None else st["pct_delta"],
+                "ratio": "" if st["ratio"] is None else st["ratio"],
+                "casc_wins": st["directional_casc_wins"],
+                "total_seeds": st["total_seeds"],
+                "sign_flip_p_value": st["sign_flip_p_value"],
+                "boot_ci95_low": st["bootstrap_95_ci"][0],
+                "boot_ci95_high": st["bootstrap_95_ci"][1],
+            }
+            for s in seeds:
+                row[f"flat_s{s}"] = f_s["per_seed"][str(s)]
+                row[f"casc_s{s}"] = c_s["per_seed"][str(s)]
+            rows.append(row)
+
+    _append_paired("head_to_head", paired_stats)
+    _append_paired("ufr_seed_paired", ufr_paired_stats)
+
+    for metric, st in cascade_only_stats.items():
+        row = {
+            "section": "cascading_only",
+            "metric": metric,
+            "higher_is_better": "",
+            "flat_mean": 0.0,
+            "flat_std": 0.0,
+            "flat_min": 0.0,
+            "flat_max": 0.0,
+            "casc_mean": st["mean"],
+            "casc_std": st["std"],
+            "casc_min": st["min"],
+            "casc_max": st["max"],
+            "mean_diff": st["mean"],
+            "pct_delta": "",
+            "ratio": "",
+            "casc_wins": "",
+            "total_seeds": len(seeds),
+            "sign_flip_p_value": "",
+            "boot_ci95_low": "",
+            "boot_ci95_high": "",
+        }
+        for s in seeds:
+            row[f"flat_s{s}"] = 0.0
+            row[f"casc_s{s}"] = st["per_seed"][str(s)]
+        rows.append(row)
+
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def aggregate_5seed_results(
+    seeds: Sequence[int],
+    seed_summaries: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
+    """Compute exact 5-seed paired statistics, 15-elite pooled UFR stats, and cascade accounting."""
+    paired_stats: dict[str, dict[str, Any]] = {}
+    for idx_m, (mkey, hib) in enumerate(HEAD_METRICS_DIRECTION.items()):
+        c_vals = [float(seed_summaries[s]["head_to_head"]["cascading_efe"][mkey]) for s in seeds]
+        f_vals = [float(seed_summaries[s]["head_to_head"]["flat_branching"][mkey]) for s in seeds]
+        paired_stats[mkey] = _paired_metric_stats(
+            casc_vals=c_vals,
+            flat_vals=f_vals,
+            seeds=seeds,
+            higher_is_better=hib,
+            boot_seed=20261204 + idx_m,
+        )
+
+    # Seed-level paired UFR stats (5 paired observations, each = mean of Top-3 elites)
+    ufr_paired_stats: dict[str, dict[str, Any]] = {}
+    for idx_u, (ukey, hib) in enumerate(UFR_METRICS_DIRECTION.items()):
+        c_vals = [
+            float(seed_summaries[s]["ufr_top3_audit"]["cascading_efe"]["seed_means"][ukey])
+            for s in seeds
+        ]
+        f_vals = [
+            float(seed_summaries[s]["ufr_top3_audit"]["flat_branching"]["seed_means"][ukey])
+            for s in seeds
+        ]
+        ufr_paired_stats[ukey] = _paired_metric_stats(
+            casc_vals=c_vals,
+            flat_vals=f_vals,
+            seeds=seeds,
+            higher_is_better=hib,
+            boot_seed=20270000 + idx_u,
+        )
+
+    # Pooled 15-elite UFR stats (3 elites/seed x 5 seeds = 15 elites per arm)
+    pooled_ufr: dict[str, dict[str, Any]] = {}
+    for arm in ("flat_branching", "cascading_efe"):
+        elites: list[dict[str, Any]] = []
+        for s in seeds:
+            elites.extend(seed_summaries[s]["ufr_top3_audit"][arm]["per_elite"])
+        arm_summary: dict[str, Any] = {"num_elites": len(elites), "metrics": {}}
+        for ukey in UFR_METRICS_DIRECTION.keys():
+            vals = np.asarray([float(e[ukey]) for e in elites], dtype=np.float64)
+            arm_summary["metrics"][ukey] = {
+                "mean": float(vals.mean()) if vals.size else 0.0,
+                "std": float(vals.std(ddof=0)) if vals.size else 0.0,
+                "std_sample": float(vals.std(ddof=1)) if vals.size > 1 else 0.0,
+                "min": float(vals.min()) if vals.size else 0.0,
+                "max": float(vals.max()) if vals.size else 0.0,
+            }
+        arm_summary["worst_layerize_max_abs_diff"] = max(
+            (float(e["layerize_max_abs_diff"]) for e in elites), default=0.0
+        )
+        pooled_ufr[arm] = arm_summary
+
+    # Cascading-only accounting stats across all 5 seeds
+    cascade_only_stats: dict[str, dict[str, Any]] = {}
+    for ckey in CASCADE_ONLY_KEYS:
+        vals = [float(seed_summaries[s]["cascade_accounting"][ckey]) for s in seeds]
+        cascade_only_stats[ckey] = _summarize_array(vals, seeds)
+
+    # Paired burst-concept wins aggregated across all bursts of all seeds
+    total_paired_bursts = 0
+    casc_burst_concept_wins = 0
+    casc_burst_concept_deltas: list[float] = []
+    for s in seeds:
+        for row in seed_summaries[s].get("paired_burst_concepts", []):
+            delta = row.get("delta_u_detail_eot")
+            if delta is not None:
+                total_paired_bursts += 1
+                casc_burst_concept_deltas.append(float(delta))
+                if float(delta) > 0.0:
+                    casc_burst_concept_wins += 1
+
+    budget_check = {
+        "all_exact_budget_match": all(
+            bool(seed_summaries[s]["matched_eval_budget"]["exact_budget_match"]) for s in seeds
+        ),
+        "per_seed": {
+            str(s): seed_summaries[s]["matched_eval_budget"] for s in seeds
+        },
+    }
+
+    return {
+        "budget_verification": budget_check,
+        "paired_stats": paired_stats,
+        "ufr_paired_stats": ufr_paired_stats,
+        "ufr_pooled_elites": pooled_ufr,
+        "cascade_only_stats": cascade_only_stats,
+        "paired_burst_concepts_aggregate": {
+            "total_compared_burst_concepts": total_paired_bursts,
+            "casc_wins": casc_burst_concept_wins,
+            "win_rate": (
+                float(casc_burst_concept_wins / total_paired_bursts)
+                if total_paired_bursts > 0
+                else 0.0
+            ),
+            "mean_delta_u_detail_eot": (
+                float(np.mean(casc_burst_concept_deltas)) if casc_burst_concept_deltas else 0.0
+            ),
+            "std_delta_u_detail_eot": (
+                float(np.std(casc_burst_concept_deltas, ddof=0))
+                if casc_burst_concept_deltas
+                else 0.0
+            ),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Main Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Phase 12C 5-Seed Matched-Budget Cascading Exaptation vs. Flat Branching Experiment"
+    )
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument("--seeds", type=int, nargs="+", default=None)
+    parser.add_argument("--seed", type=int, default=None, help="Backward-compatible single-seed flag.")
+    parser.add_argument("--outer-gens", type=int, default=250)
+    parser.add_argument("--pop-size", type=int, default=48)
+    parser.add_argument("--num-parents", type=int, default=12)
+    parser.add_argument("--max-bursts", type=int, default=6)
+    parser.add_argument("--burst-gens", type=int, default=40)
+    parser.add_argument("--burst-pop", type=int, default=24)
+    parser.add_argument("--burst-parents", type=int, default=6)
+    parser.add_argument("--burst-threshold", type=float, default=0.022)
+    parser.add_argument("--min-burst-gen", type=int, default=20)
+    parser.add_argument("--burst-cooldown", type=int, default=20)
+    parser.add_argument("--num-threads", "--threads", dest="num_threads", type=int, default=3)
+    parser.add_argument("--poster-seed", type=int, default=42)
+    parser.add_argument("--poster-tile-size", type=int, default=512)
+    parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
+    parser.add_argument("--eval-only", action="store_true")
+    parser.add_argument("--replot-only", action="store_true", help="Reload saved seed_summary.json files, re-aggregate stats, and re-render figures.")
+    parser.add_argument("--force", action="store_true", help="Ignore cached per-seed results and re-run.")
+    args = parser.parse_args()
+
+    if args.seeds is not None:
+        seeds = [int(s) for s in args.seeds]
+    elif args.seed is not None:
+        seeds = [int(args.seed)]
+    else:
+        seeds = list(DEFAULT_SEEDS)
+
+    # Validate matched-evaluation-budget divisibility BEFORE running expensive evolution
+    per_burst_evals = int(args.burst_gens) * int(args.burst_pop)
+    if args.max_bursts > 0 and per_burst_evals % int(args.pop_size) != 0:
+        raise ValueError(
+            f"Budget mismatch: each burst uses burst_gens * burst_pop = {per_burst_evals} evals, "
+            f"which is not divisible by pop_size={args.pop_size} for exact matched-budget flat control."
+        )
+
+    device = resolve_device(args.device)
+    if device.type == "cpu":
+        torch.set_num_threads(int(args.num_threads))
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            pass
+
+    out_dir = _resolve_repo_path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    t_all = time.perf_counter()
+    print(
+        f"[Phase 12C 5-Seed] Starting Matched-Budget Cascading Exaptation Benchmark\n"
+        f"  seeds={seeds} | output_dir={_to_repo_rel_posix(out_dir)} | "
+        f"device={device} | num_threads={args.num_threads} (torch={torch.get_num_threads()}) | "
+        f"cpu_bf16=True | ViT-B/32",
+        flush=True,
+    )
+
+    # Load shared MultiBackboneEncoder & CLIP text embeddings ONCE across all seeds (skip in --replot-only)
+    seed_summaries: dict[int, dict[str, Any]] = {}
+    trajectories: dict[int, dict[str, list[dict[str, Any]]]] = {}
+
+    if args.replot_only:
+        for seed in seeds:
+            seed_dir = out_dir / f"seed_{seed}"
+            seed_summary_path = seed_dir / "seed_summary.json"
+            if not seed_summary_path.exists():
+                raise FileNotFoundError(f"--replot-only missing {seed_summary_path}")
+            seed_summaries[seed] = json.loads(seed_summary_path.read_text(encoding="utf-8"))
+            trajectories[seed] = {
+                "cascading_efe": _load_jsonl(seed_dir / "cascading_efe" / "metrics.jsonl"),
+                "flat_branching": _load_jsonl(seed_dir / "flat_branching" / "metrics.jsonl"),
+            }
+    else:
+        encoder = MultiBackboneEncoder(
+            dinov2_model_name=DINOV2_MODEL,
+            clip_model_name=CLIP_MODEL,
+            device=device,
+            dinov2_pooling="cls",
+            use_amp_bf16=True,
+            cpu_bf16=True,
+        )
+        text_cache = CLIPTextEncoderCache(model_name=CLIP_MODEL, device=device)
+        obj_text_embeds = text_cache.encode_texts(CONCRETE_CONCEPT_PROMPTS_64)
+        abs_text_embeds = text_cache.encode_texts(ABSTRACT_CONTROL_PROMPTS_10)
+        critics_cache: dict[str, DetailAwareEoTCritic] = {}
+
+        for seed in seeds:
+            s_res, s_traj = run_single_seed(
+                seed=seed,
+                args=args,
+                out_dir=out_dir,
+                device=device,
+                encoder=encoder,
+                text_cache=text_cache,
+                obj_text_embeds=obj_text_embeds,
+                abs_text_embeds=abs_text_embeds,
+                critics_cache=critics_cache,
+            )
+            seed_summaries[seed] = s_res
+            trajectories[seed] = s_traj
+
+    # Aggregate 5-seed statistics from raw floats
+    print("\n[Phase 12C 5-Seed] Aggregating paired statistics & 15-elite UFR summaries...", flush=True)
+    agg = aggregate_5seed_results(seeds=seeds, seed_summaries=seed_summaries)
+
+    # Render Publication Figures (Seed 42 512px Poster + 5-Seed Lineage & Paired Summary)
+    poster_seed = args.poster_seed if args.poster_seed in seed_summaries else seeds[0]
+    p_sum = seed_summaries[poster_seed]
+    p_flat_ckpt = _resolve_repo_path(p_sum["artifacts"]["flat_ckpt"])
+    p_casc_ckpt = _resolve_repo_path(p_sum["artifacts"]["cascading_ckpt"])
+    p_flat_arch, _, _ = _load_archive_from_ckpt(p_flat_ckpt)
+    p_casc_arch, _, _ = _load_archive_from_ckpt(p_casc_ckpt)
+
+    eval_renderer = CPPNRenderer(CPPNConfig(render_size=112, color_mode="hsv"), device=device)
+    poster_path = out_dir / "cascading_vs_flat_512.png"
+    lineage_path = out_dir / "cascading_lineage_graph.png"
+
+    print(
+        f"[Phase 12C 5-Seed] Rendering publication visuals "
+        f"(poster seed={poster_seed} @ {args.poster_tile_size}px)...",
+        flush=True,
+    )
+    render_cascading_vs_flat_poster(
+        flat_archive=p_flat_arch,
+        casc_archive=p_casc_arch,
+        flat_top8=p_sum["uniform_eval"]["flat_branching"]["top8_by_detail"],
+        casc_top8=p_sum["uniform_eval"]["cascading_efe"]["top8_by_detail"],
+        flat_eval=p_sum["uniform_eval"]["flat_branching"],
+        casc_eval=p_sum["uniform_eval"]["cascading_efe"],
+        agg_paired=agg["paired_stats"],
+        renderer=eval_renderer,
+        save_path=poster_path,
+        seed_label=poster_seed,
+        tile_size=int(args.poster_tile_size),
+        num_seeds=len(seeds),
+        total_evals=int(p_sum["matched_eval_budget"]["cascading_efe_evals"]),
+        outer_gens=int(p_sum["matched_eval_budget"]["cascading_efe_outer_gens"]),
+        flat_gens=int(p_sum["matched_eval_budget"]["flat_branching_outer_gens"]),
+        num_bursts=int(p_sum["matched_eval_budget"]["cascading_efe_num_bursts"]),
+    )
+
+    render_cascading_lineage_graph_5seed(
+        seed42_summary=p_sum,
+        seed_summaries=seed_summaries,
+        trajectories=trajectories,
+        paired_stats=agg["paired_stats"],
+        cascade_only_stats=agg["cascade_only_stats"],
+        seeds=seeds,
+        save_path=lineage_path,
+        pop_size=int(args.pop_size),
+    )
+
+    # Save summary.csv and summary.json (strictly repo-relative POSIX paths!)
+    csv_path = out_dir / "summary.csv"
+    _write_summary_csv(
+        csv_path=csv_path,
+        seeds=seeds,
+        paired_stats=agg["paired_stats"],
+        ufr_paired_stats=agg["ufr_paired_stats"],
+        cascade_only_stats=agg["cascade_only_stats"],
+    )
+
+    total_wall = float(time.perf_counter() - t_all)
+    cum_seed_wall = float(sum(float(seed_summaries[s].get("seed_wall_time_s", 0.0)) for s in seeds))
+    cum_evo_wall = float(
+        sum(
+            float(seed_summaries[s]["head_to_head"]["flat_branching"]["wall_time_s"])
+            + float(seed_summaries[s]["head_to_head"]["cascading_efe"]["wall_time_s"])
+            for s in seeds
+        )
+    )
+    combined_summary: dict[str, Any] = {
+        "experiment": "phase12c_cascading_exaptation_5seed",
+        "schema_version": SEED_SUMMARY_SCHEMA_VERSION,
+        "seeds": [int(s) for s in seeds],
+        "num_seeds": int(len(seeds)),
+        "clip_model": CLIP_MODEL,
+        "dinov2_model": DINOV2_MODEL,
+        "render_size": 112,
+        "color_mode": "hsv",
+        "cpu_bf16": True,
+        "torch_num_threads": int(args.num_threads),
+        "protocol": {
+            "outer_gens": int(args.outer_gens),
+            "pop_size": int(args.pop_size),
+            "num_parents": int(args.num_parents),
+            "max_bursts": int(args.max_bursts),
+            "burst_gens": int(args.burst_gens),
+            "burst_pop": int(args.burst_pop),
+            "burst_parents": int(args.burst_parents),
+            "burst_threshold": float(args.burst_threshold),
+            "min_burst_gen": int(args.min_burst_gen),
+            "burst_cooldown": int(args.burst_cooldown),
+        },
+        "total_wall_time_s": cum_seed_wall,
+        "cumulative_seed_wall_time_s": cum_seed_wall,
+        "cumulative_evo_wall_time_s": cum_evo_wall,
+        "last_invocation_wall_time_s": total_wall,
+        "budget_verification": agg["budget_verification"],
+        "paired_stats": agg["paired_stats"],
+        "ufr_paired_stats": agg["ufr_paired_stats"],
+        "ufr_pooled_elites": agg["ufr_pooled_elites"],
+        "cascade_only_stats": agg["cascade_only_stats"],
+        "paired_burst_concepts_aggregate": agg["paired_burst_concepts_aggregate"],
+        "per_seed": {
+            str(s): {
+                "seed": int(s),
+                "matched_eval_budget": seed_summaries[s]["matched_eval_budget"],
+                "head_to_head": seed_summaries[s]["head_to_head"],
+                "cascade_accounting": seed_summaries[s]["cascade_accounting"],
+                "burst_events": seed_summaries[s]["burst_events"],
+                "paired_burst_concepts": seed_summaries[s]["paired_burst_concepts"],
+                "top8_by_detail": {
+                    "flat_branching": seed_summaries[s]["uniform_eval"]["flat_branching"]["top8_by_detail"],
+                    "cascading_efe": seed_summaries[s]["uniform_eval"]["cascading_efe"]["top8_by_detail"],
+                },
+                "ufr_top3_seed_means": {
+                    "flat_branching": seed_summaries[s]["ufr_top3_audit"]["flat_branching"]["seed_means"],
+                    "cascading_efe": seed_summaries[s]["ufr_top3_audit"]["cascading_efe"]["seed_means"],
+                },
+                "ufr_top3_per_elite": {
+                    "flat_branching": seed_summaries[s]["ufr_top3_audit"]["flat_branching"]["per_elite"],
+                    "cascading_efe": seed_summaries[s]["ufr_top3_audit"]["cascading_efe"]["per_elite"],
+                },
+                "seed_summary_path": _to_repo_rel_posix(out_dir / f"seed_{s}" / "seed_summary.json"),
+            }
+            for s in seeds
+        },
+        "artifacts": {
+            "output_dir": _to_repo_rel_posix(out_dir),
+            "summary_json": _to_repo_rel_posix(out_dir / "summary.json"),
+            "summary_csv": _to_repo_rel_posix(csv_path),
+            "poster": _to_repo_rel_posix(poster_path),
+            "lineage_graph": _to_repo_rel_posix(lineage_path),
         },
     }
 
     summary_out = out_dir / "summary.json"
     summary_out.write_text(json.dumps(combined_summary, indent=2), encoding="utf-8")
 
-    # Print crisp final scoreboard
-    f_h = combined_summary["head_to_head"]["flat_branching"]
-    c_h = combined_summary["head_to_head"]["cascading_efe"]
-    ca = combined_summary["cascade_analysis"]
-    print("\n" + "=" * 78)
-    print("PHASE 12C MATCHED-BUDGET HEAD-TO-HEAD SUMMARY (17,760 EVALS EACH)")
-    print("=" * 78)
-    print(f"Flat Branching (370g): Niches={f_h['num_niches_2v_positive']} | "
-          f"Detail+={f_h['num_niches_detail_positive']} | "
-          f"Max u_det={f_h['archive_max_u_detail_eot']:+.4f} | "
-          f"Top8 u_det={f_h['top8_by_detail_mean_u_detail_eot']:+.4f} | "
-          f"Top8 Broad={f_h['top8_by_broad_mean_eot_margin']:+.4f} | "
-          f"DINO eRank(3k)={f_h['matched_3000_dino_erank']:.1f}")
-    print(f"Cascading EFE (250+6B): Niches={c_h['num_niches_2v_positive']} | "
-          f"Detail+={c_h['num_niches_detail_positive']} | "
-          f"Max u_det={c_h['archive_max_u_detail_eot']:+.4f} | "
-          f"Top8 u_det={c_h['top8_by_detail_mean_u_detail_eot']:+.4f} | "
-          f"Top8 Broad={c_h['top8_by_broad_mean_eot_margin']:+.4f} | "
-          f"DINO eRank(3k)={c_h['matched_3000_dino_erank']:.1f}")
-    print(f"Cross-Concept Cascades: {ca.get('num_final_top_cross_concept_niches', 0)} final #1-elite niches / "
-          f"{ca.get('num_final_any_cross_concept_niches', 0)} any-archive / "
-          f"{ca.get('num_all_time_cross_concept_niches', 0)} all-time | "
-          f"Burst-to-Burst Chains={ca.get('num_burst_to_burst_chains', 0)}")
-    print(f"Saved: {summary_out}")
-    print(f"Saved: {poster_path}")
-    print(f"Saved: {lineage_path}")
-    print(f"Total elapsed: {total_wall:.1f}s ({total_wall / 60.0:.1f} min)")
+    # Crisp final scoreboard
+    ps = agg["paired_stats"]
+    cs = agg["cascade_only_stats"]
+    print("\n" + "=" * 86)
+    print(f"PHASE 12C {len(seeds)}-SEED MATCHED-BUDGET HEAD-TO-HEAD SUMMARY")
+    print("=" * 86)
+    for mkey, label in (
+        ("archive_max_u_detail_eot", "Max u_detail_eot"),
+        ("top8_by_detail_mean_u_detail_eot", "Top-8 Mean u_detail_eot"),
+        ("top16_by_detail_mean_u_detail_eot", "Top-16 Mean u_detail_eot"),
+        ("archive_max_eot_margin", "Archive Max Broad EoT"),
+        ("num_niches_2v_positive", "2v-Positive Niches"),
+        ("eot_2v_survival_all_elites_frac", "2v EoT Survival (All)"),
+        ("subpixel_drop_all_elites_mean", "Subpixel Drop (All)"),
+        ("matched_3000_dino_erank", "Matched DINOv2 eRank"),
+        ("matched_3000_clip_erank", "Matched CLIP eRank"),
+        ("mean_late_revisit_rate", "Late Revisit Rate"),
+    ):
+        st = ps[mkey]
+        fm, fsd = st["flat_branching"]["mean"], st["flat_branching"]["std"]
+        cm, csd = st["cascading_efe"]["mean"], st["cascading_efe"]["std"]
+        pct = f"{st['pct_delta']:+.1f}%" if st["pct_delta"] is not None else "n/a"
+        print(
+            f"  {label:25s}: Casc {cm:+.4f}±{csd:.4f} vs Flat {fm:+.4f}±{fsd:.4f} "
+            f"| {pct:>7s} | wins={st['win_str']} | p={st['sign_flip_p_value']:.4f}"
+        )
+    print("-" * 86)
+    print(
+        f"  Bursts Triggered={cs['burst_triggered_count']['mean']:.2f}±{cs['burst_triggered_count']['std']:.2f} | "
+        f"Re-Injected={cs['burst_reinjected_count']['mean']:.2f} | "
+        f"Outer Cascades (All-Time)={cs['outer_cross_concept_cascades']['mean']:.1f}±{cs['outer_cross_concept_cascades']['std']:.1f} | "
+        f"Final #1 Outer={cs['final_top_outer_cross_concept_cascades']['mean']:.1f}±{cs['final_top_outer_cross_concept_cascades']['std']:.1f} | "
+        f"In-Burst Shifts={cs['in_burst_concept_shifts']['mean']:.2f}±{cs['in_burst_concept_shifts']['std']:.2f} | "
+        f"Chains={cs['burst_to_burst_chains']['mean']:.1f}±{cs['burst_to_burst_chains']['std']:.1f}"
+    )
+    print(f"  Exact Budget Match All Seeds: {agg['budget_verification']['all_exact_budget_match']}")
+    print(f"  Saved: {_to_repo_rel_posix(summary_out)}")
+    print(f"  Saved: {_to_repo_rel_posix(csv_path)}")
+    print(f"  Saved: {_to_repo_rel_posix(poster_path)}")
+    print(f"  Saved: {_to_repo_rel_posix(lineage_path)}")
+    print(f"  Total elapsed: {total_wall:.1f}s ({total_wall / 60.0:.1f} min)")
 
 
 if __name__ == "__main__":

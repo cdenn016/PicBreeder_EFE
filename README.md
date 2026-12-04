@@ -104,8 +104,8 @@ python scripts/run_kumar_alignment.py --workers 6
 
 ### Phase 9 & 10: Semantic Emergence Audit & EoT-Hardened Multi-Niche Branching EFE
 ```bash
-# Phase 9: 2,736-image pure-epistemic CLIP audit + 3-regime (Pure EFE vs. Broad Semantic EFE vs. Fixed-Goal Skull) benchmark
-python scripts/run_semantic_emergence.py --seed 42 --pop-size 48 --num-parents 12 --generations 100 --render-size 112 --jitter-views 1
+# Phase 9: 5-Seed Goal-Free Semantic Emergence vs. Fixed-Goal ("Seek a Skull") benchmark (5 seeds × 100 gens, 72,000 evals)
+python scripts/run_semantic_emergence.py --seeds 42 137 256 512 1024 --pop-size 48 --num-parents 12 --generations 100 --render-size 112 --jitter-views 1 --num-threads 3 --output-dir outputs/semantic_emergence_5seed
 
 # Phase 10A/B: EoT-Hardened Semantic EFE (ViT-B/32, 64 concrete concepts vs. 10 abstract/symmetry controls) + Multi-Niche Branching Archive
 python scripts/run_branching_efe.py --generations 120 --render-size 112 --pop-size 48 --num-parents 12 --seed 42 --output-dir outputs/phase10_branching
@@ -115,8 +115,8 @@ python scripts/run_branching_efe.py --generations 500 --render-size 112 --pop-si
 python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.yaml --generations 1000 --output-dir outputs/phase10_branching_vitb16_1000
 python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.yaml --generations 2000 --output-dir outputs/phase10_branching_vitb16_2000 --resume
 
-# Phase 10E: 3-Seed Controlled Phase 10 Ablation (No-BALD vs. No-EoT vs. Full EoT-EFE, 200 gens × 3 seeds)
-python scripts/run_phase10_ablation.py --resume
+# Phase 10E: 5-Seed Controlled Phase 10 Ablation (No-BALD vs. No-EoT vs. Full EoT-EFE, 5 seeds × 200 gens, 144,000 evals)
+python scripts/run_phase10_ablation.py --seeds 42 137 256 512 1024 --generations 200 --num-threads 3 --output-dir outputs/phase10_ablation_5seed --resume
 ```
 
 ### Phases 11 & 12A–C: Exaptation Bursts, Object UFR Showdown, Picbreeder Basis & Cascading Exaptation
@@ -130,13 +130,13 @@ python scripts/run_object_ufr_showdown.py
 # Phase 12B: Picbreeder-Exact [-1, 1] Basis (picbreeder_hsv, r=1.4, no abs) + 300-Gen Branching + 80-Gen Bursts
 python scripts/run_picbreeder_basis_branching.py
 
-# Phase 12C: Closed-Loop Cascading Exaptation vs. Matched-Budget (17,760 evals) Flat Branching Control
-python scripts/run_cascading_exaptation.py
+# Phase 12C: 5-Seed Closed-Loop Cascading Exaptation vs. Matched-Budget (17,760 evals/arm/seed, 177,600 total) Flat Branching Control
+python scripts/run_cascading_exaptation.py --seeds 42 137 256 512 1024 --num-threads 3 --output-dir outputs/phase12_cascading_5seed
 ```
 
 ### Phase 4: Controlled Multi-Seed Ablation Suite
 ```bash
-python scripts/run_ablations.py --seeds 42 137 --pop-size 48 --num-parents 12 --generations 100 --resume
+python scripts/run_ablations.py --seeds 42 137 256 512 1024 --pop-size 48 --num-parents 12 --generations 200 --num-threads 3 --output-dir outputs/ablations_5seed --resume
 ```
 
 ### Phase 5: Multi-Backbone Fusion & Spatial-Jitter Sweep
@@ -166,24 +166,26 @@ Both online Bayesian observers pass **all** mandatory Phase 3 invariants on `fac
 
 ---
 
-## 5. Phase 4 Controlled Ablation Results
+## 5. Phase 4 Controlled Ablation Results (5 Seeds × 200 Generations)
 
-Evaluated across **5 regimes × 2 seeds** (`seeds = [42, 137]`, strictly matched budget: `pop_size = 48`, `M = 12`, `generations = 100`, `112×112`, evaluated uniformly post-hoc in both frozen DINOv2 and frozen CLIP spaces; full analysis in [ABLATION_REPORT.md](ABLATION_REPORT.md)):
+Evaluated across **5 regimes × 5 seeds × 200 generations** (`seeds = [42, 137, 256, 512, 1024]`, **240,000** total CPPN evaluations across 25 runs; strictly matched budget: `pop_size = 48`, `M = 12`, `generations = 200`, `112×112`, `cpu_bf16 = True`, evaluated uniformly post-hoc in both frozen DINOv2 and frozen CLIP spaces; all 5-seed benchmark tables in this README report `mean ± sample SD [ddof=1, n=5]` computed directly from raw per-seed arrays; full analysis in [ABLATION_REPORT.md](ABLATION_REPORT.md), raw metrics in [`outputs/ablations_5seed/summary.json`](outputs/ablations_5seed/summary.json) and [`summary.csv`](outputs/ablations_5seed/summary.csv)):
 
-| Regime | Final DINOv2 Erank | Final DINOv2 KoLeo | Final CLIP Erank | Archive DINOv2 KoLeo | Final Mean Nodes | Final Mean Conns | Active Species | Mean Revisit ($\Delta t \ge 10$) |
+| Regime (5 Seeds × 200 Gens, `ddof=1`) | Final DINOv2 eRank ↑ | Final CLIP eRank ↑ | Uniform Arch. DINOv2 eRank ↑ | Uniform Arch. DINOv2 KoLeo ↑ | Final Hidden (Total) Nodes ↑ | Final Conns ↑ | Final 2-View Jitter Var ↓ | Mean Revisit ($\Delta t \ge 10$) ↓ |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `baseline_a_pixel_surprisal` | 17.71 ± 0.24 | −0.791 ± 0.033 | 18.04 ± 0.64 | −3.704 ± 0.136 | 12.32 ± 0.09 | 22.74 ± 0.11 | 9.0 ± 0.0 | 0.5380 ± 0.0472 |
-| `baseline_b_asal_knn` | 23.97 ± 0.66 | −0.427 ± 0.053 | **21.80 ± 1.18** | −2.790 ± 0.104 | 16.05 ± 0.80 | 32.50 ± 3.75 | 6.0 ± 2.0 | 0.0005 ± 0.0005 |
-| `baseline_c_no_replay` | 22.53 ± 1.36 | −0.500 ± 0.072 | 19.15 ± 0.86 | −1.941 ± 0.144 | 15.49 ± 0.86 | 27.82 ± 0.78 | 4.0 ± 1.0 | 0.0111 ± 0.0009 |
-| `full_ensemble_replay` | 23.27 ± 0.49 | −0.475 ± 0.029 | 16.98 ± 1.45 | −2.538 ± 0.008 | **20.80 ± 2.07** | **42.20 ± 6.72** | 4.5 ± 0.5 | 0.0051 ± 0.0023 |
-| **`full_rff_blr`** | **25.77 ± 0.22** | **−0.417 ± 0.025** | 17.39 ± 0.37 | **−0.525 ± 0.014** | 20.47 ± 1.74 | 39.84 ± 0.28 | 8.0 ± 1.0 | **0.0000 ± 0.0000** |
+| `baseline_a_pixel_surprisal` | 19.78 ± 0.86 | 17.33 ± 1.63 | 36.07 ± 2.54\* | −3.065 ± 0.083\* | 5.54 ± 2.17 (12.54) | 24.17 ± 5.55 | 0.00114 ± 0.00077† | 0.7641 ± 0.1123\* |
+| `baseline_b_asal_knn` | **26.71 ± 1.21** | **19.05 ± 2.90** | **98.86 ± 3.36** | −2.573 ± 0.086 | 14.25 ± 4.77 (21.25) | 61.36 ± 11.10 | 0.00825 ± 0.00287 | 0.0003 ± 0.0004 |
+| `baseline_c_no_replay` | 21.25 ± 2.50 | 16.35 ± 1.21 | 70.91 ± 2.02 | −1.339 ± 0.122 | 16.55 ± 4.13 (23.55) | 56.79 ± 6.89 | 0.00224 ± 0.00049 | 0.0182 ± 0.0033 |
+| `full_ensemble_replay` | 24.57 ± 0.83 | 17.31 ± 2.80 | 81.27 ± 1.48 | −1.777 ± 0.082 | 16.46 ± 4.56 (23.46) | 59.00 ± 13.12 | **0.00214 ± 0.00061** | 0.0075 ± 0.0036 |
+| **`full_rff_blr`** | 25.38 ± 1.03 | 18.41 ± 0.89 | 88.11 ± 2.37 | **−0.594 ± 0.044** | **18.18 ± 2.70 (25.18)** | **69.85 ± 6.42** | 0.00369 ± 0.00150 | **0.0002 ± 0.0002** |
+
+*\*Uniform DINOv2 archive scores for `baseline_a_pixel_surprisal` (native pixel-space archive: `29.94 ± 19.47` eRank, `−3.501 ± 0.172` KoLeo); native pixel revisit is `0.7641` (`0.3466 ± 0.0999` uniformly in DINOv2). †Baseline A's low jitter reflects stagnation on smooth gradient arches (`revisit = 0.764`), whereas among non-stagnating DINOv2 regimes all three spatial-jitter observers cut aliasing jitter `2.24×–3.85×` below `baseline_b_asal_knn`.*
 
 **Key Findings:**
-1. **Exact Multi-Scale RFF-BLR (`full_rff_blr`)** achieves **0.000 revisit rate**, highest final-population DINOv2 effective rank (**25.77**), vastly superior archive KoLeo uniformity (**−0.525** vs. −1.94 to −3.70), and clean noise-free stepping-stone lineages across 8.0 active species.
-2. **Stratified Replay** cuts neural revisit rate by **2.18×** (`0.0111 → 0.0051`) and boosts structural complexification by **+34.3% nodes** and **+51.7% connections**.
-3. **Aleatoric Jitter Suppression** prevents the high-frequency moiré/aliasing trap seen in ASAL $k$-NN (`baseline_b_asal_knn` Gen 66–88), revealing a classic texture-vs-structure trade-off on CLIP effective rank investigated further in Phase 5.
+1. **Exact Multi-Scale RFF-BLR (`full_rff_blr`)** dominates archive KoLeo uniformity on **5/5 seeds against every baseline** (`−0.594` vs. `−1.339` to `−3.065`, $p = 0.0625$, `2.11×–11.83×` larger nearest-neighbor spacing), achieves near-zero revisit rate (**`0.0002`**, only `2 / 11,400` post-lag picks; **`103.5×` lower** than `baseline_c` and **`43.0×` lower** than `full_ensemble_replay`, 5/5 seeds), drives the highest sustained CPPN complexification (**`18.18`** hidden / **`25.18`** total nodes, **`69.85`** connections, **`7.6 ± 3.4`** active species), and runs **`38.0%` faster** than neural RND (`124.7 ± 1.4 s` vs. `201.0 ± 6.5 s`, 5/5).
+2. **Causal Proof of the ASAL $k$-NN Aliasing Trade-Off:** `baseline_b_asal_knn` ($\alpha_{\text{jit}} = 0$) achieves slightly higher DINOv2 eRank (`+4.96%` final pop, `+10.87%` archive; independent CLIP eRank is statistically indistinguishable at `19.05 ± 2.90` vs. `18.41 ± 0.89`, $p = 0.6875$, with `3.24×` tighter SD for `full_rff_blr`) specifically by exploiting high-frequency pixel-aliasing static (`2.24×` higher jitter variance: `0.00825` vs. `0.00369`, `full_rff_blr` cuts jitter `−55.3%`, 4/5, CI excludes 0) while suffering `7.24×` worse archive crowding (`KoLeo = −2.573`).
+3. **Stratified Replay Effect (`full_ensemble_replay` vs. `baseline_c_no_replay`):** Across 5 seeds × 200 gens, 50/50 replay reliably cuts revisit rate **`2.41×`** (`0.0182 → 0.0075`, 5/5) and boosts final/archive DINOv2 eRank (`+15.6%` / `+14.6%`, 5/5), while hidden-node counts converge by Gen 200 (`16.46` vs. `16.55`).
 
-![Phase 4 Ablation Curves](outputs/ablations/figures/ablation_curves.png)
+![Phase 4 5-Seed Ablation Curves](outputs/ablations_5seed/figures/ablation_curves.png)
 
 ---
 
@@ -311,27 +313,35 @@ To eliminate the under-trained sparse-SGD confound and align strictly with Kumar
 
 ---
 
-## 12. Phase 9: Goal-Free Semantic Emergence vs. Fixed-Goal `"Seek a Skull"`
+## 12. Phase 9: 5-Seed Goal-Free Semantic Emergence vs. Fixed-Goal `"Seek a Skull"`
 
-Do recognizable objects emerge under pure epistemic BALD ($\lambda_{\text{prag}}=0$), and how does adding a **broad, target-free Active Inference pragmatic prior** compare to **fixed-goal objective search** (`"a drawing of a skull"`) on both recognizability and Kumar-exact UFR vs. FER structure? Full analysis in [SEMANTIC_EMERGENCE_REPORT.md](SEMANTIC_EMERGENCE_REPORT.md) and [`outputs/semantic_emergence/summary.json`](outputs/semantic_emergence/summary.json):
+Do recognizable objects emerge under pure epistemic BALD ($\lambda_{\text{prag}}=0$), and how does adding a **broad, target-free Active Inference pragmatic prior** compare to **fixed-goal objective search** (`"a drawing of a skull"`) on both recognizability and Kumar-exact UFR vs. FER structure? Full analysis in [SEMANTIC_EMERGENCE_REPORT.md](SEMANTIC_EMERGENCE_REPORT.md), raw 5-seed metrics in [`outputs/semantic_emergence_5seed/summary.json`](outputs/semantic_emergence_5seed/summary.json) and [`summary.csv`](outputs/semantic_emergence_5seed/summary.csv):
 
-- **Pure-Epistemic Archive Audit (`N = 2,736`):** Across all archived pure-epistemic genomes, frozen CLIP assigns a negative mean Objectness Margin (`-0.0297`, only `4.2%` positive). Pure epistemic BALD excels at shift-stable abstract geometry and proto-eyes/spirals, NOT recognizable skulls or butterflies (the #1 `"skull"` match across all 2,736 images is a solid black canvas, correctly rejected by `margin = -0.0051`).
-- **3-Regime Controlled Benchmark (100 gens, seed 42, `pop=48`, `M=12`, HSV, `112×112`):**
+- **Stage 1 Pure-Epistemic Archive Audit (`N = 2,736`, [`outputs/semantic_emergence/summary.json`](outputs/semantic_emergence/summary.json)):** Across all pre-existing pure-epistemic archives, frozen CLIP assigns a negative mean Objectness Margin (`−0.0297`, only `4.2%` positive). Pure epistemic BALD excels at shift-stable abstract geometry and radial proto-eyes/spirals, NOT recognizable skulls or butterflies (the #1 `"skull"` match across all 2,736 images is a solid black canvas, correctly rejected by `margin = −0.0051`).
+- **Stage 2 5-Seed Controlled 3-Regime Benchmark (`seeds = [42, 137, 256, 512, 1024]`, 3 regimes × 5 seeds × 100 gens = 15 runs, `72,000` evaluations, `pop=48`, `M=12`, HSV, `112×112`, `cpu_bf16=True`; `mean ± sample SD [ddof=1, n=5]`, `N = 25` diverse final-gen `LayerizedCPPN` elites audited per regime):**
 
-| Metric (100 Gens, 1,200 Winners) | Regime 1: Pure Epistemic EFE ($\lambda_{\text{prag}}=0$) | Regime 2: Broad Goal-Free Semantic EFE ($\lambda_{\text{prag}}=1.0$) | Regime 3: Fixed-Goal `"Seek a Skull"` ($\lambda_{\text{epi}}=0$) |
+| Metric (5 Seeds × 100 Gens, `ddof=1`) | `R1`: Pure Epistemic EFE ($\lambda_{\text{prag}}=0$) | `R2`: Broad Goal-Free Semantic EFE ($\lambda_{\text{prag}}=1.0$) | `R3`: Fixed-Goal `"Seek a Skull"` ($\lambda_{\text{epi}}=0$) |
 | :--- | ---: | ---: | ---: |
-| **Mean / Max Objectness Margin** | `-0.0293` / `+0.0197` | **`-0.0149`** / **`+0.0340`** | `-0.0217` / `+0.0279` |
-| **Positive Objectness (`margin > 0`, all / final)** | `4.1%` / `0.0%` | **`17.4%` (`4.3×`) / `25.0%`** | `8.5%` / `16.7%` |
-| **Distinct Concepts (`m > 0`)** | `8` | **`11`** | `10` *(final: `1`)* |
-| **DINOv2 / CLIP Archive eRank ($\uparrow$)** | `86.44` / `42.38` | **`87.25`** / **`47.83`** | `49.54` (`-43%`) / `44.95` |
-| **Late Revisit Rate (Gens 20–99, $\downarrow$)** | **`0.000`** | **`0.000`** | **`0.821`** *(stuck)* |
-| **Final Pop NEAT Complexity (`N / E / D`)** | `12.9 N / 30.2 E / D=6.1` | **`18.2 N / 40.6 E / D=7.3`** | `9.1 N / 15.6 E / D=3.6` *(frozen)* |
-| **Layerized Novel Maps (Top-5, $\downarrow$)** | `17.5%` | **`16.6%`** | `29.0%` |
-| **Top-1 Layer-Column Mid-Sweep Jitter ($\downarrow$)** | **`0.0006`** | **`0.0010`** | **`0.0078` (`13.0×` worse)** |
+| **Mean / Max Objectness Margin ($\uparrow$)** | `−0.0305 ± 0.0020` / `+0.0237 ± 0.0040` | **`−0.0164 ± 0.0033`** / **`+0.0334 ± 0.0078`** | `−0.0235 ± 0.0067` / `+0.0189 ± 0.0054` |
+| **Positive Objectness (`margin > 0`, $\uparrow$)** | `2.65% ± 0.88%` | **`13.22% ± 4.95%`** (`4.99×` R1, 5/5) | `6.08% ± 6.07%` |
+| **Distinct Positive Concepts / Seed (5-Seed Union)** | `6.0 ± 1.2` (`12`) | **`10.6 ± 3.4` (`16`)** | `5.2 ± 2.6` (`8`) |
+| **Max `"Skull"` CLIP Cosine** | `0.2418 ± 0.0098` | `0.2508 ± 0.0056` | **`0.2721 ± 0.0239`** *(0/5 recognizable skulls)* |
+| **DINOv2 / CLIP Archive eRank ($\uparrow$)** | `89.06 ± 3.77` / `44.69 ± 5.73` | **`92.58 ± 2.06`** / **`48.61 ± 3.58`** | `42.31 ± 21.20` (`−54.3%`) / `35.55 ± 17.64` |
+| **Late Revisit Rate (Gens 20–99, $\downarrow$)** | **`0.0000 ± 0.0000`** | **`0.0002 ± 0.0005`** | `0.7658 ± 0.1634` *(stuck on 5/5 seeds)* |
+| **Final Pop NEAT Complexity (`N / E / D`)** | `18.0 ± 1.5 / 36.0 ± 5.8 / D=6.4` | **`20.4 ± 1.4 / 44.7 ± 4.1 / D=8.0`** | `14.3 ± 4.5 / 28.4 ± 15.5 / D=5.8` |
+| **Top-1 5-View Raw Jitter (DINOv2 / CLIP, $\downarrow$)** | `0.00403 ± 0.00251` / `0.00034 ± 0.00020` | **`0.00319 ± 0.00245`** / **`0.00019 ± 0.00007`** | `0.01728 ± 0.01144` / `0.00828 ± 0.00678` |
+| **Layerized Novel Maps (Top-5 / Top-1, $\downarrow$)** | `16.14% ± 4.34%` / `16.51% ± 5.20%` | **`15.85% ± 2.99%`** / **`13.50% ± 4.14%`** | `25.64% ± 14.40%` / `31.13% ± 21.36%` |
+| **PCA Hidden Sym. $L_{\text{sym}}$ (Top-5 / Top-1, $\downarrow$)** | `1.340 ± 0.106` / `1.188 ± 0.066` | **`1.262 ± 0.269`** / **`1.145 ± 0.259`** | `1.461 ± 0.333` / `1.437 ± 0.438` |
+| **Layer-Col Sweep Straightness (Top-5, $\uparrow$)** | **`0.260 ± 0.036`** *(5/5 vs. R3)* | `0.218 ± 0.039` *(4/5 vs. R3)* | `0.193 ± 0.034` |
+| **Layer-Col Mid-Sweep Jitter (Top-5 / Top-1, $\downarrow$)** | **`0.00286 ± 0.00059`** / `0.00226 ± 0.00130` | `0.00357 ± 0.00127` / **`0.00153 ± 0.00100`** | `0.01004 ± 0.00775` / `0.01204 ± 0.01039` |
 
-Fixed-Goal `"Seek a Skull"` collapses into a **deceptive maroon U-cavity with a neon HSV rim** (`82.1%` late revisit rate, `13.0×` higher Top-1 sweep jitter, frozen at 9 nodes), whereas **Broad Goal-Free Semantic EFE** quadruples positive objectness yield (`4.3×`), maximizes DINOv2 & CLIP diversity with `0.0%` revisit, and preserves UFR internal compactness (`16.6%` novel hidden maps).
+Fixed-Goal `"Seek a Skull"` produces **0/5 human-recognizable skulls** across all five seeds—failing either into high-frequency chromatic moiré/neon texture exploits (Seeds 42, 137, 256, 512) or a completely solid black canvas (Seed 1024, `DINOv2 eRank = 5.6`), with **`76.6%`** late revisit (5/5), **`−54.3%`** DINOv2 eRank collapse (5/5), and **`43.6×` higher Top-1 raw CLIP jitter** / **`7.86×` higher Top-1 mid-sweep jitter** vs. `R2`. By contrast, **Broad Goal-Free Semantic EFE (`R2`)** multiplies positive objectness yield **`4.99×`** over `R1` (5/5, `p = 0.0625`), maximizes DINOv2 & CLIP archive diversity (`92.58 / 48.61`) with near-zero revisit (`0.0002`), and preserves compact UFR internals (`15.85%` Top-5 / `13.50%` Top-1 novel hidden maps, lowest PCA symmetry energy `1.262 / 1.145`).
 
-![Phase 9 Three Regimes Gallery](outputs/semantic_emergence/three_regimes_gallery.png)
+- **Phase 9 5-Seed Artifacts:** [Report](SEMANTIC_EMERGENCE_REPORT.md) · [3×5 Peak Gallery](outputs/semantic_emergence_5seed/three_regimes_gallery.png) · [5-Seed UFR & Diversity Comparison](outputs/semantic_emergence_5seed/ufr_vs_goal_comparison.png) · [Summary JSON](outputs/semantic_emergence_5seed/summary.json) · [Summary CSV](outputs/semantic_emergence_5seed/summary.csv)
+
+![Phase 9 5-Seed Three Regimes Gallery](outputs/semantic_emergence_5seed/three_regimes_gallery.png)
+
+![Phase 9 5-Seed UFR vs. Goal Comparison](outputs/semantic_emergence_5seed/ufr_vs_goal_comparison.png)
 
 ---
 
@@ -386,35 +396,38 @@ Scaling Phase 10's CPU BF16 branching evolution from `120` → `500` generations
 
 ![Phase 10D 2000-Gen ViT-B/16 Top-12 Multi-Part Showcase](outputs/phase10_branching_vitb16_2000/top12_multipart_512.png)
 
-### Phase 10E: 3-Seed Controlled Phase 10 Ablation (No-BALD vs. No-EoT vs. Full EoT-EFE)
+### Phase 10E: 5-Seed Controlled Phase 10 Ablation (No-BALD vs. No-EoT vs. Full EoT-EFE)
 
-To causally isolate **DINOv2 BALD epistemic repulsion** and **Expectation-over-Transformations (EoT) pragmatic hardening** from the 64-concept `MultiNicheBranchingArchive` itself, we ran a matched **3-regime × 3-seed (`[42, 137, 256]`) × 200-generation** controlled ablation (`9` runs, `86,400` total evaluations, CPU BF16, `ViT-B/32`, `112×112`, `pop_size=48`, `M=12`, HSV, `jitter_views=1`) holding the branching archive and CPPN-NEAT configuration strictly identical, evaluated uniformly under the same 2-view EoT evaluator, a 5-view spatial-jitter stress test, archive eRank/KoLeo, late revisit rate, and a Kumar-exact `LayerizedCPPN` UFR audit (`9` diverse elites/regime, `27` total; full report in [PHASE10_ABLATION_REPORT.md](PHASE10_ABLATION_REPORT.md), raw summary in [`outputs/phase10_ablation/summary.json`](outputs/phase10_ablation/summary.json), CLI [`scripts/run_phase10_ablation.py`](scripts/run_phase10_ablation.py)):
+To causally isolate **DINOv2 BALD epistemic repulsion** and **Expectation-over-Transformations (EoT) pragmatic hardening** from the 64-concept `MultiNicheBranchingArchive` itself on the clean post-Wave 2/3 codebase, we ran a matched **3-regime × 5-seed (`[42, 137, 256, 512, 1024]`) × 200-generation** controlled ablation (`15` runs, **`144,000`** total evaluations, CPU BF16, `ViT-B/32`, `112×112`, `pop_size=48`, `M=12`, HSV, `jitter_views=1`) holding the branching archive and CPPN-NEAT configuration strictly identical, evaluated uniformly under 2-view EoT, 5-view spatial-jitter stress, multi-scale (`64/112/224`) invariance, `u_detail_eot`, clone clustering, archive eRank/KoLeo, late revisit rate, and a Kumar-exact `LayerizedCPPN` UFR audit (`15` diverse elites/regime, `45` total, all lossless $\le 7.33\times 10^{-6}$; table reports 5-seed `mean ± sample SD [ddof=1, n=5]` computed directly from raw per-seed arrays; full report in [PHASE10_ABLATION_REPORT.md](PHASE10_ABLATION_REPORT.md), raw summary in [`outputs/phase10_ablation_5seed/summary.json`](outputs/phase10_ablation_5seed/summary.json) and [`summary.csv`](outputs/phase10_ablation_5seed/summary.csv), CLI [`scripts/run_phase10_ablation.py`](scripts/run_phase10_ablation.py)):
 
-| Metric (3-Seed `mean ± std`, 200 Gens) | Control A: No-BALD ($\lambda_{\text{epi}}=0$, EoT) | Control B: No-EoT (BALD, 1-View) | **Full EoT-EFE** ($\lambda_{\text{epi}}=1$, EoT) | Full vs. A (Wins) | Full vs. B (Wins) |
+| Metric (5-Seed `mean ± SD [ddof=1]`, 200 Gens) | Control A: No-BALD ($\lambda_{\text{epi}}=0$, EoT) | Control B: No-EoT (BALD, 1-View) | **Full EoT-EFE** ($\lambda_{\text{epi}}=1$, EoT) | Full vs. A (Wins) | Full vs. B (Wins) |
 | :--- | ---: | ---: | ---: | :---: | :---: |
-| **Uniform 2-View EoT Positive Niches (of 64)** | `35.3 ± 9.0` | **`37.3 ± 0.5`** | `36.7 ± 5.9` | 2/3 | 1/3 |
-| **Uniform 2-View EoT Elite Survival ($\uparrow$)** | **`100.0% ± 0.0%`** | `95.5% ± 1.5%` | **`100.0% ± 0.0%`** | 3 ties | **3/3** |
-| **5-View EoT Stress Elite Survival ($\uparrow$)** | `99.1% ± 1.2%` | `94.2% ± 2.4%` | **`99.3% ± 0.5%`** | 1/3 (1 tie) | **3/3** |
-| **Archive Mean Top-Niche 2-View EoT Margin ($\uparrow$)** | **`+0.0181 ± 0.0023`** | `+0.0152 ± 0.0012` | `+0.0172 ± 0.0005` | 1/3 | **3/3** |
-| **Top-8 Diverse Mean 2-View EoT Margin ($\uparrow$)** | **`+0.0335 ± 0.0035`** | `+0.0302 ± 0.0015` | `+0.0321 ± 0.0010` | 1/3 | **3/3** |
-| **5-View Stress Mean Archive EoT Margin ($\uparrow$)** | **`+0.0158 ± 0.0023`** | `+0.0121 ± 0.0007` | `+0.0147 ± 0.0002` | 1/3 | **3/3** |
-| **Sub-Pixel Margin Drop (1v→2v / 1v→5v, $\downarrow$)** | **`0.00013` / `0.00045`** | `0.00088` / `0.00132` | `0.00037` / `0.00069` | 0/3 | **3/3** (`2.36×` / `1.90×`) |
-| **Final DINOv2 Archive eRank ($\uparrow$)** | `50.53 ± 22.78` | `104.91 ± 0.55` | **`105.19 ± 1.14`** | **3/3** (`2.08×`) | 2/3 |
-| **Final CLIP Archive eRank ($\uparrow$)** | `24.35 ± 8.85` | **`61.71 ± 1.36`** | `57.44 ± 2.70` | **3/3** (`2.36×`) | 1/3 |
-| **Mean Late Revisit Rate ($\Delta t \ge 10$, $\downarrow$)** | `0.2791 ± 0.2908` | **`0.0003 ± 0.0002`** | **`0.0003 ± 0.0002`** | **3/3** (`~955×`) | 1/3 (1 tie) |
-| **UFR Novel Latent Map Fraction (9 Elites, $\uparrow$)** | `27.8% ± 11.6%` | `22.3% ± 8.6%` | **`29.0% ± 8.7%`** | 2/3 | **3/3** |
-| **UFR Active Mid-Sweep Jitter (9 Elites, $\downarrow$)** | `0.0083 ± 0.0048` | `0.0043 ± 0.0031` | **`0.0037 ± 0.0016`** | 2/3 (`2.24×`) | 2/3 |
-| **Final Mean Topology (`N / E / D`)** | `15.9 / 33.6 / 6.2` | `17.3 / 30.7 / 6.4` | **`12.1 / 23.0 / 4.6`** | — | — |
+| **Uniform 2v EoT Positive Niches (of 64) ↑** | `28.8 ± 6.4` | **`39.6 ± 3.9`** | `39.0 ± 5.6` | **5/5** (`1.35×`, `p=0.0625`) | 1/5 (1t) |
+| **Uniform 2v EoT Elite Survival % (FP Rate) ↑** | `99.53% ± 1.05%` (`0.47%`) | `98.73% ± 0.97%` (`1.27%`) | **`99.82% ± 0.40%`** (**`0.18%`**) | 1/5 (3t) | **4/5 (1t)** (`7.06×` ↓ FP) |
+| **5v Stress Elite Survival % ↑** | `98.14% ± 2.39%` | `98.11% ± 1.27%` | **`98.44% ± 0.67%`** | 3/5 | 2/5 |
+| **Sub-Pixel Drop (Archive 1v→2v / Top-8 1v→2v) ↓** | **`0.00011`** / **`−0.00015`** | `0.00063` / `0.00119` | `0.00035` / `0.00037` | 2/5 / 2/5 | **4/5** (`1.81×`) / **4/5** (`3.24×`) |
+| **Sub-Pixel Drop (Archive 1v→5v) / Top-8 MS Worst ↓** | **`0.00030`** / **`0.00155`** | `0.00098` / `0.00446` | `0.00061` / `0.00297` | 2/5 / 1/5 | **4/5** (`1.62×`) / **4/5** (`1.50×`) |
+| **Mean / Max Top-8 `u_detail_eot` ↑** | `+0.0143` / `+0.0351` | **`+0.0209`** / `+0.0413` | `+0.0146` / **`+0.0426`** | 3/5 / **4/5** (`+21.4%`) | 1/5 / 2/5 |
+| **Final DINOv2 Archive eRank ↑** | `52.56 ± 20.11` | **`104.85 ± 2.50`** | `102.87 ± 1.59` | **5/5** (`1.96×`, `p=0.0625`) | 1/5 |
+| **Final CLIP Archive eRank ↑** | `28.07 ± 11.41` | `57.41 ± 2.30` | **`59.34 ± 2.25`** | **5/5** (`2.11×`, `p=0.0625`) | **4/5** (`+3.4%`) |
+| **Mean Late Revisit Rate ($\Delta t \ge 10$) ↓** | `0.1810 ± 0.1502` | **`0.0000 ± 0.0000`** | `0.00026 ± 0.00039` | **5/5** (`687.7×` ↓, `p=0.0625`) | 0/5 (3t) |
+| **Top-8 Unique CLIP (`@0.90`) / Strict DINO (`@0.80`) ↑** | `4.0 ± 2.3` / `7.2 ± 1.3` | **`6.4 ± 2.1`** / **`8.0 ± 0.0`** | **`6.4 ± 1.5`** / **`8.0 ± 0.0`** | **4/5** (`1.60×`) / 2/5 (3t) | 2/5 / 5 ties |
+| **Final Pop Topology (`N / E / D`)** | `11.1 ± 1.3 / 16.7 ± 2.4 / 4.1` | `20.2 ± 6.5 / 41.9 ± 18.6 / 7.0` | **`18.7 ± 2.4 / 35.0 ± 7.1 / 6.8`** | **5/5** (`1.69× N, 2.10× E`) | `2.6×` tighter `E` SD |
+| **UFR Absolute Novel Maps (15 Elites, 5-Seed SD) ↑** | `3.40 ± 1.14` (`28.9%`\*) | **`7.47 ± 2.64`** (`19.3%`) | `7.13 ± 1.37` (`20.4%`) | **5/5** (`2.10×`, `p=0.0625`) | 2/5 |
+| **UFR PCA Hidden Sym. $L_{\text{sym}}$ (5-Seed SD) ↓** | `1.163 ± 0.111` | `1.317 ± 0.146` | **`1.164 ± 0.167`** | 2/5 | **5/5** (`−11.6%`, `p=0.0625`) |
+| **UFR Active Straightness / Mid-Jitter (5-Seed SD)** | `0.219 ± 0.034` / `0.0033 ± 0.0010` | `0.223 ± 0.044` / `0.0044 ± 0.0013` | `0.201 ± 0.053` / `0.0050 ± 0.0012` | 2/5 / 1/5 | 2/5 / 2/5 |
+
+*\*`Control A`'s `28.9%` novel-map fraction reflects frozen shallow `3.6`-hidden-node graphs (`3.40` novel maps), whereas both BALD regimes build deep hierarchical circuits (`9.7–9.8` hidden nodes, `2.10×` more novel maps) while keeping high Kumar UFR compactness (`19%–20%`).*
 
 **Orthogonal Causal Takeaway:** Neither component is redundant—they act along **orthogonal axes**:
-1. **BALD drives anti-collapse exploration (`Full` vs. `Control A: No-BALD`):** Without BALD, the 64-concept branching archive alone collapses into homogeneous stylistic clones (`6/8` Top-8 Seed 42 elites share one pale-pink contour lineage; Seed 137 collapses to `69.0%` revisit rate and DINOv2 eRank `20.4`). Adding BALD boosts DINOv2 eRank **2.08×** (`105.19` vs. `50.53`, 3/3 seeds), boosts CLIP eRank **2.36×** (`57.44` vs. `24.35`, 3/3 seeds), cuts late revisit rate **~955×** (`0.0003` vs. `0.2791`, 3/3 seeds), and cuts UFR mid-sweep spatial jitter **2.24×** (`0.0037` vs. `0.0083`), trading a small amount of raw Top-8 EoT margin (`+0.0321` vs. `+0.0335`) spent on exploration rather than pure pragmatic hill-climbing.
-2. **EoT drives shift-invariant semantic fidelity & compact UFR representations (`Full` vs. `Control B: No-EoT`):** Single-view CLIP admits `~4.5%` false-positive elites that fail a single 0.5 px shift (`95.5%` 2-view / `94.2%` 5-view survival). EoT hardening achieves **100.0%** 2-view and **99.3%** 5-view survival (3/3 seeds), **+13.6%** higher mean top-niche 2-view EoT margin and **+21.2%** higher 5-view stress margin (3/3 seeds), **2.36×** smaller 2-view sub-pixel margin drop (`0.00037` vs. `0.00088`, 3/3 seeds), **+6.7 pp** higher UFR novel latent map fraction (3/3 seeds), and leaner topologies (`12.1 N / 23.0 E` vs. `17.3 N / 30.7 E`), while tying on raw niche count (`36.7` vs. `37.3`) and DINOv2 eRank (`105.19` vs. `104.91`).
+1. **BALD drives anti-collapse exploration & complexification (`Full` vs. `Control A: No-BALD`):** Without BALD, the 64-concept branching archive stagnates on shallow `11.1`-node smooth contours (`7.7%–44.6%` revisit across all 5 seeds; Seed 512 collapses to DINOv2 eRank `17.2`; Seeds 256/1024 collapse to `2–3/8` Top-8 DINOv2 visual clusters). Adding BALD unanimously (**5/5 seeds**, $p = 0.0625$) lifts EoT-verified niches **`1.35×`** (`39.0` vs. `28.8`), DINOv2 eRank **`1.96×`** (`102.87` vs. `52.56`), CLIP eRank **`2.11×`** (`59.34` vs. `28.07`), cuts late revisit **`687.7×`** (`0.00026` vs. `0.1810`), doubles active connections (`35.0` vs. `16.7`) and UFR novel maps (`7.13` vs. `3.40`), and cuts Top-8 pairwise CLIP cosine on 5/5 seeds.
+2. **CLIP EoT acts as a precision shift/multi-scale stabilizer & hidden-symmetry regularizer (`Full` vs. `Control B: No-EoT`):** Even with DINOv2 `alpha_jit=2.0` already protecting `Control B` on clean post-Wave-2 DAGs, adding CLIP EoT cuts 2-view archive false positives **`7.06×`** (`0.18%` vs. `1.27%`, 4/5 + 1t, CI excludes 0), cuts Top-8 2-view sub-pixel margin drop **`3.24×`** (`0.00037` vs. `0.00119`, 4/5, CI excludes 0), cuts archive 2v/5v and Top-8 multi-scale drops **`1.50×–1.81×`** (4/5), boosts CLIP archive eRank (`+3.4%`, 4/5, CI excludes 0), lowers UFR PCA hidden symmetry energy $L_{\text{sym}}$ on **5/5 seeds** (`−11.6%`, `p = 0.0625`, CI excludes 0), and tightens edge-count SD **`2.6×`**, with an honest trade-off on coarse `ViT-B/32` `top8_mean_u_detail_eot` (`+0.0146` vs. `+0.0209`) where `gamma_amb=50` mildly damps high-contrast edges.
 
-- **Phase 10E Artifacts:** [Ablation Report](PHASE10_ABLATION_REPORT.md) · [3-Seed Curves](outputs/phase10_ablation/phase10_ablation_curves.png) · [Seed 42 Top-8 Elite Comparison](outputs/phase10_ablation/phase10_ablation_showcases_seed42.png) · [Summary JSON](outputs/phase10_ablation/summary.json) · [Runner CLI](scripts/run_phase10_ablation.py)
+- **Phase 10E 5-Seed Artifacts:** [Ablation Report](PHASE10_ABLATION_REPORT.md) · [5-Seed Curves](outputs/phase10_ablation_5seed/phase10_ablation_curves.png) · [Seed 42 Top-8 Elite Comparison](outputs/phase10_ablation_5seed/phase10_ablation_showcases_seed42.png) · [Summary JSON](outputs/phase10_ablation_5seed/summary.json) · [Summary CSV](outputs/phase10_ablation_5seed/summary.csv) · [Runner CLI](scripts/run_phase10_ablation.py)
 
-![Phase 10E 3-Seed Controlled Ablation Curves](outputs/phase10_ablation/phase10_ablation_curves.png)
+![Phase 10E 5-Seed Controlled Ablation Curves](outputs/phase10_ablation_5seed/phase10_ablation_curves.png)
 
-![Phase 10E Seed 42 Top-8 Elite Showcase Comparison](outputs/phase10_ablation/phase10_ablation_showcases_seed42.png)
+![Phase 10E Seed 42 Top-8 Elite Showcase Comparison](outputs/phase10_ablation_5seed/phase10_ablation_showcases_seed42.png)
 
 ---
 
@@ -472,25 +485,30 @@ Testing Kumar et al. (2025, App. A.1–A.2)'s zero-centered `[-1, 1]` basis agai
 
 ![Phase 12B Picbreeder Basis Exapted Poster](outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png)
 
-### 15.3 Phase 12C: Closed-Loop Cascading Exaptation (`17,760` Matched Evals)
-Closing the Two-Timescale Active Inference loop automatically (`src/efe_picbreeder/engine/cascading_exaptation.py`, CLI [`scripts/run_cascading_exaptation.py`](scripts/run_cascading_exaptation.py)), comparing **250 outer gens + 6 automatic 40-gen bursts** (`cascading_efe`) against a **370-gen flat branching control** (`flat_branching`) at an exact matched budget of **`17,760` CPPN evaluations** ([PHASE12C_CASCADING_REPORT.md](PHASE12C_CASCADING_REPORT.md), [`outputs/phase12_cascading/summary.json`](outputs/phase12_cascading/summary.json)):
+### 15.3 Phase 12C: 5-Seed Closed-Loop Cascading Exaptation (`17,760` Matched Evals / Arm / Seed)
+Closing the Two-Timescale Active Inference loop automatically (`src/efe_picbreeder/engine/cascading_exaptation.py`, CLI [`scripts/run_cascading_exaptation.py`](scripts/run_cascading_exaptation.py)) on the post-Wave-1 codebase across **5 matched seeds (`[42, 137, 256, 512, 1024]`, 10 runs, `177,600` total evaluations)**, comparing **250 outer gens + 6 automatic 40-gen bursts** (`cascading_efe`) against a **370-gen flat branching control** (`flat_branching`) at an exact matched budget of **`17,760 == 17,760` evaluations/seed** (`mean ± sample SD [ddof=1, n=5]` computed directly from raw per-seed arrays; full analysis in [PHASE12C_CASCADING_REPORT.md](PHASE12C_CASCADING_REPORT.md), raw summary in [`outputs/phase12_cascading_5seed/summary.json`](outputs/phase12_cascading_5seed/summary.json) and [`summary.csv`](outputs/phase12_cascading_5seed/summary.csv)):
 
-| Metric (Exact Matched `17,760` Evals, `ViT-B/32`, Seed 42) | `flat_branching` (370g, 0 Bursts) | **`cascading_efe`** (250g + 6 Bursts) | Delta |
-| :--- | ---: | ---: | ---: |
-| **Archive Max `u_detail_eot` ($\uparrow$)** | `+0.0525` | **`+0.0709`** | **`+35.0%`** |
-| **Top-8 Mean `u_detail_eot` ($\uparrow$)** | `+0.0353` | **`+0.0406`** | **`+14.8%`** |
-| **Human-Recognizable Top-8 Forms ($\uparrow$)** | `3 / 8` | **`6 / 8`** | **`2.0×`** |
-| **Top-3 UFR Col-Sweep Straightness ($\uparrow$)** | `0.145 ± 0.021` | **`0.199 ± 0.078`** | **`+37.0%`** |
-| **Top-3 UFR Min ID Retention / Mid-Jitter** | `0.653` / `0.0043` | **`0.717`** / **`0.0041`** | **`+9.8%`** / tighter |
-| **Cross-Concept Cascade Niches (Final `#1` / Multi-Hop Chains)** | `0` / `0` | **`40 / 45`** / **`6` chains** | **`+40`** / **`+6`** |
-| **Raw Positive Niches / Matched DINOv2 eRank** | **`50`** / **`110.26`** | `45` / `107.80` | `-5` / `-2.45` *(honest breadth trade-off)* |
+| Metric (5-Seed `mean ± SD [ddof=1]`, Exact `17,760` Evals/Arm/Seed) | `flat_branching` (370g, 0 Bursts) | **`cascading_efe`** (250g + 6 Bursts) | Delta & Paired Wins |
+| :--- | ---: | ---: | :--- |
+| **Archive Max `u_detail_eot` ($\uparrow$)** | `+0.0539 ± 0.0047` | **`+0.0566 ± 0.0136`** | **`+4.97%`** (`3/5`) |
+| **Top-8 / Top-16 Mean `u_detail_eot` ($\uparrow$)** | `+0.0340 ± 0.0014` / `+0.0269 ± 0.0015` | **`+0.0364 ± 0.0067`** / **`+0.0273 ± 0.0054`** | **`+7.03%`** (`3/5`) / **`+1.47%`** (`3/5`) |
+| **Paired Burst-Targeted Concepts (All 5 Seeds)** | — | **`28/30` bursts positive** (`+0.0242 ± 0.0058`) | Beats Flat **`25/29` (`86.2%`)** |
+| **Post-Fix Outer Cross-Concept Cascades (All-Time / `#1`)** | `0` / `0` | **`41.8 ± 4.6`** / **`34.6 ± 6.5`** (`80.1%`) | **`5/5`** (`0.0` `#1` in-burst shifts) |
+| **Non-B1 `#1` Outer Cascades (B2–B6 / B4–B6) & Chains** | `0` / `0` | **`31.2 ± 7.9`** (`20.6 ± 11.0`) / **`4.0 ± 3.4`** (`20`) | `5/5` / `4/5` |
+| **In-Burst Concept Shifts (Separated Post-Wave-1)** | `0` | **`0.6 ± 0.9`** (`3/30` bursts; `0.0 ± 0.0` `#1`) | Cleanly isolated |
+| **Mean Late Revisit Rate ($\Delta t \ge 10$, $\downarrow$)** | `0.00074 ± 0.00034` | **`0.00014 ± 0.00019`** | **`−81.25%`** (`5.33×` ↓, `4/5`, CI < 0) |
+| **2v-Pos Niches / Matched-3k DINO & CLIP eRank** | **`47.0 ± 2.1`** / **`109.00 ± 1.43` & `60.63 ± 2.53`** | `43.0 ± 3.4` / `104.75 ± 2.83` & `56.65 ± 2.36` | `−8.5%` / `−3.9% & −6.6%` *(breadth trade-off)* |
+| **Top-3 UFR Novel Latent Map Fraction (15 Elites/Arm, $\uparrow$)** | `18.92% ± 2.95%` | **`26.09% ± 3.14%`** | **`+37.91%`** (**`5/5`**, `p=0.0625`, CI > 0) |
+| **Top-3 UFR Active Col-Sweep Straightness ($\uparrow$)** | `0.1858 ± 0.0303` | **`0.2299 ± 0.0651`** | **`+23.72%`** (**`4/5`**, CI > 0) |
+| **Top-3 UFR Active Mid-Sweep Jitter ($\downarrow$)** | `0.00736 ± 0.00277` | **`0.00401 ± 0.00076`** | **`−45.56%`** (**`1.84×` ↓**, `4/5`, CI < 0) |
+| **Top-3 UFR Anti-Bloat (`Hidden N / Active E / Depth / Params`, $\downarrow$)** | `12.0 ± 5.4 / 38.5 ± 16.9 / 6.6 ± 1.8 / 546.9 ± 417.0` | **`6.1 ± 1.0 / 25.1 ± 5.1 / 4.9 ± 0.9 / 208.7 ± 50.5`** | **`−49.4%` (`5/5`) / `−34.8%` / `−26.3%` / `2.62×` ↓** |
 
-- **Cascading Exaptation in Action:** **`40/45`** final `#1` archive elites descended from an earlier burst-refined elite of a *different* concept, including genuine late-stage multi-hop chains (`sword → pumpkin → frog → bat`, `sword → pumpkin → human face → bell`), doubling Top-8 human recognizability (**`6/8` vs. `3/8`**: `frog`, `lighthouse`, `human face`, `bell`, `eye`, `bat`) and boosting UFR straightness **+37%** with zero topology bloat (`14.0N/22.0E/D4.7` vs. `12.7N/21.7E/D4.7`).
-- **Artifacts:** [Phase 12C Report](PHASE12C_CASCADING_REPORT.md) · [Cascading vs. Flat 512×512 Comparison](outputs/phase12_cascading/cascading_vs_flat_512.png) · [Cascading Lineage Graph](outputs/phase12_cascading/cascading_lineage_graph.png)
+- **Clean Post-Fix Cascading Exaptation & UFR Anti-Bloat:** After separating rare in-burst concept shifts (`3/30` bursts total; **`0.0`** final `#1` shift elites), **`34.6 ± 6.5`** final `#1` archive elites/seed (`80.1%` of occupied niches; **`31.2 ± 7.9`** strictly excluding Burst #1) are verified outer-loop cross-concept descendants of earlier burst-refined ancestors across **`20`** multi-hop burst-to-burst chains. Across all `30` bursts, `28/30` improved `u_detail_eot` and beat Flat on **`25/29` (`86.2%`)** paired burst-targeted concepts (archive-wide Top-8 `u_detail_eot` leads `+16.8%–25.6%` on 3/5 seeds while Seed 137 reveals an archive broad-margin eviction dip). Most decisively, across all 30 lossless `LayerizedCPPN` audits ($\le 3.76\times 10^{-6}$), `cascading_efe` cuts hidden nodes in half (**`−49.4%`, 5/5**), trims dense parameters **`2.62×`**, boosts UFR novel map efficiency **`+37.9%` (5/5)**, lifts sweep straightness **`+23.7%` (4/5)**, and cuts mid-sweep jitter **`1.84×` (4/5)**, while paying a modest `−4.0`-niche / `−3.9%` DINOv2 eRank breadth cost for the `32.4%` burst budget.
+- **Phase 12C 5-Seed Artifacts:** [Phase 12C Report](PHASE12C_CASCADING_REPORT.md) · [Seed 42 Cascading vs. Flat 512×512 Comparison](outputs/phase12_cascading_5seed/cascading_vs_flat_512.png) · [5-Seed Lineage Graph & Paired Slopegraphs](outputs/phase12_cascading_5seed/cascading_lineage_graph.png) · [Summary JSON](outputs/phase12_cascading_5seed/summary.json) · [Summary CSV](outputs/phase12_cascading_5seed/summary.csv)
 
-![Phase 12C Cascading vs Flat Comparison](outputs/phase12_cascading/cascading_vs_flat_512.png)
+![Phase 12C 5-Seed Cascading vs Flat Comparison](outputs/phase12_cascading_5seed/cascading_vs_flat_512.png)
 
-![Phase 12C Cascading Lineage Graph](outputs/phase12_cascading/cascading_lineage_graph.png)
+![Phase 12C 5-Seed Cascading Lineage Graph](outputs/phase12_cascading_5seed/cascading_lineage_graph.png)
 
 ---
 
@@ -540,7 +558,7 @@ Additional zero-overhead fast paths include `@lru_cache` sub-pixel shift grids, 
 
 ## 17. LaTeX Preprint
 
-The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–12C (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, Phase 9 goal-free semantic emergence, Phase 10B–E 2,000-gen `ViT-B/16` scaling & 3-seed ablation, Phase 11 two-timescale exaptation bursts, and Phase 12A–C recognizable object UFR showdown, Picbreeder-exact basis, and closed-loop cascading exaptation) are maintained separately as a companion preprint and are available on request (with all reproducible code, configs, metrics, and figures included directly in this repository).
+The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–12C (derivations, 5-seed core ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, 5-seed Phase 9 goal-free semantic emergence, Phase 10B–E 2,000-gen `ViT-B/16` scaling & 5-seed orthogonal ablation, Phase 11 two-timescale exaptation bursts, and Phase 12A–C recognizable object UFR showdown, Picbreeder-exact basis, and 5-seed closed-loop cascading exaptation — **633,600** evaluations across the four core 5-seed benchmark suites) are maintained separately as a companion preprint and are available on request (with all reproducible code, configs, metrics, and figures included directly in this repository).
 
 ---
 
@@ -551,20 +569,20 @@ EFE_Picbreeder/
 ├── README.md                         # Project overview, math, quickstart, and benchmark results
 ├── RESEARCH_NOTES.md                 # Literature audit, observer proofs, hardware profiling
 ├── ARCHITECTURE.md                   # System design, module interfaces, verification protocol
-├── ABLATION_REPORT.md                # Phase 4 controlled 5-regime ablation report
+├── ABLATION_REPORT.md                # Phase 4 5-seed × 200-gen controlled 5-regime ablation report
 ├── PHASE5_REPORT.md                  # Phase 5 multi-backbone fusion & jitter sweep report
 ├── WEIGHT_SPACE_REPORT.md            # Phase 6 weight-space disentanglement (UFR vs. FER) report
 ├── UFR_FORGETTING_REPORT.md          # Phase 7A 3-seed basis-agnostic UFR & forgetting report
 ├── KUMAR_ALIGNMENT_REPORT.md         # Phase 8 Kumar et al. (2025) exact protocol alignment report
-├── SEMANTIC_EMERGENCE_REPORT.md      # Phase 9 goal-free semantic emergence vs. fixed-goal report
+├── SEMANTIC_EMERGENCE_REPORT.md      # Phase 9 5-seed goal-free semantic emergence vs. fixed-goal report
 ├── PHASE10_SCALEUP_REPORT.md         # Phase 10B 500-gen ViT-B/32 branching scale-up & UFR audit report
 ├── PHASE10_VITB16_1000_REPORT.md     # Phase 10C 1,000-gen ViT-B/16 branching scale-up & UFR audit report
 ├── PHASE10_VITB16_2000_REPORT.md     # Phase 10D 2,000-gen ViT-B/16 4-way scaling & UFR audit report
-├── PHASE10_ABLATION_REPORT.md        # Phase 10E 3-seed controlled ablation (No-BALD vs. No-EoT vs. Full EoT-EFE)
+├── PHASE10_ABLATION_REPORT.md        # Phase 10E 5-seed controlled ablation (No-BALD vs. No-EoT vs. Full EoT-EFE)
 ├── PHASE11_EXAPTATION_REPORT.md      # Phase 11 two-timescale opportunistic exaptation bursts report
 ├── PHASE12A_OBJECT_UFR_REPORT.md     # Phase 12A recognizable object UFR vs. FER showdown report
 ├── PHASE12B_PICBREEDER_BASIS_REPORT.md # Phase 12B Picbreeder-exact [-1, 1] basis evaluation report
-├── PHASE12C_CASCADING_REPORT.md      # Phase 12C closed-loop cascading exaptation report
+├── PHASE12C_CASCADING_REPORT.md      # Phase 12C 5-seed closed-loop cascading exaptation report
 ├── pyproject.toml                    # Package metadata & dependencies
 ├── LICENSE                           # MIT License
 ├── CITATION.cff                      # Machine-readable citation metadata
