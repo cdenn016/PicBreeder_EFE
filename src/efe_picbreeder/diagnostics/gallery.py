@@ -27,7 +27,6 @@ from typing import Any, Sequence
 import matplotlib
 
 matplotlib.use("Agg")
-import matplotlib.cm as cm
 import matplotlib.colors as mcolors
 import matplotlib.gridspec as gridspec
 import matplotlib.pyplot as plt
@@ -793,7 +792,7 @@ def render_phylogeny_tree(
     if vmax <= vmin:
         vmax = vmin + 1e-3
     norm = mcolors.Normalize(vmin=vmin, vmax=vmax)
-    cmap = cm.get_cmap("plasma")
+    cmap = matplotlib.colormaps["plasma"]
 
     xs = [pos[n][0] for n in all_nodes]
     ys = [pos[n][1] for n in all_nodes]

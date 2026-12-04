@@ -32,7 +32,7 @@ This document synthesizes the implementation audit, hardware/compute profiling, 
 - **CPU / RAM:** AMD Ryzen 9 9900X (12C / 24T), **61.7 GB RAM**.
 - **GPU Status:** No active CUDA GPU currently attached (`NVIDIA GeForce RTX 5090` appears in PnP as `Status: Unknown, Present: False`; `torch.cuda.is_available() == False`). Active adapters are AMD Ryzen iGPU (2 GB) and Citrix Indirect Display.
 - **Python Environments:**
-  - `C:\anaconda\python.exe` (Python 3.12.7) — **recommended base**: `torch 2.10.0.dev20251210+cu128`, `torchvision 0.25.0+cu128` (Blackwell `sm_120` / RTX 5090-ready once reconnected), `transformers 4.57.1`, `matplotlib 3.10.6`, `networkx 3.5`.
+  - `python` (Conda Python 3.12.7) — **recommended base**: `torch 2.10.0.dev20251210+cu128`, `torchvision 0.25.0+cu128` (Blackwell `sm_120` / RTX 5090-ready once reconnected), `transformers 4.57.1`, `matplotlib 3.10.6`, `networkx 3.5`.
   - `Python313` (Python 3.13.3): `torch 2.9.0+cpu`, `torchvision 0.24.0+cpu`, `transformers 4.57.2`, `matplotlib`, `networkx`, `numpy`, `scipy`, `PIL`.
   - `uv.exe` is available for isolated project `.venv` management if desired.
   - `transformers 4.57.x` loads `facebook/dinov2-small` (~88 MB) and `openai/clip-vit-base-patch32` directly with zero extra vision-library dependencies (`timm`, `open_clip`, `neat-python`, `jax` are not installed).

@@ -505,8 +505,15 @@ class EoTSemanticEfeObserver(BaseObserver):
         **kwargs: Any,
     ) -> "EoTSemanticEfeObserver":
         """Build an ``EoTSemanticEfeObserver`` by encoding text prototypes from CLIP."""
-        obj_embeds = encode_clip_text_prototypes(object_prompts, model_name=clip_model_name, device=device)
-        abs_embeds = encode_clip_text_prototypes(abstract_prompts, model_name=clip_model_name, device=device)
+        obj_list = list(object_prompts)
+        abs_list = list(abstract_prompts)
+        all_embeds = encode_clip_text_prototypes(
+            obj_list + abs_list,
+            model_name=clip_model_name,
+            device=device,
+        )
+        obj_embeds = all_embeds[: len(obj_list)]
+        abs_embeds = all_embeds[len(obj_list) :]
         return cls(
             object_text_embeds=obj_embeds,
             abstract_text_embeds=abs_embeds,
@@ -549,11 +556,11 @@ class EoTSemanticEfeObserver(BaseObserver):
             gamma_amb=effective_gamma_amb,
         )
 
-        raw_bald = rff_scores.score.detach().float()
-        u_eot = eot_out["u_eot"].detach().float()
-        u_mean = eot_out["u_mean"].detach().float()
-        u_var = eot_out["u_var"].detach().float()
-        eot_margin = eot_out["eot_margin"].detach().float()
+        raw_bald = rff_scores.score.detach().to(device=self.device, dtype=torch.float32)
+        u_eot = eot_out["u_eot"].detach().to(device=self.device, dtype=torch.float32)
+        u_mean = eot_out["u_mean"].detach().to(device=self.device, dtype=torch.float32)
+        u_var = eot_out["u_var"].detach().to(device=self.device, dtype=torch.float32)
+        eot_margin = eot_out["eot_margin"].detach().to(device=self.device, dtype=torch.float32)
 
         bald_z = zscore_1d(raw_bald)
         u_eot_z = zscore_1d(u_eot)

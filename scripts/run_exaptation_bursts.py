@@ -21,12 +21,13 @@ Runs:
    and ``refined_2_articulation.gif``) for the top 2 refined objects.
 
 Usage:
-    C:\\anaconda\\python.exe scripts/run_exaptation_bursts.py
+    python scripts/run_exaptation_bursts.py
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 import time
@@ -41,7 +42,7 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
-from efe_picbreeder.config import CPPNConfig
+from efe_picbreeder.config import CPPNConfig, resolve_device
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.cppn.activations import ACTIVATION_NAME_TO_ID
 from efe_picbreeder.diagnostics.semantic_emergence import (
@@ -60,8 +61,28 @@ from efe_picbreeder.engine.exaptation import (
 
 ACTIVATION_ID_TO_NAME = {v: k for k, v in ACTIVATION_NAME_TO_ID.items()}
 
-DEFAULT_CHECKPOINT = Path("outputs/phase10_branching_vitb16_2000/checkpoints/gen_1999.pt")
-DEFAULT_OUTPUT_DIR = Path("outputs/phase11_exaptation")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CHECKPOINT = REPO_ROOT / "outputs" / "phase10_branching_vitb16_2000" / "checkpoints" / "gen_1999.pt"
+DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "phase11_exaptation"
+
+
+def _cppn_cfg_from_dict(cfg_dict: Any, **overrides: Any) -> CPPNConfig:
+    raw = cfg_dict.get("cppn", {}) if isinstance(cfg_dict, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    valid = {f.name for f in dataclasses.fields(CPPNConfig)}
+    filtered = {k: v for k, v in raw.items() if k in valid}
+    filtered.update(overrides)
+    return CPPNConfig(**filtered)
+
+
+def _compute_milestone_gens(generations: int) -> tuple[int, ...]:
+    g = max(1, int(generations))
+    if g == 1:
+        return (0,)
+    if g <= 4:
+        return tuple(range(g))
+    return tuple(sorted({0, g // 3, (2 * g) // 3, g - 1}))
 
 
 @dataclass(frozen=True)
@@ -134,15 +155,22 @@ BURST_SPECS: tuple[BurstSpec, ...] = (
 
 
 def _canonicalize_for_renderer(genome: Genome) -> Genome:
-    """Deduplicate enabled (in_id, out_id) edges with CPPNRenderer last-write-wins semantics."""
+    """Merge duplicate enabled (in_id, out_id) edges additively to match CPPNRenderer and LayerizedCPPN."""
     g = genome.clone()
+    sum_weight_for_pair: dict[tuple[int, int], float] = {}
     last_innov_for_pair: dict[tuple[int, int], int] = {}
     for innov_id, conn in g.connections.items():
         if conn.enabled:
-            last_innov_for_pair[(conn.in_id, conn.out_id)] = innov_id
+            pair = (conn.in_id, conn.out_id)
+            sum_weight_for_pair[pair] = sum_weight_for_pair.get(pair, 0.0) + float(conn.weight)
+            last_innov_for_pair[pair] = innov_id
     for innov_id, conn in g.connections.items():
-        if conn.enabled and last_innov_for_pair.get((conn.in_id, conn.out_id)) != innov_id:
-            conn.enabled = False
+        if conn.enabled:
+            pair = (conn.in_id, conn.out_id)
+            if last_innov_for_pair.get(pair) == innov_id:
+                conn.weight = sum_weight_for_pair[pair]
+            else:
+                conn.enabled = False
     return g
 
 
@@ -305,16 +333,17 @@ def render_progression_poster(
         figsize=(ncols * 3.5 + 0.6, nrows * 3.8 + 1.0),
         dpi=160,
         facecolor="#0f1117",
+        squeeze=False,
     )
-    if nrows == 1:
-        axes = np.expand_dims(axes, axis=0)
 
-    col_headers = [
-        "Gen 0 (Stepping Stone / Init)",
-        "Burst Gen 40",
-        "Burst Gen 80",
-        "Burst Gen 120 (Refined)",
-    ]
+    col_headers: list[str] = []
+    for idx_m, g_m in enumerate(milestone_gens):
+        if idx_m == 0:
+            col_headers.append("Gen 0 (Stepping Stone / Init)")
+        elif idx_m == ncols - 1:
+            col_headers.append(f"Burst Gen {g_m + 1} (Refined)")
+        else:
+            col_headers.append(f"Burst Gen {g_m}")
 
     for r_idx, (spec, res) in enumerate(results):
         avail_gens = sorted(res.snapshots.keys())
@@ -389,7 +418,7 @@ def main() -> None:
     parser.add_argument("--elitism", type=int, default=2)
     parser.add_argument("--render-size", type=int, default=112)
     parser.add_argument("--tile-size", type=int, default=512)
-    parser.add_argument("--device", type=str, default="cpu")
+    parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--no-resume", action="store_true", help="Re-run even if burst_result.pt exists")
     parser.add_argument("--eval-only", action="store_true", help="Skip evolution; audit & render from saved burst_result.pt")
     parser.add_argument(
@@ -400,6 +429,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    device = resolve_device(args.device)
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     bursts_dir = out_dir / "bursts"
@@ -407,25 +437,44 @@ def main() -> None:
 
     t_start_all = time.perf_counter()
 
-    # Load shared MultiBackboneEncoder (DINOv2-small + CLIP ViT-B/16, CPU BF16) ONCE
-    print("[Phase 11] Loading shared MultiBackboneEncoder (DINOv2-small + CLIP ViT-B/16, cpu_bf16=True)...", flush=True)
+    # Load CPPN config from source checkpoint if available (preserves color_mode / activation_preset / radial_scale)
+    ckpt_cppn_cfg = CPPNConfig(render_size=args.render_size, color_mode="hsv")
+    if args.checkpoint.exists():
+        ckpt_meta = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        if isinstance(ckpt_meta, dict) and isinstance(ckpt_meta.get("config"), dict):
+            ckpt_cppn_cfg = _cppn_cfg_from_dict(ckpt_meta["config"], render_size=args.render_size)
+        del ckpt_meta
+
+    # Load shared MultiBackboneEncoder (DINOv2-small + CLIP ViT-B/16) ONCE
+    print(f"[Phase 11] Loading shared MultiBackboneEncoder on {device} (DINOv2-small + CLIP ViT-B/16)...", flush=True)
     encoder = MultiBackboneEncoder(
         dinov2_model_name="facebook/dinov2-small",
         clip_model_name="openai/clip-vit-base-patch16",
-        device=args.device,
+        device=device,
         cpu_bf16=True,
     )
 
-    # Pre-encode all detail-aware positive & anti-silhouette negative text prototypes ONCE
+    # Determine which bursts actually need to run before instantiating CLIP text critics
+    specs_to_run = (
+        []
+        if args.eval_only
+        else [
+            s
+            for s in BURST_SPECS
+            if args.no_resume or not (bursts_dir / f"{s.run_name}.pt").exists()
+        ]
+    )
+
+    # Pre-encode only needed detail-aware positive & anti-silhouette negative text prototypes ONCE
     critics: dict[str, DetailAwareEoTCritic] = {}
-    if not args.eval_only:
+    if specs_to_run:
         print("[Phase 11] Encoding CLIP ViT-B/16 detail-aware & anti-silhouette text prototypes...", flush=True)
-        text_cache = CLIPTextEncoderCache(model_name="openai/clip-vit-base-patch16", device=args.device)
-        for concept in dict.fromkeys(s.target_concept for s in BURST_SPECS):
+        text_cache = CLIPTextEncoderCache(model_name="openai/clip-vit-base-patch16", device=device)
+        for concept in dict.fromkeys(s.target_concept for s in specs_to_run):
             critics[concept] = DetailAwareEoTCritic.from_clip(
                 target_concept=concept,
                 model_name="openai/clip-vit-base-patch16",
-                device=args.device,
+                device=device,
                 text_cache=text_cache,
                 gamma_amb=50.0,
                 brightness_reg_weight=0.15,
@@ -435,7 +484,9 @@ def main() -> None:
         del text_cache
 
     results: list[tuple[BurstSpec, ExaptationBurstResult]] = []
-    snap_gens = (0, 40, 80, max(0, args.generations - 1))
+    snap_gens = _compute_milestone_gens(args.generations)
+    log_gens = {0, max(0, args.generations // 3 - 1), max(0, (2 * args.generations) // 3 - 1), max(0, args.generations - 1)}
+    burst_cfg_fields = {f.name for f in dataclasses.fields(ExaptationBurstConfig)}
 
     for idx, spec in enumerate(BURST_SPECS, start=1):
         save_pt = bursts_dir / f"{spec.run_name}.pt"
@@ -463,7 +514,7 @@ def main() -> None:
                 flush=True,
             )
 
-        cfg = ExaptationBurstConfig(
+        cfg_kwargs: dict[str, Any] = dict(
             target_concept=spec.target_concept,
             source_concept=spec.source_concept or "from_scratch",
             pop_size=args.pop_size,
@@ -471,7 +522,7 @@ def main() -> None:
             elitism=args.elitism,
             generations=args.generations,
             render_size=args.render_size,
-            color_mode="hsv",
+            color_mode=ckpt_cppn_cfg.color_mode,
             jitter_views=1,
             jitter_max_shift_px=1.0,
             lambda_prag=3.0,
@@ -482,9 +533,16 @@ def main() -> None:
             min_contrast=0.05,
             snapshot_gens=snap_gens,
             cpu_bf16=True,
-            device=args.device,
+            device=str(device),
             seed=spec.seed,
         )
+        if "activation_preset" in burst_cfg_fields:
+            cfg_kwargs["activation_preset"] = ckpt_cppn_cfg.activation_preset
+        if "radial_scale" in burst_cfg_fields:
+            cfg_kwargs["radial_scale"] = float(ckpt_cppn_cfg.radial_scale)
+        if "activations" in burst_cfg_fields:
+            cfg_kwargs["activations"] = list(ckpt_cppn_cfg.activations)
+        cfg = ExaptationBurstConfig(**cfg_kwargs)
 
         runner = ExaptationBurstRunner(
             config=cfg,
@@ -493,7 +551,7 @@ def main() -> None:
         )
 
         def _log_cb(gen: int, rec: Any, _name: str = spec.run_name) -> None:
-            if gen in (0, 39, 79, args.generations - 1):
+            if gen in log_gens:
                 print(
                     f"  [{_name}] gen {gen + 1:3d}/{args.generations}: "
                     f"best_u={rec.best_u_detail_eot:+.4f} (raw_m={rec.best_raw_detail_margin:+.4f}) "
@@ -516,7 +574,18 @@ def main() -> None:
     # Kumar-Exact LayerizedCPPN UFR Audit (Before vs. After vs. From-Scratch)
     # -----------------------------------------------------------------------
     print("\n[Phase 11] Running Kumar-exact LayerizedCPPN UFR audit on Before / After / From-Scratch...", flush=True)
-    renderer = CPPNRenderer(CPPNConfig(render_size=args.render_size, color_mode="hsv"), device=args.device)
+    if results:
+        first_cfg = results[0][1].config
+        audit_cppn_cfg = CPPNConfig(
+            render_size=args.render_size,
+            color_mode=str(getattr(first_cfg, "color_mode", ckpt_cppn_cfg.color_mode)),
+            activation_preset=str(getattr(first_cfg, "activation_preset", ckpt_cppn_cfg.activation_preset)),
+            radial_scale=float(getattr(first_cfg, "radial_scale", ckpt_cppn_cfg.radial_scale)),
+            activations=list(getattr(first_cfg, "activations", ckpt_cppn_cfg.activations)),
+        )
+    else:
+        audit_cppn_cfg = ckpt_cppn_cfg
+    renderer = CPPNRenderer(audit_cppn_cfg, device=device)
     dinov2_encoder = encoder.dinov2
 
     ufr_before_exapt = []

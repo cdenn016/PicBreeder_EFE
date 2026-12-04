@@ -8,10 +8,12 @@ Implements isolated refinement bursts forked from open-ended UFR stepping stones
      concept ``c`` contrasted against anti-silhouette & anti-shortcut negatives
      (plain dark minimalist silhouette, dim blurry outline on black, vague blob,
      stripes, gradient, noise, solid blank, symmetric kaleidoscope).
-   - Evaluates Expectation-Over-Transformations (EoT) across ``V = 1 + jitter_views``
-     subpixel-shifted views with an ambiguity variance penalty ``gamma_amb * u_var``
-     plus a gentle dark/flat visibility floor regularizer that is identically zero
-     on normal well-lit images while preventing pitch-black outline collapse.
+   - Evaluates Expectation-Over-Transformations (EoT) across subpixel-shifted
+     views (``2`` views when ``jitter_views == 1``, or ``jitter_views`` total
+     views including base when ``jitter_views >= 2``) with an ambiguity variance
+     penalty ``gamma_amb * u_var`` plus a gentle dark/flat visibility floor
+     regularizer that is identically zero on normal well-lit images while
+     preventing pitch-black outline collapse.
 
 2. ``ExaptationBurstRunner``:
    - Forks an isolated refinement clade from a stepping-stone ``Genome`` (or from
@@ -343,6 +345,19 @@ class ExaptationBurstConfig:
     generations: int = 120
     render_size: int = 112
     color_mode: str = "hsv"
+    activation_preset: str = "default"
+    radial_scale: float = 1.0
+    activations: list[str] = field(
+        default_factory=lambda: [
+            "gaussian",
+            "sin",
+            "cos",
+            "tanh",
+            "sigmoid",
+            "abs",
+            "identity",
+        ]
+    )
     jitter_views: int = 1
     jitter_max_shift_px: float = 1.0
 
@@ -366,7 +381,9 @@ class ExaptationBurstConfig:
     # Snapshots, models, and determinism
     snapshot_gens: tuple[int, ...] = (0, 40, 80, 119)
     dinov2_model_name: str = "facebook/dinov2-small"
+    dinov2_pooling: str = "cls"
     clip_model_name: str = "openai/clip-vit-base-patch16"
+    use_amp_bf16: bool = True
     cpu_bf16: bool = True
     device: str = "cpu"
     seed: int = 42
@@ -400,6 +417,9 @@ class ExaptationBurstConfig:
         return CPPNConfig(
             render_size=self.render_size,
             color_mode=self.color_mode,
+            activations=list(self.activations),
+            activation_preset=self.activation_preset,
+            radial_scale=self.radial_scale,
         )
 
     def to_init_neat_config(self) -> NEATConfig:
@@ -449,6 +469,9 @@ class ExaptationBurstConfig:
             "generations": self.generations,
             "render_size": self.render_size,
             "color_mode": self.color_mode,
+            "activation_preset": self.activation_preset,
+            "radial_scale": self.radial_scale,
+            "activations": list(self.activations),
             "jitter_views": self.jitter_views,
             "jitter_max_shift_px": self.jitter_max_shift_px,
             "lambda_prag": self.lambda_prag,
@@ -460,7 +483,9 @@ class ExaptationBurstConfig:
             "boltzmann_beta": self.boltzmann_beta,
             "snapshot_gens": list(self.snapshot_gens),
             "dinov2_model_name": self.dinov2_model_name,
+            "dinov2_pooling": self.dinov2_pooling,
             "clip_model_name": self.clip_model_name,
+            "use_amp_bf16": self.use_amp_bf16,
             "cpu_bf16": self.cpu_bf16,
             "seed": self.seed,
         }
@@ -654,6 +679,8 @@ class ExaptationBurstRunner:
                 dinov2_model_name=config.dinov2_model_name,
                 clip_model_name=config.clip_model_name,
                 device=self.device,
+                dinov2_pooling=config.dinov2_pooling,
+                use_amp_bf16=config.use_amp_bf16,
                 cpu_bf16=config.cpu_bf16,
             )
 
@@ -854,7 +881,9 @@ class ExaptationBurstRunner:
         population, tracker = self._build_initial_population(stepping_stone, rng)
         speciator = Speciator(self.burst_neat_cfg)
 
-        last_gen = max(0, int(self.cfg.generations) - 1)
+        if int(self.cfg.generations) < 1:
+            raise ValueError(f"ExaptationBurstConfig.generations must be >= 1, got {self.cfg.generations}")
+        last_gen = int(self.cfg.generations) - 1
         snapshot_set = set(int(g) for g in self.cfg.snapshot_gens if 0 <= int(g) <= last_gen)
         snapshot_set.add(0)
         snapshot_set.add(last_gen)
@@ -922,7 +951,8 @@ class ExaptationBurstRunner:
                     critic_out=critic_out,
                     bald_scores=bald_scores,
                 )
-                snapshots[last_gen] = final_snapshot
+                if last_gen > 0 or 0 not in snapshots:
+                    snapshots[last_gen] = final_snapshot
 
             mean_nodes = sum(len(g.nodes) for g in population) / len(population)
             mean_conns = sum(len(g.enabled_connections()) for g in population) / len(population)

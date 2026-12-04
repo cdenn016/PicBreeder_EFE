@@ -29,7 +29,7 @@ from typing import Any, Sequence
 import torch
 import torch.nn.functional as F
 
-from efe_picbreeder.cppn.activations import ACTIVATION_FNS, NUM_ACTIVATIONS
+from efe_picbreeder.cppn.activations import NUM_ACTIVATIONS, get_activation_fns
 from efe_picbreeder.cppn.genome import Genome, NodeKind
 from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.diagnostics.weight_space import (
@@ -351,8 +351,9 @@ def extract_hidden_and_output_maps(
 
     for conn in genome.connections.values():
         if conn.enabled and conn.in_id in id_to_slot and conn.out_id in id_to_slot:
-            W[id_to_slot[conn.in_id], id_to_slot[conn.out_id]] = conn.weight
+            W[id_to_slot[conn.in_id], id_to_slot[conn.out_id]] += conn.weight
 
+    act_fns = get_activation_fns(renderer.cfg.activation_preset)
     grid = renderer._get_grid(size)  # (H*W, 4)
     state = torch.zeros((size * size, n_nodes), dtype=torch.float32, device=device)
     state[:, : len(inputs)] = grid
@@ -363,7 +364,7 @@ def extract_hidden_and_output_maps(
         for a in range(NUM_ACTIVATIONS):
             mask = active & (act_id == a)
             if mask.any():
-                state = torch.where(mask.unsqueeze(0), ACTIVATION_FNS[a](pre), state)
+                state = torch.where(mask.unsqueeze(0), act_fns[a](pre), state)
 
     hidden_maps: dict[int, torch.Tensor] = {}
     for nid in sorted(genome.nodes.keys()):

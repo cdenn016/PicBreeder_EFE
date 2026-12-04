@@ -193,3 +193,52 @@ def test_analyze_genome_weight_space_end_to_end() -> None:
     rand_g = create_matched_random_genome(genome, seed=99)
     assert set(rand_g.nodes.keys()) == set(genome.nodes.keys())
     assert len(rand_g.enabled_connections()) == len(genome.enabled_connections())
+
+
+def test_differentiable_cppn_picbreeder_preset_and_parallel_edges_parity() -> None:
+    """Regression: DifferentiableCPPN must match CPPNRenderer (<1e-5) under picbreeder preset & parallel edges."""
+    from efe_picbreeder.cppn.activations import ACTIVATION_NAME_TO_ID
+    from efe_picbreeder.cppn.genome import ConnGene
+
+    cfg = CPPNConfig(
+        render_size=32,
+        init_hidden_nodes=3,
+        color_mode="picbreeder_hsv",
+        activation_preset="picbreeder",
+        radial_scale=1.4,
+        activations=["gaussian", "sin", "cos", "tanh", "sigmoid", "identity"],
+    )
+    renderer = CPPNRenderer(cfg, device=torch.device("cpu"))
+    tracker = InnovationTracker(initial_node_id=cfg.num_inputs + cfg.num_outputs)
+    genome = create_initial_genome(cfg, tracker, random.Random(123))
+
+    # Exercise preset-sensitive activations (gaussian, sin, cos, sigmoid)
+    for hid, act_name in zip(genome.hidden_ids(), ("gaussian", "sin", "sigmoid")):
+        genome.nodes[hid].activation_id = ACTIVATION_NAME_TO_ID[act_name]
+
+    # Add an explicit parallel duplicate enabled edge to verify additive weight accumulation
+    first_conn = get_sorted_enabled_connections(genome)[0]
+    dup_innov = max(genome.connections.keys()) + 10
+    genome.connections[dup_innov] = ConnGene(
+        in_id=first_conn.in_id,
+        out_id=first_conn.out_id,
+        weight=0.73,
+        enabled=True,
+        innovation_id=dup_innov,
+    )
+
+    diff_cppn = DifferentiableCPPN(genome, renderer)
+    out_diff = diff_cppn(render_size=32)
+    with torch.no_grad():
+        out_ref = renderer.render_batch([genome], render_size=32)
+
+    max_diff = float((out_diff.detach() - out_ref).abs().max().item())
+    assert max_diff < 1e-5, f"Picbreeder preset parity failed: max_abs_diff={max_diff:.3e}"
+
+    # Verify gradients flow cleanly through index_put_(..., accumulate=True)
+    loss = out_diff.pow(2).mean()
+    loss.backward()
+    assert diff_cppn.edge_weights.grad is not None
+    assert torch.isfinite(diff_cppn.edge_weights.grad).all()
+    assert diff_cppn.node_biases.grad is not None
+    assert torch.isfinite(diff_cppn.node_biases.grad).all()

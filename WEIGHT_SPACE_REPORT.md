@@ -11,7 +11,7 @@
 1. **Deep Automated EFE Hero (Gen 199, HSV, 33 nodes / 72 edges / depth 13) exhibits strong UFR-like weight-space coherence compared to its exact-topology SGD Twin (`PSNR = 33.96 dB`):**
    - **1.82× higher Path Straightness (Geodesic Efficiency)** in frozen DINOv2-S/14 space (`0.432` vs. `0.237`; **2.17×** higher than a matched-topology random CPPN at `0.199`, and **1.95×** higher than ASAL k-NN at `0.222`).
    - **4.35× lower Mid-Sweep Spatial Jitter** (`0.0017` vs. `0.0074` for the SGD Twin; **3.15×** lower than ASAL k-NN at `0.0053`), demonstrating that single-weight sweeps stay smooth and structurally intact rather than dissolving into high-frequency aliasing.
-   - Visually ([efe_vs_sgd_weight_sweep.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/weight_space/efe_vs_sgd_weight_sweep.png)), sweeping individual weights of the EFE Hero smoothly modulates ribbon thickness, saturation, and vertical curve articulation over an uncorrupted gray background—whereas sweeping individual weights of the exact-topology SGD Twin (which matches the base image to `33.96 dB` PSNR) triggers chromatic hue-fringing, background blotches, circular ghost artifacts, and catastrophic crimson/rainbow fracture.
+   - Visually ([efe_vs_sgd_weight_sweep.png](outputs/weight_space/efe_vs_sgd_weight_sweep.png)), sweeping individual weights of the EFE Hero smoothly modulates ribbon thickness, saturation, and vertical curve articulation over an uncorrupted gray background—whereas sweeping individual weights of the exact-topology SGD Twin (which matches the base image to `33.96 dB` PSNR) triggers chromatic hue-fringing, background blotches, circular ghost artifacts, and catastrophic crimson/rainbow fracture.
 2. **Methodological Insight — The High-Dimensional Orthogonality Trap:** In 384-D DINOv2 space, chaotic/fractured single-weight perturbations (SGD Hero Twin, ASAL k-NN) produce *artificially high* Axis Effective Rank (`5.89/8`, `6.57/8`) and *artificially low* Off-Diagonal Cosine Overlap (`0.195`, `0.196`) simply because uncorrelated failure modes point in random, nearly orthogonal directions in $\mathbb{R}^{384}$. Pairing **Path Straightness** and **Mid-Sweep Spatial Jitter** with **Axis Factorization** is therefore essential to separate true factored articulation from high-dimensional chaotic fracture.
 3. **Depth Dependence (Gen 99 RGB Ablation vs. Gen 199 HSV Hero):** On the shallower Gen-99 RGB Ablation winner (`N=19, E=39, depth=8`), EFE-RFF-BLR shows stronger axis factorization (`Axis Rank = 5.67` vs. `3.90`; `Off-Diag Cos = 0.306` vs. `0.473`) than its SGD Twin (`PSNR = 32.80 dB`), while the SGD Twin achieves slightly higher straightness (`0.321` vs. `0.256`) and lower jitter (`0.0004` vs. `0.0027`). This mirrors Kumar et al. (2025): UFR-vs-FER divergence sharpens dramatically once incremental stepping-stone complexification builds deeper, higher-capacity circuits (Gen 199, depth 13).
 
@@ -19,7 +19,7 @@
 
 ## 2. Experimental Protocol & Implementation
 
-All diagnostics are implemented in [weight_space.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/src/efe_picbreeder/diagnostics/weight_space.py), verified by 8/8 passing unit tests in [test_weight_space.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/tests/test_weight_space.py), and executed end-to-end by [run_weight_space_experiment.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_weight_space_experiment.py) (`106.9s` total on CPU).
+All diagnostics are implemented in [weight_space.py](src/efe_picbreeder/diagnostics/weight_space.py), verified by 8/8 passing unit tests in [test_weight_space.py](tests/test_weight_space.py), and executed end-to-end by [run_weight_space_experiment.py](scripts/run_weight_space_experiment.py) (`106.9s` total on CPU).
 
 - **Perceptual Space:** Frozen `facebook/dinov2-small` (ViT-S/14, `cls` token, $d=384$ on $S^{383}$) evaluated at native `112×112` resolution.
 - **Single-Weight Sweep (`sweep_single_weight`):** Each enabled connection weight is swept $w_e \mapsto w_e + \delta$ over 21 uniformly spaced steps $\delta \in [-2.0, +2.0]$ in a single batched `CPPNRenderer.render_batch` call. All enabled connections are first screened at endpoints $(\pm 2.0)$ to rank exact Semantic Range; the top $k=8$ active connections undergo full 21-step sweeps with 2-view sub-pixel spatial jitter (`max_shift_px = 1.0`).
@@ -34,7 +34,7 @@ All diagnostics are implemented in [weight_space.py](file:///C:/Users/chris%20an
 
 ## 3. Quantitative Results
 
-All raw metrics are saved in [summary.json](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/weight_space/summary.json) and plotted in [weight_space_metrics.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/weight_space/weight_space_metrics.png).
+All raw metrics are saved in [summary.json](outputs/weight_space/summary.json) and plotted in [weight_space_metrics.png](outputs/weight_space/weight_space_metrics.png).
 
 | Condition | Mode / Gen | Topology ($N$ / $E$ / $D$) | SGD PSNR | Mean Semantic Range | Path Straightness ($\uparrow$) | Axis Eff. Rank / 8 | Off-Diag $|\cos|$ ($\downarrow$) | Mid-Sweep Jitter ($\downarrow$) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -48,13 +48,13 @@ All raw metrics are saved in [summary.json](file:///C:/Users/chris%20and%20chris
 
 *\*High Axis Effective Rank / low Off-Diagonal Cosine paired with low Path Straightness (`0.199–0.237`) and high Mid-Sweep Jitter (`0.0034–0.0074`) reflects uncorrelated chaotic/fractured failure directions in $\mathbb{R}^{384}$, not clean semantic factorization.*
 
-![Weight-Space Metrics Comparison](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/weight_space/weight_space_metrics.png)
+![Weight-Space Metrics Comparison](outputs/weight_space/weight_space_metrics.png)
 
 ---
 
 ## 4. Visual Inspection: EFE Hero vs. Exact-Topology SGD Twin
 
-![EFE Hero vs SGD Twin Weight Sweeps](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/weight_space/efe_vs_sgd_weight_sweep.png)
+![EFE Hero vs SGD Twin Weight Sweeps](outputs/weight_space/efe_vs_sgd_weight_sweep.png)
 
 - **Left (EFE-RFF-BLR Hero, Gen 199, HSV):**
   - **W#1 (`464 -> 736`, `S=0.28`, `J=0.0008`):** Smoothly fades the red diagonal ribbon in from blank canvas (`d=-2.00`) through thin stroke (`d=0`) to bold ribbon (`d=+2.00`) while keeping the gray background completely spotless.
@@ -68,7 +68,7 @@ All raw metrics are saved in [summary.json](file:///C:/Users/chris%20and%20chris
   - Sweeping **W#2 (`8 -> 5`)** bleeds murky pink/cyan blotches across the background (`d=-2.00` to `+2.00`).
   - Sweeping **W#3 (`736 -> 5`)** causes a circular ghost blob to erupt in the center of the canvas at `d=+2.00`.
   - Sweeping **W#4 (`0 -> 7`, `S=0.12`, `J=0.0079`)** triggers complete **FER collapse**: concentric crimson/magenta/rainbow blobs and sharp hue-wrapping aliasing tears engulf the canvas on both sides of `d=0`.
-- **Interactive Animation:** Watch the top 4 EFE Hero weights smoothly articulate in real time in [hero_weight_articulation.gif](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/weight_space/hero_weight_articulation.gif) (2×2 grid at `256×256` per panel, 40-frame ping-pong loop).
+- **Interactive Animation:** Watch the top 4 EFE Hero weights smoothly articulate in real time in [hero_weight_articulation.gif](outputs/weight_space/hero_weight_articulation.gif) (2×2 grid at `256×256` per panel, 40-frame ping-pong loop).
 
 ---
 

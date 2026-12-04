@@ -677,15 +677,15 @@ class CascadingExaptationRunner:
         cfg: ExperimentConfig,
         output_dir: str | Path,
         cascading_cfg: CascadingConfig | None = None,
-        lambda_prag: float = 1.0,
-        tau: float = 20.0,
-        gamma_amb: float = 50.0,
-        margin_threshold: float = 0.0,
-        elites_per_niche: int = 3,
-        max_frontier_size: int = 64,
-        branch_interval: int = 5,
-        branch_inject_count: int = 3,
-        branch_children_per_parent: int = 2,
+        lambda_prag: float | None = None,
+        tau: float | None = None,
+        gamma_amb: float | None = None,
+        margin_threshold: float | None = None,
+        elites_per_niche: int | None = None,
+        max_frontier_size: int | None = None,
+        branch_interval: int | None = None,
+        branch_inject_count: int | None = None,
+        branch_children_per_parent: int | None = None,
         encoder: BaseEncoder | None = None,
         observer: EoTSemanticEfeObserver | None = None,
         text_cache: CLIPTextEncoderCache | None = None,
@@ -695,12 +695,37 @@ class CascadingExaptationRunner:
         self.casc_cfg = cascading_cfg if cascading_cfg is not None else CascadingConfig()
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.lambda_prag = float(lambda_prag)
-        self.tau = float(tau)
-        self.gamma_amb = float(gamma_amb)
-        self.branch_interval = max(1, int(branch_interval))
-        self.branch_inject_count = max(0, int(branch_inject_count))
-        self.branch_children_per_parent = max(1, int(branch_children_per_parent))
+        self.lambda_prag = float(cfg.observer.lambda_prag if lambda_prag is None else lambda_prag)
+        self.tau = float(cfg.observer.tau if tau is None else tau)
+        self.gamma_amb = float(cfg.observer.gamma_amb if gamma_amb is None else gamma_amb)
+        resolved_margin = float(
+            cfg.branching.margin_threshold if margin_threshold is None else margin_threshold
+        )
+        resolved_elites = int(
+            cfg.branching.elites_per_niche if elites_per_niche is None else elites_per_niche
+        )
+        resolved_frontier = int(
+            cfg.branching.max_frontier_size if max_frontier_size is None else max_frontier_size
+        )
+        self.branch_interval = max(
+            1, int(cfg.branching.branch_interval if branch_interval is None else branch_interval)
+        )
+        self.branch_inject_count = max(
+            0,
+            int(
+                cfg.branching.branch_inject_count
+                if branch_inject_count is None
+                else branch_inject_count
+            ),
+        )
+        self.branch_children_per_parent = max(
+            1,
+            int(
+                cfg.branching.branch_children_per_parent
+                if branch_children_per_parent is None
+                else branch_children_per_parent
+            ),
+        )
 
         seed_everything(cfg.evolution.seed)
         self.device = resolve_device(cfg.evolution.device)
@@ -766,9 +791,9 @@ class CascadingExaptationRunner:
         self._critics_cache: dict[str, DetailAwareEoTCritic] = {}
 
         self.archive = MultiNicheBranchingArchive(
-            margin_threshold=margin_threshold,
-            elites_per_niche=elites_per_niche,
-            max_frontier_size=max_frontier_size,
+            margin_threshold=resolved_margin,
+            elites_per_niche=resolved_elites,
+            max_frontier_size=resolved_frontier,
         )
 
         # Pre-seed outer DINOv2 RFF-BLR on trivial stimuli
@@ -799,6 +824,7 @@ class CascadingExaptationRunner:
         self.burst_results: list[ExaptationBurstResult] = []
         self.burst_refined_genomes: dict[str, Genome] = {}
         self._last_burst_gen: int = -10_000
+        self._last_injected_pop_count: int = 0
 
         # Evaluation & archive telemetry
         self.total_outer_evals: int = 0
@@ -904,6 +930,9 @@ class CascadingExaptationRunner:
             generations=self.casc_cfg.burst_generations,
             render_size=self.cfg.cppn.render_size,
             color_mode=self.cfg.cppn.color_mode,
+            activation_preset=self.cfg.cppn.activation_preset,
+            radial_scale=self.cfg.cppn.radial_scale,
+            activations=list(self.cfg.cppn.activations),
             jitter_views=self.cfg.encoder.jitter_views,
             jitter_max_shift_px=self.cfg.encoder.jitter_max_shift_px,
             lambda_prag=self.casc_cfg.burst_lambda_prag,
@@ -921,7 +950,9 @@ class CascadingExaptationRunner:
             preseed_trivial=self.casc_cfg.burst_preseed_trivial,
             snapshot_gens=(0, max(0, self.casc_cfg.burst_generations - 1)),
             dinov2_model_name=self.dinov2_model_name,
+            dinov2_pooling=self.cfg.encoder.dinov2_pool,
             clip_model_name=self.clip_model_name,
+            use_amp_bf16=self.cfg.encoder.use_amp_bf16,
             cpu_bf16=self.cfg.encoder.cpu_bf16,
             device=self.cfg.evolution.device,
             seed=burst_seed,
@@ -957,10 +988,16 @@ class CascadingExaptationRunner:
             generation=gen,
         )
 
-        # Score rebased elite under outer EoTSemanticEfeObserver
-        elite_img = self.renderer.render_batch([rebased_elite])
-        elite_enc = self._encode_images(elite_img)
-        elite_det = self.observer.score_detailed(elite_enc)
+        # Score rebased elite under outer EoTSemanticEfeObserver (preserving outer pop stats)
+        prev_last_stats = dict(self.observer._last_stats)
+        prev_last_details = self.observer.last_details
+        try:
+            elite_img = self.renderer.render_batch([rebased_elite])
+            elite_enc = self._encode_images(elite_img)
+            elite_det = self.observer.score_detailed(elite_enc)
+        finally:
+            self.observer._last_stats = prev_last_stats
+            self.observer.last_details = prev_last_details
 
         outer_best_concept = str(elite_det.best_concept_labels[0])
         outer_eot_margin = float(elite_det.eot_margin[0].item())
@@ -976,12 +1013,18 @@ class CascadingExaptationRunner:
             dino_dim = int(getattr(self.encoder, "dino_dim"))
             clip_dim = int(getattr(self.encoder, "clip_dim"))
             clip_views = _extract_clip_view_embeddings(elite_enc, dino_dim, clip_dim)
+            if self.observer.use_eot:
+                prag_views = clip_views
+                effective_gamma_amb = self.gamma_amb
+            else:
+                prag_views = clip_views[:, :1, :]
+                effective_gamma_amb = 0.0
             eot_out = compute_eot_pragmatic_utility(
-                clip_views,
+                prag_views.to(self.observer.device),
                 self.observer.object_text_embeds,
                 self.observer.abstract_text_embeds,
                 tau=self.tau,
-                gamma_amb=self.gamma_amb,
+                gamma_amb=effective_gamma_amb,
             )
             target_sim = float(eot_out["obj_sims_mean"][0, t_idx].item())
             max_abs = float(eot_out["abs_sims_mean"][0].max().item())
@@ -1068,11 +1111,14 @@ class CascadingExaptationRunner:
             self.lineage.records[rebased_elite.genome_id],
         )
 
-        # Count how many copies/offspring will be injected into next_population
-        planned_inject = (
+        # Initial estimate capped by replaceable slots (updated to exact len(injected) after injection)
+        elitism_guard = min(max(0, int(self.cfg.neat.elitism)), int(self.cfg.evolution.pop_size))
+        max_replaceable = max(0, int(self.cfg.evolution.pop_size) - elitism_guard)
+        planned_inject = min(
+            max_replaceable,
             (1 if self.casc_cfg.burst_inject_exact else 0)
             + max(0, int(self.casc_cfg.burst_inject_children))
-            + max(0, int(self.casc_cfg.burst_inject_crossovers))
+            + max(0, int(self.casc_cfg.burst_inject_crossovers)),
         )
 
         event = BurstEventRecord(
@@ -1135,6 +1181,7 @@ class CascadingExaptationRunner:
         elitism_guard = min(max(0, int(self.cfg.neat.elitism)), pop_size)
         max_replaceable = max(0, pop_size - elitism_guard)
         if max_replaceable == 0:
+            self._last_injected_pop_count = 0
             return next_pop
 
         injected: list[Genome] = []
@@ -1175,6 +1222,7 @@ class CascadingExaptationRunner:
             mutate_genome(hybrid, self.cfg.neat, self.cfg.cppn, self.tracker, self.rng)
             injected.append(hybrid)
 
+        self._last_injected_pop_count = len(injected)
         if not injected:
             return next_pop
 
@@ -1244,14 +1292,22 @@ class CascadingExaptationRunner:
                 mutate_genome(child, self.cfg.neat, self.cfg.cppn, self.tracker, self.rng)
                 branch_offspring.append(child)
 
+        active_species_ids = {g.species_id for g in self.population if g.species_id >= 0}
         breeding_pop = list(self.population)
         breeding_scores = list(scores_list)
         breeding_parents = list(winner_idx)
         top_score = max(scores_list[i] for i in winner_idx)
-        for entry in branch_entries:
+        tie_break_step = max(1e-3, abs(top_score) * 1e-6)
+        for idx_b, entry in enumerate(branch_entries):
+            archived_parent = entry.genome.clone()
+            if (
+                archived_parent.species_id < 0
+                or archived_parent.species_id not in active_species_ids
+            ):
+                archived_parent.species_id = -(idx_b + 1)
             breeding_parents.append(len(breeding_pop))
-            breeding_pop.append(entry.genome.clone())
-            breeding_scores.append(top_score)
+            breeding_pop.append(archived_parent)
+            breeding_scores.append(top_score + tie_break_step * (idx_b + 1))
 
         remaining_slots = max(1, self.cfg.evolution.pop_size - len(branch_offspring))
         core_pop = reproduce_population(
@@ -1263,6 +1319,8 @@ class CascadingExaptationRunner:
             cppn_cfg=self.cfg.cppn,
             tracker=self.tracker,
             rng=self.rng,
+            elite_pool_indices=winner_idx,
+            reset_tracker=False,
         )
         next_pop = (core_pop + branch_offspring)[: self.cfg.evolution.pop_size]
         return next_pop, len(branch_entries), branched_labels
@@ -1271,13 +1329,23 @@ class CascadingExaptationRunner:
         self,
         verbose: bool = True,
         render_showcase: bool = True,
-        showcase_tile_size: int = 256,
-        showcase_max_items: int = 16,
+        showcase_tile_size: int | None = None,
+        showcase_max_items: int | None = None,
     ) -> dict[str, Any]:
         """Run Closed-Loop Two-Timescale Active Inference with Cascading Exaptation."""
         num_gens = self.cfg.evolution.generations
         grid_interval = self.cfg.diagnostics.grid_interval
         ckpt_interval = self.cfg.diagnostics.checkpoint_interval
+        tile_size = int(
+            self.cfg.branching.showcase_tile_size
+            if showcase_tile_size is None
+            else showcase_tile_size
+        )
+        max_items = int(
+            self.cfg.branching.showcase_max_items
+            if showcase_max_items is None
+            else showcase_max_items
+        )
 
         t_run_start = time.perf_counter()
         last_record: dict[str, Any] = {}
@@ -1360,15 +1428,18 @@ class CascadingExaptationRunner:
                         for entry in self.archive.niches.get(c_label, ()):
                             if entry.genome.genome_id == genome.genome_id:
                                 attach_lineage_attributes(entry.genome, rec_info)
-                    edges = self.lineage.record_niche_insertion(
-                        genome=genome,
-                        concept_label=c_label,
-                        eot_margin=c_margin,
-                        generation=gen,
-                        in_burst_shift=False,
-                    )
-                    if edges:
-                        cascade_events_this_gen += len(edges)
+                    # Skip exact unmutated burst-refined elites (any in-burst shift was already
+                    # recorded with in_burst_shift=True at burst integration time).
+                    if not self.lineage.is_burst_refined(genome.genome_id):
+                        edges = self.lineage.record_niche_insertion(
+                            genome=genome,
+                            concept_label=c_label,
+                            eot_margin=c_margin,
+                            generation=gen,
+                            in_burst_shift=False,
+                        )
+                        if edges:
+                            cascade_events_this_gen += len(edges)
 
             for idx in winner_idx:
                 self._all_winner_margins.append(float(details.eot_margin[idx].item()))
@@ -1382,6 +1453,7 @@ class CascadingExaptationRunner:
             # 8. Automatic Opportunistic Burst Trigger (only if outer gens remain to receive feedback)
             burst_triggered_concept: str | None = None
             injected_burst_elite: Genome | None = None
+            triggered_event: BurstEventRecord | None = None
             if gen < num_gens - 1:
                 candidate = self._select_burst_candidate(gen)
                 if candidate is not None:
@@ -1395,6 +1467,7 @@ class CascadingExaptationRunner:
                     )
                     burst_triggered_concept = event.target_concept
                     injected_burst_elite = rebased_elite
+                    triggered_event = event
 
             # 9. Speciation & telemetry
             species = self.speciator.speciate(self.population, self.rng)
@@ -1434,6 +1507,8 @@ class CascadingExaptationRunner:
                         winner_idx=winner_idx,
                         scores_list=score_t.tolist(),
                     )
+                    if triggered_event is not None:
+                        triggered_event.injected_pop_count = int(self._last_injected_pop_count)
                 self.lineage.register_offspring(next_population, generation=gen + 1)
 
             wall_s = time.perf_counter() - t_run_start
@@ -1525,7 +1600,11 @@ class CascadingExaptationRunner:
                         "generation": gen,
                         "config": self._config_dict,
                         "population": next_population if next_population is not None else self.population,
+                        "is_reproduced": next_population is not None,
+                        "last_scores": score_t.tolist(),
+                        "last_winner_idx": list(winner_idx),
                         "tracker": self.tracker.state_dict(),
+                        "speciator": self.speciator.state_dict(),
                         "observer": self.observer.state_dict(),
                         "archive": self.archive.state_dict(),
                         "archive_dino_embeddings": full_dino,
@@ -1567,15 +1646,15 @@ class CascadingExaptationRunner:
             save_summary_dashboard(all_metrics, self.logger.plots_dir / "summary.png")
 
         # Showcase grid
-        top_elites = self.archive.get_top_diverse_elites(max_items=showcase_max_items)
+        top_elites = self.archive.get_top_diverse_elites(max_items=max_items)
         showcase_path: Path | None = None
         if render_showcase:
             showcase_path = render_branching_showcase(
                 entries=top_elites,
                 renderer=self.renderer,
-                save_path=self.output_dir / f"cascading_showcase_{showcase_tile_size}.png",
-                tile_size=showcase_tile_size,
-                title=f"Phase 12C: Closed-Loop Cascading Exaptation Showcase ({showcase_tile_size}×{showcase_tile_size})",
+                save_path=self.output_dir / f"cascading_showcase_{tile_size}.png",
+                tile_size=tile_size,
+                title=f"Phase 12C: Closed-Loop Cascading Exaptation Showcase ({tile_size}×{tile_size})",
             )
 
         # Aggregate cascade lineage analysis

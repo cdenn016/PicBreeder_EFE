@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import dataclasses
 import json
 import math
 import sys
@@ -105,10 +106,20 @@ def _mean_std(vals: list[float]) -> dict[str, float]:
     return {"mean": float(m), "std": float(math.sqrt(max(v, 0.0)))}
 
 
+def _cppn_cfg_from_ckpt(ckpt: dict[str, Any]) -> CPPNConfig:
+    raw = ckpt.get("config", {}).get("cppn", {})
+    if not isinstance(raw, dict):
+        raw = {}
+    valid = {f.name for f in dataclasses.fields(CPPNConfig)}
+    return CPPNConfig(**{k: v for k, v in raw.items() if k in valid})
+
+
 def _load_winner_genome(run_dir: Path, ckpt_path: Path, device: torch.device) -> tuple[Genome, CPPNRenderer, dict[str, Any]]:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     population: list[Genome] = ckpt["population"]
-    cppn_cfg = CPPNConfig(**ckpt["config"]["cppn"])
+    if not population:
+        raise ValueError(f"Checkpoint has an empty population: {ckpt_path}")
+    cppn_cfg = _cppn_cfg_from_ckpt(ckpt)
     renderer = CPPNRenderer(cppn_cfg, device=device)
 
     lineage_path = run_dir / "lineage.json"

@@ -29,7 +29,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
-import math
 import sys
 import time
 from dataclasses import dataclass
@@ -56,6 +55,7 @@ from efe_picbreeder.config import (
     NEATConfig,
     ObserverConfig,
     SelectionConfig,
+    resolve_device,
 )
 from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.cppn.renderer import CPPNRenderer
@@ -285,6 +285,21 @@ def audit_existing_pure_efe_archives(
         all_candidates.extend(cands)
         all_clip_embs.append(z_clip)
 
+    if not all_clip_embs:
+        elapsed = time.perf_counter() - t0
+        print(
+            "  [Stage 1] No local pure-epistemic archives found under outputs/; "
+            "skipping archive audit cleanly (fresh-clone mode)."
+        )
+        return {
+            "wall_time_s": float(elapsed),
+            "status": "skipped_no_local_archives",
+            "pooled_summary": None,
+            "per_source": per_source_summaries,
+            "top_margin_gallery": [],
+            "top_skull_gallery": [],
+        }
+
     pooled_z = torch.cat(all_clip_embs, dim=0)
     pooled_sem = clip_scorer.score_embeddings(pooled_z)
     pooled_summary = pooled_sem.summarize()
@@ -456,6 +471,7 @@ def build_base_config(
     generations: int = 100,
     render_size: int = 112,
     jitter_views: int = 1,
+    device: str = "auto",
 ) -> ExperimentConfig:
     """Shared controlled configuration across all 3 regimes."""
     return ExperimentConfig(
@@ -463,7 +479,7 @@ def build_base_config(
             pop_size=pop_size,
             generations=generations,
             seed=seed,
-            device="cpu",
+            device=str(device),
         ),
         cppn=CPPNConfig(
             render_size=render_size,
@@ -1232,17 +1248,19 @@ def main() -> None:
     parser.add_argument("--lambda-prag", type=float, default=1.0)
     parser.add_argument("--tau", type=float, default=20.0)
     parser.add_argument("--threads", type=int, default=12)
+    parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     parser.add_argument("--out-dir", type=str, default=str(ROOT / "outputs" / "semantic_emergence"))
     args = parser.parse_args()
 
-    torch.set_num_threads(int(args.threads))
-    device = torch.device("cpu")
+    device = resolve_device(args.device)
+    if device.type == "cpu":
+        torch.set_num_threads(int(args.threads))
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     t_all = time.perf_counter()
     print(
-        f"[Phase 9] Initializing frozen encoders (threads={args.threads}, cpu_bf16=True, "
+        f"[Phase 9] Initializing frozen encoders (device={device}, threads={args.threads}, cpu_bf16=True, "
         f"seed={args.seed}, pop={args.pop_size}, M={args.num_parents}, gens={args.generations})..."
     )
     dinov2_encoder = DINOv2Encoder(
@@ -1285,6 +1303,7 @@ def main() -> None:
         generations=args.generations,
         render_size=args.render_size,
         jitter_views=args.jitter_views,
+        device=str(device),
     )
     obs1 = RffBlrObserver(
         embed_dim=dinov2_encoder.dim,
@@ -1318,6 +1337,7 @@ def main() -> None:
         generations=args.generations,
         render_size=args.render_size,
         jitter_views=args.jitter_views,
+        device=str(device),
     )
     obs2 = BroadSemanticEfeObserver(
         object_text_embeds=clip_scorer.object_text_embeds,
@@ -1356,6 +1376,7 @@ def main() -> None:
         generations=args.generations,
         render_size=args.render_size,
         jitter_views=args.jitter_views,
+        device=str(device),
     )
     obs3 = FixedGoalClipObserver(
         target_text_embed=clip_scorer.skull_text_embed,

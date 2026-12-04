@@ -94,17 +94,17 @@ Inspecting the full `512×512` progression grid (`outputs/phase11_exaptation/exa
 
 ## 4. Weight-Articulation GIFs & Artifacts
 
-- **Progression Poster (`512×512` per tile):** [`outputs/phase11_exaptation/exaptation_before_after_512.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase11_exaptation/exaptation_before_after_512.png)
-- **Articulation GIF #1 (`eye`, `u=+0.0574`, `N=17, E=49`):** [`outputs/phase11_exaptation/refined_1_articulation.gif`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase11_exaptation/refined_1_articulation.gif) — sweeps the top 4 sensitive weights (`n2->n6(cos)`, `n1206->n6(cos)`, `n7->n6(cos)`, `n3->n6(cos)`), smoothly articulating iris color/aperture and eyelid contour.
-- **Articulation GIF #2 (`apple`, `u=+0.0455`, `N=32, E=89`):** [`outputs/phase11_exaptation/refined_2_articulation.gif`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase11_exaptation/refined_2_articulation.gif) — sweeps the top 4 sensitive weights (`n6->n5(tanh)`, `n8->n7(identity)`, `n7->n6(abs)`, `n7->n5(tanh)`), articulating apple body width, crown/calyx flare, and hue/saturation cleanly.
-- **Full Quantitative JSON:** [`outputs/phase11_exaptation/summary.json`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase11_exaptation/summary.json)
+- **Progression Poster (`512×512` per tile):** [`outputs/phase11_exaptation/exaptation_before_after_512.png`](outputs/phase11_exaptation/exaptation_before_after_512.png)
+- **Articulation GIF #1 (`eye`, `u=+0.0574`, `N=17, E=49`):** [`outputs/phase11_exaptation/refined_1_articulation.gif`](outputs/phase11_exaptation/refined_1_articulation.gif) — sweeps the top 4 sensitive weights (`n2->n6(cos)`, `n1206->n6(cos)`, `n7->n6(cos)`, `n3->n6(cos)`), smoothly articulating iris color/aperture and eyelid contour.
+- **Articulation GIF #2 (`apple`, `u=+0.0455`, `N=32, E=89`):** [`outputs/phase11_exaptation/refined_2_articulation.gif`](outputs/phase11_exaptation/refined_2_articulation.gif) — sweeps the top 4 sensitive weights (`n6->n5(tanh)`, `n8->n7(identity)`, `n7->n6(abs)`, `n7->n5(tanh)`), articulating apple body width, crown/calyx flare, and hue/saturation cleanly.
+- **Full Quantitative JSON:** [`outputs/phase11_exaptation/summary.json`](outputs/phase11_exaptation/summary.json)
 
 ---
 
 ## 5. Implementation & Test Verification
 
-- Added [`src/efe_picbreeder/engine/exaptation.py`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/src/efe_picbreeder/engine/exaptation.py) (`DetailAwareEoTCritic`, `CLIPTextEncoderCache`, `ExaptationBurstConfig`, `ExaptationBurstRunner`, `load_niche_stepping_stone`, `sync_tracker_to_genome`).
-- Added [`scripts/run_exaptation_bursts.py`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_exaptation_bursts.py) (end-to-end 8-run experiment, Kumar-exact UFR audits, 512×512 poster, 256×256 2×2 articulation GIFs).
-- Added [`tests/test_exaptation.py`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/tests/test_exaptation.py) verifying prompt-bank anti-silhouette contrast, EoT ambiguity variance penalty, brightness/contrast floor regularization, strict raw-$u_{\text{detail,EoT}}$ elitism monotonicity, 3-gen stepping-stone + from-scratch smoke tests, and Phase 10D checkpoint loading (`4/4` passed in `7.59s`).
-- Full repository verification (`C:\anaconda\python.exe -m pytest -v`): **`98/98` passed** (`0` failed, `62.98s`).
+- Added [`src/efe_picbreeder/engine/exaptation.py`](src/efe_picbreeder/engine/exaptation.py) (`DetailAwareEoTCritic`, `CLIPTextEncoderCache`, `ExaptationBurstConfig`, `ExaptationBurstRunner`, `load_niche_stepping_stone`, `sync_tracker_to_genome`).
+- Added [`scripts/run_exaptation_bursts.py`](scripts/run_exaptation_bursts.py) (end-to-end 8-run experiment, Kumar-exact UFR audits, 512×512 poster, 256×256 2×2 articulation GIFs).
+- Added [`tests/test_exaptation.py`](tests/test_exaptation.py) verifying prompt-bank anti-silhouette contrast, EoT ambiguity variance penalty, brightness/contrast floor regularization, strict raw-$u_{\text{detail,EoT}}$ elitism monotonicity, 3-gen stepping-stone + from-scratch smoke tests, and Phase 10D checkpoint loading (`4/4` passed in `7.59s`).
+- Full repository verification (`python -m pytest -v`): **`98/98` passed** (`0` failed, `62.98s`).
 - Zero existing core modules in `src/efe_picbreeder/{cppn,encoder,observer}/` or `Research/` were modified.

@@ -77,3 +77,29 @@ class RunLogger:
                 if line:
                     records.append(json.loads(line))
         return records
+
+    def truncate_from_gen(self, start_gen: int) -> int:
+        """Remove any rows in ``metrics.jsonl`` with ``gen >= start_gen``.
+
+        Called during ``--resume`` so resumed generations never duplicate existing
+        JSONL entries. Returns the number of rows removed.
+        """
+        if not self.metrics_path.exists():
+            return 0
+        cutoff = int(start_gen)
+        records = self.load_metrics()
+        kept: list[dict[str, Any]] = []
+        for rec in records:
+            gen_val = rec.get("gen", rec.get("generation", None))
+            try:
+                if gen_val is not None and int(gen_val) >= cutoff:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            kept.append(rec)
+        removed = len(records) - len(kept)
+        if removed > 0:
+            with self.metrics_path.open("w", encoding="utf-8") as f:
+                for rec in kept:
+                    f.write(json.dumps(rec, default=str) + "\n")
+        return removed

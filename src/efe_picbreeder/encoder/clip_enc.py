@@ -12,7 +12,6 @@ from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
-from transformers import CLIPVisionModelWithProjection
 
 from efe_picbreeder.encoder.base import BaseEncoder
 
@@ -34,6 +33,8 @@ class CLIPEncoder(BaseEncoder):
         self.device = torch.device(device)
         self.use_amp_bf16 = use_amp_bf16
         self.cpu_bf16 = cpu_bf16
+
+        from transformers import CLIPVisionModelWithProjection
 
         self.model = CLIPVisionModelWithProjection.from_pretrained(model_name)
         self.model.eval()
@@ -63,7 +64,12 @@ class CLIPEncoder(BaseEncoder):
         pixel_values = (x - self._mean) / self._std
 
         if self.device.type == "cuda" and self.use_amp_bf16:
-            amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            cuda_amp_dtype = (
+                torch.bfloat16
+                if getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+                else torch.float16
+            )
+            amp_ctx = torch.amp.autocast("cuda", dtype=cuda_amp_dtype)
         elif self.device.type == "cpu" and self.cpu_bf16:
             amp_ctx = torch.amp.autocast("cpu", dtype=torch.bfloat16)
         else:

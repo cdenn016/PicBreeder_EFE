@@ -152,6 +152,7 @@ def build_observer(
     cfg: ExperimentConfig,
     embed_dim: int,
     device: torch.device,
+    encoder: BaseEncoder | None = None,
 ) -> BaseObserver:
     """Instantiate the configured online Bayesian observer or baseline critic."""
     kind = cfg.observer.kind.lower()
@@ -178,6 +179,7 @@ def build_observer(
             lambda_anc=cfg.observer.lambda_anc,
             sigma_min_sq=cfg.observer.sigma_sq_min,
             sigma_max_sq=cfg.observer.sigma_sq_max,
+            sigma0_sq=cfg.observer.sigma0_sq,
             alpha_jit=cfg.encoder.alpha_jit,
             lr=cfg.observer.ensemble_lr,
             update_steps=cfg.observer.update_steps,
@@ -187,6 +189,41 @@ def build_observer(
             new_fraction=cfg.observer.replay_new_fraction,
             seed=cfg.evolution.seed,
             device=device,
+        )
+    if kind == "eot_semantic_efe":
+        if encoder is not None and hasattr(encoder, "dino_dim") and hasattr(encoder, "clip_dim"):
+            from efe_picbreeder.observer.semantic_efe import (
+                ABSTRACT_CONTROL_LABELS_10,
+                ABSTRACT_CONTROL_PROMPTS_10,
+                CONCRETE_CONCEPT_LABELS_64,
+                CONCRETE_CONCEPT_PROMPTS_64,
+                EoTSemanticEfeObserver,
+            )
+
+            clip_name = getattr(encoder, "clip_model_name", "openai/clip-vit-base-patch32")
+            return EoTSemanticEfeObserver.from_clip_model(
+                clip_model_name=clip_name,
+                object_prompts=CONCRETE_CONCEPT_PROMPTS_64,
+                concept_labels=CONCRETE_CONCEPT_LABELS_64,
+                abstract_prompts=ABSTRACT_CONTROL_PROMPTS_10,
+                abstract_labels=ABSTRACT_CONTROL_LABELS_10,
+                dino_dim=int(getattr(encoder, "dino_dim")),
+                lambda_prag=cfg.observer.lambda_prag,
+                tau=cfg.observer.tau,
+                gamma_amb=cfg.observer.gamma_amb,
+                num_features=cfg.observer.rff_dim,
+                lengthscales=cfg.observer.rff_lengthscales,
+                prior_precision=cfg.observer.prior_precision,
+                sigma0_sq=cfg.observer.sigma0_sq,
+                alpha_jit=cfg.encoder.alpha_jit,
+                cholesky_refresh_interval=cfg.observer.cholesky_refresh_interval,
+                seed=cfg.evolution.seed,
+                device=device,
+            )
+        raise ValueError(
+            "Observer kind 'eot_semantic_efe' requires a dual-backbone encoder "
+            "(e.g., backend='dinov2_clip' via BranchingEvolutionRunner or "
+            "scripts/run_branching_efe.py)."
         )
     if kind == "knn_novelty":
         return KnnNoveltyObserver(
@@ -231,11 +268,11 @@ class EvolutionRunner:
         self.observer = (
             observer
             if observer is not None
-            else build_observer(cfg, embed_dim=self.encoder.dim, device=self.device)
+            else build_observer(cfg, embed_dim=self.encoder.dim, device=self.device, encoder=self.encoder)
         )
 
         # Optional Bayesian prior seeding with trivial stimuli
-        if cfg.observer.preseed_trivial and isinstance(self.observer, RffBlrObserver):
+        if cfg.observer.preseed_trivial and hasattr(self.observer, "preseed"):
             trivial_imgs = make_trivial_stimuli(
                 render_size=cfg.cppn.render_size,
                 device=self.device,
@@ -323,7 +360,11 @@ class EvolutionRunner:
 
             self._archive_embeddings.append(winner_z)
             self._archive_gens.extend([gen] * int(winner_z.shape[0]))
-            full_arch = torch.cat(self._archive_embeddings, dim=0)
+            full_arch = (
+                torch.cat([arch_tensor, winner_z], dim=0)
+                if arch_tensor is not None
+                else winner_z
+            )
 
             # 6. Online posterior update on selected winners O_{S_t}
             obs_stats = self.observer.update(encoded, winner_idx, generation=gen)
@@ -435,6 +476,7 @@ class EvolutionRunner:
                         "config": self.cfg.to_dict(),
                         "population": self.population,
                         "tracker": self.tracker.state_dict(),
+                        "speciator": self.speciator.state_dict(),
                         "observer": self.observer.state_dict(),
                         "archive_embeddings": full_arch,
                         "archive_gens": list(self._archive_gens),

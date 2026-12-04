@@ -137,13 +137,13 @@ Direct visual inspection of both `512×512` grids reveals a **major qualitative 
 
 ## 6. Generated Artifacts
 
-- Run summary: [`outputs/phase10_branching_vitb16_2000/summary.json`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_branching_vitb16_2000/summary.json)
-- 4-way scaling & UFR audit JSON: [`outputs/phase10_branching_vitb16_2000/analysis_2000.json`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_branching_vitb16_2000/analysis_2000.json)
-- 16-tile `512×512` Branching Showcase: [`outputs/phase10_branching_vitb16_2000/branching_showcase_512.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_branching_vitb16_2000/branching_showcase_512.png)
-- Top-12 `512×512` Multi-Part Showcase Poster: [`outputs/phase10_branching_vitb16_2000/top12_multipart_512.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_branching_vitb16_2000/top12_multipart_512.png)
+- Run summary: [`outputs/phase10_branching_vitb16_2000/summary.json`](outputs/phase10_branching_vitb16_2000/summary.json)
+- 4-way scaling & UFR audit JSON: [`outputs/phase10_branching_vitb16_2000/analysis_2000.json`](outputs/phase10_branching_vitb16_2000/analysis_2000.json)
+- 16-tile `512×512` Branching Showcase: [`outputs/phase10_branching_vitb16_2000/branching_showcase_512.png`](outputs/phase10_branching_vitb16_2000/branching_showcase_512.png)
+- Top-12 `512×512` Multi-Part Showcase Poster: [`outputs/phase10_branching_vitb16_2000/top12_multipart_512.png`](outputs/phase10_branching_vitb16_2000/top12_multipart_512.png)
 - Articulation GIFs (`256×256` 2×2):
-  - [`top1_articulation.gif`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_branching_vitb16_2000/top1_articulation.gif) (`moon`)
-  - [`top2_articulation.gif`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_branching_vitb16_2000/top2_articulation.gif) (`heart`)
-  - [`top3_articulation.gif`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_branching_vitb16_2000/top3_articulation.gif) (`eye`)
-  - [`dragonfly_articulation.gif`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_branching_vitb16_2000/dragonfly_articulation.gif) (`dragonfly`)
+  - [`top1_articulation.gif`](outputs/phase10_branching_vitb16_2000/top1_articulation.gif) (`moon`)
+  - [`top2_articulation.gif`](outputs/phase10_branching_vitb16_2000/top2_articulation.gif) (`heart`)
+  - [`top3_articulation.gif`](outputs/phase10_branching_vitb16_2000/top3_articulation.gif) (`eye`)
+  - [`dragonfly_articulation.gif`](outputs/phase10_branching_vitb16_2000/dragonfly_articulation.gif) (`dragonfly`)
 - 1,000-gen artifacts preserved untouched in `outputs/phase10_branching_vitb16_1000/`.

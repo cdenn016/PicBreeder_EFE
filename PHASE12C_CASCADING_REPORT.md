@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-03  
 **Workspace:** `EFE_Picbreeder`  
-**Engine & Script:** [`cascading_exaptation.py`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/src/efe_picbreeder/engine/cascading_exaptation.py), [`run_cascading_exaptation.py`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_cascading_exaptation.py), [`test_cascading_exaptation.py`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/tests/test_cascading_exaptation.py)  
-**Outputs:** [`outputs/phase12_cascading/`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_cascading/) (`summary.json`, `cascading_vs_flat_512.png`, `cascading_lineage_graph.png`)
+**Engine & Script:** [`cascading_exaptation.py`](src/efe_picbreeder/engine/cascading_exaptation.py), [`run_cascading_exaptation.py`](scripts/run_cascading_exaptation.py), [`test_cascading_exaptation.py`](tests/test_cascading_exaptation.py)  
+**Outputs:** [`outputs/phase12_cascading/`](outputs/phase12_cascading/) (`summary.json`, `cascading_vs_flat_512.png`, `cascading_lineage_graph.png`)
 
 ---
 
@@ -71,7 +71,7 @@ All archive metrics below were computed **uniformly** on both final archives usi
 
 We report the exact cascade metrics with complete scientific transparency:
 - **Exact Global Count:** `40` of `45` final `#1`-elite niches (`88.9%`), `44` of `45` any-archive niches (`97.8%`), and `44` all-time niches descended from at least one earlier burst-refined elite of a different concept (`146` distinct cross-concept edges).
-- **Honest Founder-Effect Nuance (Burst #1 `sword`):** As seen in Panel C of [`cascading_lineage_graph.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_cascading/cascading_lineage_graph.png), Burst #1 (`sword` at Gen 20) jumped to `outer_margin = +0.0539`, and injecting 8 copies/hybrids into the Gen-21 breeding pool caused `"sword"` ancestry to introgress into `100%` of the outer population via NEAT crossover by Gen ~30. Thus, carrying `"sword"` in `ancestry_burst_tags` reflects early-gen introgression across the breeding pool.
+- **Honest Founder-Effect Nuance (Burst #1 `sword`):** As seen in Panel C of [`cascading_lineage_graph.png`](outputs/phase12_cascading/cascading_lineage_graph.png), Burst #1 (`sword` at Gen 20) jumped to `outer_margin = +0.0539`, and injecting 8 copies/hybrids into the Gen-21 breeding pool caused `"sword"` ancestry to introgress into `100%` of the outer population via NEAT crossover by Gen ~30. Thus, carrying `"sword"` in `ancestry_burst_tags` reflects early-gen introgression across the breeding pool.
 - **Unambiguous Late-Stage Multi-Hop Cascades (After 20–39 Niches Already Existed):** Crucially, bursts triggered *deep* in the run — when the population was already saturated and diverse (`DINO_eRank ≈ 95–104`) — **still** spawned major downstream cross-concept cascades that won `#1` slots in the final archive:
   - **Burst #4 (`pumpkin`, g80)** → **`15`** final `#1`-elite cross-concept niches (`apple`, `bat`, `bell`, `cup`, `elephant`, `fish`, `flower`, `frog`, `ghost`, `human face`, `jellyfish`, `mushroom`, `shield`, `vase`, `violin`).
   - **Burst #5 (`frog`, g100)** → **`10`** final `#1`-elite cross-concept niches (`apple`, `bat`, `cup`, `elephant`, `fish`, `flower`, `jellyfish`, `mushroom`, `vase`, `violin`).
@@ -103,7 +103,7 @@ All 6 Top-3 elites (ranked by uniform `u_detail_eot`) ported losslessly to dense
 
 Both final PNGs were inspected directly via `read_file`:
 
-### 5.1 Top-8 `256×256` Head-to-Head Comparison ([`cascading_vs_flat_512.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_cascading/cascading_vs_flat_512.png))
+### 5.1 Top-8 `256×256` Head-to-Head Comparison ([`cascading_vs_flat_512.png`](outputs/phase12_cascading/cascading_vs_flat_512.png))
 
 - **CONTROL — `flat_branching` (`370` gens, `0` bursts, `17,760` evals): `3/8` clearly recognizable, `2/8` weak pareidolia, `3/8` abstract**
   1. `#1 frog` (`+0.0525`, g68): Soft, blurry olive-green horizon/wave band with faint curved smile — weak soft pareidolia compared to Cascading `#2 frog`.
@@ -125,7 +125,7 @@ Both final PNGs were inspected directly via `read_file`:
   7. `#7 eye` (`+0.0317`, g151, `CASCADE <- sword`): **Unmistakably recognizable** crisp black-and-white almond eye with reddish-brown centered iris/pupil on silver-grey.
   8. `#8 bat` (`+0.0309`, g236, `CASCADE <- frog,pumpkin+`): **Unmistakably recognizable** classic bilateral grey flying bat silhouette with outstretched scalloped wings and central body — a direct multi-hop cascade (`sword → pumpkin → frog → bat`) that dramatically outperforms Flat `#4 bat`'s dark diagonal smear!
 
-### 5.2 Cascading Lineage Graph & Matched-Budget Dynamics ([`cascading_lineage_graph.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_cascading/cascading_lineage_graph.png))
+### 5.2 Cascading Lineage Graph & Matched-Budget Dynamics ([`cascading_lineage_graph.png`](outputs/phase12_cascading/cascading_lineage_graph.png))
 
 - **Panel A** cleanly maps all 6 automatic burst hubs (`B1..B6`), the `6` golden multi-hop burst-to-burst chain arcs on the left (`B1 → B3, B4, B5, B6` and `B4 → B5, B6`), and all `44` downstream cross-concept niches on the right (`40` starred `#1`-elite cascades in emerald + `4` runner-up archive cascades in teal).
 - **Panel B** confirms positive `u_detail_eot` refinement gains on `5/6` bursts (`B1 +0.037`, `B2 +0.059`, `B3 +0.018`, `B4 +0.016`, `B5 +0.034`, `B6 +0.000`).
@@ -135,5 +135,5 @@ Both final PNGs were inspected directly via `read_file`:
 
 ## 6. Verification & Scope Compliance
 
-- **Unit Tests:** `C:\anaconda\python.exe -m pytest tests/test_cascading_exaptation.py -v` — **`5/5` passed** (`rebase_burst_genome_to_outer_tracker` collision-free & pixel-identical verification, `ancestry_burst_tags` mutation/crossover/multi-hop propagation, automatic trigger warmup/cooldown/first-time/cap guards, archive + breeding-pool feedback injection, and fast 5-gen mock end-to-end smoke test).
+- **Unit Tests:** `python -m pytest tests/test_cascading_exaptation.py -v` — **`5/5` passed** (`rebase_burst_genome_to_outer_tracker` collision-free & pixel-identical verification, `ancestry_burst_tags` mutation/crossover/multi-hop propagation, automatic trigger warmup/cooldown/first-time/cap guards, archive + breeding-pool feedback injection, and fast 5-gen mock end-to-end smoke test).
 - **Strict File Ownership:** Zero existing core modules (`cppn/`, `encoder/`, `observer/`, `branching_archive.py`, `exaptation.py`) or `Research/` were modified.

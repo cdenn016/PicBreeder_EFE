@@ -8,9 +8,10 @@ Key properties:
 - Uses ``interpolate_pos_encoding=True`` so native ``patch_size=14``-aligned
   resolutions such as ``70x70`` (26 tokens) and ``112x112`` (65 tokens) run
   directly without upsampling to ``224x224``.
-- Enables ``torch.amp.autocast("cuda", dtype=torch.bfloat16)`` on CUDA devices
-  while returning ``float32`` L2-normalized embeddings for numerical stability
-  in downstream Bayesian observers.
+- Enables ``torch.amp.autocast("cuda", dtype=torch.bfloat16)`` on BF16-capable
+  CUDA devices (falling back to ``torch.float16`` autocast on T4/V100/P100 GPUs
+  without native BF16 support) while returning ``float32`` L2-normalized
+  embeddings for numerical stability in downstream Bayesian observers.
 """
 
 from __future__ import annotations
@@ -19,7 +20,6 @@ from contextlib import nullcontext
 
 import torch
 import torch.nn.functional as F
-from transformers import AutoModel
 
 from efe_picbreeder.encoder.base import BaseEncoder
 
@@ -50,6 +50,8 @@ class DINOv2Encoder(BaseEncoder):
         self.pooling = pooling
         self.use_amp_bf16 = use_amp_bf16
         self.cpu_bf16 = cpu_bf16
+
+        from transformers import AutoModel
 
         self.model = AutoModel.from_pretrained(model_name)
         self.model.eval()
@@ -87,7 +89,12 @@ class DINOv2Encoder(BaseEncoder):
         pixel_values = self._prepare_pixels(images)
 
         if self.device.type == "cuda" and self.use_amp_bf16:
-            amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            cuda_amp_dtype = (
+                torch.bfloat16
+                if getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+                else torch.float16
+            )
+            amp_ctx = torch.amp.autocast("cuda", dtype=cuda_amp_dtype)
         elif self.device.type == "cpu" and self.cpu_bf16:
             amp_ctx = torch.amp.autocast("cpu", dtype=torch.bfloat16)
         else:

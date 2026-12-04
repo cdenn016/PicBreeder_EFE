@@ -1,5 +1,5 @@
 {
-  "checkpoint_used": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\checkpoints\\gen_1999.pt",
+  "checkpoint_used": "outputs/phase10_branching_vitb16_2000/checkpoints/gen_1999.pt",
   "four_way_scaling": {
     "120g_vitb32": {
       "label": "Phase 10A: 120g ViT-B/32 (lambda=1.0)",
@@ -989,7 +989,7 @@
   },
   "articulation_gifs": {
     "top1": {
-      "path": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\top1_articulation.gif",
+      "path": "outputs/phase10_branching_vitb16_2000/top1_articulation.gif",
       "concept_label": "moon",
       "eot_margin": 0.06616455316543579,
       "generation": 801,
@@ -1033,7 +1033,7 @@
       ]
     },
     "top2": {
-      "path": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\top2_articulation.gif",
+      "path": "outputs/phase10_branching_vitb16_2000/top2_articulation.gif",
       "concept_label": "heart",
       "eot_margin": 0.05819252133369446,
       "generation": 966,
@@ -1077,7 +1077,7 @@
       ]
     },
     "top3": {
-      "path": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\top3_articulation.gif",
+      "path": "outputs/phase10_branching_vitb16_2000/top3_articulation.gif",
       "concept_label": "eye",
       "eot_margin": 0.057772278785705566,
       "generation": 352,
@@ -1121,7 +1121,7 @@
       ]
     },
     "bonus": {
-      "path": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\dragonfly_articulation.gif",
+      "path": "outputs/phase10_branching_vitb16_2000/dragonfly_articulation.gif",
       "concept_label": "dragonfly",
       "eot_margin": 0.04068475961685181,
       "generation": 695,
@@ -1166,8 +1166,8 @@
     }
   },
   "artifacts": {
-    "top12_poster": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\top12_multipart_512.png",
-    "branching_showcase": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\phase10_branching_vitb16_2000\\branching_showcase_512.png"
+    "top12_poster": "outputs/phase10_branching_vitb16_2000/top12_multipart_512.png",
+    "branching_showcase": "outputs/phase10_branching_vitb16_2000/branching_showcase_512.png"
   },
   "late_gen_ufr_audits": [
     {

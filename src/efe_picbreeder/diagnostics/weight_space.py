@@ -17,7 +17,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from efe_picbreeder.cppn.activations import ACTIVATION_FNS, NUM_ACTIVATIONS
+from efe_picbreeder.cppn.activations import NUM_ACTIVATIONS, get_activation_fns
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeKind
 from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.encoder.base import BaseEncoder
@@ -428,6 +428,7 @@ class DifferentiableCPPN(nn.Module):
         super().__init__()
         self.renderer = renderer
         self.device = renderer.device
+        self._act_fns = get_activation_fns(renderer.cfg.activation_preset)
 
         depths = genome.topological_depths()
         inputs = genome.input_ids()
@@ -495,7 +496,7 @@ class DifferentiableCPPN(nn.Module):
         # Build dense weight matrix and bias vector differentiably
         W = torch.zeros((self.num_nodes, self.num_nodes), dtype=torch.float32, device=self.device)
         if self.edge_weights.numel() > 0:
-            W[self.src_slots, self.dst_slots] = self.edge_weights
+            W.index_put_((self.src_slots, self.dst_slots), self.edge_weights, accumulate=True)
 
         bias = torch.zeros((1, self.num_nodes), dtype=torch.float32, device=self.device)
         if self.node_biases.numel() > 0:
@@ -512,7 +513,7 @@ class DifferentiableCPPN(nn.Module):
             for a in range(NUM_ACTIVATIONS):
                 mask = active & (self.act_id == a)
                 if mask.any():
-                    next_state = torch.where(mask.unsqueeze(0), ACTIVATION_FNS[a](pre), next_state)
+                    next_state = torch.where(mask.unsqueeze(0), self._act_fns[a](pre), next_state)
             state = next_state
 
         raw_out = state.index_select(dim=1, index=self.out_slots)  # (P, 3)

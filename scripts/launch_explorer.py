@@ -74,15 +74,19 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  Encoder      : {server.explorer_state.encoder_backend} (lazy-loaded on Tab 2)")
     print("Press Ctrl+C to stop.")
 
+    browser_timer: threading.Timer | None = None
     if not args.no_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        browser_timer = threading.Timer(0.6, lambda: webbrowser.open(url))
+        browser_timer.daemon = True
+        browser_timer.start()
 
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down EFE-Picbreeder Explorer...")
     finally:
-        server.shutdown()
+        if browser_timer is not None:
+            browser_timer.cancel()
         server.server_close()
     return 0
 

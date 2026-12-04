@@ -19,6 +19,8 @@ Outputs:
 
 from __future__ import annotations
 
+import argparse
+import dataclasses
 import json
 import math
 import sys
@@ -78,6 +80,14 @@ def tensor_to_uint8(img: torch.Tensor) -> np.ndarray:
     return (arr * 255.0 + 0.5).astype(np.uint8)
 
 
+def _cppn_cfg_from_ckpt(ckpt: dict[str, Any]) -> CPPNConfig:
+    raw = ckpt.get("config", {}).get("cppn", {}) if isinstance(ckpt, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    valid = {f.name for f in dataclasses.fields(CPPNConfig)}
+    return CPPNConfig(**{k: v for k, v in raw.items() if k in valid})
+
+
 def load_winner_from_run(
     run_dir: Path,
     ckpt_name: str,
@@ -85,9 +95,13 @@ def load_winner_from_run(
 ) -> tuple[Genome, CPPNRenderer, dict[str, Any]]:
     """Load the highest-scoring final-generation winner genome and its renderer."""
     ckpt_path = run_dir / "checkpoints" / ckpt_name
+    if not ckpt_path.exists():
+        raise FileNotFoundError(f"Missing checkpoint: {ckpt_path}")
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    population: list[Genome] = ckpt["population"]
-    cppn_cfg = CPPNConfig(**ckpt["config"]["cppn"])
+    population: list[Genome] = ckpt.get("population", [])
+    if not population:
+        raise ValueError(f"Checkpoint has an empty population: {ckpt_path}")
+    cppn_cfg = _cppn_cfg_from_ckpt(ckpt)
     renderer = CPPNRenderer(cppn_cfg, device=device)
 
     lineage_path = run_dir / "lineage.json"
@@ -95,15 +109,16 @@ def load_winner_from_run(
     winner_score = float("nan")
     if lineage_path.exists():
         lineage = json.loads(lineage_path.read_text(encoding="utf-8"))
-        max_gen = max(int(e["gen"]) for e in lineage)
-        final_entries = [e for e in lineage if int(e["gen"]) == max_gen]
-        top_entry = max(final_entries, key=lambda e: float(e.get("bald_score", 0.0)))
-        top_id = int(top_entry["genome_id"])
-        winner_score = float(top_entry.get("bald_score", 0.0))
-        for g in population:
-            if g.genome_id == top_id:
-                winner = g
-                break
+        if lineage:
+            max_gen = max(int(e["gen"]) for e in lineage)
+            final_entries = [e for e in lineage if int(e["gen"]) == max_gen]
+            top_entry = max(final_entries, key=lambda e: float(e.get("bald_score", 0.0)))
+            top_id = int(top_entry["genome_id"])
+            winner_score = float(top_entry.get("bald_score", 0.0))
+            for g in population:
+                if g.genome_id == top_id:
+                    winner = g
+                    break
 
     if winner is None:
         winner = population[0]
@@ -540,8 +555,12 @@ def save_publication_figure(
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Phase 7A: 3-Seed UFR & Catastrophic Forgetting Experiment")
+    parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
+    args = parser.parse_args()
+
     t_start = time.perf_counter()
-    device = resolve_device("auto")
+    device = resolve_device(args.device)
     out_dir = ROOT / "outputs" / "ufr_forgetting"
     runs_dir = out_dir / "runs"
     out_dir.mkdir(parents=True, exist_ok=True)

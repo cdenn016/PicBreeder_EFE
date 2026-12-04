@@ -11,9 +11,15 @@ Uses Python's stdlib ``http.server.ThreadingHTTPServer`` to serve:
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
+import math
 import mimetypes
+import re
+import socket
 import threading
+import zipfile
+from collections import OrderedDict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -30,6 +36,13 @@ from efe_picbreeder.diagnostics.weight_space import get_sorted_enabled_connectio
 from efe_picbreeder.encoder.base import BaseEncoder
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024  # 1 MB cap on JSON request payloads
+MAX_CKPT_CACHE_SIZE = 32
+MAX_WEIGHT_INFO_CACHE_SIZE = 32
+
+
+class PayloadTooLargeError(Exception):
+    """Raised when an HTTP request body exceeds ``MAX_JSON_BODY_BYTES``."""
 
 _INPUT_LABELS = {0: "x", 1: "y", 2: "d", 3: "bias"}
 _OUTPUT_LABELS_RGB = {4: "R", 5: "G", 6: "B"}
@@ -96,8 +109,65 @@ CURATED_GALLERY: list[dict[str, str]] = [
 
 
 def _default_project_root() -> Path:
-    # src/efe_picbreeder/app/server.py -> parents[3] == repo root
-    return Path(__file__).resolve().parents[3]
+    # Editable/source layout: <repo>/src/efe_picbreeder/app/server.py -> parents[3]
+    # Non-editable install: .../site-packages/efe_picbreeder/app/server.py -> fallback to cwd
+    here = Path(__file__).resolve()
+    parts_lower = {p.lower() for p in here.parts}
+    if "site-packages" in parts_lower or "dist-packages" in parts_lower:
+        return Path.cwd().resolve()
+    if len(here.parents) > 3:
+        candidate = here.parents[3]
+        if (candidate / "pyproject.toml").exists() or (candidate / "outputs").exists():
+            return candidate
+    return Path.cwd().resolve()
+
+
+def _cppn_config_from_dict(cfg_dict: Any, **overrides: Any) -> CPPNConfig:
+    """Reconstruct ``CPPNConfig`` from a saved checkpoint dict, ignoring unknown keys."""
+    cppn_raw = cfg_dict.get("cppn", {}) if isinstance(cfg_dict, dict) else {}
+    if not isinstance(cppn_raw, dict):
+        cppn_raw = {}
+    valid = {f.name for f in dataclasses.fields(CPPNConfig)}
+    filtered = {k: v for k, v in cppn_raw.items() if k in valid}
+    filtered.update(overrides)
+    return CPPNConfig(**filtered)
+
+
+def _validate_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"'{name}' must be a finite number, not bool.")
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"'{name}' must be a finite number, got {val!r}.")
+    return f
+
+
+def _parse_gen_number(stem: str) -> int:
+    m = re.search(r"(\d+)$", stem)
+    return int(m.group(1)) if m else -1
+
+
+def _is_valid_population_checkpoint(pt_path: Path) -> bool:
+    """Fast check that ``pt_path`` is a loadable population checkpoint without unpickling."""
+    if not pt_path.is_file() or pt_path.name == "winner_archive.pt":
+        return False
+    if pt_path.parent.name != "checkpoints":
+        return False
+    parts_lower = {part.lower() for part in pt_path.parts}
+    if "models" in parts_lower or "bursts" in parts_lower:
+        return False
+    try:
+        if zipfile.is_zipfile(pt_path):
+            with zipfile.ZipFile(pt_path, "r") as zf:
+                pkl_names = [n for n in zf.namelist() if n.endswith("data.pkl")]
+                if not pkl_names:
+                    return False
+                raw = zf.read(pkl_names[0])
+        else:
+            raw = pt_path.read_bytes()
+    except (OSError, zipfile.BadZipFile):
+        return False
+    return (b"population" in raw) and (b"Genome" in raw)
 
 
 def _format_node_label(genome: Genome, node_id: int, color_mode: str) -> str:
@@ -107,7 +177,7 @@ def _format_node_label(genome: Genome, node_id: int, color_mode: str) -> str:
     if node.kind == NodeKind.INPUT:
         return _INPUT_LABELS.get(node_id, f"in{node_id}")
     if node.kind == NodeKind.OUTPUT:
-        labels = _OUTPUT_LABELS_HSV if color_mode == "hsv" else _OUTPUT_LABELS_RGB
+        labels = _OUTPUT_LABELS_HSV if color_mode in ("hsv", "picbreeder_hsv") else _OUTPUT_LABELS_RGB
         return labels.get(node_id, f"out{node_id}")
     act = ACTIVATION_NAMES[node.activation_id] if 0 <= node.activation_id < len(ACTIVATION_NAMES) else "?"
     return f"h{node_id}({act})"
@@ -144,26 +214,31 @@ class ExplorerState:
         )
 
         self._lock = threading.Lock()
-        self._ckpt_cache: dict[str, dict[str, Any]] = {}
-        self._weight_info_cache: dict[tuple[str, int], dict[str, Any]] = {}
+        self._ckpt_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._weight_info_cache: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
+
+    def is_hybrid_initialized(self) -> bool:
+        with self._lock:
+            return bool(self.session.initialized)
 
     # ------------------------------------------------------------------
     # Tab 1: Checkpoints & Live Weight-Space Articulator
     # ------------------------------------------------------------------
     def list_checkpoints(self) -> list[dict[str, Any]]:
-        """Discover saved ``.pt`` checkpoints under ``outputs/``, hero_run gen_0199 first."""
+        """Discover loadable population ``.pt`` checkpoints under ``outputs/**/checkpoints/``."""
         if not self.outputs_dir.exists():
             return []
 
-        found: list[tuple[int, str, Path, str]] = []
+        found: list[tuple[int, int, str, str]] = []
         for pt_path in self.outputs_dir.rglob("*.pt"):
-            if pt_path.name == "winner_archive.pt":
+            if not _is_valid_population_checkpoint(pt_path):
                 continue
             try:
                 rel = pt_path.relative_to(self.outputs_dir).as_posix()
             except ValueError:
                 continue
 
+            gen_num = _parse_gen_number(pt_path.stem)
             if rel == "hero_run/checkpoints/gen_0199.pt":
                 priority = 0
                 group = "Hero Run"
@@ -189,12 +264,13 @@ class ExplorerState:
                 group = "Other"
                 label = rel
 
-            found.append((priority, rel, pt_path, f"{group}||{label}"))
+            secondary_sort = -gen_num if priority == 1 else 0
+            found.append((priority, secondary_sort, rel, f"{group}||{label}"))
 
         # Sort hero_run descending by generation within priority 1, ascending otherwise
-        found.sort(key=lambda item: (item[0], item[1]))
+        found.sort(key=lambda item: (item[0], item[1], item[2]))
         result: list[dict[str, Any]] = []
-        for _, rel, _, meta in found:
+        for _, _, rel, meta in found:
             group, label = meta.split("||", 1)
             result.append(
                 {
@@ -214,24 +290,30 @@ class ExplorerState:
             candidate.relative_to(self.outputs_dir)
         except ValueError as exc:
             raise PermissionError("Invalid checkpoint path outside outputs directory.") from exc
-        if not candidate.exists() or candidate.suffix.lower() != ".pt":
+        if not candidate.is_file() or candidate.suffix.lower() != ".pt":
             raise FileNotFoundError(f"Checkpoint not found: {ckpt_id}")
         return candidate
 
     def _load_checkpoint(self, ckpt_id: str) -> dict[str, Any]:
         if ckpt_id in self._ckpt_cache:
+            self._ckpt_cache.move_to_end(ckpt_id)
             return self._ckpt_cache[ckpt_id]
 
         path = self._resolve_checkpoint_path(ckpt_id)
-        payload = torch.load(path, map_location="cpu", weights_only=False)
-        population: list[Genome] = list(payload.get("population", []))
-        if not population:
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+        except Exception as exc:
+            raise ValueError(f"Checkpoint {ckpt_id} could not be loaded: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError(f"Checkpoint {ckpt_id} is not a population checkpoint dictionary.")
+        raw_pop = payload.get("population", None)
+        if not isinstance(raw_pop, (list, tuple)) or len(raw_pop) == 0:
             raise ValueError(f"Checkpoint {ckpt_id} has an empty population.")
+        population: list[Genome] = list(raw_pop)
 
         cfg_dict = payload.get("config", {})
-        cppn_dict = cfg_dict.get("cppn", {}) if isinstance(cfg_dict, dict) else {}
-        color_mode = str(cppn_dict.get("color_mode", "rgb"))
-        cppn_cfg = CPPNConfig(render_size=256, color_mode=color_mode)
+        cppn_cfg = _cppn_config_from_dict(cfg_dict, render_size=256)
+        color_mode = str(cppn_cfg.color_mode)
         renderer = CPPNRenderer(cppn_cfg, device=self.device)
 
         # Default genome: highest enabled connection count for richest articulation
@@ -244,11 +326,16 @@ class ExplorerState:
             "id": ckpt_id,
             "generation": int(payload.get("generation", 0)),
             "color_mode": color_mode,
+            "activation_preset": str(cppn_cfg.activation_preset),
+            "radial_scale": float(cppn_cfg.radial_scale),
             "population": population,
             "renderer": renderer,
             "default_genome_idx": default_genome_idx,
         }
         self._ckpt_cache[ckpt_id] = entry
+        self._ckpt_cache.move_to_end(ckpt_id)
+        while len(self._ckpt_cache) > MAX_CKPT_CACHE_SIZE:
+            self._ckpt_cache.popitem(last=False)
         return entry
 
     def get_checkpoint_info(
@@ -258,6 +345,7 @@ class ExplorerState:
         top_k: int = 8,
     ) -> dict[str, Any]:
         """Return genome metadata and top-k most sensitive enabled weights for sliders."""
+        k = max(1, min(64, int(top_k)))
         with self._lock:
             entry = self._load_checkpoint(ckpt_id)
             population: list[Genome] = entry["population"]
@@ -265,8 +353,9 @@ class ExplorerState:
             if idx < 0 or idx >= len(population):
                 raise IndexError(f"genome_idx {idx} out of range [0, {len(population) - 1}].")
 
-            cache_key = (ckpt_id, idx)
+            cache_key = (ckpt_id, idx, k)
             if cache_key in self._weight_info_cache:
+                self._weight_info_cache.move_to_end(cache_key)
                 return self._weight_info_cache[cache_key]
 
             genome = population[idx]
@@ -293,7 +382,7 @@ class ExplorerState:
                     sensitivities.append((float(val), c_idx))
 
             sensitivities.sort(key=lambda item: item[0], reverse=True)
-            top_items = sensitivities[: min(top_k, len(sensitivities))]
+            top_items = sensitivities[: min(k, len(sensitivities))]
 
             weights_meta: list[dict[str, Any]] = []
             for sens, c_idx in top_items:
@@ -316,6 +405,8 @@ class ExplorerState:
                 "id": ckpt_id,
                 "generation": entry["generation"],
                 "color_mode": color_mode,
+                "activation_preset": entry["activation_preset"],
+                "radial_scale": entry["radial_scale"],
                 "num_genomes": len(population),
                 "genome_idx": idx,
                 "default_genome_idx": entry["default_genome_idx"],
@@ -325,6 +416,9 @@ class ExplorerState:
                 "top_weights": weights_meta,
             }
             self._weight_info_cache[cache_key] = info
+            self._weight_info_cache.move_to_end(cache_key)
+            while len(self._weight_info_cache) > MAX_WEIGHT_INFO_CACHE_SIZE:
+                self._weight_info_cache.popitem(last=False)
             return info
 
     def render_weight_png(
@@ -336,6 +430,11 @@ class ExplorerState:
     ) -> bytes:
         """Render a checkpoint genome with live weight deltas applied to PNG bytes."""
         render_size = max(32, min(512, int(size)))
+        validated_deltas: dict[int, float] = {}
+        if deltas:
+            for c_idx, delta in deltas.items():
+                validated_deltas[int(c_idx)] = _validate_finite_float(delta, f"deltas[{c_idx}]")
+
         with self._lock:
             entry = self._load_checkpoint(ckpt_id)
             population: list[Genome] = entry["population"]
@@ -345,12 +444,11 @@ class ExplorerState:
 
             genome = population[idx].clone()
             enabled = get_sorted_enabled_connections(genome)
-            if deltas:
-                for c_idx, delta in deltas.items():
-                    if 0 <= c_idx < len(enabled):
-                        innov = enabled[c_idx].innovation_id
-                        d_clamped = max(-5.0, min(5.0, float(delta)))
-                        genome.connections[innov].weight += d_clamped
+            for c_idx, d_val in validated_deltas.items():
+                if 0 <= c_idx < len(enabled):
+                    innov = enabled[c_idx].innovation_id
+                    d_clamped = max(-5.0, min(5.0, d_val))
+                    genome.connections[innov].weight += d_clamped
 
             renderer: CPPNRenderer = entry["renderer"]
             img = renderer.render_batch([genome], render_size=render_size)[0]
@@ -377,8 +475,9 @@ class ExplorerState:
             return self._hybrid_state_with_images()
 
     def hybrid_set_lambda(self, lambda_prag: float) -> dict[str, Any]:
+        lam = _validate_finite_float(lambda_prag, "lambda_prag")
         with self._lock:
-            self.session.set_lambda_prag(float(lambda_prag))
+            self.session.set_lambda_prag(lam)
             return self._hybrid_state_with_images()
 
     def hybrid_evolve(
@@ -386,8 +485,9 @@ class ExplorerState:
         starred_indices: list[int] | None = None,
         lambda_prag: float | None = None,
     ) -> dict[str, Any]:
+        lam = _validate_finite_float(lambda_prag, "lambda_prag") if lambda_prag is not None else None
         with self._lock:
-            self.session.step(starred_indices=starred_indices, lambda_prag=lambda_prag)
+            self.session.step(starred_indices=starred_indices, lambda_prag=lam)
             return self._hybrid_state_with_images()
 
     def hybrid_clear_prefs(self) -> dict[str, Any]:
@@ -439,6 +539,10 @@ class ExplorerState:
         return candidate.read_bytes(), (ctype or "application/octet-stream")
 
 
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON number not allowed: {token!r}")
+
+
 def _parse_deltas_query(raw: str | None) -> dict[int, float]:
     """Parse ``deltas`` query param formatted as JSON or ``idx:val,idx:val``."""
     if not raw:
@@ -447,14 +551,17 @@ def _parse_deltas_query(raw: str | None) -> dict[int, float]:
     if not s:
         return {}
     if s.startswith("{"):
-        parsed = json.loads(s)
-        return {int(k): float(v) for k, v in parsed.items()}
+        parsed = json.loads(s, parse_constant=_reject_non_finite_json)
+        if not isinstance(parsed, dict):
+            raise ValueError("'deltas' JSON must be an object.")
+        return {int(k): _validate_finite_float(v, f"deltas[{k}]") for k, v in parsed.items()}
     result: dict[int, float] = {}
     for pair in s.split(","):
         if ":" not in pair:
             continue
         k_str, v_str = pair.split(":", 1)
-        result[int(k_str.strip())] = float(v_str.strip())
+        idx = int(k_str.strip())
+        result[idx] = _validate_finite_float(v_str.strip(), f"deltas[{idx}]")
     return result
 
 
@@ -474,36 +581,66 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
             content_type: str,
             status: int = HTTPStatus.OK,
             cache_control: str = "no-store",
+            close_conn: bool = False,
         ) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", cache_control)
-            self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", cache_control)
+                if close_conn:
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                self.end_headers()
+                self.wfile.write(payload)
+                self.wfile.flush()
+                if close_conn:
+                    # RFC 7230 §6.6: half-close write side so client receives the 413 response
+                    # cleanly even when unread oversized request bytes remain on the socket.
+                    try:
+                        self.connection.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
 
-        def _send_json(self, obj: Any, status: int = HTTPStatus.OK) -> None:
+        def _send_json(self, obj: Any, status: int = HTTPStatus.OK, close_conn: bool = False) -> None:
             data = json.dumps(obj).encode("utf-8")
-            self._send_bytes(data, "application/json; charset=utf-8", status=status)
+            self._send_bytes(data, "application/json; charset=utf-8", status=status, close_conn=close_conn)
 
         def _read_json_body(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            if length <= 0:
+            raw_len = self.headers.get("Content-Length", "0") or "0"
+            length = int(raw_len)
+            if length < 0:
+                raise ValueError("Invalid negative Content-Length.")
+            if length > MAX_JSON_BODY_BYTES:
+                raise PayloadTooLargeError(
+                    f"Request body too large ({length} bytes > {MAX_JSON_BODY_BYTES} byte limit)."
+                )
+            if length == 0:
                 return {}
             raw = self.rfile.read(length)
             if not raw:
                 return {}
-            parsed = json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json)
             if not isinstance(parsed, dict):
                 raise ValueError("JSON request body must be an object.")
             return parsed
 
         def _handle_error(self, exc: Exception) -> None:
-            if isinstance(exc, PermissionError):
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                return
+            if isinstance(exc, PayloadTooLargeError):
+                self._send_json(
+                    {"error": str(exc)},
+                    status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    close_conn=True,
+                )
+            elif isinstance(exc, PermissionError):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
             elif isinstance(exc, FileNotFoundError):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
-            elif isinstance(exc, (ValueError, IndexError, KeyError, json.JSONDecodeError)):
+            elif isinstance(exc, (ValueError, TypeError, IndexError, KeyError, json.JSONDecodeError)):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             else:
                 self._send_json({"error": f"Internal error: {exc}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -525,7 +662,7 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
                             "status": "ok",
                             "device": str(state.device),
                             "encoder_backend": state.encoder_backend,
-                            "hybrid_initialized": state.session.initialized,
+                            "hybrid_initialized": state.is_hybrid_initialized(),
                         }
                     )
                     return
@@ -538,7 +675,9 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
                     ckpt_id = qs.get("id", [""])[0]
                     g_raw = qs.get("genome_idx", [None])[0]
                     genome_idx = int(g_raw) if g_raw is not None and g_raw != "" else None
-                    info = state.get_checkpoint_info(ckpt_id=ckpt_id, genome_idx=genome_idx)
+                    tk_raw = qs.get("top_k", [None])[0]
+                    top_k = int(tk_raw) if tk_raw is not None and tk_raw != "" else 8
+                    info = state.get_checkpoint_info(ckpt_id=ckpt_id, genome_idx=genome_idx, top_k=top_k)
                     self._send_json(info)
                     return
 
@@ -594,8 +733,15 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
                     g_raw = body.get("genome_idx", None)
                     genome_idx = int(g_raw) if g_raw is not None else None
                     size = int(body.get("size", 256))
-                    raw_deltas = body.get("deltas", {}) or {}
-                    deltas = {int(k): float(v) for k, v in raw_deltas.items()}
+                    raw_deltas = body.get("deltas", {})
+                    if raw_deltas is None:
+                        raw_deltas = {}
+                    if not isinstance(raw_deltas, dict):
+                        raise ValueError("'deltas' must be a JSON object mapping index to float.")
+                    deltas = {
+                        int(k): _validate_finite_float(v, f"deltas[{k}]")
+                        for k, v in raw_deltas.items()
+                    }
                     png_bytes = state.render_weight_png(
                         ckpt_id=ckpt_id,
                         deltas=deltas,
@@ -608,20 +754,32 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/hybrid/star":
                     if "index" not in body:
                         raise ValueError("Missing 'index' field.")
+                    if isinstance(body["index"], bool):
+                        raise ValueError("'index' must be an integer, not bool.")
                     self._send_json(state.hybrid_toggle_star(int(body["index"])))
                     return
 
                 if path == "/api/hybrid/lambda":
                     if "lambda_prag" not in body:
                         raise ValueError("Missing 'lambda_prag' field.")
-                    self._send_json(state.hybrid_set_lambda(float(body["lambda_prag"])))
+                    lam = _validate_finite_float(body["lambda_prag"], "lambda_prag")
+                    self._send_json(state.hybrid_set_lambda(lam))
                     return
 
                 if path == "/api/hybrid/evolve":
                     starred = body.get("starred_indices", None)
                     lam = body.get("lambda_prag", None)
-                    starred_list = [int(i) for i in starred] if starred is not None else None
-                    lam_val = float(lam) if lam is not None else None
+                    if starred is not None:
+                        if not isinstance(starred, list):
+                            raise ValueError("'starred_indices' must be a list of integers.")
+                        starred_list: list[int] | None = []
+                        for i in starred:
+                            if isinstance(i, bool):
+                                raise ValueError("'starred_indices' entries must be integers, not bool.")
+                            starred_list.append(int(i))
+                    else:
+                        starred_list = None
+                    lam_val = _validate_finite_float(lam, "lambda_prag") if lam is not None else None
                     self._send_json(
                         state.hybrid_evolve(starred_indices=starred_list, lambda_prag=lam_val)
                     )
@@ -633,6 +791,8 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
 
                 if path == "/api/hybrid/reset":
                     seed = body.get("seed", None)
+                    if isinstance(seed, bool):
+                        raise ValueError("'seed' must be an integer, not bool.")
                     seed_val = int(seed) if seed is not None else None
                     self._send_json(state.hybrid_reset(seed=seed_val))
                     return

@@ -40,6 +40,14 @@ def slice_encoded_batch(
     if selected_indices is None:
         return batch
 
+    if hasattr(batch, "select"):
+        idx_arg = (
+            selected_indices
+            if isinstance(selected_indices, (list, torch.Tensor))
+            else list(selected_indices)
+        )
+        return batch.select(idx_arg)
+
     if isinstance(selected_indices, torch.Tensor):
         idx = selected_indices.to(device=batch.embeddings.device, dtype=torch.long)
     else:

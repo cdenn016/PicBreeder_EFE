@@ -63,6 +63,7 @@ class _HeteroscedasticMember(nn.Module):
         log_var_min: float,
         log_var_max: float,
         gen: torch.Generator,
+        init_log_var: float = math.log(0.05),
     ) -> None:
         super().__init__()
         self.out_dim = out_dim
@@ -82,8 +83,9 @@ class _HeteroscedasticMember(nn.Module):
             nn.init.zeros_(l2.bias)
             nn.init.orthogonal_(head.weight, gain=0.1, generator=gen)
             nn.init.zeros_(head.bias)
-            # Initialize log-variance bias near log(0.05) ~ -3.0
-            head.bias[out_dim:].fill_(math.log(0.05))
+            # Initialize log-variance bias from configured sigma0_sq (clamped to valid range)
+            clamped_init = max(log_var_min, min(log_var_max, float(init_log_var)))
+            head.bias[out_dim:].fill_(clamped_init)
 
         self.net = nn.Sequential(l1, nn.GELU(), l2, nn.GELU(), head)
 
@@ -125,6 +127,7 @@ class RndEnsembleObserver(BaseObserver):
         lambda_anc: float = 1e-4,
         sigma_min_sq: float = 1e-2,
         sigma_max_sq: float = 10.0,
+        sigma0_sq: float = 0.05,
         alpha_jit: float = 0.0,
         lr: float = 1e-3,
         update_steps: int = 15,
@@ -137,6 +140,8 @@ class RndEnsembleObserver(BaseObserver):
     ) -> None:
         if ensemble_size < 2:
             raise ValueError(f"ensemble_size must be >= 2, got {ensemble_size}")
+        if sigma0_sq <= 0.0:
+            raise ValueError(f"sigma0_sq must be positive, got {sigma0_sq}")
 
         self.embed_dim = int(embed_dim)
         self.hidden_dim = int(hidden_dim)
@@ -147,6 +152,7 @@ class RndEnsembleObserver(BaseObserver):
         self.lambda_anc = float(lambda_anc)
         self.sigma_min_sq = float(sigma_min_sq)
         self.sigma_max_sq = float(sigma_max_sq)
+        self.sigma0_sq = float(sigma0_sq)
         self.log_var_min = math.log(self.sigma_min_sq)
         self.log_var_max = math.log(self.sigma_max_sq)
         self.alpha_jit = float(alpha_jit)
@@ -165,6 +171,7 @@ class RndEnsembleObserver(BaseObserver):
             self.embed_dim, self.hidden_dim, self.out_dim, gen
         ).to(self.device)
 
+        init_log_var = math.log(self.sigma0_sq)
         self.members = nn.ModuleList(
             [
                 _HeteroscedasticMember(
@@ -175,6 +182,7 @@ class RndEnsembleObserver(BaseObserver):
                     log_var_min=self.log_var_min,
                     log_var_max=self.log_var_max,
                     gen=gen,
+                    init_log_var=init_log_var,
                 )
                 for _ in range(self.ensemble_size)
             ]
@@ -334,4 +342,6 @@ class RndEnsembleObserver(BaseObserver):
             opt.load_state_dict(opt_state)
         self.replay.load_state_dict(state["replay"])
         self.num_updates = int(state["num_updates"])
-        self._sample_gen.set_state(state["sample_gen_state"])
+        self._sample_gen.set_state(
+            state["sample_gen_state"].to(device="cpu", dtype=torch.uint8)
+        )

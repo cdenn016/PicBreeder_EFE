@@ -1,6 +1,6 @@
 # Phase 7A Report: Basis-Agnostic UFR & Catastrophic Forgetting Across 3 Seeds
 
-> **Research Question:** Extending Phase 6 ([WEIGHT_SPACE_REPORT.md](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/WEIGHT_SPACE_REPORT.md)), we test the remaining gold-standard **Unified Factored Representation (UFR)** probes from **Kumar, Clune, Lehman & Stanley (2025)** (*arXiv:2505.11581v2*) and **Lehman & Stanley (2026)** (*arXiv:2611.11020v1*) across **3 matched evolutionary seeds (`42, 137, 256`)** comparing automated EFE-RFF-BLR HSV evolution against exact-topology SGD Twins:
+> **Research Question:** Extending Phase 6 ([WEIGHT_SPACE_REPORT.md](WEIGHT_SPACE_REPORT.md)), we test the remaining gold-standard **Unified Factored Representation (UFR)** probes from **Kumar, Clune, Lehman & Stanley (2025)** (*arXiv:2505.11581v2*) and **Lehman & Stanley (2026)** (*arXiv:2611.11020v1*) across **3 matched evolutionary seeds (`42, 137, 256`)** comparing automated EFE-RFF-BLR HSV evolution against exact-topology SGD Twins:
 > 1. **Probe 1 — Basis-Agnostic Random-Direction Weight Sweeps (App. F):** Is UFR coherence genuine in arbitrary weight-space directions, or merely coordinate-axis alignment?
 > 2. **Probe 2 — Hidden-Layer Bilateral Symmetry Energy:** Do evolved hidden units exhibit stronger internal bilateral symmetry than exact-topology SGD twins matching the same output image?
 > 3. **Probe 3 — Masked Cyclic Fine-Tuning Catastrophic Forgetting:** When fine-tuned with Adam strictly inside a spatial mask $M$ ($x > 0$), does an EFE-evolved CPPN resist catastrophic forgetting on the unsupervised complement $\bar{M}$ ($x \le 0$) better than its pixel-identical SGD Twin?
@@ -23,20 +23,20 @@
 
 ## 2. Experimental Protocol & Implementation
 
-- **Diagnostics Module:** [ufr_tests.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/src/efe_picbreeder/diagnostics/ufr_tests.py)
-- **Unit Tests:** [test_ufr_tests.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/tests/test_ufr_tests.py) — **7/7 passing** (verified via `pytest tests/test_ufr_tests.py -v`), covering basis-vector equivalence, determinism, exact analytic bilateral symmetry ($E_{\text{sym}}(\cos 2x) = 0$, $E_{\text{sym}}(\sin 2x) = 4$), and masked fine-tuning adaptation.
-- **Experiment Runner:** [run_ufr_forgetting.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_ufr_forgetting.py) (`863.0s` total on CPU, frozen `facebook/dinov2-small` CLS token at `112×112`).
+- **Diagnostics Module:** [ufr_tests.py](src/efe_picbreeder/diagnostics/ufr_tests.py)
+- **Unit Tests:** [test_ufr_tests.py](tests/test_ufr_tests.py) — **7/7 passing** (verified via `pytest tests/test_ufr_tests.py -v`), covering basis-vector equivalence, determinism, exact analytic bilateral symmetry ($E_{\text{sym}}(\cos 2x) = 0$, $E_{\text{sym}}(\sin 2x) = 4$), and masked fine-tuning adaptation.
+- **Experiment Runner:** [run_ufr_forgetting.py](scripts/run_ufr_forgetting.py) (`863.0s` total on CPU, frozen `facebook/dinov2-small` CLS token at `112×112`).
 - **3 Matched Seeds (HSV `full_rff_blr`, `pop_size=48`, `M=12`, `112×112`):**
-  - **Seed 42:** Reused 200-gen Hero ([gen_0199.pt](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/hero_run/checkpoints/gen_0199.pt), `N=33, H=26, E=72, D=13`), SGD Twin `PSNR = 33.96 dB` (1 restart).
-  - **Seed 137:** Evolved 150 gens ([gen_0149.pt](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/ufr_forgetting/runs/full_rff_blr_hsv_seed137/checkpoints/gen_0149.pt), `N=24, H=17, E=54, D=15`), SGD Twin `PSNR = 26.65 dB` (best of 4+3 restarts on high-frequency depth-15 target).
-  - **Seed 256:** Evolved 150 gens ([gen_0149.pt](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/ufr_forgetting/runs/full_rff_blr_hsv_seed256/checkpoints/gen_0149.pt), `N=19, H=12, E=48, D=9`), SGD Twin `PSNR = 30.99 dB` (3 restarts).
+  - **Seed 42:** Reused 200-gen Hero ([gen_0199.pt](outputs/hero_run/checkpoints/gen_0199.pt), `N=33, H=26, E=72, D=13`), SGD Twin `PSNR = 33.96 dB` (1 restart).
+  - **Seed 137:** Evolved 150 gens ([gen_0149.pt](outputs/ufr_forgetting/runs/full_rff_blr_hsv_seed137/checkpoints/gen_0149.pt), `N=24, H=17, E=54, D=15`), SGD Twin `PSNR = 26.65 dB` (best of 4+3 restarts on high-frequency depth-15 target).
+  - **Seed 256:** Evolved 150 gens ([gen_0149.pt](outputs/ufr_forgetting/runs/full_rff_blr_hsv_seed256/checkpoints/gen_0149.pt), `N=19, H=12, E=48, D=9`), SGD Twin `PSNR = 30.99 dB` (3 restarts).
 - **Masked Fine-Tuning Setup (Probe 3):** Binary mask $M = \{(x,y) : x > 0\}$ (right 50% of canvas), mild warm brightness/tint target edit inside $M$ (`target = clamp(0.85 * base + [0.22, 0.12, 0.0], 0, 1)`), Adam (`lr=5e-3`, 150 steps, gradient clip `5.0`) minimizing pixel MSE **strictly on $M$** (zero supervision on $\bar{M}$).
 
 ---
 
 ## 3. Quantitative Results
 
-Raw metrics are saved in [summary.json](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/ufr_forgetting/summary.json) and visualized in [ufr_forgetting_results.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/ufr_forgetting/ufr_forgetting_results.png).
+Raw metrics are saved in [summary.json](outputs/ufr_forgetting/summary.json) and visualized in [ufr_forgetting_results.png](outputs/ufr_forgetting/ufr_forgetting_results.png).
 
 ### 3.1 Three-Seed Aggregate Table (`mean ± std`, $n=3$ seeds)
 
@@ -69,7 +69,7 @@ Raw metrics are saved in [summary.json](file:///C:/Users/chris%20and%20christine
 
 ## 4. Publication Figure & Visual Inspection
 
-![Phase 7A UFR and Catastrophic Forgetting Results](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/ufr_forgetting/ufr_forgetting_results.png)
+![Phase 7A UFR and Catastrophic Forgetting Results](outputs/ufr_forgetting/ufr_forgetting_results.png)
 
 - **Panel (a) — Basis-Agnostic Random-Direction Sweeps ($R=12$):** EFE Hero achieves substantially higher Path Straightness (`0.242 vs. 0.166`), 2.05× lower Mid-Sweep Spatial Jitter (`0.0028 vs. 0.0057`), and higher Min Identity Retention (`0.729 vs. 0.658`), confirming that UFR weight-space coherence is not an artifact of axis-aligned single-weight perturbations.
 - **Panel (b) — Bilateral Symmetry Energy:** Both EFE and SGD hidden layers are roughly twice as bilaterally symmetric as the asymmetric output RGB images, demonstrating that static symmetry is largely inherited from the CPPN coordinate/activation basis rather than separating UFR from FER.

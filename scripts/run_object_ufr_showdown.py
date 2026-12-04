@@ -45,7 +45,7 @@ import torch.nn.functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from efe_picbreeder.config import CPPNConfig
+from efe_picbreeder.config import CPPNConfig, resolve_device
 from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.diagnostics.layerize import (
@@ -108,15 +108,22 @@ def tensor_to_uint8(img: torch.Tensor) -> np.ndarray:
 
 
 def canonicalize_for_renderer(genome: Genome) -> Genome:
-    """Deduplicate enabled (in_id, out_id) edges with CPPNRenderer last-write-wins semantics."""
+    """Merge duplicate enabled (in_id, out_id) edges additively to match CPPNRenderer and LayerizedCPPN."""
     g = genome.clone()
+    sum_weight_for_pair: dict[tuple[int, int], float] = {}
     last_innov_for_pair: dict[tuple[int, int], int] = {}
     for innov_id, conn in g.connections.items():
         if conn.enabled:
-            last_innov_for_pair[(conn.in_id, conn.out_id)] = innov_id
+            pair = (conn.in_id, conn.out_id)
+            sum_weight_for_pair[pair] = sum_weight_for_pair.get(pair, 0.0) + float(conn.weight)
+            last_innov_for_pair[pair] = innov_id
     for innov_id, conn in g.connections.items():
-        if conn.enabled and last_innov_for_pair.get((conn.in_id, conn.out_id)) != innov_id:
-            conn.enabled = False
+        if conn.enabled:
+            pair = (conn.in_id, conn.out_id)
+            if last_innov_for_pair.get(pair) == innov_id:
+                conn.weight = sum_weight_for_pair[pair]
+            else:
+                conn.enabled = False
     return g
 
 
@@ -134,8 +141,17 @@ def load_phase11_object(
     g_raw: Genome = snap.genome
     g_canon = canonicalize_for_renderer(g_raw)
 
-    color_mode = getattr(res.config, "color_mode", "hsv")
-    cppn_cfg = CPPNConfig(render_size=RENDER_SIZE, color_mode=color_mode)
+    color_mode = str(getattr(res.config, "color_mode", "hsv"))
+    activation_preset = str(getattr(res.config, "activation_preset", "default"))
+    radial_scale = float(getattr(res.config, "radial_scale", 1.0))
+    activations = list(getattr(res.config, "activations", CPPNConfig().activations))
+    cppn_cfg = CPPNConfig(
+        render_size=RENDER_SIZE,
+        color_mode=color_mode,
+        activation_preset=activation_preset,
+        radial_scale=radial_scale,
+        activations=activations,
+    )
     renderer = CPPNRenderer(cppn_cfg, device=device)
 
     with torch.no_grad():
@@ -212,17 +228,19 @@ def _polish_model_fullbatch(
     return psnr, mse, steps_run
 
 
-def _train_worker(args: tuple[str, str, str, bool, int]) -> tuple[str, str, dict[str, Any]]:
+def _train_worker(args: tuple[str, str, str, bool, int, str]) -> tuple[str, str, dict[str, Any]]:
     """Standalone multiprocessing worker training one (object, model_kind) dense MLP."""
-    obj_name, kind, cache_path_str, reuse_models, worker_threads = args
-    torch.set_num_threads(worker_threads)
+    obj_name, kind, cache_path_str, reuse_models, worker_threads, device_str = args
+    dev = torch.device(device_str)
+    if dev.type == "cpu":
+        torch.set_num_threads(worker_threads)
     cache_path = Path(cache_path_str)
 
     if reuse_models and cache_path.exists():
         payload = torch.load(cache_path, map_location="cpu", weights_only=False)
         return obj_name, kind, payload["info"]
 
-    genome, renderer, _meta = load_phase11_object(obj_name, torch.device("cpu"))
+    genome, renderer, _meta = load_phase11_object(obj_name, dev)
     oracle = LayerizedCPPN(genome, renderer)
     seed = OBJECT_SEEDS[obj_name]
 
@@ -860,31 +878,39 @@ def main() -> None:
         default=2,
         help="Parallel CPU workers for training (default: 2, with 2 threads/worker = 4 threads total).",
     )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Compute device ('auto', 'cpu', 'cuda').",
+    )
     args = parser.parse_args()
 
-    torch.set_num_threads(4)
+    device = resolve_device(args.device)
+    if device.type == "cpu":
+        torch.set_num_threads(4)
     t_start = time.perf_counter()
-    device = torch.device("cpu")
     models_dir = OUT_DIR / "models"
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     models_dir.mkdir(parents=True, exist_ok=True)
 
-    # Stage 1: Train all 6 dense baseline MLPs respecting the 4-thread CPU budget
-    worker_threads = max(1, 4 // max(1, args.workers))
-    jobs: list[tuple[str, str, str, bool, int]] = []
+    # Stage 1: Train all 6 dense baseline MLPs (parallel on CPU, sequential on CUDA)
+    effective_workers = 1 if device.type != "cpu" else max(1, int(args.workers))
+    worker_threads = max(1, 4 // effective_workers)
+    jobs: list[tuple[str, str, str, bool, int, str]] = []
     for obj in OBJECTS:
         for kind in ("layerized_sgd", "relu_mlp"):
             cache_file = models_dir / f"{obj}_{kind}.pt"
-            jobs.append((obj, kind, str(cache_file), args.reuse_models, worker_threads))
+            jobs.append((obj, kind, str(cache_file), args.reuse_models, worker_threads, str(device)))
 
     print(
-        f"[Phase 12A] Stage 1: Training {len(jobs)} dense MLPs "
-        f"(workers={args.workers}, threads/worker={worker_threads}, "
+        f"[Phase 12A] Stage 1: Training {len(jobs)} dense MLPs on {device} "
+        f"(workers={effective_workers}, threads/worker={worker_threads}, "
         f"steps={TRAIN_STEPS}+{POLISH_STEPS}, target SGD>={TARGET_PSNR_SGD} dB / ReLU>={TARGET_PSNR_RELU} dB)...",
         flush=True,
     )
     t_train = time.perf_counter()
-    if args.workers <= 1:
+    if effective_workers <= 1:
         for job in jobs:
             obj, kind, info = _train_worker(job)
             print(
@@ -894,7 +920,7 @@ def main() -> None:
                 flush=True,
             )
     else:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=min(args.workers, len(jobs))) as pool:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=min(effective_workers, len(jobs))) as pool:
             futures = [pool.submit(_train_worker, job) for job in jobs]
             for fut in concurrent.futures.as_completed(futures):
                 obj, kind, info = fut.result()
@@ -907,7 +933,8 @@ def main() -> None:
     print(f"[Phase 12A] Stage 1 complete in {time.perf_counter() - t_train:.1f}s.", flush=True)
 
     # Stage 2: Load frozen DINOv2-S/14 and run all Kumar diagnostics + sparse-DAG forgetting
-    torch.set_num_threads(4)
+    if device.type == "cpu":
+        torch.set_num_threads(4)
     print("\n[Phase 12A] Stage 2: Loading frozen DINOv2-S/14 and running Kumar diagnostics...", flush=True)
     encoder = DINOv2Encoder(model_name="facebook/dinov2-small", device=device, pooling="cls")
     sweep_deltas = torch.linspace(-SWEEP_DELTA_MAX, SWEEP_DELTA_MAX, steps=SWEEP_STEPS)

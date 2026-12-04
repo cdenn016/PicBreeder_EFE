@@ -3,8 +3,8 @@
 **Date:** 2026-12-03  
 **Workspace:** `EFE_Picbreeder`  
 **Reference Protocols:** Kumar, Clune, Lehman & Stanley (2025, [arXiv:2505.11581v2](https://arxiv.org/abs/2505.11581)) Appendices B, C, E, and F; plus dense-MLP vs. sparse-DAG masked fine-tuning forgetting (`UFR+X` effect) following Lehman & Stanley (2026, [arXiv:2611.11020v1](https://arxiv.org/abs/2611.11020)).  
-**Source Genomes:** Phase 11 refined standouts from [`outputs/phase11_exaptation/bursts/`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase11_exaptation/bursts) (`eye.pt`, `apple.pt`, `mushroom.pt`).  
-**Artifacts:** [`scripts/run_object_ufr_showdown.py`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_object_ufr_showdown.py), [`outputs/phase12_object_ufr/summary.json`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_object_ufr/summary.json), [`object_internal_maps_showdown.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_object_ufr/object_internal_maps_showdown.png), [`object_weight_sweeps_showdown.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_object_ufr/object_weight_sweeps_showdown.png).
+**Source Genomes:** Phase 11 refined standouts from [`outputs/phase11_exaptation/bursts/`](outputs/phase11_exaptation/bursts) (`eye.pt`, `apple.pt`, `mushroom.pt`).  
+**Artifacts:** [`scripts/run_object_ufr_showdown.py`](scripts/run_object_ufr_showdown.py), [`outputs/phase12_object_ufr/summary.json`](outputs/phase12_object_ufr/summary.json), [`object_internal_maps_showdown.png`](outputs/phase12_object_ufr/object_internal_maps_showdown.png), [`object_weight_sweeps_showdown.png`](outputs/phase12_object_ufr/object_weight_sweeps_showdown.png).
 
 ---
 
@@ -17,7 +17,7 @@ Phase 8 established Kumar-exact UFR vs. FER separation on abstract EFE-evolved r
 2. **SGD Fracturing Survives Optimal Orthonormal PCA Rotation (Kumar App. F Fig. 24):**  
    Layer-wise PCA fails to rescue SGD's internal structure: 3-object mean PCA-basis bilateral symmetry energy is **`1.033 ± 0.338`** for Layerized EFE vs. **`1.554 ± 0.109`** for Dense SGD and **`1.541 ± 0.009`** for ReLU MLP (**33.5% cleaner** than SGD). On the two bilaterally symmetric recognizable objects (`apple` and `mushroom`, both matched at `42.50 dB` SGD), EFE's PCA symmetry energy is **1.80× cleaner on `apple`** (`0.881` vs. `1.585`) and **2.33× cleaner on `mushroom`** (`0.718` vs. `1.670`).
 3. **Dramatic Visual Articulation vs. FER Breakup (`256×256` Paired Column Sweeps) — with an Honest Metric Nuance:**  
-   Visually in [`object_weight_sweeps_showdown.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_object_ufr/object_weight_sweeps_showdown.png), paired `(layer, col, u)` perturbations on `apple` (`42.50 dB` SGD) produce textbook UFR vs. FER contrast: EFE cleanly scales bilateral apple proportions (`L1:c2`), dials a pure hue wheel inside the intact silhouette (`L2:c6`), and paints a smooth horizontal rainbow gradient (`L12:c1`, sweep $L_{\text{sym}} = 0.058$), while its `42.50 dB` SGD twin shatters bilateral symmetry into lopsided melting blobs (`L1:c2`) and swirling psychedelic tie-dye interference (`L12:c1`, sweep $L_{\text{sym}} = 1.266$, **21.7× worse**). Across all `R = 16` sweeps, EFE beats SGD on **Sweep Symmetry Energy** (`0.706` vs. `0.803`) and **Symmetry Preservation** (`0.822` vs. `0.781`) and beats ReLU on **Mid-Sweep Jitter** (`0.0053` vs. `0.0084`), while Dense SGD scores higher raw DINOv2 `Active Straightness` (`0.194` vs. `0.152`) and `Min Identity Retention` (`0.702` vs. `0.603`) because EFE's unified global hue/scale axes traverse larger curved arcs in DINOv2 space (`semantic_range = 0.665` vs. `0.564` SGD) even when geometry stays 100% intact.
+   Visually in [`object_weight_sweeps_showdown.png`](outputs/phase12_object_ufr/object_weight_sweeps_showdown.png), paired `(layer, col, u)` perturbations on `apple` (`42.50 dB` SGD) produce textbook UFR vs. FER contrast: EFE cleanly scales bilateral apple proportions (`L1:c2`), dials a pure hue wheel inside the intact silhouette (`L2:c6`), and paints a smooth horizontal rainbow gradient (`L12:c1`, sweep $L_{\text{sym}} = 0.058$), while its `42.50 dB` SGD twin shatters bilateral symmetry into lopsided melting blobs (`L1:c2`) and swirling psychedelic tie-dye interference (`L12:c1`, sweep $L_{\text{sym}} = 1.266$, **21.7× worse**). Across all `R = 16` sweeps, EFE beats SGD on **Sweep Symmetry Energy** (`0.706` vs. `0.803`) and **Symmetry Preservation** (`0.822` vs. `0.781`) and beats ReLU on **Mid-Sweep Jitter** (`0.0053` vs. `0.0084`), while Dense SGD scores higher raw DINOv2 `Active Straightness` (`0.194` vs. `0.152`) and `Min Identity Retention` (`0.702` vs. `0.603`) because EFE's unified global hue/scale axes traverse larger curved arcs in DINOv2 space (`semantic_range = 0.665` vs. `0.564` SGD) even when geometry stays 100% intact.
 4. **Clear `UFR+X` (Sparse-Topology) Catastrophic Forgetting Effect on Recognizable Objects:**  
    Fine-tuning the *dense* `LayerizedCPPN` with Adam (`lr=3e-3`, 150 steps, `right_half` `warm_shift`) catastrophically disrupts EFE (`Held-Out MSE = 0.0479`, `DINOv2 Drift = 0.3880`; `apple` explodes to `0.10729` MSE / `0.6893` drift as Adam instantaneously steps >90% exact-zero off-support weights on step 1). Restricting the exact same Adam fine-tuning to EFE's evolved **Sparse-DAG topology (`UFR+X`)** slashes held-out MSE **7.9×** to **`0.00603 ± 0.00456`** — beating BOTH Dense SGD (`0.01058`, **1.76× better**) and ReLU MLP (`0.01142`, **1.89× better**) — and yields the **lowest 3-object mean DINOv2 drift (`0.1897` vs. `0.2024` SGD / `0.2172` ReLU)**, highlighted by an astonishing **`0.00007` held-out MSE (`41.44 dB`) and `0.0016` DINOv2 drift on `apple` (218× lower drift than `42.50 dB` Dense SGD!)**.
 5. **Compact-Circuit Optimization Barrier on `eye` (`620` Params):**  
@@ -27,7 +27,7 @@ Phase 8 established Kumar-exact UFR vs. FER separation on abstract EFE-evolved r
 
 ## 2. Protocol & Exact Lossless Port Verification
 
-All experiments ran on CPU (`torch.set_num_threads(4)`) using frozen `facebook/dinov2-small` (`cls` pooling) at `112×112` (HSV color mode) via [`scripts/run_object_ufr_showdown.py`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_object_ufr_showdown.py):
+All experiments ran on CPU (`torch.set_num_threads(4)`) using frozen `facebook/dinov2-small` (`cls` pooling) at `112×112` (HSV color mode) via [`scripts/run_object_ufr_showdown.py`](scripts/run_object_ufr_showdown.py):
 
 - **Duplicate-Edge Canonicalization (`CPPNRenderer` Last-Write-Wins):** Each Phase 11 refined genome contained 2 duplicate enabled `(in_id, out_id)` edges; deduplicating via exact last-write-wins semantics produced **`max_abs_diff = 0.00e+00`** against raw `CPPNRenderer` on all 3 objects before lossless `LayerizedCPPN` porting:
 
@@ -45,7 +45,7 @@ All experiments ran on CPU (`torch.set_num_threads(4)`) using frozen `facebook/d
 
 ## 3. Complete 3-Object Quantitative Results
 
-Full machine-readable telemetry is stored in [`outputs/phase12_object_ufr/summary.json`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_object_ufr/summary.json).
+Full machine-readable telemetry is stored in [`outputs/phase12_object_ufr/summary.json`](outputs/phase12_object_ufr/summary.json).
 
 ### 3.1 Three-Object Aggregate Table (`mean ± std` across `eye`, `apple`, `mushroom`)
 
@@ -95,7 +95,7 @@ Full machine-readable telemetry is stored in [`outputs/phase12_object_ufr/summar
 
 Both publication figures were directly inspected via `read_file`:
 
-### 4.1 Internal Feature Maps & Layer-Wise PCA ([`object_internal_maps_showdown.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_object_ufr/object_internal_maps_showdown.png))
+### 4.1 Internal Feature Maps & Layer-Wise PCA ([`object_internal_maps_showdown.png`](outputs/phase12_object_ufr/object_internal_maps_showdown.png))
 
 - **`EYE` (Row 1 — `59` hidden slots, `620` params):**
   - **Layerized EFE `(a)`** builds the entire colorful eyeball using just **11 novel hidden maps (18.6%)**: distinct vertical vein stripes, a clean centered radial iris/pupil circle, and smooth eyelid shading, propagated cleanly across layers via pass-through slots.
@@ -110,7 +110,7 @@ Both publication figures were directly inspected via `read_file`:
   - **Layerized EFE `(a)`** is the most extreme UFR compression of the entire study: just **10/117 (8.5%)** novel maps! In layers `L6–L9`, the **dome cap** and **stout stem** appear directly as clean, bilaterally symmetric reusable primitives (`Raw L_sym = 0.58`, `PCA L_sym = 0.72`).
   - **Dense SGD Twin `(b)` (`42.50 dB`)** explodes to **113/117 (96.6%, 11.3× EFE)** novel tangled maps (`Raw L_sym = 1.31`), and **SGD Layer-PCA `(c)`** stays heavily fractured (`PCA L_sym = 1.67`, **2.33× worse** than EFE!). **ReLU MLP `(d)` (`41.85 dB`)** uses `64/117` fractured wedges (`43` dead neurons, `PCA L_sym = 1.55`).
 
-### 4.2 Paired `256×256` Weight-Sweep Articulation ([`object_weight_sweeps_showdown.png`](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_object_ufr/object_weight_sweeps_showdown.png))
+### 4.2 Paired `256×256` Weight-Sweep Articulation ([`object_weight_sweeps_showdown.png`](outputs/phase12_object_ufr/object_weight_sweeps_showdown.png))
 
 - **Part B (`APPLE` — `42.50 dB` SGD Twin vs. EFE Oracle; textbook Kumar Fig. 25 mic-drop):**
   - **`L1:c2`**: EFE smoothly and **bilaterally symmetrically** scales the apple's body width and crown proportions across all 7 frames (`Id = 0.77`, `SwpSym = 0.095`); the `42.50 dB` SGD Twin immediately breaks left-right symmetry into lopsided asymmetric blobs with stray yellow/orange artifacts (`Id = 0.50`, `SwpSym = 0.719`).

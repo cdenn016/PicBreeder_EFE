@@ -44,7 +44,6 @@ from efe_picbreeder.diagnostics import (
     effective_rank,
     koleo_entropy,
     mean_pairwise_cosine_distance,
-    revisit_rate,
 )
 from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder, PixelEncoder
 from efe_picbreeder.engine import EvolutionRunner
@@ -319,9 +318,16 @@ def run_ablations(
                 print(f"\n=== Resuming completed run: {regime_name} (seed={seed}) ===", flush=True)
                 metrics_hist = _load_jsonl(metrics_path)[:generations]
             else:
-                # Clean any partial metrics.jsonl before fresh run
+                # Clean any partial metrics/lineage/checkpoints before fresh run
                 if metrics_path.exists():
                     metrics_path.unlink()
+                lineage_path = run_dir / "lineage.json"
+                if lineage_path.exists():
+                    lineage_path.unlink()
+                ckpt_dir = run_dir / "checkpoints"
+                if ckpt_dir.exists():
+                    for old_ckpt in ckpt_dir.glob("gen_*.pt"):
+                        old_ckpt.unlink()
                 print(
                     f"\n=== Running {regime_name} (seed={seed}, gens={generations}, pop={pop_size}, M={num_parents}) ===",
                     flush=True,

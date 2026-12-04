@@ -25,7 +25,7 @@ from efe_picbreeder.diagnostics import (
     mean_pairwise_cosine_distance,
     revisit_rate,
 )
-from efe_picbreeder.encoder import DINOv2Encoder, PixelEncoder
+from efe_picbreeder.encoder import DINOv2Encoder
 from efe_picbreeder.engine import EvolutionRunner
 from efe_picbreeder.observer import RffBlrObserver, RndEnsembleObserver
 
@@ -53,18 +53,29 @@ def sanity_mod():
 
 def test_all_yaml_configs_load() -> None:
     cfg_dir = REPO_ROOT / "configs"
-    expected = [
-        "default_rff_dinov2.yaml",
-        "ensemble_rnd_dinov2.yaml",
-        "baseline_a_pixel_surprisal.yaml",
-        "baseline_b_asal_knn.yaml",
-        "baseline_c_no_replay.yaml",
-        "baseline_random.yaml",
-    ]
-    for name in expected:
-        cfg = load_config(cfg_dir / name)
+    yaml_files = sorted(cfg_dir.glob("*.yaml"))
+    assert len(yaml_files) >= 12
+    for yaml_path in yaml_files:
+        cfg = load_config(yaml_path)
         assert isinstance(cfg, ExperimentConfig)
         assert cfg.evolution.pop_size > 0
+
+
+def test_run_logger_truncate_from_gen(tmp_path: Path) -> None:
+    from efe_picbreeder.diagnostics.logger import RunLogger
+
+    logger = RunLogger(tmp_path / "run_trunc")
+    for gen in range(6):
+        logger.log_generation({"gen": gen, "bald_mean": float(gen) * 0.1})
+
+    removed = logger.truncate_from_gen(4)
+    assert removed == 2
+    remaining = logger.load_metrics()
+    assert [r["gen"] for r in remaining] == [0, 1, 2, 3]
+
+    # Idempotent when nothing to remove
+    assert logger.truncate_from_gen(4) == 0
+    assert [r["gen"] for r in logger.load_metrics()] == [0, 1, 2, 3]
 
 
 def test_diagnostics_metrics_invariants() -> None:

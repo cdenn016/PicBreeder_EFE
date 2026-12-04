@@ -99,13 +99,13 @@ Every audited genome (`27` total) ported losslessly to `LayerizedCPPN` (`max_abs
 ## 3. Honest Visual Inspection of Figures
 
 Both publication figures were visually inspected directly:
-- **Ablation Curves**: [phase10_ablation_curves.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_ablation/phase10_ablation_curves.png)
+- **Ablation Curves**: [phase10_ablation_curves.png](outputs/phase10_ablation/phase10_ablation_curves.png)
   - Panel A shows overlapping niche-count growth across regimes (`~35–37` EoT-verified niches), with `Control A` showing wide cross-seed variance from Seed 137's collapse and `Control B` dropping below its raw curve when evaluated under uniform EoT markers.
   - Panel B delivers the starkest quantitative separation in the study: both BALD regimes (`Control B` and `Full`) climb smoothly to `~105` DINOv2 eRank and `~57–62` CLIP eRank with tight cross-seed bands, while `Control A (No BALD)` plateaus near `50.5` DINOv2 eRank and `24.3` CLIP eRank.
   - Panel C shows `Control A`'s revisit rate jumping immediately to `~0.25–0.37` (mean `0.279`), while both BALD regimes sit flat on the zero axis (`0.0003`).
   - Panel D clearly visualizes `Full EoT-EFE`'s superior mid-sweep jitter (`0.37 × 10^-2` vs `0.43` and `0.83`) and novel latent map fraction (`0.29` vs `0.22` and `0.28`), alongside `Control A`'s higher `Min ID Retention` (`0.82` vs `0.74`).
 
-- **Seed 42 Top-8 `256×256` Elite Comparison**: [phase10_ablation_showcases_seed42.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_ablation/phase10_ablation_showcases_seed42.png)
+- **Seed 42 Top-8 `256×256` Elite Comparison**: [phase10_ablation_showcases_seed42.png](outputs/phase10_ablation/phase10_ablation_showcases_seed42.png)
   - **Row 1 — `Control A (No BALD)`** (`44` EoT niches, DINOv2 eRank `55.7`, Rev `0.075`): **Severe visual/stylistic mode collapse.** Six of the Top-8 elites (`#1 heart`, `#3 human face`, `#4 apple`, `#5 robot face`, `#7 strawberry`, `#8 fox face`) belong to the **exact same washed-out white-background / pale-pink thin-contour visual lineage**, with rainbow moiré banding on `#1 heart` and `#5 robot face`. Without BALD, the 64-concept archive is forced to label slight mutations of one narrow stylistic basin across multiple concept slots.
   - **Row 2 — `Control B (No EoT)`** (`37` EoT niches, DINOv2 eRank `105.1`, Rev `0.000`): **High visual palette diversity** (thanks to BALD), spanning orange/grey, crimson, olive-green, peach, and maroon/black, **but weaker figure-ground recognizability and softer/noisier pareidolia** (`#2 guitar` is a blurry diagonal smear; `#4 robot face` is a plain red blob; `#5 alien face` and `#6 human face` are near-identical horizontal stripe bands; `#3 heart` exhibits brittle thin red contour crackle). Roughly `2–3/8` (`#1 eye`, `#8 sword`, `#7 moon`) are cleanly suggestive forms.
   - **Row 3 — `Full EoT-EFE`** (`45` EoT niches, DINOv2 eRank `106.8`, Rev `0.000`): **Clearly the best balance of cross-niche visual diversity and crisp stylized recognizability.** Every single tile occupies a distinct color/geometry family, with **~5/8 genuinely recognizable stylized forms** (`#1 frog` cartoon face with two domed eyes + mouth ridge, `#5 eye` crisp blue-green almond eye with pupil, `#6 mask` bold golden-yellow twin-eye tribal mask, `#7 pumpkin` glowing orange-on-black jack-o'-lantern silhouette, `#8 robot face` minimalist face with oval eye & smile), **2/8** evocative silhouettes (`#3 bat`, `#4 sword`), and **1/8** abstract CLIP contour (`#2 moon`).
@@ -114,11 +114,11 @@ Both publication figures were visually inspected directly:
 
 ## 4. Reproducibility & Artifacts
 
-- **Observer changes**: [semantic_efe.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/src/efe_picbreeder/observer/semantic_efe.py) (`lambda_epi: float = 1.0`, `use_eot: bool = True`, defaults unchanged & backwards-compatible `state_dict`/`load_state_dict`).
-- **Unit tests**: [test_branching_efe.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/tests/test_branching_efe.py) (3 new ablation-mode tests; full `pytest -v` passes **94/94** in 61.98s).
-- **Ablation runner**: [run_phase10_ablation.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_phase10_ablation.py) (`--resume` supported).
+- **Observer changes**: [semantic_efe.py](src/efe_picbreeder/observer/semantic_efe.py) (`lambda_epi: float = 1.0`, `use_eot: bool = True`, defaults unchanged & backwards-compatible `state_dict`/`load_state_dict`).
+- **Unit tests**: [test_branching_efe.py](tests/test_branching_efe.py) (3 new ablation-mode tests; full `pytest -v` passes **94/94** in 61.98s).
+- **Ablation runner**: [run_phase10_ablation.py](scripts/run_phase10_ablation.py) (`--resume` supported).
 - **Data & figures**:
-  - [summary.json](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_ablation/summary.json)
-  - [summary.csv](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_ablation/summary.csv)
-  - [phase10_ablation_curves.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_ablation/phase10_ablation_curves.png)
-  - [phase10_ablation_showcases_seed42.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase10_ablation/phase10_ablation_showcases_seed42.png)
+  - [summary.json](outputs/phase10_ablation/summary.json)
+  - [summary.csv](outputs/phase10_ablation/summary.csv)
+  - [phase10_ablation_curves.png](outputs/phase10_ablation/phase10_ablation_curves.png)
+  - [phase10_ablation_showcases_seed42.png](outputs/phase10_ablation/phase10_ablation_showcases_seed42.png)

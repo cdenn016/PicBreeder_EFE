@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-03  
 **Workspace:** `EFE_Picbreeder`  
-**Script:** [`scripts/run_picbreeder_basis_branching.py`](file:///c:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_picbreeder_basis_branching.py)  
+**Script:** [`scripts/run_picbreeder_basis_branching.py`](scripts/run_picbreeder_basis_branching.py)  
 **Outputs:** `outputs/phase12_picbreeder_basis/` (`summary.json`, `picbreeder_basis_showcase_512.png`, `picbreeder_basis_exapted_512.png`, `checkpoints/gen_0299.pt`, `metrics.jsonl`, `bursts/*.pt`, `refined_512/*.png`)  
 **Baseline:** `outputs/phase10_branching_vitb16_1000/` evaluated at exact matched Gen 300 (`gen_0299.pt` + `metrics.jsonl[0:300]`)
 
@@ -105,7 +105,7 @@ Across the top 4 pixel-sensitive weights swept over $\Delta w \in [-1.2, +1.2]$ 
 
 Both `512×512` plates were inspected directly via `read_file`:
 
-### 4.1 Top-12 Discovered Elites ([`picbreeder_basis_showcase_512.png`](file:///c:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_picbreeder_basis/picbreeder_basis_showcase_512.png))
+### 4.1 Top-12 Discovered Elites ([`picbreeder_basis_showcase_512.png`](outputs/phase12_picbreeder_basis/picbreeder_basis_showcase_512.png))
 Every single Top-12 elite rendered as **crisp black-ink contour line art on pure white paper** (`Hspan = 0.00`, `achromatic_frac = 100%`):
 - **Genuinely Recognizable to Human Eyes (`4/12`):**
   1. **`#5 moon`** (`EoT +0.050`, `L_sym=0.332`, `g269`, `19N/40E`): **Standout visual gem.** An unmistakable, cleanly drawn crescent moon in black ink centered on pure white.
@@ -117,7 +117,7 @@ Every single Top-12 elite rendered as **crisp black-ink contour line art on pure
 - **Weak / CLIP Line-Art Hallucinations (`5/12`):**
   - **`#7 wolf face`** (`+0.043`), **`#8 fox face`** (`+0.039`), **`#10 fish`** (`+0.037`), **`#11 elephant`** (`+0.036`), **`#12 shark`** (`+0.036`): Single-contour jagged or looped ink doodles lacking recognizable eyes, limbs, or internal multi-part anatomy. CLIP ViT-B/16 over-rewards these white-paper ink strokes relative to abstract controls.
 
-### 4.2 Before → After 80-Gen Exaptation + 2×2 Weight-Sweep Check ([`picbreeder_basis_exapted_512.png`](file:///c:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png))
+### 4.2 Before → After 80-Gen Exaptation + 2×2 Weight-Sweep Check ([`picbreeder_basis_exapted_512.png`](outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png))
 1. **`#1 apple` (`u_detail +0.0415 -> +0.0528`):**
    - **Before → After:** Visually almost unchanged — the crisp black-ink apple outline tightened subtly and acquired a faint pink blush on the right edge, remaining essentially monochrome line art rather than gaining filled interior detail.
    - **2×2 Weight Sweep (Standout Finding):** Sweeping `W1 n214->n5(sigmoid)` to `dw = +1.2` **instantly fills the exact interior of the black-ink apple outline with a luminous, clean red glow** (`Hspan=0.10`, `1/6` hue sector, `clean`), while `dw = -1.2` fills the exterior background red (`Hspan=0.17`, `1/6`, `clean`) — **zero rainbow corona banding!** Sweeping `W2 n2->n8(cos)` to `dw = -1.2` cleanly articulates an inner ink circle (`Hspan=0.00`, `clean`). This proves the Picbreeder-exact UFR *does* encode a clean, disentangled color-fill axis right next to the monochrome optimum — CLIP simply didn't require turning `W1` positive because the black-and-white outline already scored `+0.0528`!
@@ -135,8 +135,8 @@ Every single Top-12 elite rendered as **crisp black-ink contour line art on pure
 ---
 
 ## 6. Artifacts & Verification
-- **Experiment Script:** [`scripts/run_picbreeder_basis_branching.py`](file:///c:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_picbreeder_basis_branching.py)
-- **Top-12 `512×512` Showcase:** [`outputs/phase12_picbreeder_basis/picbreeder_basis_showcase_512.png`](file:///c:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_picbreeder_basis/picbreeder_basis_showcase_512.png)
-- **Exaptation + 2×2 Weight-Sweep Poster (`512×512`):** [`outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png`](file:///c:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png)
-- **Full Quantitative Summary:** [`outputs/phase12_picbreeder_basis/summary.json`](file:///c:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/phase12_picbreeder_basis/summary.json)
+- **Experiment Script:** [`scripts/run_picbreeder_basis_branching.py`](scripts/run_picbreeder_basis_branching.py)
+- **Top-12 `512×512` Showcase:** [`outputs/phase12_picbreeder_basis/picbreeder_basis_showcase_512.png`](outputs/phase12_picbreeder_basis/picbreeder_basis_showcase_512.png)
+- **Exaptation + 2×2 Weight-Sweep Poster (`512×512`):** [`outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png`](outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png)
+- **Full Quantitative Summary:** [`outputs/phase12_picbreeder_basis/summary.json`](outputs/phase12_picbreeder_basis/summary.json)
 - **Core Module Isolation:** Zero edits made to `src/` or `Research/`.

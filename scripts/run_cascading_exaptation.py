@@ -26,7 +26,7 @@ Runs a strict matched-evaluation-budget head-to-head comparison (seed=42, ViT-B/
        * ``outputs/phase12_cascading/summary.json``
 
 Usage:
-    C:\\anaconda\\python.exe scripts/run_cascading_exaptation.py
+    python scripts/run_cascading_exaptation.py
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ from efe_picbreeder.config import (
     NEATConfig,
     ObserverConfig,
     SelectionConfig,
+    resolve_device,
     seed_everything,
 )
 from efe_picbreeder.cppn import CPPNRenderer, Genome
@@ -85,21 +86,29 @@ from efe_picbreeder.observer.semantic_efe import (
     _extract_clip_view_embeddings,
 )
 
-DEFAULT_OUTPUT_DIR = Path("outputs/phase12_cascading")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "phase12_cascading"
 DINOV2_MODEL = "facebook/dinov2-small"
 CLIP_MODEL = "openai/clip-vit-base-patch32"
 
 
 def _canonicalize_for_renderer(genome: Genome) -> Genome:
-    """Deduplicate enabled (in_id, out_id) edges with CPPNRenderer last-write-wins semantics."""
+    """Merge duplicate enabled (in_id, out_id) edges additively to match CPPNRenderer and LayerizedCPPN."""
     g = genome.clone()
+    sum_weight_for_pair: dict[tuple[int, int], float] = {}
     last_innov_for_pair: dict[tuple[int, int], int] = {}
     for innov_id, conn in g.connections.items():
         if conn.enabled:
-            last_innov_for_pair[(conn.in_id, conn.out_id)] = innov_id
+            pair = (conn.in_id, conn.out_id)
+            sum_weight_for_pair[pair] = sum_weight_for_pair.get(pair, 0.0) + float(conn.weight)
+            last_innov_for_pair[pair] = innov_id
     for innov_id, conn in g.connections.items():
-        if conn.enabled and last_innov_for_pair.get((conn.in_id, conn.out_id)) != innov_id:
-            conn.enabled = False
+        if conn.enabled:
+            pair = (conn.in_id, conn.out_id)
+            if last_innov_for_pair.get(pair) == innov_id:
+                conn.weight = sum_weight_for_pair[pair]
+            else:
+                conn.enabled = False
     return g
 
 
@@ -112,13 +121,14 @@ def _build_experiment_config(
     exp_name: str = "run",
     grid_interval: int = 50,
     checkpoint_interval: int = 100,
+    device: str = "auto",
 ) -> ExperimentConfig:
     return ExperimentConfig(
         evolution=EvolutionConfig(
             pop_size=pop_size,
             generations=generations,
             seed=seed,
-            device="cpu",
+            device=str(device),
         ),
         cppn=CPPNConfig(
             render_size=112,
@@ -171,6 +181,7 @@ def _make_fresh_outer_observer(
     abs_embeds: torch.Tensor,
     dino_dim: int,
     seed: int = 42,
+    device: torch.device | str = "cpu",
 ) -> EoTSemanticEfeObserver:
     return EoTSemanticEfeObserver(
         object_text_embeds=obj_embeds.clone(),
@@ -190,7 +201,7 @@ def _make_fresh_outer_observer(
         alpha_jit=2.0,
         cholesky_refresh_interval=50,
         seed=seed,
-        device="cpu",
+        device=device,
     )
 
 
@@ -570,6 +581,7 @@ def render_cascading_lineage_graph(
     flat_metrics: Sequence[dict[str, Any]],
     casc_metrics: Sequence[dict[str, Any]],
     save_path: Path,
+    pop_size: int = 48,
 ) -> Path:
     """Render cascading lineage graph (bursts -> cross-concept niches) + matched-budget dynamics."""
     save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -849,7 +861,7 @@ def render_cascading_lineage_graph(
         pad=8,
     )
 
-    flat_evals_x = [(int(m["gen"]) + 1) * 48 for m in flat_metrics]
+    flat_evals_x = [(int(m["gen"]) + 1) * int(pop_size) for m in flat_metrics]
     flat_niches_y = [int(m["num_niches"]) for m in flat_metrics]
 
     casc_evals_x = [int(m["total_evals"]) for m in casc_metrics]
@@ -918,15 +930,25 @@ def main() -> None:
     parser.add_argument("--min-burst-gen", type=int, default=20)
     parser.add_argument("--burst-cooldown", type=int, default=20)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     parser.add_argument("--eval-only", action="store_true")
     args = parser.parse_args()
 
-    # Respect 4-thread CPU budget shared with sibling swarm workers
-    torch.set_num_threads(int(args.threads))
-    try:
-        torch.set_num_interop_threads(1)
-    except RuntimeError:
-        pass
+    # Validate matched-evaluation-budget divisibility BEFORE running expensive evolution
+    per_burst_evals = int(args.burst_gens) * int(args.burst_pop)
+    if args.max_bursts > 0 and per_burst_evals % int(args.pop_size) != 0:
+        raise ValueError(
+            f"Budget mismatch: each burst uses burst_gens * burst_pop = {per_burst_evals} evals, "
+            f"which is not divisible by pop_size={args.pop_size} for exact matched-budget flat control."
+        )
+
+    device = resolve_device(args.device)
+    if device.type == "cpu":
+        torch.set_num_threads(int(args.threads))
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            pass
 
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -936,7 +958,7 @@ def main() -> None:
     t_all = time.perf_counter()
     print(
         f"[Phase 12C] Starting Matched-Budget Cascading Exaptation Experiment "
-        f"(seed={args.seed}, threads={args.threads}, cpu_bf16=True, ViT-B/32)",
+        f"(seed={args.seed}, device={device}, threads={args.threads}, cpu_bf16=True, ViT-B/32)",
         flush=True,
     )
 
@@ -944,12 +966,12 @@ def main() -> None:
     encoder = MultiBackboneEncoder(
         dinov2_model_name=DINOV2_MODEL,
         clip_model_name=CLIP_MODEL,
-        device="cpu",
+        device=device,
         dinov2_pooling="cls",
         use_amp_bf16=True,
         cpu_bf16=True,
     )
-    text_cache = CLIPTextEncoderCache(model_name=CLIP_MODEL, device="cpu")
+    text_cache = CLIPTextEncoderCache(model_name=CLIP_MODEL, device=device)
     obj_text_embeds = text_cache.encode_texts(CONCRETE_CONCEPT_PROMPTS_64)
     abs_text_embeds = text_cache.encode_texts(ABSTRACT_CONTROL_PROMPTS_10)
 
@@ -987,6 +1009,7 @@ def main() -> None:
             exp_name="cascading_efe",
             grid_interval=50,
             checkpoint_interval=args.outer_gens,
+            device=str(device),
         )
         casc_cfg = CascadingConfig(
             burst_threshold=args.burst_threshold,
@@ -1006,7 +1029,9 @@ def main() -> None:
             burst_inject_children=5,
             burst_inject_crossovers=2,
         )
-        casc_obs = _make_fresh_outer_observer(obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=args.seed)
+        casc_obs = _make_fresh_outer_observer(
+            obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=args.seed, device=device
+        )
         casc_runner = CascadingExaptationRunner(
             cfg=casc_exp_cfg,
             output_dir=casc_dir,
@@ -1068,8 +1093,11 @@ def main() -> None:
             exp_name="flat_branching",
             grid_interval=50,
             checkpoint_interval=matched_flat_gens,
+            device=str(device),
         )
-        flat_obs = _make_fresh_outer_observer(obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=args.seed)
+        flat_obs = _make_fresh_outer_observer(
+            obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=args.seed, device=device
+        )
         flat_runner = BranchingEvolutionRunner(
             cfg=flat_exp_cfg,
             output_dir=flat_dir,
@@ -1087,8 +1115,10 @@ def main() -> None:
     # 3. Uniform Evaluation of BOTH Final Archives
     # ------------------------------------------------------------------
     print("\n[Phase 12C] Running uniform 2-view EoT + DetailAwareEoTCritic archive evaluation...", flush=True)
-    eval_renderer = CPPNRenderer(CPPNConfig(render_size=112, color_mode="hsv"), device="cpu")
-    eval_broad_obs = _make_fresh_outer_observer(obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=999)
+    eval_renderer = CPPNRenderer(CPPNConfig(render_size=112, color_mode="hsv"), device=device)
+    eval_broad_obs = _make_fresh_outer_observer(
+        obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=999, device=device
+    )
     critics_cache: dict[str, DetailAwareEoTCritic] = {}
 
     niche_lineage_map = casc_summary.get("cascade_analysis", {}).get("niche_lineage_map", {})
@@ -1113,11 +1143,15 @@ def main() -> None:
         eval_seed=999,
     )
 
-    # Matched-sample-size eRank (3,000 winners) so winner archive size is controlled
+    # Matched-sample-size eRank (controlled by cascading winner count)
     n_casc_winners = int(casc_full_dino.shape[0])
-    flat_stride_idx = torch.linspace(0, flat_full_dino.shape[0] - 1, steps=n_casc_winners).round().long()
-    flat_matched_dino_erank = float(effective_rank(flat_full_dino[flat_stride_idx]))
-    flat_matched_clip_erank = float(effective_rank(flat_full_clip[flat_stride_idx]))
+    if n_casc_winners > 0 and flat_full_dino.shape[0] > 0:
+        flat_stride_idx = torch.linspace(0, flat_full_dino.shape[0] - 1, steps=n_casc_winners).round().long()
+        flat_matched_dino_erank = float(effective_rank(flat_full_dino[flat_stride_idx]))
+        flat_matched_clip_erank = float(effective_rank(flat_full_clip[flat_stride_idx]))
+    else:
+        flat_matched_dino_erank = 0.0
+        flat_matched_clip_erank = 0.0
 
     # Paired concept comparison on burst-refined concepts & cascaded vs non-cascaded niches
     flat_by_c = {d["concept_label"]: d for d in flat_eval["per_niche"]}
@@ -1195,6 +1229,7 @@ def main() -> None:
         flat_metrics=flat_metrics,
         casc_metrics=casc_metrics,
         save_path=out_dir / "cascading_lineage_graph.png",
+        pop_size=args.pop_size,
     )
 
     # ------------------------------------------------------------------

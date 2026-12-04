@@ -123,7 +123,7 @@ class CPPNRenderer:
 
             for conn in genome.connections.values():
                 if conn.enabled and conn.in_id in id_to_slot and conn.out_id in id_to_slot:
-                    W[b_idx, id_to_slot[conn.in_id], id_to_slot[conn.out_id]] = conn.weight
+                    W[b_idx, id_to_slot[conn.in_id], id_to_slot[conn.out_id]] += conn.weight
 
             outputs = genome.output_ids()
             for o_i, oid in enumerate(outputs):
@@ -149,7 +149,10 @@ class CPPNRenderer:
             for a in range(NUM_ACTIVATIONS):
                 mask = active & (act_id == a)
                 if mask.any():
-                    state = torch.where(mask.unsqueeze(1), act_fns[a](pre), state)
+                    activated = torch.nan_to_num(
+                        act_fns[a](pre), nan=0.0, posinf=1e6, neginf=-1e6
+                    )
+                    state = torch.where(mask.unsqueeze(1), activated, state)
 
         # 3. Gather output channels -> (B, 3, H, W) in [0, 1]
         gather_idx = out_indices.unsqueeze(1).expand(batch_size, num_pixels, self.cfg.num_outputs)
@@ -159,22 +162,25 @@ class CPPNRenderer:
         return self._map_color(raw_out)
 
     def _map_color(self, raw_out: torch.Tensor) -> torch.Tensor:
+        if self.cfg.color_mode not in ("rgb", "hsv", "picbreeder_hsv"):
+            raise ValueError(
+                f"Unknown color_mode '{self.cfg.color_mode}'. "
+                "Expected 'rgb', 'hsv', or 'picbreeder_hsv'."
+            )
+        safe_raw = torch.nan_to_num(raw_out, nan=0.0, posinf=1e6, neginf=-1e6)
         if self.cfg.color_mode == "rgb":
-            return torch.sigmoid(raw_out)
-        if self.cfg.color_mode == "hsv":
-            h = raw_out[:, 0:1, :, :] % 1.0
-            s = torch.sigmoid(raw_out[:, 1:2, :, :])
-            v = torch.sigmoid(raw_out[:, 2:3, :, :])
-            return hsv_to_rgb(torch.cat([h, s, v], dim=1))
-        if self.cfg.color_mode == "picbreeder_hsv":
-            h = raw_out[:, 0:1, :, :] % 1.0
-            s = raw_out[:, 1:2, :, :].clamp(0.0, 1.0)
-            v = raw_out[:, 2:3, :, :].abs().clamp(0.0, 1.0)
-            return hsv_to_rgb(torch.cat([h, s, v], dim=1))
-        raise ValueError(
-            f"Unknown color_mode '{self.cfg.color_mode}'. "
-            "Expected 'rgb', 'hsv', or 'picbreeder_hsv'."
-        )
+            out = torch.sigmoid(safe_raw)
+        elif self.cfg.color_mode == "hsv":
+            h = safe_raw[:, 0:1, :, :] % 1.0
+            s = torch.sigmoid(safe_raw[:, 1:2, :, :])
+            v = torch.sigmoid(safe_raw[:, 2:3, :, :])
+            out = hsv_to_rgb(torch.cat([h, s, v], dim=1))
+        else:  # "picbreeder_hsv"
+            h = safe_raw[:, 0:1, :, :] % 1.0
+            s = safe_raw[:, 1:2, :, :].clamp(0.0, 1.0)
+            v = safe_raw[:, 2:3, :, :].abs().clamp(0.0, 1.0)
+            out = hsv_to_rgb(torch.cat([h, s, v], dim=1))
+        return torch.nan_to_num(out, nan=0.0, posinf=1.0, neginf=0.0).clamp(0.0, 1.0)
 
     @torch.no_grad()
     def render_single_reference(
@@ -194,7 +200,7 @@ class CPPNRenderer:
 
         incoming: dict[int, list[tuple[int, float]]] = {nid: [] for nid in genome.nodes}
         for c in genome.connections.values():
-            if c.enabled:
+            if c.enabled and c.in_id in genome.nodes and c.out_id in genome.nodes:
                 incoming[c.out_id].append((c.in_id, c.weight))
 
         max_d = max(depths.values(), default=0)
@@ -206,7 +212,9 @@ class CPPNRenderer:
                 acc = torch.full((size * size,), node.bias, dtype=torch.float32, device=self.device)
                 for src, w in incoming[nid]:
                     acc = acc + w * values[src]
-                values[nid] = act_fns[node.activation_id](acc)
+                values[nid] = torch.nan_to_num(
+                    act_fns[node.activation_id](acc), nan=0.0, posinf=1e6, neginf=-1e6
+                )
 
         outs = torch.stack([values[oid] for oid in genome.output_ids()], dim=0)  # (3, P)
         raw_out = outs.reshape(1, self.cfg.num_outputs, size, size)

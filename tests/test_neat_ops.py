@@ -158,3 +158,63 @@ def test_boltzmann_selection_scale_invariance_and_adaptive_beta() -> None:
     res_uni = boltzmann_select(raw_scores, cfg_uni, generator=torch.Generator().manual_seed(2))
     assert torch.allclose(res_uni.probabilities, torch.full((64,), 1.0 / 64.0), atol=1e-6)
     assert len(set(res_uni.parent_indices)) == 8
+
+
+def test_crossover_no_duplicate_edges_and_no_orphan_nodes() -> None:
+    """Regression: NEAT crossover must never emit duplicate (in_id, out_id) edges or orphan hidden nodes."""
+    from efe_picbreeder.cppn import ConnGene, NodeGene, NodeKind
+
+    rng = random.Random(2026)
+    cppn_cfg = CPPNConfig(init_hidden_nodes=2)
+    tracker = InnovationTracker()
+
+    # Construct two parents that connect the same (in_id=0, out_id=4) pair under DIFFERENT innovation IDs
+    p1 = create_initial_genome(cppn_cfg, tracker, rng)
+    p2 = p1.clone(new_genome_id=tracker.next_genome_id())
+
+    # Remove any existing (0, 4) edge on both parents, then add distinct innovation IDs for (0, 4)
+    for g in (p1, p2):
+        for iid in [k for k, c in g.connections.items() if c.in_id == 0 and c.out_id == 4]:
+            del g.connections[iid]
+
+    innov_a = max(p1.connections.keys(), default=0) + 100
+    innov_b = innov_a + 1
+    p1.connections[innov_a] = ConnGene(in_id=0, out_id=4, weight=0.5, enabled=True, innovation_id=innov_a)
+    p2.connections[innov_b] = ConnGene(in_id=0, out_id=4, weight=-0.4, enabled=True, innovation_id=innov_b)
+
+    # Also test a cycle-forming disjoint edge in p2 whose endpoint is a hidden node absent from p1
+    h_p1 = 500
+    h_orphan = 501
+    p1.nodes[h_p1] = NodeGene(id=h_p1, kind=NodeKind.HIDDEN, activation_id=0, bias=0.0)
+    p2.nodes[h_p1] = NodeGene(id=h_p1, kind=NodeKind.HIDDEN, activation_id=0, bias=0.0)
+    p2.nodes[h_orphan] = NodeGene(id=h_orphan, kind=NodeKind.HIDDEN, activation_id=0, bias=0.0)
+    # p1: 0 -> h_p1 -> 4
+    p1.connections[innov_b + 1] = ConnGene(0, h_p1, 1.0, True, innov_b + 1)
+    p1.connections[innov_b + 2] = ConnGene(h_p1, 4, 1.0, True, innov_b + 2)
+    # p2 adds a self-cycle on h_orphan (must be rejected BEFORE inserting h_orphan into child.nodes)
+    p2.connections[innov_b + 1] = ConnGene(0, h_p1, 1.0, True, innov_b + 1)
+    p2.connections[innov_b + 3] = ConnGene(h_orphan, h_orphan, 1.0, True, innov_b + 3)
+
+    for trial in range(25):
+        child = crossover(p1, p2, score1=1.0, score2=1.0, tracker=tracker, rng=random.Random(trial))
+        pairs = [(c.in_id, c.out_id) for c in child.connections.values()]
+        assert len(pairs) == len(set(pairs)), f"Duplicate (in_id, out_id) edge created in crossover: {pairs}"
+        assert h_orphan not in child.nodes, "Rejected disjoint edge leaked orphan hidden node into child!"
+        assert child.topological_depths()  # strictly acyclic
+
+    # Stress-test many generations of random mutation + crossover
+    neat_cfg = NEATConfig(add_node_rate=0.4, add_conn_rate=0.4, crossover_rate=0.8)
+    pop = [create_initial_genome(cppn_cfg, tracker, rng) for _ in range(12)]
+    for _ in range(5):
+        for g in pop:
+            mutate_genome(g, neat_cfg, cppn_cfg, tracker, rng)
+        next_pop = []
+        for idx in range(len(pop)):
+            c = crossover(pop[idx], pop[(idx + 1) % len(pop)], 1.0, 1.0, tracker, rng)
+            pairs = [(conn.in_id, conn.out_id) for conn in c.connections.values()]
+            assert len(pairs) == len(set(pairs))
+            # No outgoing connection from OUTPUT nodes
+            for conn in c.connections.values():
+                assert c.nodes[conn.in_id].kind != NodeKind.OUTPUT
+            next_pop.append(c)
+        pop = next_pop

@@ -4,7 +4,9 @@ from efe_picbreeder.cppn.activations import (
     ACTIVATION_FNS,
     ACTIVATION_NAME_TO_ID,
     ACTIVATION_NAMES,
+    ACTIVATION_PRESETS,
     NUM_ACTIVATIONS,
+    get_activation_fns,
     get_activation_ids,
 )
 from efe_picbreeder.cppn.genome import (
@@ -30,7 +32,9 @@ __all__ = [
     "ACTIVATION_FNS",
     "ACTIVATION_NAME_TO_ID",
     "ACTIVATION_NAMES",
+    "ACTIVATION_PRESETS",
     "NUM_ACTIVATIONS",
+    "get_activation_fns",
     "get_activation_ids",
     "ConnGene",
     "Genome",

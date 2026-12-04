@@ -185,3 +185,42 @@ def test_masked_finetuning_forgetting_adapts_in_mask_and_measures_heldout(
     # JSON serializable
     payload = json.dumps(report.to_dict())
     assert "held_out_mse" in payload
+
+
+def test_extract_hidden_and_output_maps_picbreeder_preset_and_parallel_edges() -> None:
+    """Regression: extract_hidden_and_output_maps must match CPPNRenderer (<1e-5) under picbreeder preset & parallel edges."""
+    cfg = CPPNConfig(
+        render_size=32,
+        init_hidden_nodes=3,
+        color_mode="picbreeder_hsv",
+        activation_preset="picbreeder",
+        radial_scale=1.4,
+        activations=["gaussian", "sin", "cos", "tanh", "sigmoid", "identity"],
+    )
+    renderer = CPPNRenderer(cfg, device=torch.device("cpu"))
+    tracker = InnovationTracker(initial_node_id=cfg.num_inputs + cfg.num_outputs)
+    genome = create_initial_genome(cfg, tracker, random.Random(42))
+
+    # Exercise preset-divergent activations (gaussian, sin, sigmoid)
+    for hid, act_name in zip(genome.hidden_ids(), ("gaussian", "sin", "sigmoid")):
+        genome.nodes[hid].activation_id = ACTIVATION_NAME_TO_ID[act_name]
+
+    # Inject a parallel enabled edge to test additive accumulation lockstep
+    first_conn = get_sorted_enabled_connections(genome)[0]
+    dup_innov = max(genome.connections.keys()) + 10
+    genome.connections[dup_innov] = ConnGene(
+        in_id=first_conn.in_id,
+        out_id=first_conn.out_id,
+        weight=-0.65,
+        enabled=True,
+        innovation_id=dup_innov,
+    )
+
+    hidden_maps, rgb = extract_hidden_and_output_maps(genome, renderer, render_size=32)
+    ref_rgb = renderer.render_batch([genome], render_size=32)[0]
+    max_diff = float((rgb - ref_rgb).abs().max().item())
+    assert max_diff < 1e-5, f"extract_hidden_and_output_maps parity failed: max_abs_diff={max_diff:.3e}"
+    assert set(hidden_maps.keys()) == set(genome.hidden_ids())
+    for hmap in hidden_maps.values():
+        assert hmap.shape == (32, 32)
+        assert torch.isfinite(hmap).all()

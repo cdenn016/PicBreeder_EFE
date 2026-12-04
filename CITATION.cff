@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+title: "EFE-Picbreeder: Expected Free Energy (BALD)-Driven Automated Picbreeder"
+message: "If you use this software or experimental suite in your research, please cite it as below."
+type: software
+authors:
+  - name: "cdenn016"
+repository-code: "https://github.com/cdenn016/PicBreeder_EFE"
+url: "https://github.com/cdenn016/PicBreeder_EFE"
+license: MIT
+version: "0.1.0"
+date-released: "2026-12-04"
+abstract: >-
+  Expected Free Energy (BALD)-driven automated Picbreeder combining CPPN-NEAT,
+  frozen DINOv2 and CLIP vision foundation models, an online multi-scale RFF
+  Bayesian linear observer, multi-niche branching, two-timescale opportunistic
+  exaptation bursts, and Unified Factored Representation (UFR) diagnostics.
+keywords:
+  - active-inference
+  - expected-free-energy
+  - bald
+  - cppn-neat
+  - picbreeder
+  - open-ended-evolution
+  - unified-factored-representations
+  - dinov2
+  - clip

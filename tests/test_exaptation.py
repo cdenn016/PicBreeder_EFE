@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 
 from efe_picbreeder.config import CPPNConfig
-from efe_picbreeder.cppn import ConnGene, Genome, InnovationTracker, NodeGene, NodeKind, create_initial_genome
+from efe_picbreeder.cppn import ConnGene, InnovationTracker, NodeGene, NodeKind, create_initial_genome
 from efe_picbreeder.encoder.base import BaseEncoder
 from efe_picbreeder.engine.exaptation import (
     ANTI_SILHOUETTE_NEGATIVE_PROMPTS,

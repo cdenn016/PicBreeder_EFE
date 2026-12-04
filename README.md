@@ -71,7 +71,7 @@ pip install -e ".[dev]"
 
 ### Run Unit & Integration Tests
 ```bash
-pytest  # 103/103 unit & integration tests
+pytest  # 112/112 unit & integration tests
 ```
 
 ### Phase 3: Mandatory Observer Sanity Checks
@@ -525,9 +525,7 @@ python scripts/run_overnight_cpu.py --seeds 42 137 256 512 1024 --generations 50
 
 ## 17. LaTeX Preprint
 
-The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–12C (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, Phase 9 goal-free semantic emergence, Phase 10B–E 2,000-gen `ViT-B/16` scaling & 3-seed ablation, Phase 11 two-timescale exaptation bursts, and Phase 12A–C recognizable object UFR showdown, Picbreeder-exact basis, and closed-loop cascading exaptation) are located at:
-- LaTeX source: [`../Research/manuscripts/efe_picbreeder/main.tex`](../Research/manuscripts/efe_picbreeder/main.tex)
-- Compiled PDF: [`../Research/manuscripts/efe_picbreeder/main.pdf`](../Research/manuscripts/efe_picbreeder/main.pdf)
+The complete publication-ready LaTeX manuscript and compiled PDF synthesizing Phases 1–12C (derivations, ablations, weight-space UFR vs. FER, 3-seed forgetting probes, Hybrid EFE, Phase 8 Kumar exact protocol alignment, Phase 9 goal-free semantic emergence, Phase 10B–E 2,000-gen `ViT-B/16` scaling & 3-seed ablation, Phase 11 two-timescale exaptation bursts, and Phase 12A–C recognizable object UFR showdown, Picbreeder-exact basis, and closed-loop cascading exaptation) are maintained separately as a companion preprint and are available on request (with all reproducible code, configs, metrics, and figures included directly in this repository).
 
 ---
 
@@ -557,5 +555,5 @@ EFE_Picbreeder/
 ├── notebooks/                        # Google Colab Cloud GPU notebook (EFE_Picbreeder_Colab_GPU.ipynb)
 ├── src/efe_picbreeder/               # Core package (cppn, encoder, observer, engine, diagnostics, app)
 ├── scripts/                          # CLI runners (evolution, sanity checks, ablations, phases 5-12C, overnight CPU, explorer)
-└── tests/                            # Pytest suite (103 tests)
+└── tests/                            # Pytest suite (112 tests)
 ```

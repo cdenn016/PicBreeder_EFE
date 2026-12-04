@@ -3,10 +3,12 @@
 All perceptual encoders map rendered CPPN images ``o_i in [0, 1]^{3 x H x W}``
 to L2-normalized embeddings ``z_i = phi(o_i) / ||phi(o_i)||_2 in S^{d-1}``.
 
-When spatial jitter is enabled (``num_views >= 2`` and ``max_shift_px > 0``),
-``encode_with_jitter`` evaluates ``V`` subtly shifted views ``T_v(o_i)`` via
-sub-pixel bilinear resampling (``F.grid_sample`` with reflection padding) and
-computes the empirical perturbation variance on the unit sphere:
+When spatial jitter is enabled (``num_views >= 1`` and ``max_shift_px > 0``),
+``encode_with_jitter`` evaluates ``V`` views (``V = 2`` for ``num_views == 1``:
+unperturbed base + 1 shifted view; ``V = num_views`` total views including the
+unperturbed base for ``num_views >= 2``; ``num_views <= 0`` or ``max_shift_px <= 0``
+disables jitter) via sub-pixel bilinear resampling (``F.grid_sample`` with
+reflection padding) and computes the empirical perturbation variance on the unit sphere:
 
     jitter_var(o_i) = (1 / V) * sum_{v=1}^{V} ||z(T_v(o_i)) - z_bar(o_i)||_2^2
                     = 1 - ||z_bar(o_i)||_2^2  in [0, 1],
@@ -21,6 +23,7 @@ which suppresses their BALD score on first sight.
 
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
@@ -142,8 +145,8 @@ def _jitter_offsets(num_views: int, max_shift_px: float) -> list[tuple[float, fl
     offsets = list(candidates)
     while len(offsets) < num_views:
         k = len(offsets)
-        angle = 2.0 * torch.pi * (k / num_views)
-        offsets.append((float(s * torch.cos(torch.tensor(angle))), float(s * torch.sin(torch.tensor(angle)))))
+        angle = 2.0 * math.pi * (k / num_views)
+        offsets.append((float(s * math.cos(angle)), float(s * math.sin(angle))))
     return offsets
 
 
@@ -171,17 +174,23 @@ class BaseEncoder(ABC):
     ) -> EncodedBatch:
         """Encode images and optionally estimate spatial-jitter aleatoric variance.
 
-        When ``num_views <= 1`` or ``max_shift_px <= 0``, runs a single forward pass
-        and sets ``jitter_var=None`` and ``view_embeddings=None``.
+        ``num_views`` semantics:
+        - ``num_views <= 0`` (or ``max_shift_px <= 0``): disables jitter, runs a
+          single forward pass, and sets ``jitter_var=None`` and ``view_embeddings=None``.
+        - ``num_views == 1`` (with ``max_shift_px > 0``): evaluates base view 0 plus
+          1 sub-pixel shifted view (``V = 2`` total views).
+        - ``num_views >= 2`` (with ``max_shift_px > 0``): evaluates ``V = num_views``
+          total views including the unperturbed base view 0.
 
-        Otherwise evaluates ``V = num_views`` sub-pixel shifted views (view 0 is
-        unperturbed) in a single batched pass and computes:
+        When enabled, all ``V`` views are encoded in a single batched pass and the
+        empirical spherical perturbation variance is computed as:
 
             jitter_var(o_i) = (1 / V) * sum_{v=1}^{V} ||z(T_v(o_i)) - z_bar(o_i)||_2^2.
 
         Args:
             images: ``(B, 3, H, W)`` float tensor in ``[0, 1]``.
-            num_views: Number of spatial-jitter views ``V`` (default 2).
+            num_views: Spatial-jitter view count setting (default 2; ``0`` disables,
+                ``1`` = base + 1 shifted view [2 total], ``>= 2`` = total views).
             max_shift_px: Maximum shift scale in pixels (default 1.0 -> 0.5 px sub-pixel shift).
 
         Returns:

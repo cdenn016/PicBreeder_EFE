@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import dataclasses
 import json
 import math
 import sys
@@ -42,7 +43,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from efe_picbreeder.config import CPPNConfig
+from efe_picbreeder.config import CPPNConfig, resolve_device
 from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.diagnostics.layerize import (
@@ -99,6 +100,14 @@ def tensor_to_uint8(img: torch.Tensor) -> np.ndarray:
     return (arr * 255.0 + 0.5).astype(np.uint8)
 
 
+def _cppn_cfg_from_ckpt(ckpt: dict[str, Any]) -> CPPNConfig:
+    raw = ckpt.get("config", {}).get("cppn", {}) if isinstance(ckpt, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    valid = {f.name for f in dataclasses.fields(CPPNConfig)}
+    return CPPNConfig(**{k: v for k, v in raw.items() if k in valid})
+
+
 def load_hero_checkpoint(
     seed: int,
     device: torch.device,
@@ -110,8 +119,10 @@ def load_hero_checkpoint(
         raise FileNotFoundError(f"Missing hero checkpoint for seed {seed}: {ckpt_path}")
 
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    population: list[Genome] = ckpt["population"]
-    cppn_cfg = CPPNConfig(**ckpt["config"]["cppn"])
+    population: list[Genome] = ckpt.get("population", [])
+    if not population:
+        raise ValueError(f"Hero checkpoint for seed {seed} has an empty population: {ckpt_path}")
+    cppn_cfg = _cppn_cfg_from_ckpt(ckpt)
     renderer = CPPNRenderer(cppn_cfg, device=device)
 
     lineage_path = run_dir / "lineage.json"
@@ -119,15 +130,16 @@ def load_hero_checkpoint(
     winner_score = float("nan")
     if lineage_path.exists():
         lineage = json.loads(lineage_path.read_text(encoding="utf-8"))
-        max_gen = max(int(e["gen"]) for e in lineage)
-        final_entries = [e for e in lineage if int(e["gen"]) == max_gen]
-        top_entry = max(final_entries, key=lambda e: float(e.get("bald_score", 0.0)))
-        top_id = int(top_entry["genome_id"])
-        winner_score = float(top_entry.get("bald_score", 0.0))
-        for g in population:
-            if g.genome_id == top_id:
-                winner = g
-                break
+        if lineage:
+            max_gen = max(int(e["gen"]) for e in lineage)
+            final_entries = [e for e in lineage if int(e["gen"]) == max_gen]
+            top_entry = max(final_entries, key=lambda e: float(e.get("bald_score", 0.0)))
+            top_id = int(top_entry["genome_id"])
+            winner_score = float(top_entry.get("bald_score", 0.0))
+            for g in population:
+                if g.genome_id == top_id:
+                    winner = g
+                    break
     if winner is None:
         winner = population[0]
 
@@ -148,13 +160,15 @@ def load_hero_checkpoint(
     return winner, renderer, meta
 
 
-def _train_worker(args: tuple[int, str, str, bool]) -> tuple[int, str, dict[str, Any]]:
+def _train_worker(args: tuple[int, str, str, bool, str]) -> tuple[int, str, dict[str, Any]]:
     """Standalone multiprocessing worker that trains one (seed, model_kind) dense MLP."""
-    seed, kind, cache_path_str, reuse_models = args
-    torch.set_num_threads(2)
+    seed, kind, cache_path_str, reuse_models, device_str = args
+    dev = torch.device(device_str)
+    if dev.type == "cpu":
+        torch.set_num_threads(2)
     cache_path = Path(cache_path_str)
 
-    genome, renderer, _meta = load_hero_checkpoint(seed, torch.device("cpu"))
+    genome, renderer, _meta = load_hero_checkpoint(seed, dev)
     oracle = LayerizedCPPN(genome, renderer)
 
     if reuse_models and cache_path.exists():
@@ -779,33 +793,39 @@ def main() -> None:
         default=6,
         help="Number of parallel CPU worker processes for dense MLP training (default: 6).",
     )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Compute device ('auto', 'cpu', 'cuda').",
+    )
     args = parser.parse_args()
 
     t_start = time.perf_counter()
-    device = torch.device("cpu")
+    device = resolve_device(args.device)
     out_dir = ROOT / "outputs" / "kumar_alignment"
     models_dir = out_dir / "models"
     out_dir.mkdir(parents=True, exist_ok=True)
     models_dir.mkdir(parents=True, exist_ok=True)
 
-    # Stage 1: Train all 6 dense baseline models in parallel across CPU cores
-    jobs: list[tuple[int, str, str, bool]] = []
+    # Stage 1: Train all 6 dense baseline models (parallel on CPU, sequential on CUDA)
+    jobs: list[tuple[int, str, str, bool, str]] = []
     for sd in SEEDS:
         for kind in ("layerized_sgd", "relu_mlp"):
             cache_file = models_dir / f"seed_{sd}_{kind}.pt"
-            jobs.append((sd, kind, str(cache_file), args.reuse_models))
+            jobs.append((sd, kind, str(cache_file), args.reuse_models, str(device)))
 
+    effective_workers = 1 if device.type != "cpu" else min(args.workers, len(jobs))
     print(
-        f"[Phase 8] Stage 1: Training {len(jobs)} dense MLPs in parallel "
-        f"(workers={args.workers}, steps={TRAIN_STEPS}+polish={POLISH_STEPS}, lr={TRAIN_LR}, target>={TARGET_PSNR} dB)...",
+        f"[Phase 8] Stage 1: Training {len(jobs)} dense MLPs on {device} "
+        f"(workers={effective_workers}, steps={TRAIN_STEPS}+polish={POLISH_STEPS}, lr={TRAIN_LR}, target>={TARGET_PSNR} dB)...",
         flush=True,
     )
     t_train = time.perf_counter()
     train_infos: dict[tuple[int, str], dict[str, Any]] = {}
-    with concurrent.futures.ProcessPoolExecutor(max_workers=min(args.workers, len(jobs))) as pool:
-        futures = [pool.submit(_train_worker, job) for job in jobs]
-        for fut in concurrent.futures.as_completed(futures):
-            sd, kind, info = fut.result()
+    if effective_workers <= 1:
+        for job in jobs:
+            sd, kind, info = _train_worker(job)
             train_infos[(sd, kind)] = info
             print(
                 f"  [Trained] Seed {sd:3d} {kind:14s} | PSNR={info['psnr']:.2f} dB, "
@@ -813,6 +833,18 @@ def main() -> None:
                 f"({info.get('train_wall_s', 0.0):.1f}s)",
                 flush=True,
             )
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=effective_workers) as pool:
+            futures = [pool.submit(_train_worker, job) for job in jobs]
+            for fut in concurrent.futures.as_completed(futures):
+                sd, kind, info = fut.result()
+                train_infos[(sd, kind)] = info
+                print(
+                    f"  [Trained] Seed {sd:3d} {kind:14s} | PSNR={info['psnr']:.2f} dB, "
+                    f"MSE={info['mse']:.6f}, steps={info['steps_run']}, restarts={info['restarts_used']} "
+                    f"({info.get('train_wall_s', 0.0):.1f}s)",
+                    flush=True,
+                )
     print(f"[Phase 8] Stage 1 complete in {time.perf_counter() - t_train:.1f}s.", flush=True)
 
     # Stage 2: Load frozen DINOv2-S/14 and evaluate all 3 models per seed

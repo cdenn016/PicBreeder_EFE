@@ -446,8 +446,8 @@ def run_phase5(
             arch_dino = F.normalize(arch_emb, p=2, dim=-1, eps=1e-12)
             eval_metrics["archive_dinov2_effective_rank"] = effective_rank(arch_dino)
             eval_metrics["archive_dinov2_koleo_entropy"] = koleo_entropy(arch_dino)
-            eval_metrics["archive_clip_effective_rank"] = float("nan")
-            eval_metrics["archive_clip_koleo_entropy"] = float("nan")
+            eval_metrics["archive_clip_effective_rank"] = None
+            eval_metrics["archive_clip_koleo_entropy"] = None
 
         eval_metrics["final_mean_nodes"] = float(final_rec["mean_nodes"])
         eval_metrics["final_max_nodes"] = float(final_rec["max_nodes"])
@@ -499,7 +499,7 @@ def run_phase5(
     }
 
     with (output_dir / "summary.json").open("w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
+        json.dump(summary, f, indent=2, allow_nan=False)
 
     metric_keys = list(per_regime_eval[REGIMES[0][0]].keys())
     fieldnames = ["regime", "label", "seed"] + metric_keys

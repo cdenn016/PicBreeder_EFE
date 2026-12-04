@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
+from typing import Any
 
 from efe_picbreeder.config import CPPNConfig, NEATConfig
 from efe_picbreeder.cppn.activations import get_activation_ids
@@ -53,34 +54,35 @@ def mutate_genome(
             choices = [a for a in valid_act_ids if a != node.activation_id]
             node.activation_id = rng.choice(choices)
 
-    # 3. Structural mutation: add connection (DAG-preserving)
+    # 3. Structural mutation: add connection (DAG-preserving; sources cannot be OUTPUT nodes)
     if (
         rng.random() < neat_cfg.add_conn_rate
         and len(genome.connections) < neat_cfg.max_conns
     ):
-        node_ids = list(genome.nodes.keys())
+        non_outputs = [nid for nid, n in genome.nodes.items() if n.kind != NodeKind.OUTPUT]
         non_inputs = [nid for nid, n in genome.nodes.items() if n.kind != NodeKind.INPUT]
-        # Try up to 20 random pairs to find a valid new feedforward edge
-        for _ in range(20):
-            u = rng.choice(node_ids)
-            v = rng.choice(non_inputs)
-            if u == v or genome.has_connection(u, v):
-                continue
-            if genome.creates_cycle(u, v):
-                continue
-            innov = tracker.get_conn_innovation(u, v)
-            genome.connections[innov] = ConnGene(
-                in_id=u,
-                out_id=v,
-                weight=_clamp(
-                    rng.gauss(0.0, cppn_cfg.init_weight_std),
-                    neat_cfg.weight_min,
-                    neat_cfg.weight_max,
-                ),
-                enabled=True,
-                innovation_id=innov,
-            )
-            break
+        if non_outputs and non_inputs:
+            # Try up to 20 random pairs to find a valid new feedforward edge
+            for _ in range(20):
+                u = rng.choice(non_outputs)
+                v = rng.choice(non_inputs)
+                if u == v or genome.has_connection(u, v):
+                    continue
+                if genome.creates_cycle(u, v):
+                    continue
+                innov = tracker.get_conn_innovation(u, v)
+                genome.connections[innov] = ConnGene(
+                    in_id=u,
+                    out_id=v,
+                    weight=_clamp(
+                        rng.gauss(0.0, cppn_cfg.init_weight_std),
+                        neat_cfg.weight_min,
+                        neat_cfg.weight_max,
+                    ),
+                    enabled=True,
+                    innovation_id=innov,
+                )
+                break
 
     # 4. Structural mutation: add node (split an enabled connection)
     if (
@@ -170,16 +172,20 @@ def crossover(
         if chosen is None:
             continue
 
-        # Ensure endpoints exist in child_nodes
+        # Guard against parallel (in_id, out_id) edges and cycles BEFORE adding endpoint nodes
+        if child.has_connection(chosen.in_id, chosen.out_id):
+            continue
+        if child.creates_cycle(chosen.in_id, chosen.out_id):
+            continue
+
+        # Ensure endpoints exist in child.nodes
         for nid in (chosen.in_id, chosen.out_id):
             if nid not in child.nodes:
                 src_node = p1.nodes.get(nid) or p2.nodes.get(nid)
                 if src_node is not None:
                     child.nodes[nid] = src_node.clone()
 
-        # Guard against cycles when combining disjoint edges from two distinct DAGs
-        if not child.creates_cycle(chosen.in_id, chosen.out_id):
-            child.connections[innov] = chosen
+        child.connections[innov] = chosen
 
     return child
 
@@ -287,6 +293,38 @@ class Speciator:
         )
         return self.species
 
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize dynamic speciation threshold and species representatives."""
+        return {
+            "threshold": float(self.threshold),
+            "next_species_id": int(self._next_species_id),
+            "species": [
+                {
+                    "species_id": int(sp.species_id),
+                    "representative": sp.representative.to_dict(),
+                    "member_indices": list(sp.member_indices),
+                }
+                for sp in self.species
+            ],
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore dynamic speciation threshold and species representatives."""
+        self.threshold = float(state.get("threshold", self.cfg.compat_threshold))
+        self._next_species_id = int(state.get("next_species_id", 0))
+        loaded_species: list[Species] = []
+        for sp_data in state.get("species", ()):
+            rep = sp_data["representative"]
+            rep_genome = Genome.from_dict(rep) if isinstance(rep, dict) else rep.clone()
+            loaded_species.append(
+                Species(
+                    species_id=int(sp_data["species_id"]),
+                    representative=rep_genome,
+                    member_indices=[int(i) for i in sp_data.get("member_indices", ())],
+                )
+            )
+        self.species = loaded_species
+
 
 def reproduce_population(
     population: list[Genome],
@@ -297,20 +335,25 @@ def reproduce_population(
     cppn_cfg: CPPNConfig,
     tracker: InnovationTracker,
     rng: random.Random,
+    elite_pool_indices: list[int] | None = None,
+    reset_tracker: bool = True,
 ) -> list[Genome]:
     """Generate the next population of size `pop_size` from selected `parent_indices`.
 
-    - Carries `neat_cfg.elitism` top-scoring parents unchanged (cloned with lineage link).
+    - Carries `neat_cfg.elitism` top-scoring parents from `elite_pool_indices`
+      (defaults to `parent_indices`) unchanged (cloned with lineage link).
     - Fills remaining slots via crossover (preferring intra-species mating) + NEAT mutation.
     """
     if not parent_indices:
         raise ValueError("parent_indices must be non-empty.")
 
-    tracker.reset_generation()
+    if reset_tracker:
+        tracker.reset_generation()
     next_pop: list[Genome] = []
 
     # 1. Elitism: carry top-scoring selected parents directly
-    sorted_parents = sorted(parent_indices, key=lambda i: scores[i], reverse=True)
+    elite_candidates = parent_indices if elite_pool_indices is None else elite_pool_indices
+    sorted_parents = sorted(elite_candidates, key=lambda i: scores[i], reverse=True)
     num_elites = min(neat_cfg.elitism, len(sorted_parents), pop_size)
     for idx in sorted_parents[:num_elites]:
         parent = population[idx]

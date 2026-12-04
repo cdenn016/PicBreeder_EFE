@@ -161,15 +161,15 @@ Our Phase 9 audit proves that **broad, goal-free Active Inference priors strictl
 
 ## 6. Reproducibility & Verification
 
-- **Module:** [semantic_emergence.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/src/efe_picbreeder/diagnostics/semantic_emergence.py) (`CLIPSemanticScorer`, `compute_broad_pragmatic_utility`, `BroadSemanticEfeObserver`, `FixedGoalClipObserver`, `audit_genome_kumar_ufr`)
-- **Experiment Script:** [run_semantic_emergence.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_semantic_emergence.py)
+- **Module:** [semantic_emergence.py](src/efe_picbreeder/diagnostics/semantic_emergence.py) (`CLIPSemanticScorer`, `compute_broad_pragmatic_utility`, `BroadSemanticEfeObserver`, `FixedGoalClipObserver`, `audit_genome_kumar_ufr`)
+- **Experiment Script:** [run_semantic_emergence.py](scripts/run_semantic_emergence.py)
 - **CLI Command (total runtime 448.7s on Ryzen 9 9900X CPU BF16, 12 threads):**
   ```bash
-  C:\anaconda\python.exe scripts\run_semantic_emergence.py --seed 42 --pop-size 48 --num-parents 12 --generations 100 --render-size 112 --jitter-views 1 --lambda-prag 1.0 --tau 20.0 --threads 12
+  python scripts/run_semantic_emergence.py --seed 42 --pop-size 48 --num-parents 12 --generations 100 --render-size 112 --jitter-views 1 --lambda-prag 1.0 --tau 20.0 --threads 12
   ```
 - **Artifacts:**
-  - [current_efe_semantic_audit.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/semantic_emergence/current_efe_semantic_audit.png)
-  - [three_regimes_gallery.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/semantic_emergence/three_regimes_gallery.png)
-  - [ufr_vs_goal_comparison.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/semantic_emergence/ufr_vs_goal_comparison.png)
-  - [summary.json](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/semantic_emergence/summary.json)
-- **Test Suite:** [test_semantic_emergence.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/tests/test_semantic_emergence.py) — full repository `C:\anaconda\python.exe -m pytest -v`: **86/86 passed** (79 existing + 7 new Phase 9 tests, 0 failures; zero edits to core `cppn/`, `encoder/`, `observer/`, `engine/`, or `Research/`).
+  - [current_efe_semantic_audit.png](outputs/semantic_emergence/current_efe_semantic_audit.png)
+  - [three_regimes_gallery.png](outputs/semantic_emergence/three_regimes_gallery.png)
+  - [ufr_vs_goal_comparison.png](outputs/semantic_emergence/ufr_vs_goal_comparison.png)
+  - [summary.json](outputs/semantic_emergence/summary.json)
+- **Test Suite:** [test_semantic_emergence.py](tests/test_semantic_emergence.py) — full repository `python -m pytest -v`: **86/86 passed** (79 existing + 7 new Phase 9 tests, 0 failures; zero edits to core `cppn/`, `encoder/`, `observer/`, `engine/`, or `Research/`).

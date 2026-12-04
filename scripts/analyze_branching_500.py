@@ -12,12 +12,13 @@ Performs:
    generation discovered, and node/edge/depth counts.
 
 Usage:
-    C:\\anaconda\\python.exe scripts/analyze_branching_500.py
+    python scripts/analyze_branching_500.py
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import math
 from pathlib import Path
@@ -30,11 +31,25 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 
-from efe_picbreeder.config import CPPNConfig
+from efe_picbreeder.config import CPPNConfig, resolve_device
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.cppn.activations import ACTIVATION_NAME_TO_ID
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 ACTIVATION_ID_TO_NAME = {v: k for k, v in ACTIVATION_NAME_TO_ID.items()}
+
+
+def _cppn_cfg_from_ckpt(ckpt: dict[str, Any]) -> CPPNConfig:
+    raw = ckpt.get("config", {}).get("cppn", {}) if isinstance(ckpt, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    valid = {f.name for f in dataclasses.fields(CPPNConfig)}
+    filtered = {k: v for k, v in raw.items() if k in valid}
+    if "color_mode" not in filtered:
+        filtered["color_mode"] = "hsv"
+    if "init_hidden_nodes" not in filtered:
+        filtered["init_hidden_nodes"] = 2
+    return CPPNConfig(**filtered)
 from efe_picbreeder.diagnostics.semantic_emergence import (
     audit_genome_kumar_ufr,
     summarize_ufr_audits,
@@ -68,17 +83,22 @@ def find_latest_checkpoint(run_dir: Path) -> Path:
 
 
 def _canonicalize_for_renderer(genome: Genome) -> Genome:
-    """Return a clone with duplicate enabled (in_id, out_id) edges deduplicated
-    using CPPNRenderer's exact last-write-wins semantics so LayerizedCPPN
-    matches CPPNRenderer bit-for-bit."""
+    """Merge duplicate enabled (in_id, out_id) edges additively to match CPPNRenderer and LayerizedCPPN."""
     g = genome.clone()
+    sum_weight_for_pair: dict[tuple[int, int], float] = {}
     last_innov_for_pair: dict[tuple[int, int], int] = {}
     for innov_id, conn in g.connections.items():
         if conn.enabled:
-            last_innov_for_pair[(conn.in_id, conn.out_id)] = innov_id
+            pair = (conn.in_id, conn.out_id)
+            sum_weight_for_pair[pair] = sum_weight_for_pair.get(pair, 0.0) + float(conn.weight)
+            last_innov_for_pair[pair] = innov_id
     for innov_id, conn in g.connections.items():
-        if conn.enabled and last_innov_for_pair.get((conn.in_id, conn.out_id)) != innov_id:
-            conn.enabled = False
+        if conn.enabled:
+            pair = (conn.in_id, conn.out_id)
+            if last_innov_for_pair.get(pair) == innov_id:
+                conn.weight = sum_weight_for_pair[pair]
+            else:
+                conn.enabled = False
     return g
 
 
@@ -427,8 +447,8 @@ def extract_milestones(records: Sequence[dict[str, Any]], gens: Sequence[int]) -
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze Phase 10B/10C CPU Scale-Up.")
-    parser.add_argument("--dir-120", type=str, default="outputs/phase10_branching")
-    parser.add_argument("--dir-500", type=str, default="outputs/phase10_branching_500")
+    parser.add_argument("--dir-120", type=str, default=str(REPO_ROOT / "outputs" / "phase10_branching"))
+    parser.add_argument("--dir-500", type=str, default=str(REPO_ROOT / "outputs" / "phase10_branching_500"))
     parser.add_argument(
         "--input-dir",
         type=str,
@@ -449,19 +469,25 @@ def main() -> None:
     )
     parser.add_argument("--ufr-sweeps", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     args = parser.parse_args()
 
+    device = resolve_device(args.device)
     dir_120 = Path(args.dir_120)
     dir_500 = Path(args.dir_500)
     target_dir = Path(args.input_dir) if args.input_dir is not None else dir_500
 
-    sum120 = load_json(dir_120 / "summary.json")
-    sum500 = load_json(dir_500 / "summary.json")
     sum_target = load_json(target_dir / "summary.json")
+    sum120 = load_json(dir_120 / "summary.json") if (dir_120 / "summary.json").exists() else None
+    sum500 = load_json(dir_500 / "summary.json") if (dir_500 / "summary.json").exists() else None
     metrics_target = load_jsonl(target_dir / "metrics.jsonl")
 
-    comparison = build_comparison(sum120, sum_target)
-    comparison_vs_500 = build_comparison(sum500, sum_target) if target_dir != dir_500 else None
+    comparison = build_comparison(sum120, sum_target) if sum120 is not None else {}
+    comparison_vs_500 = (
+        build_comparison(sum500, sum_target)
+        if (sum500 is not None and target_dir != dir_500)
+        else None
+    )
     target_gens = int(sum_target.get("generations", 500))
     milestone_gens = [0, 50, 119, 200, 300, 400, 499]
     if target_gens > 500:
@@ -476,83 +502,84 @@ def main() -> None:
     archive = MultiNicheBranchingArchive()
     archive.load_state_dict(ckpt["archive"])
 
-    cppn_cfg_dict = ckpt.get("config", {}).get("cppn", {})
-    cppn_cfg = CPPNConfig(
-        render_size=int(cppn_cfg_dict.get("render_size", 112)),
-        color_mode=str(cppn_cfg_dict.get("color_mode", "hsv")),
-        init_hidden_nodes=int(cppn_cfg_dict.get("init_hidden_nodes", 2)),
-    )
-    renderer = CPPNRenderer(cppn_cfg, device="cpu")
+    cppn_cfg = _cppn_cfg_from_ckpt(ckpt)
+    renderer = CPPNRenderer(cppn_cfg, device=device)
 
     # Select top-12 diverse multi-part elites
     top12 = select_diverse_multipart_elites(archive, max_items=12, min_hidden_nodes=2)
     top3 = top12[:3]
 
-    # 1. Render 512x512 Top-12 Multi-Part Showcase Poster
     poster_path = target_dir / "top12_multipart_512.png"
-    poster_title = args.poster_title or (
-        f"Phase 10C ({target_gens} Gen ViT-B/16 CPU BF16): Top-12 Diverse Multi-Part Elites (512×512)"
-        if target_gens >= 1000
-        else "Phase 10B (500 Gen CPU BF16): Top-12 Diverse Multi-Part Elites (512×512)"
-    )
-    print(f"Rendering Top-12 512x512 poster -> {poster_path}")
-    render_top12_multipart_poster(top12, renderer, poster_path, tile_size=512, title=poster_title)
-
-    # 2. Render 256x256 2x2 Animated Weight-Articulation GIF for #1 elite
     gif_path = target_dir / "top_elite_articulation.gif"
-    print(f"Rendering 256x256 2x2 weight-articulation GIF for #{1} ({top3[0].concept_label}) -> {gif_path}")
-    _, top_weights = render_weight_articulation_gif(
-        entry=top3[0],
-        renderer=renderer,
-        save_path=gif_path,
-        tile_size=256,
-        n_frames=32,
-        delta_max=1.5,
-        frame_duration_ms=90,
-    )
+    top_weights: list[dict[str, Any]] = []
+
+    if top12:
+        # 1. Render 512x512 Top-12 Multi-Part Showcase Poster
+        poster_title = args.poster_title or (
+            f"Phase 10C ({target_gens} Gen ViT-B/16): Top-12 Diverse Multi-Part Elites (512×512)"
+            if target_gens >= 1000
+            else f"Phase 10B ({target_gens} Gen): Top-12 Diverse Multi-Part Elites (512×512)"
+        )
+        print(f"Rendering Top-12 512x512 poster -> {poster_path}")
+        render_top12_multipart_poster(top12, renderer, poster_path, tile_size=512, title=poster_title)
+    else:
+        print("Warning: Archive has 0 multi-part elites; skipping Top-12 poster and articulation GIF.")
+
+    if top3:
+        # 2. Render 256x256 2x2 Animated Weight-Articulation GIF for #1 elite
+        print(f"Rendering 256x256 2x2 weight-articulation GIF for #{1} ({top3[0].concept_label}) -> {gif_path}")
+        _, top_weights = render_weight_articulation_gif(
+            entry=top3[0],
+            renderer=renderer,
+            save_path=gif_path,
+            tile_size=256,
+            n_frames=32,
+            delta_max=1.5,
+            frame_duration_ms=90,
+        )
 
     # 3. Run Phase 8 LayerizedCPPN UFR audit on Top 3 diverse multi-part elites
-    print("Loading DINOv2 encoder (CPU BF16) for Phase 8 LayerizedCPPN UFR audit...")
-    dinov2 = DINOv2Encoder(
-        model_name="facebook/dinov2-small",
-        device="cpu",
-        pooling="cls",
-        use_amp_bf16=True,
-        cpu_bf16=True,
-    )
-
     ufr_audits = []
     ufr_audit_records: list[dict[str, Any]] = []
-    for rank, entry in enumerate(top3, start=1):
-        print(
-            f"Auditing Top-{rank} elite: {entry.concept_label!r} "
-            f"(margin={entry.eot_margin:+.4f}, gen={entry.generation}, "
-            f"N={len(entry.genome.nodes)}, E={len(entry.genome.enabled_connections())}, "
-            f"D={entry.genome.max_depth})"
+    if top3:
+        print(f"Loading DINOv2 encoder on {device} for Phase 8 LayerizedCPPN UFR audit...")
+        dinov2 = DINOv2Encoder(
+            model_name="facebook/dinov2-small",
+            device=device,
+            pooling="cls",
+            use_amp_bf16=True,
+            cpu_bf16=True,
         )
-        audit_genome = _canonicalize_for_renderer(entry.genome)
-        audit = audit_genome_kumar_ufr(
-            genome=audit_genome,
-            renderer=renderer,
-            dinov2_encoder=dinov2,
-            render_size=112,
-            num_sweeps=args.ufr_sweeps,
-            sweep_steps=17,
-            delta_max=1.5,
-            jitter_views=1,
-            jitter_max_shift_px=1.0,
-            seed=args.seed + rank,
-        )
-        ufr_audits.append(audit)
-        rec = audit.to_dict()
-        rec["rank"] = rank
-        rec["concept_label"] = entry.concept_label
-        rec["eot_margin"] = float(entry.eot_margin)
-        rec["u_eot"] = float(entry.u_eot)
-        rec["generation"] = int(entry.generation)
-        ufr_audit_records.append(rec)
+        for rank, entry in enumerate(top3, start=1):
+            print(
+                f"Auditing Top-{rank} elite: {entry.concept_label!r} "
+                f"(margin={entry.eot_margin:+.4f}, gen={entry.generation}, "
+                f"N={len(entry.genome.nodes)}, E={len(entry.genome.enabled_connections())}, "
+                f"D={entry.genome.max_depth})"
+            )
+            audit_genome = _canonicalize_for_renderer(entry.genome)
+            audit = audit_genome_kumar_ufr(
+                genome=audit_genome,
+                renderer=renderer,
+                dinov2_encoder=dinov2,
+                render_size=112,
+                num_sweeps=args.ufr_sweeps,
+                sweep_steps=17,
+                delta_max=1.5,
+                jitter_views=1,
+                jitter_max_shift_px=1.0,
+                seed=args.seed + rank,
+            )
+            ufr_audits.append(audit)
+            rec = audit.to_dict()
+            rec["rank"] = rank
+            rec["concept_label"] = entry.concept_label
+            rec["eot_margin"] = float(entry.eot_margin)
+            rec["u_eot"] = float(entry.u_eot)
+            rec["generation"] = int(entry.generation)
+            ufr_audit_records.append(rec)
 
-    ufr_summary = summarize_ufr_audits(ufr_audits)
+    ufr_summary = summarize_ufr_audits(ufr_audits) if ufr_audits else {}
 
     # Collect Top-12 metadata
     top12_meta = []
@@ -574,11 +601,11 @@ def main() -> None:
         )
 
     # New concepts discovered after gen 120 / gen 500
-    c120_set = set(sum120["archive_summary"]["discovered_concepts"])
-    c500_set = set(sum500["archive_summary"]["discovered_concepts"])
+    c120_set = set(sum120["archive_summary"]["discovered_concepts"]) if sum120 is not None else set()
+    c500_set = set(sum500["archive_summary"]["discovered_concepts"]) if sum500 is not None else set()
     ctarget_set = set(sum_target["archive_summary"]["discovered_concepts"])
-    new_concepts = sorted(ctarget_set - c120_set)
-    new_concepts_beyond_500 = sorted(ctarget_set - c500_set)
+    new_concepts = sorted(ctarget_set - c120_set) if sum120 is not None else []
+    new_concepts_beyond_500 = sorted(ctarget_set - c500_set) if sum500 is not None else []
 
     analysis = {
         "checkpoint_used": str(ckpt_path),

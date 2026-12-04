@@ -55,7 +55,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pop-size", type=int, default=48, help="Hero run population size.")
     parser.add_argument("--num-parents", type=int, default=12, help="Hero run selected winners M.")
     parser.add_argument("--render-size-evol", type=int, default=112, help="Evolution render size.")
-    parser.add_argument("--color-mode", type=str, default="hsv", choices=["hsv", "rgb"], help="CPPN color mode.")
+    parser.add_argument(
+        "--color-mode",
+        type=str,
+        default="hsv",
+        choices=["hsv", "rgb", "picbreeder_hsv"],
+        help="CPPN color mode.",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Hero run random seed.")
     parser.add_argument("--device", type=str, default="auto", help="Device ('auto', 'cpu', 'cuda').")
 

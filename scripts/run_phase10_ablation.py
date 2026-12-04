@@ -25,7 +25,7 @@ Outputs saved into outputs/phase10_ablation/:
   - phase10_ablation_showcases_seed42.png (3-row x 8-col 256x256 elite comparison)
 
 Usage:
-    C:\\anaconda\\python.exe scripts/run_phase10_ablation.py --resume
+    python scripts/run_phase10_ablation.py --resume
 """
 
 from __future__ import annotations
@@ -33,8 +33,8 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import dataclasses
 import json
-import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,7 +47,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from efe_picbreeder.config import CPPNConfig, ExperimentConfig, load_config
+from efe_picbreeder.config import CPPNConfig, ExperimentConfig, load_config, resolve_device
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import effective_rank
 from efe_picbreeder.diagnostics.semantic_emergence import (
@@ -123,15 +123,22 @@ REGIME_BY_KEY: dict[str, AblationRegime] = {r.key: r for r in REGIMES}
 
 
 def _canonicalize_for_renderer(genome: Genome) -> Genome:
-    """Deduplicate enabled (in_id, out_id) edges with CPPNRenderer's last-write-wins semantics."""
+    """Merge duplicate enabled (in_id, out_id) edges additively to match CPPNRenderer and LayerizedCPPN."""
     g = genome.clone()
+    sum_weight_for_pair: dict[tuple[int, int], float] = {}
     last_innov_for_pair: dict[tuple[int, int], int] = {}
     for innov_id, conn in g.connections.items():
         if conn.enabled:
-            last_innov_for_pair[(conn.in_id, conn.out_id)] = innov_id
+            pair = (conn.in_id, conn.out_id)
+            sum_weight_for_pair[pair] = sum_weight_for_pair.get(pair, 0.0) + float(conn.weight)
+            last_innov_for_pair[pair] = innov_id
     for innov_id, conn in g.connections.items():
-        if conn.enabled and last_innov_for_pair.get((conn.in_id, conn.out_id)) != innov_id:
-            conn.enabled = False
+        if conn.enabled:
+            pair = (conn.in_id, conn.out_id)
+            if last_innov_for_pair.get(pair) == innov_id:
+                conn.weight = sum_weight_for_pair[pair]
+            else:
+                conn.enabled = False
     return g
 
 
@@ -166,12 +173,34 @@ def _is_run_complete(run_dir: Path, target_generations: int) -> bool:
         return False
 
 
-def _build_run_config(base_cfg: ExperimentConfig, generations: int, seed: int) -> ExperimentConfig:
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _cppn_cfg_from_ckpt(ckpt: dict[str, Any], **overrides: Any) -> CPPNConfig:
+    raw = ckpt.get("config", {}).get("cppn", {}) if isinstance(ckpt, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    valid = {f.name for f in dataclasses.fields(CPPNConfig)}
+    filtered = {k: v for k, v in raw.items() if k in valid}
+    if "color_mode" not in filtered:
+        filtered["color_mode"] = "hsv"
+    if "init_hidden_nodes" not in filtered:
+        filtered["init_hidden_nodes"] = 2
+    filtered.update(overrides)
+    return CPPNConfig(**filtered)
+
+
+def _build_run_config(
+    base_cfg: ExperimentConfig,
+    generations: int,
+    seed: int,
+    device: str = "auto",
+) -> ExperimentConfig:
     cfg = copy.deepcopy(base_cfg)
     cfg.evolution.generations = int(generations)
     cfg.evolution.pop_size = 48
     cfg.evolution.seed = int(seed)
-    cfg.evolution.device = "cpu"
+    cfg.evolution.device = str(device)
     cfg.cppn.render_size = 112
     cfg.cppn.color_mode = "hsv"
     cfg.cppn.init_hidden_nodes = 2
@@ -276,6 +305,7 @@ def evaluate_run_uniformly(
     abs_embeds: torch.Tensor,
     ufr_sweeps: int = 16,
     force_reval: bool = False,
+    device: torch.device | str = "cpu",
 ) -> dict[str, Any]:
     """Run uniform 2-view EoT, 5-view EoT stress test, and Top-3 Kumar UFR audit on one run."""
     eval_path = run_dir / "uniform_eval.json"
@@ -296,8 +326,8 @@ def evaluate_run_uniformly(
     archive = MultiNicheBranchingArchive()
     archive.load_state_dict(ckpt["archive"])
 
-    cppn_cfg = CPPNConfig(render_size=112, color_mode="hsv", init_hidden_nodes=2)
-    renderer = CPPNRenderer(cppn_cfg, device="cpu")
+    cppn_cfg = _cppn_cfg_from_ckpt(ckpt, render_size=112)
+    renderer = CPPNRenderer(cppn_cfg, device=device)
 
     # 1. Collect all unique archived niche elites (+ frontier fallback for Top-8/Top-3 if sparse)
     niche_entries: list[NicheEntry] = []
@@ -1056,22 +1086,23 @@ def generate_seed42_showcase_figure(
     seed: int = 42,
     tile_size: int = 256,
     top_k: int = 8,
+    device: torch.device | str = "cpu",
 ) -> Path:
     """Render 3-row x 8-col 256x256 side-by-side comparison of Seed 42 Top-8 elites."""
-    cppn_cfg = CPPNConfig(render_size=112, color_mode="hsv", init_hidden_nodes=2)
-    renderer = CPPNRenderer(cppn_cfg, device="cpu")
-
     fig, axes = plt.subplots(
         len(REGIMES),
         top_k,
         figsize=(top_k * 2.55 + 0.9, len(REGIMES) * 3.15 + 1.0),
         dpi=150,
         facecolor="#0f1117",
+        squeeze=False,
     )
 
     for row_idx, r in enumerate(REGIMES):
         run_dir = output_dir / r.key / f"seed_{seed}"
         ckpt = torch.load(_find_latest_checkpoint(run_dir), map_location="cpu", weights_only=False)
+        cppn_cfg = _cppn_cfg_from_ckpt(ckpt, render_size=112)
+        renderer = CPPNRenderer(cppn_cfg, device=device)
         archive = MultiNicheBranchingArchive()
         archive.load_state_dict(ckpt["archive"])
 
@@ -1098,7 +1129,6 @@ def generate_seed42_showcase_figure(
                 img_np = img.detach().float().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy()
                 ax.imshow(img_np, interpolation="bilinear")
                 margin = float(item["uniform_eot_margin"])
-                uvar = float(item["uniform_u_var"])
                 sign = "+" if margin >= 0 else ""
                 ax.set_title(
                     f"#{col_idx + 1} {item['uniform_concept_label']}\n"
@@ -1152,6 +1182,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--generations", type=int, default=200)
     parser.add_argument("--seeds", type=str, default="42,137,256")
     parser.add_argument("--threads", type=int, default=12)
+    parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     parser.add_argument("--ufr-sweeps", type=int, default=16)
     parser.add_argument("--resume", action="store_true", help="Resume completed/partial runs.")
     parser.add_argument("--eval-only", action="store_true", help="Skip evolution; re-run evaluation & plots.")
@@ -1161,18 +1192,25 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    if args.threads and args.threads > 0:
+    device = resolve_device(args.device)
+    if device.type == "cpu" and args.threads and args.threads > 0:
         torch.set_num_threads(int(args.threads))
 
+    cfg_path = Path(args.config)
+    if not cfg_path.is_absolute() and not cfg_path.exists():
+        cfg_path = REPO_ROOT / cfg_path
     output_dir = Path(args.output_dir)
+    if not output_dir.is_absolute():
+        output_dir = REPO_ROOT / output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
-    base_cfg = load_config(args.config)
+    base_cfg = load_config(cfg_path)
 
     t_all = time.perf_counter()
     print(
         f"=== Phase 10E Controlled Ablation ===\n"
         f"Output dir  : {output_dir}\n"
+        f"Device      : {device}\n"
         f"Generations : {args.generations}\n"
         f"Seeds       : {seeds}\n"
         f"Threads     : {torch.get_num_threads()}\n"
@@ -1181,11 +1219,11 @@ def main() -> None:
     )
 
     # Load shared frozen MultiBackboneEncoder + CLIP text prototypes ONCE
-    print("Loading shared MultiBackboneEncoder (DINOv2-S/14 + CLIP ViT-B/32, CPU BF16)...", flush=True)
+    print(f"Loading shared MultiBackboneEncoder on {device} (DINOv2-S/14 + CLIP ViT-B/32)...", flush=True)
     shared_encoder = MultiBackboneEncoder(
         dinov2_model_name="facebook/dinov2-small",
         clip_model_name="openai/clip-vit-base-patch32",
-        device="cpu",
+        device=device,
         dinov2_pooling="cls",
         use_amp_bf16=True,
         cpu_bf16=True,
@@ -1194,12 +1232,12 @@ def main() -> None:
     obj_embeds = encode_clip_text_prototypes(
         CONCRETE_CONCEPT_PROMPTS_64,
         model_name="openai/clip-vit-base-patch32",
-        device="cpu",
+        device=device,
     )
     abs_embeds = encode_clip_text_prototypes(
         ABSTRACT_CONTROL_PROMPTS_10,
         model_name="openai/clip-vit-base-patch32",
-        device="cpu",
+        device=device,
     )
 
     # Execute all 3 regimes x 3 seeds (interleaved by seed so Seed 42 finishes early across all 3 regimes)
@@ -1227,7 +1265,12 @@ def main() -> None:
                         f"use_eot={regime.use_eot}, gamma_amb={regime.gamma_amb})",
                         flush=True,
                     )
-                    cfg = _build_run_config(base_cfg, generations=args.generations, seed=seed)
+                    cfg = _build_run_config(
+                        base_cfg,
+                        generations=args.generations,
+                        seed=seed,
+                        device=str(device),
+                    )
                     cfg.observer.lambda_prag = regime.lambda_prag
                     cfg.observer.gamma_amb = regime.gamma_amb
 
@@ -1250,7 +1293,7 @@ def main() -> None:
                         alpha_jit=cfg.encoder.alpha_jit,
                         cholesky_refresh_interval=cfg.observer.cholesky_refresh_interval,
                         seed=seed,
-                        device="cpu",
+                        device=device,
                     )
 
                     runner = BranchingEvolutionRunner(
@@ -1284,6 +1327,7 @@ def main() -> None:
                 abs_embeds=abs_embeds,
                 ufr_sweeps=args.ufr_sweeps,
                 force_reval=args.force_reval,
+                device=device,
             )
             trajectories[(regime.key, seed)] = _load_jsonl(run_dir / "metrics.jsonl")
 
@@ -1312,6 +1356,7 @@ def main() -> None:
         seed=showcase_seed,
         tile_size=256,
         top_k=8,
+        device=device,
     )
 
     total_elapsed = time.perf_counter() - t_all

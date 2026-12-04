@@ -219,7 +219,9 @@ class StratifiedReplayBuffer:
         self._size = int(state["size"])
         self._total_seen = int(state["total_seen"])
         self._rng.setstate(state["rng_state"])
-        self._torch_gen.set_state(state["torch_gen_state"])
+        self._torch_gen.set_state(
+            state["torch_gen_state"].to(device="cpu", dtype=torch.uint8)
+        )
 
         emb = state["embeddings"]
         if emb is not None and self._size > 0:
@@ -231,10 +233,12 @@ class StratifiedReplayBuffer:
             )
             self._init_storage(int(emb.shape[1]), view_shape, emb.dtype)
             assert self._embeddings is not None and self._generations is not None
-            self._embeddings[: self._size] = emb
-            self._generations[: self._size] = state["generations"]
+            self._embeddings[: self._size] = emb.to(device="cpu")
+            self._generations[: self._size] = state["generations"].to(
+                device="cpu", dtype=torch.long
+            )
             if self._view_embeddings is not None and views is not None:
-                self._view_embeddings[: self._size] = views
+                self._view_embeddings[: self._size] = views.to(device="cpu")
         else:
             self._embeddings = None
             self._view_embeddings = None

@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from efe_picbreeder.config import CPPNConfig, ExperimentConfig, load_config
+from efe_picbreeder.config import CPPNConfig, load_config
 from efe_picbreeder.cppn import InnovationTracker, create_initial_genome
 from efe_picbreeder.encoder.base import BaseEncoder, EncodedBatch
 from efe_picbreeder.engine.branching_archive import (

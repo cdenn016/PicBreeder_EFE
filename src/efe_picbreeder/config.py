@@ -111,7 +111,7 @@ class EncoderConfig:
 class ObserverConfig:
     """Configuration for the online Bayesian observer q_t(theta) and baselines."""
 
-    kind: str = "rff_blr"  # "rff_blr", "rnd_ensemble", "knn_novelty", "pixel_surprisal", "random"
+    kind: str = "rff_blr"  # "rff_blr", "rnd_ensemble", "knn_novelty", "pixel_surprisal", "random", "eot_semantic_efe"
 
     # Option C: Multi-Scale RFF-BLR / Exact Online GP
     rff_dim: int = 1024
@@ -209,11 +209,19 @@ def _merge_dataclass(cls: type, data: dict[str, Any] | None) -> Any:
     for key, val in data.items():
         if key not in valid_fields:
             raise ValueError(f"Unknown config key '{key}' for {cls.__name__}")
-        field_type = valid_fields[key].type
-        # Handle nested dataclasses
+        # Handle nested dataclasses (including empty YAML sections parsed as None)
         sub_cls = _SUBCONFIG_MAP.get(key)
-        if sub_cls is not None and isinstance(val, dict):
-            kwargs[key] = _merge_dataclass(sub_cls, val)
+        if sub_cls is not None:
+            if val is None:
+                kwargs[key] = sub_cls()
+            elif isinstance(val, dict):
+                kwargs[key] = _merge_dataclass(sub_cls, val)
+            elif isinstance(val, sub_cls):
+                kwargs[key] = val
+            else:
+                raise ValueError(
+                    f"Config section '{key}' must be a mapping or empty, got {type(val).__name__}"
+                )
         else:
             kwargs[key] = val
     return cls(**kwargs)

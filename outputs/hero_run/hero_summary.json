@@ -1,5 +1,5 @@
 {
-  "run_dir": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run",
+  "run_dir": "outputs/hero_run",
   "config_summary": {
     "observer": "rff_blr",
     "encoder": "facebook/dinov2-small",
@@ -121,11 +121,11 @@
     ]
   },
   "artifacts": {
-    "stepping_stones_poster": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run\\hero_stepping_stones_512.png",
-    "phylogeny_tree": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run\\phylogeny_tree.png",
-    "evolution_timelapse": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run\\evolution_timelapse.gif",
-    "winner_archive": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run\\winner_archive.pt",
-    "summary_dashboard": "C:\\Users\\chris and christine\\Desktop\\EFE_Picbreeder\\outputs\\hero_run\\plots\\summary.png"
+    "stepping_stones_poster": "outputs/hero_run/hero_stepping_stones_512.png",
+    "phylogeny_tree": "outputs/hero_run/phylogeny_tree.png",
+    "evolution_timelapse": "outputs/hero_run/evolution_timelapse.gif",
+    "winner_archive": "outputs/hero_run/winner_archive.pt",
+    "summary_dashboard": "outputs/hero_run/plots/summary.png"
   },
   "gallery_render_time_s": 3.91
 }

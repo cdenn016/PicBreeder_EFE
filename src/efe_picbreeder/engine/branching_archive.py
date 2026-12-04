@@ -423,11 +423,10 @@ def render_branching_showcase(
     ncols = min(4, n)
     nrows = math.ceil(n / ncols)
 
-    # Render each genome at full tile_size x tile_size
-    hi_renderer = CPPNRenderer(renderer.cfg, device=renderer.device)
+    # Render each genome at full tile_size x tile_size reusing renderer's grid cache
     rendered_imgs: list[np.ndarray] = []
     for entry in items:
-        img = hi_renderer.render_batch([entry.genome], render_size=tile_size)[0]  # (3, H, W)
+        img = renderer.render_batch([entry.genome], render_size=tile_size)[0]  # (3, H, W)
         img_np = img.detach().float().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy()
         rendered_imgs.append(img_np)
 
@@ -480,15 +479,15 @@ class BranchingEvolutionRunner:
         self,
         cfg: ExperimentConfig,
         output_dir: str | Path,
-        lambda_prag: float = 1.0,
-        tau: float = 20.0,
-        gamma_amb: float = 50.0,
-        margin_threshold: float = 0.0,
-        elites_per_niche: int = 3,
-        max_frontier_size: int = 64,
-        branch_interval: int = 5,
-        branch_inject_count: int = 3,
-        branch_children_per_parent: int = 2,
+        lambda_prag: float | None = None,
+        tau: float | None = None,
+        gamma_amb: float | None = None,
+        margin_threshold: float | None = None,
+        elites_per_niche: int | None = None,
+        max_frontier_size: int | None = None,
+        branch_interval: int | None = None,
+        branch_inject_count: int | None = None,
+        branch_children_per_parent: int | None = None,
         encoder: BaseEncoder | None = None,
         observer: EoTSemanticEfeObserver | None = None,
         resume: bool = False,
@@ -496,12 +495,37 @@ class BranchingEvolutionRunner:
         self.cfg = cfg
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.lambda_prag = float(lambda_prag)
-        self.tau = float(tau)
-        self.gamma_amb = float(gamma_amb)
-        self.branch_interval = max(1, int(branch_interval))
-        self.branch_inject_count = max(0, int(branch_inject_count))
-        self.branch_children_per_parent = max(1, int(branch_children_per_parent))
+        self.lambda_prag = float(cfg.observer.lambda_prag if lambda_prag is None else lambda_prag)
+        self.tau = float(cfg.observer.tau if tau is None else tau)
+        self.gamma_amb = float(cfg.observer.gamma_amb if gamma_amb is None else gamma_amb)
+        resolved_margin = float(
+            cfg.branching.margin_threshold if margin_threshold is None else margin_threshold
+        )
+        resolved_elites = int(
+            cfg.branching.elites_per_niche if elites_per_niche is None else elites_per_niche
+        )
+        resolved_frontier = int(
+            cfg.branching.max_frontier_size if max_frontier_size is None else max_frontier_size
+        )
+        self.branch_interval = max(
+            1, int(cfg.branching.branch_interval if branch_interval is None else branch_interval)
+        )
+        self.branch_inject_count = max(
+            0,
+            int(
+                cfg.branching.branch_inject_count
+                if branch_inject_count is None
+                else branch_inject_count
+            ),
+        )
+        self.branch_children_per_parent = max(
+            1,
+            int(
+                cfg.branching.branch_children_per_parent
+                if branch_children_per_parent is None
+                else branch_children_per_parent
+            ),
+        )
 
         seed_everything(cfg.evolution.seed)
         self.device = resolve_device(cfg.evolution.device)
@@ -557,26 +581,10 @@ class BranchingEvolutionRunner:
             )
 
         self.archive = MultiNicheBranchingArchive(
-            margin_threshold=margin_threshold,
-            elites_per_niche=elites_per_niche,
-            max_frontier_size=max_frontier_size,
+            margin_threshold=resolved_margin,
+            elites_per_niche=resolved_elites,
+            max_frontier_size=resolved_frontier,
         )
-
-        # Pre-seed internal DINOv2 RFF-BLR on trivial stimuli
-        if cfg.observer.preseed_trivial:
-            trivial_imgs = make_trivial_stimuli(
-                render_size=cfg.cppn.render_size,
-                device=self.device,
-                seed=cfg.evolution.seed,
-            )
-            trivial_batch = self._encode_images(trivial_imgs)
-            self.observer.preseed(trivial_batch)
-
-        self.logger = RunLogger(self.output_dir, config_dict=cfg.to_dict())
-        self.population: list[Genome] = [
-            create_initial_genome(cfg.cppn, self.tracker, self.rng)
-            for _ in range(cfg.evolution.pop_size)
-        ]
 
         self._archive_dino_embeddings: list[torch.Tensor] = []
         self._archive_clip_embeddings: list[torch.Tensor] = []
@@ -585,9 +593,38 @@ class BranchingEvolutionRunner:
         self._all_winner_u_eot: list[float] = []
         self._all_winner_u_var: list[float] = []
         self._start_gen: int = 0
+        self._pending_reproduce: dict[str, Any] | None = None
+        self.population: list[Genome] = []
 
-        if resume:
-            self._try_resume()
+        # Check for existing checkpoint BEFORE preseed / Gen-0 init / overwriting config.json
+        ckpt_path = (
+            self._latest_checkpoint_path(self.output_dir / "checkpoints")
+            if resume
+            else None
+        )
+        config_json_path = self.output_dir / "config.json"
+        write_cfg = (
+            None if (ckpt_path is not None and config_json_path.exists()) else cfg.to_dict()
+        )
+        self.logger = RunLogger(self.output_dir, config_dict=write_cfg)
+
+        if ckpt_path is not None:
+            self._try_resume(ckpt_path)
+        else:
+            # Pre-seed internal DINOv2 RFF-BLR on trivial stimuli (fresh runs only)
+            if cfg.observer.preseed_trivial:
+                trivial_imgs = make_trivial_stimuli(
+                    render_size=cfg.cppn.render_size,
+                    device=self.device,
+                    seed=cfg.evolution.seed,
+                )
+                trivial_batch = self._encode_images(trivial_imgs)
+                self.observer.preseed(trivial_batch)
+
+            self.population = [
+                create_initial_genome(cfg.cppn, self.tracker, self.rng)
+                for _ in range(cfg.evolution.pop_size)
+            ]
 
     def _encode_images(self, images: torch.Tensor) -> EncodedBatch:
         use_jitter = (
@@ -602,18 +639,57 @@ class BranchingEvolutionRunner:
             )
         return self.encoder.encode_with_jitter(images, num_views=0, max_shift_px=0.0)
 
-    def _latest_checkpoint_path(self) -> Path | None:
-        ckpts = sorted(self.logger.checkpoints_dir.glob("gen_*.pt"))
-        return ckpts[-1] if ckpts else None
+    @staticmethod
+    def _parse_checkpoint_gen(path: Path) -> int:
+        stem = path.stem  # e.g., "gen_0049" or "gen_10000"
+        suffix = stem.split("_", 1)[1] if "_" in stem else stem
+        return int(suffix)
 
-    def _try_resume(self) -> None:
-        ckpt_path = self._latest_checkpoint_path()
-        if ckpt_path is None:
+    def _latest_checkpoint_path(self, ckpt_dir: Path | None = None) -> Path | None:
+        directory = ckpt_dir if ckpt_dir is not None else self.logger.checkpoints_dir
+        if not directory.exists():
+            return None
+        parsed: list[tuple[int, Path]] = []
+        for path in directory.glob("gen_*.pt"):
+            try:
+                parsed.append((self._parse_checkpoint_gen(path), path))
+            except ValueError:
+                continue
+        if not parsed:
+            return None
+        parsed.sort(key=lambda pair: pair[0])
+        return parsed[-1][1]
+
+    def _truncate_metrics_from(self, start_gen: int) -> None:
+        if hasattr(self.logger, "truncate_from_gen"):
+            self.logger.truncate_from_gen(start_gen)
             return
-        state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        self._start_gen = int(state["generation"]) + 1
+        if not self.logger.metrics_path.exists():
+            return
+        kept: list[str] = []
+        with self.logger.metrics_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                rec = json.loads(stripped)
+                if int(rec.get("gen", -1)) < start_gen:
+                    kept.append(stripped)
+        with self.logger.metrics_path.open("w", encoding="utf-8") as f:
+            for line in kept:
+                f.write(line + "\n")
+
+    def _try_resume(self, ckpt_path: Path | None = None) -> None:
+        path = ckpt_path if ckpt_path is not None else self._latest_checkpoint_path()
+        if path is None:
+            return
+        state = torch.load(path, map_location="cpu", weights_only=False)
+        saved_gen = int(state["generation"])
+        self._start_gen = saved_gen + 1
         self.population = state["population"]
         self.tracker.load_state_dict(state["tracker"])
+        if "speciator" in state:
+            self.speciator.load_state_dict(state["speciator"])
         self.observer.load_state_dict(state["observer"])
         self.archive.load_state_dict(state["archive"])
         if state.get("archive_dino_embeddings") is not None:
@@ -627,7 +703,27 @@ class BranchingEvolutionRunner:
         if "rng_state" in state:
             self.rng.setstate(state["rng_state"])
         if "torch_gen_state" in state:
-            self.torch_gen.set_state(state["torch_gen_state"])
+            self.torch_gen.set_state(
+                state["torch_gen_state"].to(device="cpu", dtype=torch.uint8)
+            )
+        self._truncate_metrics_from(self._start_gen)
+
+        if "is_reproduced" in state:
+            is_reproduced = bool(state["is_reproduced"])
+        else:
+            saved_cfg_gens = state.get("config", {}).get("evolution", {}).get("generations")
+            is_reproduced = not (
+                saved_cfg_gens is not None and saved_gen >= int(saved_cfg_gens) - 1
+            )
+
+        if not is_reproduced:
+            self._pending_reproduce = {
+                "gen": saved_gen,
+                "scores_list": state.get("last_scores"),
+                "winner_idx": state.get("last_winner_idx"),
+            }
+        else:
+            self._pending_reproduce = None
 
     def _reproduce_with_branching(
         self,
@@ -691,15 +787,24 @@ class BranchingEvolutionRunner:
                 mutate_genome(child, self.cfg.neat, self.cfg.cppn, self.tracker, self.rng)
                 branch_offspring.append(child)
 
-        # Also add branched elites into the parent pool for crossover with current winners
+        # Also add branched elites into the parent pool for crossover with current winners,
+        # without hijacking current-gen elitism slots or forcing tie=True score collisions.
+        active_species_ids = {g.species_id for g in self.population if g.species_id >= 0}
         breeding_pop = list(self.population)
         breeding_scores = list(scores_list)
         breeding_parents = list(winner_idx)
         top_score = max(scores_list[i] for i in winner_idx)
-        for entry in branch_entries:
+        tie_break_step = max(1e-3, abs(top_score) * 1e-6)
+        for idx_b, entry in enumerate(branch_entries):
+            archived_parent = entry.genome.clone()
+            if (
+                archived_parent.species_id < 0
+                or archived_parent.species_id not in active_species_ids
+            ):
+                archived_parent.species_id = -(idx_b + 1)
             breeding_parents.append(len(breeding_pop))
-            breeding_pop.append(entry.genome.clone())
-            breeding_scores.append(top_score)
+            breeding_pop.append(archived_parent)
+            breeding_scores.append(top_score + tie_break_step * (idx_b + 1))
 
         remaining_slots = max(1, self.cfg.evolution.pop_size - len(branch_offspring))
         core_pop = reproduce_population(
@@ -711,6 +816,8 @@ class BranchingEvolutionRunner:
             cppn_cfg=self.cfg.cppn,
             tracker=self.tracker,
             rng=self.rng,
+            elite_pool_indices=winner_idx,
+            reset_tracker=False,
         )
         next_pop = (core_pop + branch_offspring)[: self.cfg.evolution.pop_size]
         return next_pop, len(branch_entries), branched_labels
@@ -719,13 +826,53 @@ class BranchingEvolutionRunner:
         self,
         verbose: bool = True,
         render_showcase: bool = True,
-        showcase_tile_size: int = 512,
-        showcase_max_items: int = 16,
+        showcase_tile_size: int | None = None,
+        showcase_max_items: int | None = None,
     ) -> dict[str, Any]:
         """Run multi-niche branching EoT Semantic EFE evolution."""
         num_gens = self.cfg.evolution.generations
         grid_interval = self.cfg.diagnostics.grid_interval
         ckpt_interval = self.cfg.diagnostics.checkpoint_interval
+        tile_size = int(
+            self.cfg.branching.showcase_tile_size
+            if showcase_tile_size is None
+            else showcase_tile_size
+        )
+        max_items = int(
+            self.cfg.branching.showcase_max_items
+            if showcase_max_items is None
+            else showcase_max_items
+        )
+
+        # Guard against zeroing summary.json when resuming an already-completed run
+        if self._start_gen >= num_gens:
+            summary_path = self.output_dir / "summary.json"
+            if summary_path.exists():
+                return json.loads(summary_path.read_text(encoding="utf-8"))
+
+        # If resuming from an unreproduced final-gen checkpoint, reproduce first so Gen N-1
+        # is never double-evaluated or double-updated into RFF-BLR.
+        if self._start_gen < num_gens and self._pending_reproduce is not None:
+            pending = self._pending_reproduce
+            self._pending_reproduce = None
+            prev_gen = int(pending["gen"])
+            prev_scores = pending.get("scores_list")
+            prev_winners = pending.get("winner_idx")
+            if prev_scores is None or prev_winners is None:
+                prev_imgs = self.renderer.render_batch(self.population)
+                prev_enc = self._encode_images(prev_imgs)
+                prev_det = self.observer.score_detailed(prev_enc)
+                prev_scores_t = prev_det.scores.score.detach().float().cpu()
+                prev_sel = boltzmann_select(
+                    prev_scores_t, self.cfg.selection, generator=self.torch_gen
+                )
+                prev_scores = prev_scores_t.tolist()
+                prev_winners = prev_sel.parent_indices
+            self.population, _, _ = self._reproduce_with_branching(
+                gen=prev_gen,
+                scores_list=[float(s) for s in prev_scores],
+                winner_idx=[int(i) for i in prev_winners],
+            )
 
         t_run_start = time.perf_counter()
         last_record: dict[str, Any] = {}
@@ -913,7 +1060,11 @@ class BranchingEvolutionRunner:
                         "generation": gen,
                         "config": self.cfg.to_dict(),
                         "population": next_population if next_population is not None else self.population,
+                        "is_reproduced": next_population is not None,
+                        "last_scores": score_t.tolist(),
+                        "last_winner_idx": list(winner_idx),
                         "tracker": self.tracker.state_dict(),
+                        "speciator": self.speciator.state_dict(),
                         "observer": self.observer.state_dict(),
                         "archive": self.archive.state_dict(),
                         "archive_dino_embeddings": full_dino,
@@ -945,18 +1096,20 @@ class BranchingEvolutionRunner:
 
         # Final summary dashboard
         all_metrics = self.logger.load_metrics()
+        if not last_record and all_metrics:
+            last_record = all_metrics[-1]
         if all_metrics:
             save_summary_dashboard(all_metrics, self.logger.plots_dir / "summary.png")
 
         # Render 512x512 Discovered-Concept Showcase Grid
-        top_elites = self.archive.get_top_diverse_elites(max_items=showcase_max_items)
+        top_elites = self.archive.get_top_diverse_elites(max_items=max_items)
         showcase_path: Path | None = None
         if render_showcase:
             showcase_path = render_branching_showcase(
                 entries=top_elites,
                 renderer=self.renderer,
-                save_path=self.output_dir / f"branching_showcase_{showcase_tile_size}.png",
-                tile_size=showcase_tile_size,
+                save_path=self.output_dir / f"branching_showcase_{tile_size}.png",
+                tile_size=tile_size,
             )
 
         # Aggregate final summary.json

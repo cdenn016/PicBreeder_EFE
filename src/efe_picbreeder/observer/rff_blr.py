@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
 
-from efe_picbreeder.observer.base import BaseObserver, ObserverScores
+from efe_picbreeder.observer.base import BaseObserver, ObserverScores, slice_encoded_batch
 
 if TYPE_CHECKING:
     from efe_picbreeder.encoder.base import EncodedBatch
@@ -53,6 +53,10 @@ class RffBlrObserver(BaseObserver):
             raise ValueError(f"num_features must be positive, got {num_features}")
         if not lengthscales:
             raise ValueError("lengthscales must be non-empty")
+        if num_features < len(lengthscales):
+            raise ValueError(
+                f"num_features ({num_features}) must be >= len(lengthscales) ({len(lengthscales)})"
+            )
         if prior_precision <= 0.0:
             raise ValueError(f"prior_precision must be positive, got {prior_precision}")
         if sigma0_sq <= 0.0:
@@ -103,7 +107,12 @@ class RffBlrObserver(BaseObserver):
 
     def features(self, embeddings: torch.Tensor) -> torch.Tensor:
         """Compute multi-scale RFF features psi(z) in float64, shape (B, p)."""
-        z = embeddings.to(device=self.device, dtype=torch.float64)
+        z = torch.nan_to_num(
+            embeddings.to(device=self.device, dtype=torch.float64),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
         proj = z @ self.omega + self.bias
         return torch.cos(proj) * self.scale
 
@@ -117,7 +126,12 @@ class RffBlrObserver(BaseObserver):
             device=self.device,
         )
         if self.alpha_jit > 0.0 and batch.jitter_var is not None:
-            jv = batch.jitter_var.to(device=self.device, dtype=torch.float64).clamp_min(0.0)
+            jv = torch.nan_to_num(
+                batch.jitter_var.to(device=self.device, dtype=torch.float64),
+                nan=0.0,
+                posinf=1.0,
+                neginf=0.0,
+            ).clamp_min(0.0)
             alea = alea + self.alpha_jit * jv
         return alea.clamp_min(1e-8)
 
@@ -141,8 +155,25 @@ class RffBlrObserver(BaseObserver):
 
     @torch.no_grad()
     def refresh_covariance(self) -> None:
-        """Recompute Sigma_t = Lambda_t^{-1} via Cholesky for numerical stability."""
-        chol = torch.linalg.cholesky(self.precision)
+        """Recompute Sigma_t = Lambda_t^{-1} via SPD Cholesky with diagonal jitter retry fallback."""
+        self.precision = 0.5 * (self.precision + self.precision.T)
+        chol, info = torch.linalg.cholesky_ex(self.precision)
+        if int(info.item()) != 0:
+            eye = torch.eye(self.num_features, dtype=torch.float64, device=self.device)
+            jitter = 1e-10
+            for _ in range(8):
+                cand = self.precision + jitter * eye
+                chol, info = torch.linalg.cholesky_ex(cand)
+                if int(info.item()) == 0:
+                    self.precision = cand
+                    break
+                jitter *= 10.0
+            else:
+                eigvals, eigvecs = torch.linalg.eigh(self.precision)
+                eigvals = eigvals.clamp_min(1e-8)
+                self.precision = (eigvecs * eigvals.unsqueeze(0)) @ eigvecs.T
+                self.precision = 0.5 * (self.precision + self.precision.T)
+                chol = torch.linalg.cholesky(self.precision)
         cov = torch.cholesky_inverse(chol)
         self.covariance = 0.5 * (cov + cov.T)
 
@@ -159,7 +190,22 @@ class RffBlrObserver(BaseObserver):
             return {
                 "rff_trace_cov": float(torch.trace(self.covariance).item()),
                 "rff_num_updates": float(self.num_updates),
+                "rff_num_observations": float(self.num_observations),
             }
+
+        # Guard against non-finite embeddings or jitter variances poisoning Lambda_t / Sigma_t
+        valid_mask = torch.isfinite(selected.embeddings).all(dim=-1)
+        if selected.jitter_var is not None:
+            valid_mask = valid_mask & torch.isfinite(selected.jitter_var)
+        if not bool(valid_mask.all().item()):
+            valid_idx = torch.nonzero(valid_mask, as_tuple=False).reshape(-1)
+            if valid_idx.numel() == 0:
+                return {
+                    "rff_trace_cov": float(torch.trace(self.covariance).item()),
+                    "rff_num_updates": float(self.num_updates),
+                    "rff_num_observations": float(self.num_observations),
+                }
+            selected = slice_encoded_batch(selected, valid_idx)
 
         psi = self.features(selected.embeddings)       # (M, p), float64
         r_vec = self.compute_aleatoric(selected)       # (M,), float64
@@ -169,20 +215,32 @@ class RffBlrObserver(BaseObserver):
         self.precision = self.precision + psi.T @ weighted_psi
         self.precision = 0.5 * (self.precision + self.precision.T)
 
-        # Exact rank-M Woodbury covariance update:
+        # Exact rank-M Woodbury covariance update via SPD Cholesky with refresh fallback:
         # Sigma_{t+1} = Sigma_t - A (R + Psi A)^{-1} A^T, where A = Sigma_t Psi^T
         a_mat = self.covariance @ psi.T                # (p, M)
         cap = torch.diag(r_vec) + psi @ a_mat          # (M, M)
         cap = 0.5 * (cap + cap.T)
-        sol = torch.linalg.solve(cap, a_mat.T)         # (M, p)
-        cov_next = self.covariance - a_mat @ sol
-        self.covariance = 0.5 * (cov_next + cov_next.T)
+        cap_chol, cap_info = torch.linalg.cholesky_ex(cap)
+        refreshed = False
+        if int(cap_info.item()) == 0:
+            sol = torch.cholesky_solve(a_mat.T, cap_chol)  # (M, p)
+            cov_next = self.covariance - a_mat @ sol
+            cov_next = 0.5 * (cov_next + cov_next.T)
+            if bool(torch.isfinite(cov_next).all().item()):
+                self.covariance = cov_next
+            else:
+                self.refresh_covariance()
+                refreshed = True
+        else:
+            self.refresh_covariance()
+            refreshed = True
 
         self.num_updates += 1
         self.num_observations += int(psi.shape[0])
 
         if (
-            self.cholesky_refresh_interval > 0
+            not refreshed
+            and self.cholesky_refresh_interval > 0
             and self.num_updates % self.cholesky_refresh_interval == 0
         ):
             self.refresh_covariance()

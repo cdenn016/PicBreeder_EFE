@@ -4,7 +4,7 @@ evolution:
   pop_size: 48
   generations: 1000
   seed: 42
-  device: cpu
+  device: auto
 
 cppn:
   render_size: 112

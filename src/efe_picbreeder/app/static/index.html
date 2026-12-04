@@ -628,6 +628,14 @@
   <script>
     // ---------- Utilities ----------
     const $ = (sel) => document.querySelector(sel);
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
     let toastTimer = null;
     function showToast(msg) {
       const el = $("#toast");
@@ -663,7 +671,7 @@
     async function loadHealth() {
       try {
         const h = await apiJson("/api/health");
-        $("#health-pill").innerHTML = `<b>●</b> ${h.device} · ${h.encoder_backend}`;
+        $("#health-pill").innerHTML = `<b>●</b> ${escapeHtml(h.device)} · ${escapeHtml(h.encoder_backend)}`;
       } catch (e) {
         $("#health-pill").textContent = "Offline";
       }
@@ -727,10 +735,10 @@
       }
 
       $("#ckpt-badges").innerHTML = `
-        <span class="badge">Gen <strong>${info.generation}</strong></span>
-        <span class="badge">Color <strong>${info.color_mode.toUpperCase()}</strong></span>
-        <span class="badge">Nodes <strong>${info.num_nodes}</strong></span>
-        <span class="badge">Conns <strong>${info.num_enabled_conns}</strong></span>
+        <span class="badge">Gen <strong>${escapeHtml(info.generation)}</strong></span>
+        <span class="badge">Color <strong>${escapeHtml(String(info.color_mode ?? "").toUpperCase())}</strong></span>
+        <span class="badge">Nodes <strong>${escapeHtml(info.num_nodes)}</strong></span>
+        <span class="badge">Conns <strong>${escapeHtml(info.num_enabled_conns)}</strong></span>
       `;
 
       renderWeightSliders();
@@ -747,13 +755,13 @@
         card.dataset.connIdx = String(w.conn_idx);
         card.innerHTML = `
           <div class="slider-head">
-            <span class="slider-label" title="Click to set animation target">${w.label}</span>
-            <span class="slider-val" id="val-${w.conn_idx}">${delta >= 0 ? "+" : ""}${delta.toFixed(2)}</span>
+            <span class="slider-label" title="Click to set animation target">${escapeHtml(w.label)}</span>
+            <span class="slider-val" id="val-${escapeHtml(w.conn_idx)}">${delta >= 0 ? "+" : ""}${escapeHtml(delta.toFixed(2))}</span>
           </div>
-          <input type="range" min="-2" max="2" step="0.05" value="${delta}" data-conn="${w.conn_idx}" />
+          <input type="range" min="-2" max="2" step="0.05" value="${escapeHtml(delta)}" data-conn="${escapeHtml(w.conn_idx)}" />
           <div class="slider-sub">
-            <span>base w₀=${w.base_weight.toFixed(2)}</span>
-            <span>sens=${w.sensitivity.toFixed(3)}</span>
+            <span>base w₀=${escapeHtml(w.base_weight.toFixed(2))}</span>
+            <span>sens=${escapeHtml(w.sensitivity.toFixed(3))}</span>
           </div>
         `;
         card.querySelector(".slider-label").addEventListener("click", () => {
@@ -878,14 +886,14 @@
         card.className = "cand-card" + (c.starred ? " starred" : "");
         card.innerHTML = `
           <div class="cand-img-wrap">
-            <img src="${c.image_b64}" alt="Candidate ${c.index}" />
+            <img src="${escapeHtml(c.image_b64)}" alt="Candidate ${escapeHtml(c.index)}" />
             <div class="star-badge">${c.starred ? "★" : "☆"}</div>
           </div>
           <div class="cand-meta">
-            <span>BALD <span class="hi">${c.bald.toFixed(3)}</span></span>
-            <span>u_C <span class="hi">${c.pragmatic.toFixed(2)}</span></span>
-            <span>Score <span class="score-hi">${c.hybrid_score >= 0 ? "+" : ""}${c.hybrid_score.toFixed(2)}</span></span>
-            <span>${c.num_nodes}n/${c.num_conns}e</span>
+            <span>BALD <span class="hi">${escapeHtml(c.bald.toFixed(3))}</span></span>
+            <span>u_C <span class="hi">${escapeHtml(c.pragmatic.toFixed(2))}</span></span>
+            <span>Score <span class="score-hi">${c.hybrid_score >= 0 ? "+" : ""}${escapeHtml(c.hybrid_score.toFixed(2))}</span></span>
+            <span>${escapeHtml(c.num_nodes)}n/${escapeHtml(c.num_conns)}e</span>
           </div>
         `;
         card.addEventListener("click", () => toggleStar(c.index));
@@ -1032,14 +1040,14 @@
         card.innerHTML = `
           <div class="gallery-thumb">
             ${item.exists
-              ? `<img src="${item.url}" alt="${item.title}" loading="lazy" />`
+              ? `<img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.title)}" loading="lazy" />`
               : `<span style="color:var(--text-dim);font-family:var(--mono);font-size:0.8rem;">Not generated yet</span>`
             }
           </div>
           <div class="gallery-body">
-            <div class="gallery-cat">${item.category} · ${item.size_kb} KB</div>
-            <h3>${item.title}</h3>
-            <p>${item.description}</p>
+            <div class="gallery-cat">${escapeHtml(item.category)} · ${escapeHtml(item.size_kb)} KB</div>
+            <h3>${escapeHtml(item.title)}</h3>
+            <p>${escapeHtml(item.description)}</p>
           </div>
         `;
         if (item.exists) {

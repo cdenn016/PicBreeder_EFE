@@ -118,3 +118,54 @@ def test_supported_render_resolutions(size: int) -> None:
     imgs = renderer.render_batch(genomes)
     assert imgs.shape == (4, 3, size, size)
     assert imgs.min().item() >= 0.0 and imgs.max().item() <= 1.0
+
+
+@pytest.mark.parametrize(
+    ("color_mode", "activation_preset", "radial_scale"),
+    [
+        ("hsv", "default", 1.0),
+        ("picbreeder_hsv", "picbreeder", 1.4),
+    ],
+)
+def test_render_batch_reference_layerized_parity_with_duplicate_edges(
+    color_mode: str,
+    activation_preset: str,
+    radial_scale: float,
+) -> None:
+    """Regression: render_batch == render_single_reference == LayerizedCPPN even with parallel edges."""
+    from efe_picbreeder.cppn import ConnGene
+    from efe_picbreeder.diagnostics.layerize import LayerizedCPPN
+
+    rng = random.Random(99)
+    cfg = CPPNConfig(
+        render_size=32,
+        color_mode=color_mode,
+        activation_preset=activation_preset,
+        radial_scale=radial_scale,
+        init_hidden_nodes=3,
+    )
+    neat_cfg = NEATConfig(add_node_rate=0.4, add_conn_rate=0.4)
+    tracker = InnovationTracker()
+    genome = create_initial_genome(cfg, tracker, rng)
+    for _ in range(4):
+        mutate_genome(genome, neat_cfg, cfg, tracker, rng)
+
+    # Inject an explicit duplicate enabled edge (as found in legacy checkpoints)
+    first_enabled = sorted(genome.enabled_connections(), key=lambda c: c.innovation_id)[0]
+    dup_id = max(genome.connections.keys()) + 50
+    genome.connections[dup_id] = ConnGene(
+        in_id=first_enabled.in_id,
+        out_id=first_enabled.out_id,
+        weight=0.85,
+        enabled=True,
+        innovation_id=dup_id,
+    )
+
+    renderer = CPPNRenderer(cfg, torch.device("cpu"))
+    img_batch = renderer.render_batch([genome], render_size=32)[0]
+    img_ref = renderer.render_single_reference(genome, render_size=32)
+    img_layerized = LayerizedCPPN(genome, renderer)(render_size=32)[0]
+
+    assert float((img_batch - img_ref).abs().max().item()) < 1e-5
+    assert float((img_batch - img_layerized).abs().max().item()) < 1e-5
+    assert float((img_ref - img_layerized).abs().max().item()) < 1e-5

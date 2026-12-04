@@ -23,7 +23,6 @@ from efe_picbreeder.config import (
 from efe_picbreeder.cppn import (
     CPPNRenderer,
     ConnGene,
-    Genome,
     InnovationTracker,
     NodeGene,
     NodeKind,

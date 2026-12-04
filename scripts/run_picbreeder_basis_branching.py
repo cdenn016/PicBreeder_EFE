@@ -28,10 +28,9 @@ Pipeline:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
-import math
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -43,7 +42,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from efe_picbreeder.config import CPPNConfig, ExperimentConfig, load_config
+from efe_picbreeder.config import CPPNConfig, ExperimentConfig, load_config, resolve_device
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.cppn.activations import ACTIVATION_NAME_TO_ID
 from efe_picbreeder.diagnostics.layerize import (
@@ -65,6 +64,7 @@ from efe_picbreeder.engine.exaptation import (
     ExaptationBurstRunner,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 ACTIVATION_ID_TO_NAME = {v: k for k, v in ACTIVATION_NAME_TO_ID.items()}
 
 PICBREEDER_ACTIVATIONS: tuple[str, ...] = (
@@ -111,45 +111,23 @@ ALL_BILATERAL_ICONIC_SET: frozenset[str] = frozenset(
 )
 
 
-@dataclass
-class PicbreederExaptationBurstConfig(ExaptationBurstConfig):
-    """ExaptationBurstConfig subclass preserving Picbreeder-exact [-1, 1] CPPN basis."""
-
-    activation_preset: str = "picbreeder"
-    radial_scale: float = 1.4
-    activations: tuple[str, ...] = PICBREEDER_ACTIVATIONS
-
-    def to_cppn_config(self) -> CPPNConfig:
-        return CPPNConfig(
-            render_size=self.render_size,
-            color_mode=self.color_mode,
-            activation_preset=self.activation_preset,
-            radial_scale=self.radial_scale,
-            activations=list(self.activations),
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        base = super().to_dict()
-        base.update(
-            {
-                "activation_preset": self.activation_preset,
-                "radial_scale": float(self.radial_scale),
-                "activations": list(self.activations),
-            }
-        )
-        return base
-
-
 def _canonicalize_for_renderer(genome: Genome) -> Genome:
-    """Deduplicate enabled (in_id, out_id) edges with CPPNRenderer last-write-wins semantics."""
+    """Merge duplicate enabled (in_id, out_id) edges additively to match CPPNRenderer and LayerizedCPPN."""
     g = genome.clone()
+    sum_weight_for_pair: dict[tuple[int, int], float] = {}
     last_innov_for_pair: dict[tuple[int, int], int] = {}
     for innov_id, conn in g.connections.items():
         if conn.enabled:
-            last_innov_for_pair[(conn.in_id, conn.out_id)] = innov_id
+            pair = (conn.in_id, conn.out_id)
+            sum_weight_for_pair[pair] = sum_weight_for_pair.get(pair, 0.0) + float(conn.weight)
+            last_innov_for_pair[pair] = innov_id
     for innov_id, conn in g.connections.items():
-        if conn.enabled and last_innov_for_pair.get((conn.in_id, conn.out_id)) != innov_id:
-            conn.enabled = False
+        if conn.enabled:
+            pair = (conn.in_id, conn.out_id)
+            if last_innov_for_pair.get(pair) == innov_id:
+                conn.weight = sum_weight_for_pair[pair]
+            else:
+                conn.enabled = False
     return g
 
 
@@ -178,12 +156,12 @@ def _mean_std_med(vals: Sequence[float]) -> dict[str, float]:
 
 
 @torch.no_grad()
-def analyze_genome_optics(
+def _analyze_genome_optics_with_raw(
     genome: Genome,
     renderer: CPPNRenderer,
     render_size: int = 112,
-) -> dict[str, Any]:
-    """Compute bilateral symmetry L_sym,out and HSV hue-wrap / rainbow-corona diagnostics."""
+) -> tuple[dict[str, Any], torch.Tensor]:
+    """Compute bilateral symmetry L_sym,out, HSV hue-wrap diagnostics, and raw_out in one forward pass."""
     canon = _canonicalize_for_renderer(genome)
     layerized = LayerizedCPPN(canon, renderer)
     _, raw_out, rgb_batch = layerized.forward_with_activations(render_size=render_size)
@@ -238,7 +216,7 @@ def analyze_genome_optics(
     has_hue_wrap = bool(chromatic_raw_h_span >= 1.0)
     rainbow_corona = bool(chromatic_raw_h_span >= 0.85 and hue_sectors_covered >= 4)
 
-    return {
+    metrics = {
         "l_sym_out": float(l_sym_out),
         "l_sym_raw_mse": float(l_sym_raw_mse),
         "raw_h_span": float(raw_h_span),
@@ -250,26 +228,28 @@ def analyze_genome_optics(
         "has_hue_wrap": has_hue_wrap,
         "rainbow_corona": rainbow_corona,
     }
+    return metrics, raw
+
+
+@torch.no_grad()
+def analyze_genome_optics(
+    genome: Genome,
+    renderer: CPPNRenderer,
+    render_size: int = 112,
+) -> dict[str, Any]:
+    """Compute bilateral symmetry L_sym,out and HSV hue-wrap / rainbow-corona diagnostics."""
+    metrics, _ = _analyze_genome_optics_with_raw(genome, renderer, render_size=render_size)
+    return metrics
 
 
 def _build_cppn_cfg_from_dict(cppn_dict: dict[str, Any]) -> CPPNConfig:
-    return CPPNConfig(
-        render_size=int(cppn_dict.get("render_size", 112)),
-        color_mode=str(cppn_dict.get("color_mode", "hsv")),
-        num_inputs=int(cppn_dict.get("num_inputs", 4)),
-        num_outputs=int(cppn_dict.get("num_outputs", 3)),
-        activations=list(
-            cppn_dict.get(
-                "activations",
-                ["gaussian", "sin", "cos", "tanh", "sigmoid", "abs", "identity"],
-            )
-        ),
-        init_hidden_nodes=int(cppn_dict.get("init_hidden_nodes", 2)),
-        init_weight_std=float(cppn_dict.get("init_weight_std", 1.0)),
-        init_bias_std=float(cppn_dict.get("init_bias_std", 0.5)),
-        activation_preset=str(cppn_dict.get("activation_preset", "default")),
-        radial_scale=float(cppn_dict.get("radial_scale", 1.0)),
-    )
+    if not isinstance(cppn_dict, dict):
+        cppn_dict = {}
+    valid = {f.name for f in dataclasses.fields(CPPNConfig)}
+    filtered = {k: v for k, v in cppn_dict.items() if k in valid}
+    if "color_mode" not in filtered:
+        filtered["color_mode"] = "hsv"
+    return CPPNConfig(**filtered)
 
 
 @torch.no_grad()
@@ -612,7 +592,7 @@ def audit_weight_sweep_hue_banding(
         for d in deltas:
             g_mod = canon.clone()
             g_mod.connections[w_info["innovation"]].weight = float(w_info["base_weight"] + d)
-            opt = analyze_genome_optics(g_mod, renderer, render_size=render_size)
+            opt, raw_out = _analyze_genome_optics_with_raw(g_mod, renderer, render_size=render_size)
             step_h_spans.append(opt["chromatic_raw_h_span"])
             step_sectors.append(opt["hue_sectors_covered"])
             step_corona.append(opt["rainbow_corona"])
@@ -620,16 +600,14 @@ def audit_weight_sweep_hue_banding(
             step_lsym.append(opt["l_sym_out"])
             step_achrom.append(opt["achromatic_frac"])
 
-            # Track raw_h temporal shift across sweep
-            layerized = LayerizedCPPN(g_mod, renderer)
-            _, raw_out, _ = layerized.forward_with_activations(render_size=render_size)
-            raw_h_stack.append(raw_out[0].detach().float().cpu())
+            # Track raw_h temporal shift across sweep (reusing single forward pass)
+            raw_h_stack.append(raw_out[0])
             if renderer.cfg.color_mode == "hsv":
-                s_e = torch.sigmoid(raw_out[1].detach().float().cpu())
-                v_e = torch.sigmoid(raw_out[2].detach().float().cpu())
+                s_e = torch.sigmoid(raw_out[1])
+                v_e = torch.sigmoid(raw_out[2])
             else:
-                s_e = raw_out[1].detach().float().cpu().clamp(0.0, 1.0)
-                v_e = raw_out[2].detach().float().cpu().abs().clamp(0.0, 1.0)
+                s_e = raw_out[1].clamp(0.0, 1.0)
+                v_e = raw_out[2].abs().clamp(0.0, 1.0)
             cmask = (s_e > 0.25) & (v_e > 0.15)
             chrom_union = cmask if chrom_union is None else (chrom_union | cmask)
 
@@ -900,15 +878,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tile-size", type=int, default=512)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("outputs/phase12_picbreeder_basis"),
+        default=REPO_ROOT / "outputs" / "phase12_picbreeder_basis",
     )
     parser.add_argument(
         "--baseline-dir",
         type=Path,
-        default=Path("outputs/phase10_branching_vitb16_1000"),
+        default=REPO_ROOT / "outputs" / "phase10_branching_vitb16_1000",
     )
     parser.add_argument(
         "--exapt-concepts",
@@ -921,13 +900,16 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def build_picbreeder_branching_config(args: argparse.Namespace) -> ExperimentConfig:
+def build_picbreeder_branching_config(
+    args: argparse.Namespace,
+    device: torch.device | str = "auto",
+) -> ExperimentConfig:
     """Build exact Phase 10D ViT-B/16 config switched strictly to the Picbreeder-exact [-1, 1] basis."""
-    cfg = load_config("configs/semantic_branching_efe.yaml")
+    cfg = load_config(REPO_ROOT / "configs" / "semantic_branching_efe.yaml")
     cfg.evolution.generations = int(args.generations)
     cfg.evolution.pop_size = int(args.pop_size)
     cfg.evolution.seed = int(args.seed)
-    cfg.evolution.device = "cpu"
+    cfg.evolution.device = str(device)
 
     cfg.selection.mode = "boltzmann"
     cfg.selection.num_parents = int(args.num_parents)
@@ -976,7 +958,9 @@ def build_picbreeder_branching_config(args: argparse.Namespace) -> ExperimentCon
 
 def main() -> None:
     args = parse_args()
-    torch.set_num_threads(int(args.threads))
+    device = resolve_device(args.device)
+    if device.type == "cpu":
+        torch.set_num_threads(int(args.threads))
     t_total0 = time.perf_counter()
 
     out_dir: Path = args.output_dir
@@ -984,23 +968,23 @@ def main() -> None:
     bursts_dir = out_dir / "bursts"
     bursts_dir.mkdir(parents=True, exist_ok=True)
 
-    cfg = build_picbreeder_branching_config(args)
+    cfg = build_picbreeder_branching_config(args, device=device)
     target_gen = int(args.generations) - 1
     pb_ckpt_path = out_dir / "checkpoints" / f"gen_{target_gen:04d}.pt"
     pb_metrics_path = out_dir / "metrics.jsonl"
 
     print(
         f"[Phase 12B] Starting Picbreeder-Exact [-1, 1] Basis Experiment | "
-        f"threads={args.threads}, gens={args.generations}, burst_gens={args.burst_generations}, "
+        f"device={device}, threads={args.threads}, gens={args.generations}, burst_gens={args.burst_generations}, "
         f"preset={cfg.cppn.activation_preset}, r={cfg.cppn.radial_scale}, mode={cfg.cppn.color_mode}",
         flush=True,
     )
 
-    # Load shared MultiBackboneEncoder ONCE (DINOv2-small + CLIP ViT-B/16, CPU BF16)
+    # Load shared MultiBackboneEncoder ONCE (DINOv2-small + CLIP ViT-B/16)
     encoder = MultiBackboneEncoder(
         dinov2_model_name="facebook/dinov2-small",
         clip_model_name="openai/clip-vit-base-patch16",
-        device=torch.device("cpu"),
+        device=device,
         dinov2_pooling="cls",
         use_amp_bf16=True,
         cpu_bf16=True,
@@ -1049,7 +1033,7 @@ def main() -> None:
     assert abs(pb_cppn_cfg.radial_scale - 1.4) < 1e-6
     assert pb_cppn_cfg.color_mode == "picbreeder_hsv"
     assert "abs" not in pb_cppn_cfg.activations
-    pb_renderer = CPPNRenderer(pb_cppn_cfg, device=torch.device("cpu"))
+    pb_renderer = CPPNRenderer(pb_cppn_cfg, device=device)
 
     pb_archive = MultiNicheBranchingArchive()
     pb_archive.load_state_dict(pb_ckpt["archive"])
@@ -1068,6 +1052,7 @@ def main() -> None:
         checkpoint_path=pb_ckpt_path,
         target_gen=target_gen,
         revisit_min_gen_gap=cfg.diagnostics.revisit_min_gen_gap,
+        device=device,
     )
 
     baseline_ckpt = args.baseline_dir / "checkpoints" / f"gen_{target_gen:04d}.pt"
@@ -1078,6 +1063,7 @@ def main() -> None:
         checkpoint_path=baseline_ckpt,
         target_gen=target_gen,
         revisit_min_gen_gap=10,
+        device=device,
     )
 
     print(
@@ -1126,10 +1112,11 @@ def main() -> None:
 
     text_cache: CLIPTextEncoderCache | None = None
     if not args.eval_only:
-        text_cache = CLIPTextEncoderCache(model_name="openai/clip-vit-base-patch16", device="cpu")
+        text_cache = CLIPTextEncoderCache(model_name="openai/clip-vit-base-patch16", device=device)
 
     burst_bundles: list[dict[str, Any]] = []
     burst_snap_gens = (0, 25, 50, max(0, int(args.burst_generations) - 1))
+    burst_cfg_fields = {f.name for f in dataclasses.fields(ExaptationBurstConfig)}
 
     for b_idx, (concept, entry) in enumerate(selected_pair, start=1):
         safe_name = concept.replace(" ", "_")
@@ -1142,7 +1129,7 @@ def main() -> None:
             if args.eval_only:
                 raise FileNotFoundError(f"--eval-only specified but missing {burst_pt}")
 
-            burst_cfg = PicbreederExaptationBurstConfig(
+            burst_kwargs: dict[str, Any] = dict(
                 target_concept=concept,
                 source_concept=concept,
                 pop_size=int(args.burst_pop_size),
@@ -1151,9 +1138,6 @@ def main() -> None:
                 generations=int(args.burst_generations),
                 render_size=int(args.render_size),
                 color_mode="picbreeder_hsv",
-                activation_preset="picbreeder",
-                radial_scale=1.4,
-                activations=PICBREEDER_ACTIVATIONS,
                 jitter_views=1,
                 jitter_max_shift_px=1.0,
                 lambda_prag=3.0,
@@ -1167,14 +1151,21 @@ def main() -> None:
                 dinov2_model_name="facebook/dinov2-small",
                 clip_model_name="openai/clip-vit-base-patch16",
                 cpu_bf16=True,
-                device="cpu",
+                device=str(device),
                 seed=100 + b_idx,
             )
+            if "activation_preset" in burst_cfg_fields:
+                burst_kwargs["activation_preset"] = "picbreeder"
+            if "radial_scale" in burst_cfg_fields:
+                burst_kwargs["radial_scale"] = 1.4
+            if "activations" in burst_cfg_fields:
+                burst_kwargs["activations"] = list(PICBREEDER_ACTIVATIONS)
+            burst_cfg = ExaptationBurstConfig(**burst_kwargs)
             assert text_cache is not None
             critic = DetailAwareEoTCritic.from_clip(
                 target_concept=concept,
                 model_name="openai/clip-vit-base-patch16",
-                device="cpu",
+                device=device,
                 text_cache=text_cache,
                 gamma_amb=50.0,
                 brightness_reg_weight=0.15,
@@ -1292,10 +1283,10 @@ def main() -> None:
             activation_preset="default",
             radial_scale=1.0,
         ),
-        device=torch.device("cpu"),
+        device=device,
     )
     for ref_name in ("eye", "apple", "butterfly", "mushroom"):
-        ref_pt = Path("outputs/phase11_exaptation/bursts") / f"{ref_name}.pt"
+        ref_pt = REPO_ROOT / "outputs" / "phase11_exaptation" / "bursts" / f"{ref_name}.pt"
         if ref_pt.exists():
             ref_res: ExaptationBurstResult = torch.load(ref_pt, map_location="cpu", weights_only=False)
             ref_canon = _canonicalize_for_renderer(ref_res.final_snapshot.genome)

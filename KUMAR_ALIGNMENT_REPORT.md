@@ -12,7 +12,7 @@
 
 ## 1. Exact Protocol Implementation
 
-All Phase 8 primitives live in [layerize.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/src/efe_picbreeder/diagnostics/layerize.py), verified by 14 unit tests in [test_layerize.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/tests/test_layerize.py) and executed across all 3 deep HSV Hero checkpoints via [run_kumar_alignment.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_kumar_alignment.py):
+All Phase 8 primitives live in [layerize.py](src/efe_picbreeder/diagnostics/layerize.py), verified by 14 unit tests in [test_layerize.py](tests/test_layerize.py) and executed across all 3 deep HSV Hero checkpoints via [run_kumar_alignment.py](scripts/run_kumar_alignment.py):
 
 - **Lossless NEAT-to-Dense-MLP Layerization (`LayerizedCPPN`, Kumar App. B Fig. 11):** Topologically sorts all NEAT nodes into depths `0..L`, inserts explicit `identity` pass-through neurons (`weight = 1.0`, `bias = 0.0`, `is_novel = False`) for every skip connection and every early output node (`depth < L`, including outputs that feed downstream hidden/output nodes—present in all 3 Hero genomes), and uses `get_activation_fns(renderer.cfg.activation_preset)` so both `"default"` and `"picbreeder"` presets work seamlessly. Verified `max_abs_diff < 1e-5` against `CPPNRenderer.render_batch([genome])` on every seed:
   - **Seed 42** (`outputs/hero_run/checkpoints/gen_0199.pt`, `N=33, H=26, E=72, D=13`): widths `[4, 11, 12, 15, 15, 15, 14, 13, 14, 15, 12, 7, 6, 3]`, 149 hidden slots, 2,066 dense parameters, **`max_abs_diff = 4.17e-07`**.
@@ -28,7 +28,7 @@ All Phase 8 primitives live in [layerize.py](file:///C:/Users/chris%20and%20chri
 
 ## 2. Quantitative 3-Seed Results
 
-Full machine-readable telemetry is stored in [summary.json](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/kumar_alignment/summary.json).
+Full machine-readable telemetry is stored in [summary.json](outputs/kumar_alignment/summary.json).
 
 ### 2.1 Aggregate 3-Seed Summary (Mean ± Std across Seeds 42, 137, 256)
 
@@ -69,20 +69,20 @@ Full machine-readable telemetry is stored in [summary.json](file:///C:/Users/chr
 
 ## 3. Visual Inspection & Scientific Analysis
 
-### 3.1 Internal Feature Maps & Layer-Wise PCA ([internal_feature_maps_seed42.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/kumar_alignment/internal_feature_maps_seed42.png))
+### 3.1 Internal Feature Maps & Layer-Wise PCA ([internal_feature_maps_seed42.png](outputs/kumar_alignment/internal_feature_maps_seed42.png))
 - **Panel (a) Layerized EFE Hero:** Clean geometric building blocks (gradients, localized Gaussian blobs, single smooth ribbon contour) reused across layers via pass-through slots; only **13/149** hidden slots (green borders) introduce novel latent structure.
 - **Panel (b) Layerized Dense-MLP SGD Twin (42.19 dB):** Despite pixel-identical output (`MSE = 6.0e-5`), SGD fills **109/149** slots (**8.4× EFE**) with tangled wavy blotches across layers `L1..L12`—classic FER.
 - **Panel (c) Layerized SGD Layer-PCA (Kumar App. F Fig. 24):** Orthonormal PCA projection ordered by explained variance fails to rescue SGD's internal organization: high-frequency checkerboard/wave interference persists across all 12 layers (`PCA L_sym = 1.66` vs. EFE `1.12`), confirming FER is not a feature-basis rotation artifact.
 - **Panel (d) ReLU-Only MLP Control (42.00 dB, Kumar App. E Fig. 21):** 59/149 neurons die completely (white tiles), while the remaining active neurons form **56** fractured piecewise-linear wedges (`PCA L_sym = 1.79`).
 
-### 3.2 Basis-Agnostic Layer-Column Sweeps ([column_sweeps_seed42.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/kumar_alignment/column_sweeps_seed42.png))
+### 3.2 Basis-Agnostic Layer-Column Sweeps ([column_sweeps_seed42.png](outputs/kumar_alignment/column_sweeps_seed42.png))
 Across all 4 paired `(layer, col, u)` perturbations on Seed 42:
 - **`L3:c5`**: EFE cleanly shifts the red ribbon (`S=0.34, Id=0.85`); SGD fractures into double ribbons (`δ < 0`) and a red smudge blotch (`δ > 0`, `S=0.19, Id=0.54`); ReLU tears the ribbon into jagged shards (`S=0.18, Id=0.63`).
 - **`L10:c10`**: EFE cleanly scales ribbon saturation (`S=0.49, Id=0.73`); SGD introduces haloing/hue drift (`S=0.44`); ReLU bleeds green/blue/magenta hue artifacts (`S=0.17, Id=0.58`).
 - **`L13:c3`**: EFE acts as a pure exposure/luminance dial (`S=0.45, Id=0.82`); SGD entangles luminance with hue shift (`S=0.31`); ReLU introduces cyan/magenta edge fringes (`S=0.27, Id=0.56`).
 - **`L3:c0`**: EFE smoothly translates the ribbon (`S=0.46, Id=0.99`); SGD spawns an unattached red blob artifact (`S=0.33, Id=0.85`); ReLU erases and then explodes the ribbon (`S=0.19, Id=0.36`).
 
-### 3.3 3-Seed Metrics & Interpretation of Nuanced Findings ([kumar_metrics_3seed.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/kumar_alignment/kumar_metrics_3seed.png))
+### 3.3 3-Seed Metrics & Interpretation of Nuanced Findings ([kumar_metrics_3seed.png](outputs/kumar_alignment/kumar_metrics_3seed.png))
 1. **Why dense SGD converges to 39.6 dB here vs. 30.5 dB on sparse NEAT DAGs (Phase 7A):** Confirming Kumar et al. Fig. 12 vs. Fig. 13, layerizing sparse NEAT DAGs into dense sequential MLPs unlocks smooth optimization (+8.2 dB on Seed 42, +7.9 dB on Seed 137, +11.0 dB on Seed 256), eliminating under-trained SGD as a confound. Even at 42 dB PSNR, SGD's internal representations remain massively fractured (8.2× novel maps, +30% worse PCA symmetry energy, +27% higher mid-sweep jitter, and visibly broken column-sweep articulation).
 2. **Why single-column straightness narrows on Seeds 137 & 256 in dense MLPs:** Unlike Phase 7A (where global random-direction sweeps separated EFE `0.242` vs. sparse SGD `0.166`), perturbing a *single column* in a dense 1,500-parameter MLP excites only one column of a heavily overparameterized patchwork, so straightness on Seeds 137 (`0.150` vs. `0.150`) and 256 (`0.184` vs. `0.236`) is comparable to Layerized SGD, while **EFE maintains lower mid-sweep spatial jitter on 2/3 seeds (mean `0.0027` vs. `0.0034` SGD and `0.0059` ReLU)** and clearly leads on our 200-gen Seed 42 Hero (`0.369` vs. `0.347` vs. `0.118`).
 3. **Why dense-capacity Adam masked fine-tuning flips held-out MSE:** On the dense `LayerizedCPPN`, >90% of EFE's weights are exact zeros (`0.0`). Adam's adaptive normalization `m_t / (sqrt(v_t) + ε)` steps *every* exact-zero entry with any nonzero gradient by `±lr = ±3e-3` on step 1, instantaneously wiring ~1,500+ brand-new dense cross-layer shortcuts that disrupt EFE's sparse pass-through circuit (`0.0139` vs. `0.0114` SGD). Compounding this, the right-half spatial mask (`x > 0`) explicitly rewards *spatially fractured* circuits (separate left/right local weights) over *globally unified* circuits. Future catastrophic-forgetting benchmarks should therefore test **global/factored semantic edits** or **plain SGD / L1-regularized fine-tuning** rather than adaptive-Adam updates on discontinuous spatial half-masks.
@@ -91,10 +91,10 @@ Across all 4 paired `(layer, col, u)` perturbations on Seed 42:
 
 ## 4. Verification & Artifact Inventory
 
-- **Unit tests:** `C:\anaconda\python.exe -m pytest -v tests/test_layerize.py` -> **14 passed** (full repository suite: **79 passed**).
-- **Code:** [layerize.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/src/efe_picbreeder/diagnostics/layerize.py), [run_kumar_alignment.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/scripts/run_kumar_alignment.py), [test_layerize.py](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/tests/test_layerize.py).
+- **Unit tests:** `python -m pytest -v tests/test_layerize.py` -> **14 passed** (full repository suite: **79 passed**).
+- **Code:** [layerize.py](src/efe_picbreeder/diagnostics/layerize.py), [run_kumar_alignment.py](scripts/run_kumar_alignment.py), [test_layerize.py](tests/test_layerize.py).
 - **Outputs:**
-  - [summary.json](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/kumar_alignment/summary.json)
-  - [internal_feature_maps_seed42.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/kumar_alignment/internal_feature_maps_seed42.png)
-  - [column_sweeps_seed42.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/kumar_alignment/column_sweeps_seed42.png)
-  - [kumar_metrics_3seed.png](file:///C:/Users/chris%20and%20christine/Desktop/EFE_Picbreeder/outputs/kumar_alignment/kumar_metrics_3seed.png)
+  - [summary.json](outputs/kumar_alignment/summary.json)
+  - [internal_feature_maps_seed42.png](outputs/kumar_alignment/internal_feature_maps_seed42.png)
+  - [column_sweeps_seed42.png](outputs/kumar_alignment/column_sweeps_seed42.png)
+  - [kumar_metrics_3seed.png](outputs/kumar_alignment/kumar_metrics_3seed.png)

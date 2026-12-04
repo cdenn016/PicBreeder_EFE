@@ -15,6 +15,7 @@ where:
 from __future__ import annotations
 
 import io
+import math
 import random
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -43,6 +44,15 @@ from efe_picbreeder.cppn import (
 from efe_picbreeder.encoder.base import BaseEncoder, EncodedBatch
 from efe_picbreeder.encoder.pixel import PixelEncoder
 from efe_picbreeder.observer.rff_blr import RffBlrObserver
+
+
+def _validate_finite_lambda(value: float) -> float:
+    if isinstance(value, bool):
+        raise ValueError("lambda_prag must be a finite number, not bool.")
+    lam = float(value)
+    if not math.isfinite(lam):
+        raise ValueError(f"lambda_prag must be finite, got {value!r}.")
+    return float(max(0.0, min(3.0, lam)))
 
 
 def _zscore_1d(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -90,7 +100,7 @@ def compute_hybrid_scores(
     Returns:
         ``HybridScoreBreakdown`` with raw, z-scored, and combined tensors on CPU.
     """
-    lam = float(max(0.0, min(3.0, lambda_prag)))
+    lam = _validate_finite_lambda(lambda_prag)
     bald = bald_raw.detach().to(dtype=torch.float32, device="cpu").reshape(-1)
     bald_z = _zscore_1d(bald, eps=eps)
     n = bald.numel()
@@ -213,7 +223,7 @@ class HybridEfeSession:
         self.model_name = str(model_name)
         self.device = resolve_device(device)
         self.seed = int(seed)
-        self.lambda_prag = float(max(0.0, min(3.0, lambda_prag)))
+        self.lambda_prag = _validate_finite_lambda(lambda_prag)
         self.pragmatic_agg = str(pragmatic_agg)
         self.preseed_trivial = bool(preseed_trivial)
         self.rff_dim = int(rff_dim)
@@ -247,7 +257,6 @@ class HybridEfeSession:
             sigma0_sq=0.05,
         )
 
-        self._external_encoder = encoder
         self.encoder: BaseEncoder | None = encoder
         self.renderer: CPPNRenderer | None = None
         self.observer: RffBlrObserver | None = None
@@ -296,7 +305,7 @@ class HybridEfeSession:
         assert self.encoder is not None
         if (
             self.encoder_cfg.alpha_jit > 0.0
-            and self.encoder_cfg.jitter_views > 1
+            and self.encoder_cfg.jitter_views >= 1
             and self.encoder_cfg.jitter_max_shift_px > 0.0
         ):
             return self.encoder.encode_with_jitter(
@@ -405,7 +414,7 @@ class HybridEfeSession:
 
     def set_lambda_prag(self, value: float) -> float:
         """Set live pragmatic weight ``lambda_prag in [0, 3]``."""
-        self.lambda_prag = float(max(0.0, min(3.0, float(value))))
+        self.lambda_prag = _validate_finite_lambda(value)
         return self.lambda_prag
 
     def clear_preferences(self) -> None:
