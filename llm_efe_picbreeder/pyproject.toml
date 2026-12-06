@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-efe-picbreeder"
+version = "0.1.0"
+description = "LLM Latent-Space Picbreeder (FER-Teacher -> UFR-Student): frozen LLM + pure-PyTorch SAE active-inference substrate."
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = [
+    "torch>=2.5",
+    "transformers>=4.45",
+    "safetensors>=0.4",
+    "huggingface_hub>=0.25",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "efe-picbreeder",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "slow: tests requiring real language-model or SAE weights",
+]
