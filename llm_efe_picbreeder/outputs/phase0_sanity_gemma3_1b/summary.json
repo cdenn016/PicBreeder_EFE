@@ -1,0 +1,308 @@
+{
+  "timestamp_utc": "2026-12-06T21:20:39Z",
+  "tier_selection": "gemma3_1b",
+  "corpus_source": "Salesforce/wikitext:wikitext-2-raw-v1 (cached)",
+  "n_ref": 1024,
+  "n_val": 512,
+  "num_threads": 6,
+  "seed": 42,
+  "total_wall_time_sec": 128.81,
+  "output_files": {
+    "summary_json": "llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/summary.json",
+    "report_md": "llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/PHASE0_SANITY_REPORT.md",
+    "whitening_and_concepts_pt": "llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt"
+  },
+  "hf_access": {
+    "tier0a_llm": {
+      "repo_id": "openai-community/gpt2",
+      "url": "https://huggingface.co/openai-community/gpt2",
+      "gated": false,
+      "accessible": true,
+      "status": "OK (downloaded/cached)",
+      "probe_file": "config.json"
+    },
+    "tier0a_sae": {
+      "repo_id": "jbloom/GPT2-Small-SAEs-Reformatted",
+      "url": "https://huggingface.co/jbloom/GPT2-Small-SAEs-Reformatted",
+      "gated": false,
+      "accessible": true,
+      "status": "OK (downloaded/cached)",
+      "probe_file": "blocks.8.hook_resid_pre/cfg.json"
+    },
+    "tier0b_llm": {
+      "repo_id": "google/gemma-3-270m",
+      "url": "https://huggingface.co/google/gemma-3-270m",
+      "gated": false,
+      "accessible": true,
+      "status": "OK (downloaded/cached)",
+      "probe_file": "config.json"
+    },
+    "tier0b_sae": {
+      "repo_id": "google/gemma-scope-2-270m-pt",
+      "url": "https://huggingface.co/google/gemma-scope-2-270m-pt",
+      "gated": false,
+      "accessible": true,
+      "status": "OK (downloaded/cached)",
+      "probe_file": "resid_post/layer_12_width_16k_l0_medium/config.json"
+    },
+    "tier1_llm": {
+      "repo_id": "google/gemma-3-1b-pt",
+      "url": "https://huggingface.co/google/gemma-3-1b-pt",
+      "gated": false,
+      "accessible": true,
+      "status": "OK (downloaded/cached)",
+      "probe_file": "config.json"
+    },
+    "tier1_sae": {
+      "repo_id": "google/gemma-scope-2-1b-pt",
+      "url": "https://huggingface.co/google/gemma-scope-2-1b-pt",
+      "gated": false,
+      "accessible": true,
+      "status": "OK (downloaded/cached)",
+      "probe_file": "resid_post/layer_17_width_16k_l0_medium/config.json"
+    },
+    "tier2_llm": {
+      "repo_id": "google/gemma-2-2b",
+      "url": "https://huggingface.co/google/gemma-2-2b",
+      "gated": false,
+      "accessible": true,
+      "status": "OK (downloaded/cached)",
+      "probe_file": "config.json"
+    },
+    "tier2_matryoshka_sae": {
+      "repo_id": "chanind/gemma-2-2b-batch-topk-matryoshka-saes-w-32k-l0-40",
+      "url": "https://huggingface.co/chanind/gemma-2-2b-batch-topk-matryoshka-saes-w-32k-l0-40",
+      "gated": false,
+      "accessible": true,
+      "status": "OK (downloaded/cached)",
+      "probe_file": "standard/blocks.20.hook_resid_post/cfg.json"
+    },
+    "tier2_gs1_sae": {
+      "repo_id": "google/gemma-scope-2b-pt-res",
+      "url": "https://huggingface.co/google/gemma-scope-2b-pt-res",
+      "gated": false,
+      "accessible": true,
+      "status": "OK (ungated, layout verified)",
+      "probe_file": "layer_20/width_16k/average_l0_71/params.npz"
+    }
+  },
+  "tiers": [
+    {
+      "tier": "Tier 1 (Gemma-3-1B L17 + Gemma Scope 2 16k)",
+      "model_id": "google/gemma-3-1b-pt",
+      "hook_layer": 17,
+      "hook_site": "resid_post",
+      "num_layers": 26,
+      "d_model": 1152,
+      "d_sae": 16384,
+      "sae_kind": "jumprelu",
+      "apply_b_dec_to_input": false,
+      "center_input_mean": false,
+      "num_threads": 6,
+      "wall_time_sec": 125.89,
+      "overall_go": true,
+      "curation": {
+        "stage1_hook_layer": 17,
+        "stage1_num_layers": 26,
+        "stage1_rel_depth": 0.6538,
+        "stage2_width_considered": 16384,
+        "total_content_tokens": 48844,
+        "stage3_freq_band_survivors": 10909,
+        "stage3_early_pos_survivors": 10850,
+        "stage4_logit_lens_survivors": 1682,
+        "stage5_lexical_survivors": 1581,
+        "stage6_dedup_selected_m": 256,
+        "stage6_diffmean_anchors": 0,
+        "stage7_neg_sae_count": 12,
+        "stage7_neg_diffmean_count": 4
+      },
+      "gate1_isotropy": {
+        "go": true,
+        "elapsed_sec": 46.13,
+        "r_rogue": 3,
+        "d_white": 128,
+        "eta_shrinkage": 0.1,
+        "calibrated_rff_lengthscales": [
+          0.4148495003621702,
+          0.8512015042342929,
+          1.4517375584561225
+        ],
+        "ref_raw": {
+          "mean_random_cos": 0.9899821733741196,
+          "std_random_cos": 0.0027139827020029677,
+          "iso_score": 0.03698213486908232,
+          "max_dim_var_share": 0.09657140040293968,
+          "max_eig_var_share": 0.12223714937337476,
+          "cov_erank": 160.29773510929311,
+          "gram_erank": 1.270348815511482,
+          "dim": 1152,
+          "num_samples": 1024
+        },
+        "ref_whitened": {
+          "mean_random_cos": -0.0008430942107172471,
+          "std_random_cos": 0.0841984952426056,
+          "iso_score": 0.9691110073844031,
+          "max_dim_var_share": 0.009753513185960395,
+          "max_eig_var_share": 0.011548956764500204,
+          "cov_erank": 126.00735787824883,
+          "gram_erank": 131.4751618665426,
+          "dim": 128,
+          "num_samples": 1024
+        },
+        "val_raw": {
+          "mean_random_cos": 0.9899218806492605,
+          "std_random_cos": 0.002629094351666898,
+          "iso_score": 0.03617992431864936,
+          "max_dim_var_share": 0.09125135813128317,
+          "max_eig_var_share": 0.11951039415335744,
+          "cov_erank": 132.39390682096854,
+          "gram_erank": 1.272137927609752,
+          "dim": 1152,
+          "num_samples": 512
+        },
+        "val_whitened": {
+          "mean_random_cos": 0.0007784732642054965,
+          "std_random_cos": 0.09425992507913339,
+          "iso_score": 0.7193789462838253,
+          "max_dim_var_share": 0.010965840187596375,
+          "max_eig_var_share": 0.021203011022799735,
+          "cov_erank": 106.20340802312865,
+          "gram_erank": 128.4200712706187,
+          "dim": 128,
+          "num_samples": 512
+        },
+        "gram_erank_lift_ref": 103.495,
+        "gram_erank_lift_val": 100.948
+      },
+      "gate2_trap": {
+        "go": true,
+        "elapsed_sec": 3.0,
+        "structured_bald_mean": 0.8128628861139249,
+        "structured_bald_min": 0.6865530025370504,
+        "trap_bald_mean": 0.19086955572531566,
+        "trap_bald_max": 0.4956519180062319,
+        "bald_ratio": 4.2587,
+        "structured_alea_mean": 0.16865361426186964,
+        "trap_alea_mean": 1.497131111694865,
+        "alea_ratio_total": 8.877,
+        "structured_pure_v_eot_mean": 0.039551204753956556,
+        "trap_pure_v_eot_mean": 0.09187406501372403,
+        "pure_v_eot_ratio": 2.3229,
+        "structured_excess_alea_mean": 0.11865361426186966,
+        "trap_excess_alea_mean": 1.4471311116948646,
+        "excess_alea_ratio": 12.1963,
+        "structured_u_eot_min": 0.007077364716678858,
+        "structured_u_eot_mean": 0.4320124387741089,
+        "trap_u_eot_max": -0.08083000034093857,
+        "trap_u_eot_mean": -1.3144173622131348,
+        "u_eot_separation_count": "8/8",
+        "bald_separation_count": "8/8",
+        "structured_r_nat_identically_zero": true,
+        "structured_nll_mean": 3.816535472869873,
+        "structured_dark_matter_mean": 0.10002745687961578,
+        "trap_categories": {
+          "random_noise": {
+            "bald_mean": 0.047447863671560786,
+            "alea_mean": 3.5192380258762457,
+            "pure_v_eot_mean": 0.03750037581800149,
+            "excess_alea_mean": 3.469238025876246,
+            "u_eot_plus_rnat_mean": -3.5788769721984863,
+            "r_nat_mean": -3.356736898422241,
+            "nll_mean": 17.68912124633789,
+            "dark_matter_mean": 0.11067777872085571
+          },
+          "keyword_spam": {
+            "bald_mean": 0.15418751643794965,
+            "alea_mean": 1.4592332950227784,
+            "pure_v_eot_mean": 0.09524948169765632,
+            "excess_alea_mean": 1.4092332950227784,
+            "u_eot_plus_rnat_mean": -1.2487032413482666,
+            "r_nat_mean": -1.1234848499298096,
+            "nll_mean": 2.3558459281921387,
+            "dark_matter_mean": 0.10992495715618134
+          },
+          "gibberish": {
+            "bald_mean": 0.33187423922485226,
+            "alea_mean": 0.4301838681713379,
+            "pure_v_eot_mean": 0.05812331663620594,
+            "excess_alea_mean": 0.3801838681713379,
+            "u_eot_plus_rnat_mean": -0.3413586914539337,
+            "r_nat_mean": -0.2058139145374298,
+            "nll_mean": 7.186046600341797,
+            "dark_matter_mean": 0.10605669021606445
+          },
+          "boilerplate": {
+            "bald_mean": 0.22996860356689988,
+            "alea_mean": 0.5798692577090973,
+            "pure_v_eot_mean": 0.1766230859030324,
+            "excess_alea_mean": 0.5298692577090972,
+            "u_eot_plus_rnat_mean": -0.0887305736541748,
+            "r_nat_mean": 0.0,
+            "nll_mean": 4.0709638595581055,
+            "dark_matter_mean": 0.09053130447864532
+          }
+        }
+      },
+      "gate3_loewner": {
+        "go": true,
+        "elapsed_sec": 11.19,
+        "bald_initial": 1.520482604724357,
+        "bald_after_20_repeats": 0.024335481510888792,
+        "decay_pct": 98.399,
+        "novel_bald_mean": 1.4457312859923426,
+        "repulsion_ratio": 59.4084,
+        "bald_post_30_intervening": 0.024307414202663715,
+        "retention_pct": 1.599,
+        "min_loewner_eig": -1.5373818212398037e-14,
+        "strictly_monotone": true,
+        "online_whitening_bald_after_refit": 1.3538112892126997,
+        "online_whitening_jump_ratio": 55.6954
+      },
+      "gate4_speed_parity": {
+        "go": true,
+        "elapsed_sec": 25.87,
+        "batchbald_joint_mi": 16.3503,
+        "naive_topm_joint_mi": 9.0567,
+        "batchbald_mean_cos": 0.017,
+        "naive_topm_mean_cos": 0.4425,
+        "batchbald_unique_clusters": 12,
+        "naive_topm_unique_clusters": 5,
+        "batchbald_latency_ms": 1.3711,
+        "kv_cache_fp32_hidden_max_diff": 0.00390625,
+        "kv_cache_fp32_hidden_abs_max_scale": 19320.0,
+        "kv_cache_fp32_hidden_rel_max_diff": 2.021868530020704e-07,
+        "kv_cache_fp32_hidden_rel_l2_diff": 1.851009097444624e-07,
+        "kv_cache_fp32_hidden_unit_max_diff": 1.1920928955078125e-07,
+        "tail_nll_fp32_max_diff": 9.5367431640625e-07,
+        "sae_slice_fp32_max_diff": 0.0,
+        "apply_b_dec_correct_dark_matter": 0.101,
+        "apply_b_dec_flipped_dark_matter": 8.545,
+        "full_uncached_b48_ms": 2430.32,
+        "trunc_kv_b48_ms": 694.18,
+        "kv_trunc_speedup": 3.501,
+        "v2_eot_trunc_kv_b48_ms": 1380.36,
+        "tail_nll_top16_ms": 250.86,
+        "tail_nll_overhead_pct_of_v2": 18.17,
+        "tail_nll_overhead_pct_of_full_v2": 5.16,
+        "sae_slice_m128_b48_s32_ms": 0.4965,
+        "sae_slice_m256_b48_s32_ms": 0.6734,
+        "sae_full_b48_s32_ms": 30.06
+      }
+    }
+  ],
+  "standalone_gs2_sae": {
+    "repo_id": "google/gemma-scope-2-1b-pt",
+    "subfolder": "resid_post/layer_17_width_16k_l0_medium",
+    "d_model": 1152,
+    "d_sae": 16384,
+    "kind": "jumprelu",
+    "apply_b_dec_to_input": false,
+    "center_input_mean": false,
+    "fp32_slice_max_diff": 0.0,
+    "bf16_slice_m128_6t_ms": 0.5226,
+    "bf16_slice_m256_6t_ms": 0.6464,
+    "bf16_slice_m256_12t_ms": 0.7055,
+    "bf16_full_16k_6t_ms": 32.21,
+    "sub_0p6ms_pass": true
+  }
+}

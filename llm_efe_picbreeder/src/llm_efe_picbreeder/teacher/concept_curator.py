@@ -304,6 +304,8 @@ def curate_concept_bank(
     total_content_tokens = 0
     fire_counts = torch.zeros(width_limit, dtype=torch.int64)
     pos_early_counts = torch.zeros(width_limit, dtype=torch.int64)
+    ref_doc_fire_counts = torch.zeros(width_limit, dtype=torch.int64)
+    ref_doc_act_sums = torch.zeros(width_limit, dtype=torch.float64)
     # Track per-feature token-id firing histograms only on top-firing positions via sparse pass
     all_pooled_res: list[torch.Tensor] = []
     # Store sparse pooled document activations once we filter Stage 3 (memory-light!)
@@ -326,6 +328,10 @@ def curate_concept_bank(
         c_mask = enc.content_mask
         suf_ids = enc.suffix_input_ids
         all_pooled_res.append(enc.pooled_residual)
+        if enc.sae_pooled is not None:
+            sp_w = enc.sae_pooled[:, :width_limit]
+            ref_doc_fire_counts += (sp_w > 0).sum(dim=0)
+            ref_doc_act_sums += sp_w.to(torch.float64).sum(dim=0)
 
         # Evaluate per-token SAE on valid content tokens only
         b_sz, s_len, _ = h_cpu.shape
@@ -430,7 +436,7 @@ def curate_concept_bank(
                 hist = token_id_hist[c_i]
                 hist[tid] = hist.get(tid, 0) + 1
 
-        if neg_pool_t.numel() > 0:
+        if degeneracy_examples is None and neg_pool_t.numel() > 0:
             per_tok_n = sae.encode_concepts(h_dev, neg_pool_t).cpu()
             pooled_n = trimmed_top_q_pool(per_tok_n, c_mask, q=cfg.top_q)
             doc_acts_neg_chunks.append(pooled_n)
@@ -526,26 +532,127 @@ def curate_concept_bank(
             selected_tokens.append(stage4_top_tokens.get(feat_i, []))
 
     # Stage 7: Degeneracy Negative Bank D_-
-    # CRITICAL GUARD: Exclude normal alphabetic English function/grammar latents from D_-
-    # (penalizing ordinary English grammar rewards gibberish over fluent prose!). Retain ONLY
-    # high-frequency punctuation / symbol / whitespace / non-semantic structural latents in
-    # neg_sae_indices, paired with calibrated whitened DiffMean degeneracy probes.
+    # CRITICAL GUARD: NEVER put normal-corpus prose punctuation (',', '.', '<eos>', '\n') or
+    # ordinary English grammar latents into D_-! High-frequency normal-corpus latents (ref_doc_frac
+    # ~ 0.95-1.00 on clean Wikipedia, e.g. Gemma Scope 2 comma/period/EOS latents) penalize fluent
+    # prose MORE than gibberish or boilerplate. Instead:
+    #   (a) When offline degeneracy_examples are provided, select SAE latents strictly ENRICHED on
+    #       degeneracy examples while staying quiet on clean reference prose (ref_doc_frac <= 0.10,
+    #       enrichment >= 3.0x), balanced across degeneracy categories and disjoint from D_+.
+    #   (b) Always pair with calibrated whitened DiffMean degeneracy probes.
+    n_ref_docs = max(1, len(text_list))
+    ref_doc_frac = ref_doc_fire_counts.float() / float(n_ref_docs)
+    ref_doc_mean = (ref_doc_act_sums / float(n_ref_docs)).float()
+
+    pos_diffmean: DiffMeanProbeBank | None = None
+    if diffmean_anchor_examples:
+        pos_z_map: dict[str, torch.Tensor] = {}
+        for name, ex_texts in diffmean_anchor_examples.items():
+            if not ex_texts:
+                continue
+            enc_ex = encoder.encode_batch(list(ex_texts), max_length=cfg.max_length)
+            pos_z_map[name] = whitening.transform(enc_ex.pooled_residual, dtype=torch.float32)
+        pos_diffmean = fit_diffmean_probes(pos_z_map, ref_z_white)
+
     neg_feat_ids: list[int] = []
     neg_scales: list[float] = []
-    if neg_pool_t.numel() > 0:
+    neg_diffmean: DiffMeanProbeBank | None = None
+    pos_set = set(selected_feat_ids)
+
+    if degeneracy_examples:
+        neg_z_map: dict[str, torch.Tensor] = {}
+        cat_acts_map: dict[str, torch.Tensor] = {}
+        all_deg_acts_list: list[torch.Tensor] = []
+        for name, ex_texts in degeneracy_examples.items():
+            if not ex_texts:
+                continue
+            enc_ex = encoder.encode_batch(
+                list(ex_texts),
+                concept_idx=None,
+                top_q=cfg.top_q,
+                max_length=cfg.max_length,
+            )
+            neg_z_map[name] = whitening.transform(enc_ex.pooled_residual, dtype=torch.float32)
+            if enc_ex.sae_pooled is not None:
+                acts_cat = enc_ex.sae_pooled[:, :width_limit].float()
+                cat_acts_map[name] = acts_cat
+                all_deg_acts_list.append(acts_cat)
+        neg_diffmean = fit_diffmean_probes(neg_z_map, ref_z_white)
+
+        if all_deg_acts_list and cfg.target_neg_sae > 0:
+            all_deg_acts = torch.cat(all_deg_acts_list, dim=0)
+            # Rank candidate degeneracy-enriched latents per category (quiet on clean reference prose!)
+            per_cat_ranked: list[list[int]] = []
+            for cat_acts in cat_acts_map.values():
+                c_frac = (cat_acts > 0).float().mean(dim=0)
+                c_mean = cat_acts.mean(dim=0)
+                # Strict normal-prose quietness + strong degeneracy enrichment
+                elig = (
+                    (ref_doc_frac <= 0.10)
+                    & (c_frac >= 0.40)
+                    & ((cat_acts > 0).sum(dim=0) >= 2)
+                    & (c_mean >= 3.0 * ref_doc_mean.clamp_min(0.5))
+                )
+                elig_idx = torch.nonzero(elig, as_tuple=False).reshape(-1)
+                if elig_idx.numel() > 0:
+                    enrich = c_mean[elig_idx] / (ref_doc_mean[elig_idx] + 1.0)
+                    order = torch.argsort(enrich, descending=True)
+                    per_cat_ranked.append([int(elig_idx[i].item()) for i in order.tolist() if int(elig_idx[i].item()) not in pos_set])
+
+            # Round-robin across degeneracy categories with decoder-cosine dedup (< 0.85)
+            chosen_dec_vecs: list[torch.Tensor] = []
+            chosen_set: set[int] = set()
+            cat_ptrs = [0] * len(per_cat_ranked)
+            while len(neg_feat_ids) < cfg.target_neg_sae and per_cat_ranked:
+                progressed = False
+                for c_idx, ranked_list in enumerate(per_cat_ranked):
+                    if len(neg_feat_ids) >= cfg.target_neg_sae:
+                        break
+                    while cat_ptrs[c_idx] < len(ranked_list):
+                        fid = ranked_list[cat_ptrs[c_idx]]
+                        cat_ptrs[c_idx] += 1
+                        if fid in chosen_set or fid in pos_set:
+                            continue
+                        if sae.W_dec is not None:
+                            d_vec = F.normalize(sae.W_dec[fid].detach().cpu().float(), p=2, dim=0, eps=1e-12)
+                            if chosen_dec_vecs:
+                                max_cos = max(abs(float(torch.dot(d_vec, prev).item())) for prev in chosen_dec_vecs)
+                                if max_cos >= 0.85:
+                                    continue
+                        else:
+                            d_vec = None
+                        col_d = all_deg_acts[:, fid]
+                        pos_d = col_d[col_d > 0]
+                        if int(pos_d.numel()) < 2:
+                            continue
+                        chosen_set.add(fid)
+                        if d_vec is not None:
+                            chosen_dec_vecs.append(d_vec)
+                        neg_feat_ids.append(fid)
+                        neg_scales.append(max(1e-4, float(torch.quantile(pos_d, cfg.scale_quantile).item())))
+                        progressed = True
+                        break
+                if not progressed:
+                    break
+    elif neg_pool_t.numel() > 0:
+        # Fallback when no degeneracy_examples are given: only keep non-alphabetic latents that
+        # are NOT ubiquitous in normal reference prose (ref_doc_frac <= 0.25).
         neg_is_degen: list[bool] = []
         if sae.W_dec is not None:
             neg_dec = sae.W_dec.detach().cpu().index_select(0, neg_pool_t)
             neg_top_ids, _ = encoder.logit_lens_top_tokens(neg_dec, top_k=8, batch_size=64)
             for row_i in range(int(neg_pool_t.numel())):
                 pieces = [encoder.tokenizer.decode([tid]) for tid in neg_top_ids[row_i].tolist()]
-                # Keep strictly non-alphabetic / symbol / punctuation / delimiter latents
                 alpha_words = sum(
                     1 for p in pieces if p.replace("▁", " ").replace("Ġ", " ").strip().isalpha()
                 )
-                neg_is_degen.append(alpha_words <= 2)
+                fid = int(neg_pool_t[row_i].item())
+                neg_is_degen.append((alpha_words <= 2) and (float(ref_doc_frac[fid].item()) <= 0.25))
         else:
-            neg_is_degen = [True] * int(neg_pool_t.numel())
+            neg_is_degen = [
+                float(ref_doc_frac[int(neg_pool_t[row_i].item())].item()) <= 0.25
+                for row_i in range(int(neg_pool_t.numel()))
+            ]
 
         for local_i in range(int(neg_pool_t.numel())):
             if len(neg_feat_ids) >= cfg.target_neg_sae:
@@ -558,26 +665,6 @@ def curate_concept_bank(
                 continue
             neg_feat_ids.append(int(neg_pool_t[local_i].item()))
             neg_scales.append(max(1e-4, float(torch.quantile(pos_n.float(), cfg.scale_quantile).item())))
-
-    pos_diffmean: DiffMeanProbeBank | None = None
-    if diffmean_anchor_examples:
-        pos_z_map: dict[str, torch.Tensor] = {}
-        for name, ex_texts in diffmean_anchor_examples.items():
-            if not ex_texts:
-                continue
-            enc_ex = encoder.encode_batch(list(ex_texts), max_length=cfg.max_length)
-            pos_z_map[name] = whitening.transform(enc_ex.pooled_residual, dtype=torch.float32)
-        pos_diffmean = fit_diffmean_probes(pos_z_map, ref_z_white)
-
-    neg_diffmean: DiffMeanProbeBank | None = None
-    if degeneracy_examples:
-        neg_z_map: dict[str, torch.Tensor] = {}
-        for name, ex_texts in degeneracy_examples.items():
-            if not ex_texts:
-                continue
-            enc_ex = encoder.encode_batch(list(ex_texts), max_length=cfg.max_length)
-            neg_z_map[name] = whitening.transform(enc_ex.pooled_residual, dtype=torch.float32)
-        neg_diffmean = fit_diffmean_probes(neg_z_map, ref_z_white)
 
     stage_stats = {
         "stage1_hook_layer": encoder.hook_layer,
