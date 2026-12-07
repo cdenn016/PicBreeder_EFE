@@ -602,7 +602,7 @@ If you use this software or experimental suite in your research, please cite it 
 
 ```bibtex
 @software{efe_picbreeder_2026,
-  author  = {cdenn016},
+  author  = {Dennis, Robert C.},
   title   = {EFE-Picbreeder: Expected Free Energy (BALD)-Driven Automated Picbreeder},
   year    = {2026},
   version = {0.1.0},
