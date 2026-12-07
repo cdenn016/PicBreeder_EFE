@@ -215,7 +215,7 @@ Implements the exact conditional-predictive BALD observer from `RESEARCH_NOTES.m
   - For each candidate $z_i = \phi(o_i)/\|\phi(o_i)\|_2$:
     $$\sigma^2_{\text{epi}}(z_i) = \psi(z_i)^\top \Sigma_t \psi(z_i), \qquad I_t(o_i; \theta) = \frac{1}{2} \log\!\left(1 + \frac{\sigma^2_{\text{epi}}(z_i)}{\hat{\sigma}^2_{\text{alea}}(o_i)}\right)$$
 - **Exact Rank-$M$ Woodbury Online Update (`<0.3 ms/gen`):**
-  - Given selected winners $O_{S_t}$ with feature matrix $\Psi_{S_t} \in \mathbb{R}^{M \times p}$ and noise matrix $R_{S_t} = \operatorname{diag}(\hat{\sigma}^2_{\text{alea}}(o_i))_{i \in S_t}$:
+  - Given selected winners $O_{S_t}$ with feature matrix $\Psi_{S_t} \in \mathbb{R}^{M \times p}$ and noise matrix $R_{S_t} = \mathrm{diag}(\hat{\sigma}^2_{\text{alea}}(o_i))_{i \in S_t}$:
     $$\Lambda_{t+1} = \Lambda_t + \Psi_{S_t}^\top R_{S_t}^{-1} \Psi_{S_t}, \qquad \Sigma_{t+1} = \Sigma_t - \Sigma_t \Psi_{S_t}^\top \!\left(R_{S_t} + \Psi_{S_t} \Sigma_t \Psi_{S_t}^\top\right)^{-1}\! \Psi_{S_t} \Sigma_t$$
   - **Numerical Stability:** Every `cholesky_refresh_interval = 50` generations, recompute $\Sigma_t = \text{cholesky\_inverse}(\Lambda_t)$ to eliminate floating-point drift.
   - **Optional Prior Seeding (`preseed_trivial: bool = True`):** Pre-update $\Lambda_0$ with ~16 trivial stimuli (solid black/white/gray/RGB, linear gradients, IID Gaussian white noise) so the observer starts already knowing blank/noise clusters.
@@ -250,7 +250,7 @@ Every run writes to `runs/<exp_name>_seed<S>/`:
    - **CPPN Complexity:** mean/max node count, enabled connection count, topological depth, active species count, activation-type histogram.
    - **Embedding-Space Coverage & Diversity:**
      - Cumulative archive dispersion (mean pairwise cosine distance & KoLeo entropy $-\frac{1}{|\mathcal{A}|}\sum_i \log \min_{j \ne i}\|z_i - z_j\|_2$).
-     - Effective rank / spectral entropy of archive covariance $\operatorname{Cov}(Z_{\mathcal{A}})$ in $\mathbb{R}^{384}$.
+     - Effective rank / spectral entropy of archive covariance $\mathrm{Cov}(Z_{\mathcal{A}})$ in $\mathbb{R}^{384}$.
    - **Limit-Cycle / Revisit Rate:** Fraction of generation-$t$ selected winners whose maximum cosine similarity to archive winners from $>20$ generations earlier exceeds `0.95` (detects catastrophic forgetting loops).
 2. **`lineage.json` (Phylogenetic / Branching Tree):**
    - Stores `{genome_id, parent_ids, gen, species_id, bald_score, num_nodes, num_conns, image_path}` for every selected winner, enabling `networkx` branching-tree plots (analogous to Picbreeder phylogenies).

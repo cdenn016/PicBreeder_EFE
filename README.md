@@ -42,7 +42,7 @@ where **OOD-safe spatial-jitter aleatoric variance** is measured over $V=2$ subt
 
 $$\hat{\sigma}^2_{\text{alea}}(o_i) = \sigma^2_0 + \alpha_{\text{jit}} \cdot \frac{1}{V} \sum_{v=1}^V \left\| z(\mathcal{T}_v(o_i)) - \bar{z}(o_i) \right\|_2^2, \qquad \sigma^2_0 = 0.05.$$
 
-After selecting $M$ winners $S_t$ with features $\Psi_{S_t} \in \mathbb{R}^{M \times p}$ and noise matrix $R_{S_t} = \operatorname{diag}(\hat{\sigma}^2_{\text{alea}}(o_i))_{i \in S_t}$, the posterior updates exactly via rank-$M$ Woodbury (<0.3 ms/gen):
+After selecting $M$ winners $S_t$ with features $\Psi_{S_t} \in \mathbb{R}^{M \times p}$ and noise matrix $R_{S_t} = \mathrm{diag}(\hat{\sigma}^2_{\text{alea}}(o_i))_{i \in S_t}$, the posterior updates exactly via rank-$M$ Woodbury (<0.3 ms/gen):
 
 $$\Lambda_{t+1} = \Lambda_t + \Psi_{S_t}^\top R_{S_t}^{-1} \Psi_{S_t}, \qquad \Sigma_{t+1} = \Sigma_t - \Sigma_t \Psi_{S_t}^\top \!\left(R_{S_t} + \Psi_{S_t} \Sigma_t \Psi_{S_t}^\top\right)^{-1}\! \Psi_{S_t} \Sigma_t.$$
 
@@ -58,7 +58,7 @@ trained online via $\beta$-NLL ($\beta_{\text{nll}} = 0.5$) + anchored L2 regula
 ### 2.4 Scale-Invariant Boltzmann Parent Selection
 To maintain constant selection pressure as $\Sigma_t$ contracts across generations, BALD scores are standardized per generation and $M$ distinct parents are sampled without replacement via **Gumbel-top-$M$**:
 
-$$\tilde{s}_i = \frac{I_t(o_i; \theta) - \mu_I}{\sigma_I + \epsilon}, \qquad p_t(i) \propto \exp(\beta \, \tilde{s}_i), \qquad S_t = \arg\operatorname{top-}M_i\!\left[\beta \tilde{s}_i + G_i\right].$$
+$$\tilde{s}_i = \frac{I_t(o_i; \theta) - \mu_I}{\sigma_I + \epsilon}, \qquad p_t(i) \propto \exp(\beta \, \tilde{s}_i), \qquad S_t = \arg\mathrm{top-}M_i\!\left[\beta \tilde{s}_i + G_i\right].$$
 
 ---
 
@@ -349,7 +349,7 @@ Fixed-Goal `"Seek a Skull"` produces **0/5 human-recognizable skulls** across al
 
 Closing the un-jittered pragmatic loophole and symmetry prompt-hijacking identified in Phase 9, Phase 10 introduces:
 1. **`EoTSemanticEfeObserver` (`src/efe_picbreeder/observer/semantic_efe.py`):** Fuses exact `RffBlrObserver` epistemic BALD $I_t^{\text{DINOv2}}(o_i; \theta)$ with an **Expectation-Over-Transformations (EoT) + Ambiguity-Penalized** CLIP pragmatic prior across **64 concrete object concepts** contrasted against **10 abstract/symmetry controls** (explicitly including `"a symmetric geometric mandala"` and `"a colorful kaleidoscope pattern"`):
-   $$u_{\text{EoT}}(o_i) = \frac{1}{V+1}\sum_{v=0}^{V} u_{\text{broad}}\!\left(z_{\text{clip}}(\mathcal{T}_v(o_i))\right) - \gamma_{\text{amb}} \cdot \operatorname{Var}_{v}\!\left[u_{\text{broad}}\!\left(z_{\text{clip}}(\mathcal{T}_v(o_i))\right)\right], \qquad \text{Score}(o_i) = \tilde{I}_t^{\text{DINOv2}}(o_i; \theta) + \lambda_{\text{prag}} \cdot \tilde{u}_{\text{EoT}}(o_i).$$
+   $$u_{\text{EoT}}(o_i) = \frac{1}{V+1}\sum_{v=0}^{V} u_{\text{broad}}\!\left(z_{\text{clip}}(\mathcal{T}_v(o_i))\right) - \gamma_{\text{amb}} \cdot \mathrm{Var}_{v}\!\left[u_{\text{broad}}\!\left(z_{\text{clip}}(\mathcal{T}_v(o_i))\right)\right], \qquad \text{Score}(o_i) = \tilde{I}_t^{\text{DINOv2}}(o_i; \theta) + \lambda_{\text{prag}} \cdot \tilde{u}_{\text{EoT}}(o_i).$$
 2. **`MultiNicheBranchingArchive` & `BranchingEvolutionRunner` (`src/efe_picbreeder/engine/branching_archive.py`):** Maintains per-concept elite niches (`eot_margin > 0`, top-3 elites/concept) plus an open-ended epistemic frontier pool, periodically injecting stepping-stone parents from **under-explored niches** into the breeding pool so multiple recognizable lineages co-evolve without one motif crowding out the population.
 
 **120-Generation Live Verification Run** (`seed=42`, `pop=48`, `M=12`, `112×112`, HSV, `cpu_bf16=True`, `jitter_views=1`, `gamma_amb=50.0`, **`153.3 s`** on CPU; config [`configs/semantic_branching_efe.yaml`](configs/semantic_branching_efe.yaml), summary [`outputs/phase10_branching/summary.json`](outputs/phase10_branching/summary.json)):
@@ -358,7 +358,7 @@ Closing the un-jittered pragmatic loophole and symmetry prompt-hijacking identif
 | :--- | ---: |
 | **Discovered Positive-Margin Concept Niches** | **`30`** *(79 elites, 69 branch injections — 2.7× Phase 9)* |
 | **Winner EoT Margin (Mean / Max / Positive %)** | **`-0.0125`** / **`+0.0333`** *(archive max `+0.0366`)* / **`18.9%`** *(final gen `25.0%`)* |
-| **EoT Across-View Variance ($\text{mean } \operatorname{Var}_v[u_{\text{broad}}]$)** | **`2.38 × 10⁻⁷`** *(clean, zero neon-rim aliasing)* |
+| **EoT Across-View Variance ($\text{mean } \mathrm{Var}_v[u_{\text{broad}}]$)** | **`2.38 × 10⁻⁷`** *(clean, zero neon-rim aliasing)* |
 | **Archive Effective Rank (DINOv2 / CLIP)** | **`98.15`** *(KoLeo `-0.519`)* / **`56.87`** *(KoLeo `-1.503`)* |
 | **Late Revisit Rate (lag $\ge 10$)** | **`0.0015`** *(0.15%, near-zero)* |
 | **Top Discovered Concepts** | `moon (+0.037)`, `sword (+0.033)`, `frog (+0.032)`, `eye (+0.028)`, `shield (+0.028)`, `human face (+0.025)`, `robot face (+0.025)`, `cactus`, `rabbit`, `bee`, `seashell`, `guitar`, `alien face`, `whale`, `sun`, `bat` |

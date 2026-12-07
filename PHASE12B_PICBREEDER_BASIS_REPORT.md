@@ -13,7 +13,7 @@
 Phase 8 implemented Kumar et al. (2025, App. A.1–A.2)'s **Picbreeder-Exact `[-1, 1]` CPPN basis**:
 - **Zero-centered activations** (`activation_preset="picbreeder"`): `gaussian` $= 2e^{-x^2}-1$, `sigmoid` $= 2\sigma(x)-1$, unscaled `sin(x)`, `cos(x)`, `tanh(x)`, `identity(x)` (6 activations; `abs` excluded).
 - **Scaled radial input:** $d = 1.4\sqrt{x^2 + y^2}$ (`radial_scale=1.4`).
-- **Picbreeder HSV color mapping** (`color_mode="picbreeder_hsv"`): $H = h \bmod 1$, $S = \operatorname{clip}(s, 0, 1)$, $V = \operatorname{clip}(|v|, 0, 1)$.
+- **Picbreeder HSV color mapping** (`color_mode="picbreeder_hsv"`): $H = h \bmod 1$, $S = \mathrm{clip}(s, 0, 1)$, $V = \mathrm{clip}(|v|, 0, 1)$.
 
 **Hypothesis Tested:** Does switching strictly from our Default `[0, 1]` HSV basis (`exp(-2.5x^2)`, `sin(pi*x)`, `cos(pi*x)`, `sigmoid(4.9x)`, `abs`, `r=1.0`, `sigmoid(s)`, `sigmoid(v)`) to the Picbreeder-Exact `[-1, 1]` `picbreeder_hsv` basis under identical Phase 10D EoT-Hardened Semantic EFE (`ViT-B/16`, `lambda_prag=1.5`, `pop=48`, `M=12`, `112×112`, `cpu_bf16=True`, `jitter_views=1`, `seed=42`, `300` gens):
 1. Unlock bilateral multi-part iconic forms (`butterfly`, `skull`, `mask`, `face`, `eye`, `apple`) and lower archive bilateral symmetry energy $L_{\text{sym,out}}$?
