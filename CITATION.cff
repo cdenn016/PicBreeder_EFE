@@ -3,7 +3,8 @@ title: "EFE-Picbreeder: Expected Free Energy (BALD)-Driven Automated Picbreeder"
 message: "If you use this software or experimental suite in your research, please cite it as below."
 type: software
 authors:
-  - name: "cdenn016"
+  - family-names: "Dennis"
+    given-names: "Robert C."
 repository-code: "https://github.com/cdenn016/PicBreeder_EFE"
 url: "https://github.com/cdenn016/PicBreeder_EFE"
 license: MIT
