@@ -1,0 +1,24 @@
+# Python bytecode & test/lint caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Per-run raw dumps, caches, and PyTorch tensor/checkpoint artifacts
+runs/
+outputs/*/runs/
+outputs/*/cache/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Keep curated summaries, reports, and publication figures trackable
+!outputs/*/summary.json
+!outputs/*/summary.csv
+!outputs/*/*.md
+!outputs/*/figures/
+!outputs/*/figures/*.png
