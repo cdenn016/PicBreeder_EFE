@@ -4,6 +4,8 @@
 
 Evolves modular, interpretable **Unified Factored Representations (UFR)** — both weight-space neural routing DAGs and coherent natural-language / executable AST concept artifacts — inside the whitened residual stream and calibrated **Sparse Autoencoder (SAE)** concept geometry of frozen pretrained language models (`Gemma-3-1B`, `Gemma-2-2B`, `GPT-2 Small`), driven by an exact online **Frozen-Whitened Greedy Submodular BatchBALD** observer with **zero `triton` / `sae_lens` / `transformer_lens` dependencies** and a `<12 GB` RAM Zen 5 CPU BF16 fast path.
 
+> **Paper 3 Extension (`feat/ufr-adapter-grafting`):** See [`GRAFTING_README.md`](GRAFTING_README.md) for the complete 7-module architecture, reproduction commands, and 5-seed empirical results for **Evolutionary UFR Adapter Grafting into Frozen LLMs** (`Gemma-3-1B L17` and `Gemma-2-2B L20`).
+
 ---
 
 ## 1. Overview & Motivation
@@ -54,6 +56,7 @@ All numbers below are verified directly from raw `outputs/*/summary.json` files.
 | **Track 3: Shared-Weight Bridge** | Unified 8-output shared neural router over Track-2A `Gemma-3-1B` concepts | **CONDITIONAL GO (11/12)** | `10/10` lossless (`≤ 5.07e-7`), **`6.54×`** leaner novel maps, **`4.52×`** `Q_func`, **`49.5×`** vs Dense UFR+X / **`18.3×`** vs SGD Twin / **`7.09×`** (1-step) & **`4.75×–6.93×`** (3-step) vs Rank-4 LoRA, **`100% vs 0%`** Prop. 6, **`8.48×`** XOR | [Report](outputs/phase7_shared_bridge/PHASE7_SHARED_BRIDGE_REPORT.md) · [JSON](outputs/phase7_shared_bridge/summary.json) · [CSV](outputs/phase7_shared_bridge/summary.csv) |
 | **Track 2B: Zero-Template AST-DAG** | `Gemma-3-1B L17` + zero-English executable AST + `Stitch` macros | **NO-GO (4/6 Gates)** | **`0.00%`** archive degenerate, **`0.00%`** V5 FP, **`2.31×`** `Stitch` MDL compression (`975.8` bits/seed), `9.6` V5 niches (`5/5` vs Null); discovered **BPE Digitization Cliff** (`Fact(r) = 0.150` vs Null `0.291`) | [Report](outputs/phase6_track2b_dsl/PHASE6_TRACK2B_DSL_REPORT.md) · [JSON](outputs/phase6_track2b_dsl/summary.json) · [CSV](outputs/phase6_track2b_dsl/summary.csv) |
 | **Horizon Scaling & Tier-2 `Gemma-2-2B`** | `3,600`-eval `Gemma-3-1B` + `Gemma-2-2B L20` Matryoshka `32k` vs JumpReLU `16k` | **Exp A MIXED · Exp B GO** | Exp A (`3,600` evals): `80.2` vs `91.4` V5 niches, `Max 0.962`, `100%` ISTA, `87.5%` coherent, `AUROC 0.846–0.910`; Exp B (`Gemma-2-2B`): Matryoshka **`57.4`** vs `44.0` niches (**`1.305×`**, **`5/5`**), **`1.351×`** lower `W_dec \|cos\|` (**`5/5`**), **`1.331×`** lower Max Jaccard (**`5/5`**), **`100%`** ISTA, **`87.5%`** coherent | [Report](outputs/phase5b_tier2_and_horizon/PHASE5B_TIER2_AND_HORIZON_REPORT.md) · [JSON](outputs/phase5b_tier2_and_horizon/summary.json) · [CSV](outputs/phase5b_tier2_and_horizon/summary.csv) |
+| **Paper 3: Evolutionary UFR Adapter Grafting** | `Gemma-3-1B L17` (`GS2 16k`) & `Gemma-2-2B L20` (`Matryoshka 32k`), `K = 8` SAE span | **Phase 0 GO · P3-H1..H5 Mixed/Refuted** | Suite B2 cuts forgetting KL **`681x-3,672x`** (up to `4,457x` SGD) and WikiKL **`24.5x-2,145x`** vs `LoReFT`/`O-LoRA`/`LoRA`, **`5.26x-24.8x`** within-span sparse-vs-dense forgetting gains, **`0.00`** intruder dims; honest **`P3-H1..H5`** kill criteria & bounded-span plasticity ceiling (`25.3%-26.1%` Top-1) documented | [Guide](GRAFTING_README.md) · [Phase 0](outputs/p3_phase0_sanity/PHASE0_SANITY_REPORT.md) · [G3 B](outputs/p3_suite_b_gemma3_1b/P3_SUITE_B_GEMMA3_REPORT.md) · [G2 B](outputs/p3_suite_b_gemma2_2b/P3_SUITE_B_GEMMA2_REPORT.md) |
 
 ---
 
@@ -250,6 +253,21 @@ Scales Track 2A to `3×` longer horizon on `Gemma-3-1B` (**Experiment A**, `3,60
 
 ---
 
+## 10B. Paper 3: Evolutionary UFR Adapter Grafting into Frozen LLMs
+
+Branch `feat/ufr-adapter-grafting` extends `llm_efe_picbreeder` with a 7-module grafting stack under [`src/llm_efe_picbreeder/grafting/`](src/llm_efe_picbreeder/grafting/) (`__init__.py`, `tail_runner.py`, `atom_curator.py`, `sae_span_graft.py`, `null_anchor_efe.py`, `baselines_graft.py`, `benchmark_suites.py`) that grafts a `37-51` parameter evolved sparse UFR routing DAG directly into the mid-layer residual stream of frozen `google/gemma-3-1b-pt` (`L17`, `Gemma Scope 2 16k`) and `google/gemma-2-2b` (`L20`, `Matryoshka 32k`), strictly confined to a curated `K = 8` causal SAE decoder span `span(D)` with a `C^1` odd deadzone gate and smooth radial cap. Full architecture details, 5-seed tables, figures, and artifact links are in [`GRAFTING_README.md`](GRAFTING_README.md).
+
+- **Verified 5-Seed Continual Retention & Safety Gains (`outputs/p3_*/summary.json`, `n = 5`, `ddof = 1`):**
+  - **Phase 0 Pre-Flight (`GO` on both models):** `0.000e+00` FP32 tail and autograd parity, `24/24` KV-cache exact match, curated `K = 8` mutual coherence `mu(D) = 0.2429` (`Gemma-3-1B`) and `0.1595` (`Gemma-2-2B`), bitwise `0.0e+00` dormant off-topic KL, and `100.0%` vs `0.0%` live Step-1 Adam-vs-SGD off-support awakening.
+  - **Suite B2 6-Task Continual Stream (`T1 -> T6`):** Relative to unrestricted `LoReFT-r4`, `O-LoRA-qv`, and `LoRA-qv`, `ufr_efe_graft_adam` cuts prior-task forgetting KL **`681x-870x`** on `Gemma-2-2B` and **`1,390x-3,672x`** on `Gemma-3-1B` (up to **`4,457x`** for `ufr_efe_graft_sgd`), cuts Step-`T6` off-topic `WikiText-2` collateral KL **`24.5x-78.5x`** on `Gemma-2-2B` and **`327x-972x`** (`ufr_efe_graft_adam`) / **`721x-2,145x`** (`ufr_efe_graft_sgd`) on `Gemma-3-1B`, produces **`0.00`** Shuttleworth intruder dimensions and **`0.000`** SAE-span orthogonal leak, and holds max WikiText-2 PPL ratio `<= 1.009x` (`Gemma-3-1B`) / `<= 1.005x` (`Gemma-2-2B`).
+  - **Within-Span Sparse-vs-Dense Isolation:** Inside the identical bounded `K = 8` SAE span, `ufr_efe_graft_adam` cuts sequential forgetting KL **`5.26x-7.28x`** on `Gemma-2-2B` and **`17.8x-24.8x`** on `Gemma-3-1B` (`5/5` seeds) vs `Dense UFR+X Adam`, `Dense MLP 1216`, and `Dense MLP 9220`.
+- **Honest Pre-Registered Refutations & Bounded-Span Plasticity Ceiling:**
+  - Strict pre-registered verdicts without threshold retuning: `Gemma-3-1B` records `P3-H1: NO-GO`, `P3-H2: PARTIAL`, `P3-H3: PARTIAL`, `P3-H4: NO-GO`, `P3-H5: NO-GO`; `Gemma-2-2B` records `P3-H1: GO`, `P3-H2: NO-GO`, `P3-H3: PARTIAL / CONDITIONAL GO`, `P3-H4: NO-GO`, `P3-H5: NO-GO`.
+  - In Suite B1 (`P3-H4`), live Step-1/Step-2 Adam-vs-SGD off-support awakening replicates on both frozen models (`97.1%-100.0%` row-0 and `89.9%-95.2%` upstream under Adam vs `0.0%` / `0.1%-1.4%` SGD), but bounded `rho` compresses forgetting magnitudes to `0.001-0.006` nats where `Random Sparse` achieves parity (`0.84x` / `0.92x`).
+  - In Suite B2 (`P3-H5`), every bounded `K = 8` SAE-span arm (including `9,230`-parameter `Dense MLP 9220` and `CAST`) hits a plasticity ceiling near `25.3%-26.1%` current-task Top-1 (`30%-48%` of `LoReFT-r4` / `O-LoRA-qv`), mapping a sharp safety-plasticity Pareto frontier between bounded on-manifold grafting and unrestricted adapter updates.
+
+---
+
 ## 11. Quickstart, Installation & Reproduction CLI Commands
 
 ### 11.1 Installation & HuggingFace Access
@@ -308,15 +326,22 @@ USE_TF=0 python llm_efe_picbreeder/scripts/run_phase6_track2b_dsl.py --config ll
 
 # 7. Horizon Scaling (3,600 Evals) & Tier-2 Gemma-2-2B Matryoshka vs. JumpReLU
 USE_TF=0 python llm_efe_picbreeder/scripts/run_phase5b_tier2_and_horizon.py --config llm_efe_picbreeder/configs/phase5b_tier2_and_horizon.yaml --resume
+
+# 8. Paper 3: Evolutionary UFR Adapter Grafting (Phase 0, Suite A, Suite B1/B2 on Gemma-3-1B & Gemma-2-2B)
+USE_TF=0 python llm_efe_picbreeder/scripts/run_p3_phase0_sanity.py --num-threads 6 --seed 42
+USE_TF=0 python llm_efe_picbreeder/scripts/run_p3_suite_a_gemma3.py --num-threads 6 --resume
+USE_TF=0 python llm_efe_picbreeder/scripts/run_p3_suite_a_gemma2.py --outer-gens 16 --inner-gens 12 --inner-pop 44 --m-live 6 --baseline-steps 45 --rho-cap 0.10 --resume
+USE_TF=0 python llm_efe_picbreeder/scripts/run_p3_suite_b_gemma3.py --num-threads 6 --resume
+USE_TF=0 python llm_efe_picbreeder/scripts/run_p3_suite_b_gemma2.py --b1-steps 40 --b2-steps 24 --t0-lora-steps 120 --num-threads 6 --resume
 ```
 
-### 11.4 Pytest Suite (`83` LLM Tests + `140` Visual Tests = `223` Tests)
+### 11.4 Pytest Suite (`94` LLM Tests + `140` Visual Tests = `234` Tests)
 
 ```bash
-# Run the complete 83-test LLM Latent-Space Picbreeder suite (from repository root):
+# Run the complete 94-test LLM Latent-Space Picbreeder & Paper 3 Grafting suite (from repository root):
 USE_TF=0 PYTHONPATH="src:llm_efe_picbreeder/src" pytest llm_efe_picbreeder/tests -v
 
-# Run the combined 223-test repository suite (83 LLM + 140 visual EFE-Picbreeder tests):
+# Run the combined 234-test repository suite (94 LLM + 140 visual EFE-Picbreeder tests):
 USE_TF=0 PYTHONPATH="src:llm_efe_picbreeder/src" pytest tests llm_efe_picbreeder/tests
 ```
 
@@ -329,8 +354,9 @@ USE_TF=0 PYTHONPATH="src:llm_efe_picbreeder/src" pytest tests llm_efe_picbreeder
 | [`tests/test_track2a_deepity_cure.py`](tests/test_track2a_deepity_cure.py) | `7` | `SAEScrubber`, zero-leak `BaseLLMMutator`, tight `nu_hi=4.2` bandpass gate, unified 4-operator KV-cache parity |
 | [`tests/test_track2b_dsl.py`](tests/test_track2b_dsl.py) | `9` | Zero-English `ProgramAST`, deterministic trace+grid executor, AST $\alpha$-renaming EoT, `Stitch` AST macros |
 | [`tests/test_track3_shared_bridge.py`](tests/test_track3_shared_bridge.py) | `5` | Unified 8-output `LayerizedDAG`/`DifferentiableDAG`, `Q_reach`/`Q_func`, Rank-4 `LoRAAdapterLayer`, Prop. 6 & XOR |
+| [`tests/test_p3_grafting.py`](tests/test_p3_grafting.py) | `11` | Paper 3 `CachedTailRunner` FP32 parity, `SmoothDeadzoneCap`, `NullAnchorGraftObserver`, causal atom curation, 6 baseline families, Suite A/B1/B2 zero-leakage & YAML checks |
 | **Visual Companion (`../tests/`)** | **`140`** | Vectorized CPPN-NEAT, DINOv2/CLIP RFF-BLR, Kumar exact alignment, Phase 10–12C branching & cascading |
-| **Combined Total** | **`223`** | Full end-to-end invariant & numerical parity verification |
+| **Combined Total** | **`234`** | Full end-to-end invariant & numerical parity verification |
 
 ---
 
@@ -339,6 +365,7 @@ USE_TF=0 PYTHONPATH="src:llm_efe_picbreeder/src" pytest tests llm_efe_picbreeder
 ```text
 llm_efe_picbreeder/
 ├── README.md                                 # Project overview, math, 5-seed scorecard, quickstart & CLI
+├── GRAFTING_README.md                        # Paper 3 Evolutionary UFR Adapter Grafting guide, commands & 5-seed results
 ├── pyproject.toml                            # Package metadata & zero-triton dependencies
 ├── configs/                                  # Reproducible YAML configs for all experiments
 │   ├── tier1_gemma3_1b_track1.yaml           # Track 1 weight-space FER->UFR showdown
@@ -347,21 +374,25 @@ llm_efe_picbreeder/
 │   ├── phase3b_deepity_cure.yaml             # Track 2A 3-part Deepity cure, ISTA, UFR & cross-family audits
 │   ├── phase5b_tier2_and_horizon.yaml        # 3,600-eval horizon scaling & Tier-2 Gemma-2-2B Matryoshka vs JumpReLU
 │   ├── phase6_track2b_dsl.yaml               # Track 2B zero-template executable Program AST-DAG
-│   └── phase7_shared_bridge.yaml             # Track 3 unified 8-output shared-weight neural router bridge
+│   ├── phase7_shared_bridge.yaml             # Track 3 unified 8-output shared-weight neural router bridge
+│   ├── p3_phase0_sanity.yaml                 # Paper 3 Phase 0 pre-flight parity & K=8 causal atom curation
+│   ├── p3_gemma3_1b_full.yaml                # Paper 3 Tier-1 Gemma-3-1B (L17) Suite A & B1/B2 specification
+│   └── p3_gemma2_2b_full.yaml                # Paper 3 Tier-2 Gemma-2-2B (L20) Suite A & B1/B2 specification
 ├── src/llm_efe_picbreeder/
 │   ├── teacher/                              # PureTorchSAE, truncated KV LLM encoder, whitening, curator, discrete EoT
 │   ├── observer/                             # Frozen-whitened greedy submodular BatchBALD & baseline observers
 │   ├── engine/                               # Symmetric multi-niche branching archive & closed-loop cascading exaptation
 │   ├── diagnostics/                          # Lossless LayerizedDAG, UFR+X suite, compositional UFR, diversity metrics
+│   ├── grafting/                             # Paper 3 (7 modules): tail_runner, atom_curator, sae_span_graft, null_anchor_efe, baselines_graft, benchmark_suites
 │   └── substrates/
 │       ├── track1_circuit/                   # Track 1 weight-space concept-routing DAG & Z_17 x Z_17 companion
 │       ├── track2_concept_dag/               # Track 2 disjoint lexicon, ConceptDAG, realizer & Stitch macros
 │       ├── track2_llm_mutator/               # Track 2A SAE scrubber & zero-RLHF Gemma-3-270M semantic mutator
 │       ├── track2b_dsl/                      # Track 2B zero-English executable ProgramAST, executor & alpha-EoT
 │       └── track3_shared_bridge/             # Track 3 unified 8-output shared-weight concept router & Rank-4 LoRA
-├── scripts/                                  # Resumable CLI runners (Phases 0, 1, 2, 3, 3B, 5B, 6, 7)
-├── tests/                                    # 83 unit & parity tests across all modules
-└── outputs/                                  # Raw summary.json, summary.csv, Markdown reports & publication figures
+├── scripts/                                  # Resumable CLI runners (Paper 2 Phases 0-7 & Paper 3 Phase 0 / Suite A / Suite B)
+├── tests/                                    # 94 unit & parity tests across all modules (including 11 Paper 3 grafting tests)
+└── outputs/                                  # Raw summary.json, summary.csv, blind_gen_audit.json, reports & figures
 ```
 
 ---

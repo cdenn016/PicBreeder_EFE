@@ -7,18 +7,21 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# Per-run raw dumps, caches, and PyTorch tensor/checkpoint artifacts
+# Per-run raw dumps, caches, checkpoints, and PyTorch tensor artifacts
 runs/
 outputs/*/runs/
 outputs/*/cache/
+outputs/*/checkpoints/
+outputs/**/checkpoints/
 *.pt
 *.pth
 *.ckpt
 *.safetensors
 
-# Keep curated summaries, reports, and publication figures trackable
+# Keep curated summaries, reports, audits, and publication figures trackable
 !outputs/*/summary.json
 !outputs/*/summary.csv
+!outputs/*/blind_gen_audit.json
 !outputs/*/*.md
 !outputs/*/figures/
 !outputs/*/figures/*.png
