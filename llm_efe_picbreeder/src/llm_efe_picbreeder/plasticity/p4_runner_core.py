@@ -28,6 +28,7 @@ import csv
 import json
 import math
 import os
+import random
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,7 +56,12 @@ from llm_efe_picbreeder.grafting.benchmark_suites import (
     compute_continuation_metrics,
     compute_kl_divergence,
 )
-from llm_efe_picbreeder.grafting.sae_span_graft import SAESpanResidualGraft
+from llm_efe_picbreeder.grafting.baselines_graft import OLoRAAdapterLayer
+from llm_efe_picbreeder.grafting.sae_span_graft import (
+    SAESpanResidualGraft,
+    compute_dormancy_hinge,
+    create_initial_graft_genome,
+)
 from llm_efe_picbreeder.grafting.tail_runner import CachedPrefixBatch, CachedTailRunner
 from llm_efe_picbreeder.plasticity.baselines_p4 import (
     ContinualPEFTController,
@@ -117,11 +123,11 @@ from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
 DEFAULT_SEEDS: tuple[int, ...] = (42, 137, 256, 512, 1024)
 
-P3_ANCHOR_MAP: tuple[tuple[str, str], ...] = (
-    ("p3_ufr_adam", "ufr_efe_graft_adam"),
-    ("p3_loreft_r4", "loreft_r4"),
-    ("p3_continual_olora_qv", "continual_olora_qv"),
-    ("p3_continual_lora_qv", "continual_lora_qv"),
+FRESH_P3_BASELINE_ARMS: tuple[str, ...] = (
+    "p3_ufr_adam",
+    "p3_loreft_r4",
+    "p3_continual_olora_qv",
+    "p3_continual_lora_qv",
 )
 
 C2_ALL_ARM_ORDER: tuple[str, ...] = (
@@ -708,11 +714,11 @@ class TriggerGatedRadiusOnlyK8(nn.Module):
         super().__init__()
         self.base_graft = base_graft
         self.router = router
-        self.base_graft.rho = float(rho_cap)
-        self.base_graft.cap_mode = "smooth"
+        self.base_graft.cap.rho = float(rho_cap)
+        self.base_graft.cap.cap_mode = "smooth"
 
     def num_active_parameters(self) -> int:
-        return int(self.base_graft.num_active_parameters())
+        return int(self.base_graft.num_trainable_parameters())
 
     def forward_delta(
         self,
@@ -733,10 +739,10 @@ class TriggerGatedRadiusOnlyK8(nn.Module):
         delta_raw = (h_out - h).float()
         with torch.no_grad():
             rout = self.router.route(h.detach(), top1_only=True)
-            any_g = rout.any_active_gate.to(device=h.device, dtype=torch.float32)
+            any_g = rout.best_task_gate.to(device=h.device, dtype=torch.float32)
         if content_mask is not None:
-            any_g = any_g * content_mask.to(device=h.device, dtype=torch.float32)
-        return delta_raw * any_g.unsqueeze(-1)
+            any_g = any_g * content_mask.to(device=h.device, dtype=torch.float32).unsqueeze(-1)
+        return delta_raw * any_g
 
     def forward(
         self,
@@ -768,6 +774,14 @@ def _apply_eval_module(
 ) -> torch.Tensor:
     if single_mod is None:
         return sub.hidden_at_hook
+    if isinstance(single_mod, SAESpanResidualGraft):
+        return single_mod(
+            sub.hidden_at_hook,
+            sub.content_mask,
+            u_coords=u_sub,
+            h_norm=sub.h_norm,
+            leaky_ste_eps=0.0,
+        )
     if isinstance(single_mod, TriggerGatedRadiusOnlyK8):
         return single_mod(
             sub.hidden_at_hook,
@@ -1091,9 +1105,10 @@ def train_radius_only_k8_task(
         loss_ce = (ce * pv_sub).sum() / pv_sub.sum().clamp_min(1.0)
 
         oidx = torch.randperm(c_off.batch_size, generator=gen)[: min(int(batch_size), c_off.batch_size)]
-        f_off = mod.base_graft.router(u_off.index_select(0, oidx))
+        osub = c_off.slice_batch(oidx)
+        f_off = mod.base_graft.compute_router_outputs(osub.hidden_at_hook, u_coords=u_off.index_select(0, oidx))
         margin = max(0.0, mod.base_graft.tau_gate - 0.10)
-        l_dorm = (F.relu(f_off.abs() - margin) * c_off.content_mask.index_select(0, oidx).float().unsqueeze(-1)).pow(2).mean()
+        l_dorm = compute_dormancy_hinge(f_off, osub.content_mask, tau_margin=margin)
         (loss_ce + float(lambda_dorm) * l_dorm).backward()
         torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
         opt.step()
@@ -1102,6 +1117,70 @@ def train_radius_only_k8_task(
             first_ce = v
         last_ce = v
     return {"train_ce_start": first_ce, "train_ce_end": last_ce, "train_ce_drop": float(first_ce - last_ce)}
+
+
+def train_sae_span_k8_task(
+    runner: CachedTailRunner,
+    mod: SAESpanResidualGraft,
+    train_pack: dict[str, Any],
+    off_dorm_pack: dict[str, Any],
+    *,
+    steps: int = 35,
+    batch_size: int = 12,
+    lr: float = 0.005,
+    lambda_dorm: float = 1.0,
+    tau_margin: float = 0.10,
+    leaky_ste_eps: float = 0.05,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Train Paper 3 bounded K=8 Sparse-DAG SAESpanResidualGraft fresh on one C1 task."""
+    c_tr: CachedPrefixBatch = train_pack["cache"]
+    pp_tr, pv_tr, tgt_tr, u_tr = train_pack["pp"], train_pack["pv"], train_pack["tgt"], train_pack["u"]
+    c_off: CachedPrefixBatch = off_dorm_pack["cache"]
+    u_off = off_dorm_pack["u"]
+    params = [p for p in mod.parameters() if p.requires_grad]
+    opt = torch.optim.Adam(params, lr=float(lr))
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    first_ce, last_ce, last_dorm = 0.0, 0.0, 0.0
+    mod.cap.leaky_ste_eps = float(leaky_ste_eps)
+    try:
+        for st in range(int(steps)):
+            opt.zero_grad(set_to_none=True)
+            idx = torch.randperm(c_tr.batch_size, generator=gen)[: min(int(batch_size), c_tr.batch_size)]
+            sub = c_tr.slice_batch(idx)
+            det = mod.forward_detailed(
+                sub.hidden_at_hook,
+                sub.content_mask,
+                u_coords=u_tr.index_select(0, idx),
+                h_norm=sub.h_norm,
+                leaky_ste_eps=leaky_ste_eps,
+            )
+            out = runner.forward_tail(det.h_grafted, sub, position_indices=pp_tr.index_select(0, idx))
+            lg = out.logits.float()
+            t_sub = tgt_tr.index_select(0, idx)
+            pv_sub = pv_tr.index_select(0, idx).float()
+            ce = F.cross_entropy(lg.reshape(-1, lg.shape[-1]), t_sub.reshape(-1), reduction="none").reshape_as(t_sub)
+            loss_ce = (ce * pv_sub).sum() / pv_sub.sum().clamp_min(1.0)
+
+            f_off = mod.compute_router_outputs(c_off.hidden_at_hook, u_coords=u_off)
+            l_dorm = compute_dormancy_hinge(f_off, c_off.content_mask, tau_margin=tau_margin)
+            (loss_ce + float(lambda_dorm) * l_dorm).backward()
+            torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
+            opt.step()
+
+            v = float(loss_ce.item())
+            if st == 0:
+                first_ce = v
+            last_ce = v
+            last_dorm = float(l_dorm.item())
+    finally:
+        mod.cap.leaky_ste_eps = 0.0
+    return {
+        "train_ce_start": first_ce,
+        "train_ce_end": last_ce,
+        "train_ce_drop": float(first_ce - last_ce),
+        "train_dorm_end": last_dorm,
+    }
 
 
 def train_modular_single_task(
@@ -1291,7 +1370,9 @@ def train_peft_task(
     params = peft_ctl.parameters()
     opt = torch.optim.Adam(params, lr=float(lr))
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
-    can_fuse = c_tr.seq_len == c_off.seq_len
+    can_fuse = (c_tr.seq_len == c_off.seq_len) and (
+        int(pp_tr.shape[1]) == int(c_off.valid_last_k_indices.shape[1])
+    )
     first_ce, last_ce, last_kl = 0.0, 0.0, 0.0
 
     for st in range(int(steps)):
@@ -1386,7 +1467,9 @@ def train_shared_bank_task(
 
         oidx = torch.randperm(c_off.batch_size, generator=gen)[: min(int(batch_size), c_off.batch_size)]
         osub = c_off.slice_batch(oidx)
-        l_dorm = smod.compute_dormancy_margin_loss(osub.hidden_at_hook, osub.content_mask, tau_margin=tau_margin)
+        x_off, _ = smod.encode_inputs(osub.hidden_at_hook)
+        f_off = smod.compute_router_outputs(x_off)
+        l_dorm = compute_dormancy_hinge(f_off, osub.content_mask, tau_margin=tau_margin)
         (loss_ce + float(lambda_dorm) * l_dorm).backward()
         torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
         opt.step()
@@ -1537,6 +1620,7 @@ def run_six_task_continual_arm(
     get_eval_handles_fn: Callable[[], tuple[nn.Module | None, dict[int, nn.Module] | None, int]],
     compute_step6_extras_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     strict_kl_guard: bool = True,
+    eval_step0_live: bool = False,
 ) -> dict[str, Any]:
     t_arm = time.perf_counter()
     all_test_packs = [splits["t0_test"]] + [splits[f"t{i}_test"] for i in range(1, 7)]
@@ -1555,7 +1639,7 @@ def run_six_task_continual_arm(
 
         single_mod, layer_grafts, active_params = get_eval_handles_fn()
 
-        if step_t == 0:
+        if step_t == 0 and not eval_step0_live:
             acc_row = [float(base_step0_cache["t0_metrics"]["top1_acc"])]
             top5_row = [float(base_step0_cache["t0_metrics"]["top5_acc"])]
             lift_row = [float(base_step0_cache["t0_metrics"]["mean_logprob_lift"])]
@@ -1712,20 +1796,6 @@ def run_six_task_continual_arm(
 # ---------------------------------------------------------------------------
 
 
-def _load_p3_anchors(p3_b_dir: Path, seed: int) -> tuple[dict[str, Any], dict[str, Any]]:
-    p3_run_path = p3_b_dir / f"seed_{int(seed)}.json"
-    with open(p3_run_path, "r", encoding="utf-8") as f:
-        p3_data = json.load(f)
-    assert int(p3_data["seed"]) == int(seed), f"Seed mismatch in {p3_run_path}!"
-    arms: dict[str, Any] = {}
-    for alias, raw_key in P3_ANCHOR_MAP:
-        arms[alias] = {
-            "source": "p3_read_only_anchor",
-            "summary": dict(p3_data["suite_b2"]["arms"][raw_key]["summary"]),
-        }
-    return arms, p3_data["suite_b2"]["generation_samples"]
-
-
 def run_suite_c1_seed(
     seed: int,
     cfg: dict[str, Any],
@@ -1744,8 +1814,7 @@ def run_suite_c1_seed(
     base_integrity: dict[str, float],
     base_step0_cache: dict[str, Any],
     *,
-    p3_b_dir: Path,
-    p3_a_ckpt_dir: Path,
+    p3_a_ckpt_dir: Path | None = None,
 ) -> dict[str, Any]:
     t_seed = time.perf_counter()
     _reset_safe_eval(safe_eval)
@@ -1754,6 +1823,7 @@ def run_suite_c1_seed(
     kv_r4_name = f"kv_free_r4_l{hook_layer}"
 
     c1_cfg = cfg["suite_c1"]
+    c2_cfg = cfg.get("suite_c2", {})
     rcfg = cfg["routing"]
     td_cfg = cfg["token_decay"]
     steps = int(c1_cfg["steps_per_task"])
@@ -1761,16 +1831,286 @@ def run_suite_c1_seed(
     rho_cap = float(c1_cfg["rho_cap"])
     ml_rho = float(c1_cfg.get("multilayer_rho_cap", rho_cap))
     read_rank = int(c1_cfg["read_rank"])
+    max_new = int(c1_cfg["gen_max_new_tokens"])
+    gen_bs = max(1, int(c1_cfg.get("gen_batch_size", 8)))
     task_ids = [t.task_id for t in c1.tasks]
     t1_t6_test_packs = [splits[f"t{i}_test"] for i in range(1, 7)]
 
-    arms, p3_gen = _load_p3_anchors(p3_b_dir, seed)
+    # Matched Suite C1 hyperparameters for fresh post-audit Paper 3 comparison baselines
+    lr_p3_ufr = float(c1_cfg.get("lr_p3_ufr", 0.005))
+    lambda_dorm_ufr = float(c1_cfg.get("lambda_dorm", 1.0))
+    tau_margin_ufr = float(c1_cfg.get("tau_margin", 0.10))
+    leaky_ste_ufr = float(c1_cfg.get("leaky_ste_eps", 0.05))
+    lora_rank = int(c1_cfg.get("lora_rank", c2_cfg.get("lora_rank", 4)))
+    lora_alpha = float(c1_cfg.get("lora_alpha", c2_cfg.get("lora_alpha", 8.0)))
+    lr_loreft = float(c1_cfg.get("lr_loreft", c2_cfg.get("lr_loreft", 0.002)))
+    lr_lora = float(c1_cfg.get("lr_lora", c2_cfg.get("lr_lora", 0.001)))
+    lambda_off_kl = float(c1_cfg.get("lambda_off_kl", c2_cfg.get("lambda_off_kl", 1.0)))
+    lambda_olora_orth = float(c1_cfg.get("lambda_olora_orth", c2_cfg.get("lambda_olora_orth", 0.5)))
 
-    ck_path = p3_a_ckpt_dir / f"seed_{int(seed)}.pt"
-    ck = torch.load(ck_path, map_location="cpu", weights_only=False)
-    g_raw = ck["ufr_efe_graft"].get("genome_dict") or ck["ufr_efe_graft"]["genome"]
-    ufr_genome = _deserialize_genome(g_raw)
-    rho_cal = float(ck["rho_cal"])
+    # Select Step-T6 48-token generation prompts deterministically from CLEAN LG-04 Suite C1 splits
+    # (NEVER loads stale pre-fix Paper 3 JSONs or generation samples!)
+    slot = _seed_slot(seed)
+    gen_on_prompts: list[str] = []
+    gen_on_skills: list[str] = []
+    gen_on_task_ids: list[str] = []
+    for t_i, task in enumerate(c1.tasks):
+        it = task.test[(slot * 3 + t_i) % len(task.test)]
+        gen_on_prompts.append(it.prompt)
+        gen_on_skills.append(SKILL_NAMES[int(task.primary_skills[0])])
+        gen_on_task_ids.append(task.task_id)
+    t0_items_all = splits["t0_test"]["items"]
+    for extra_k in (0, 3):  # S1_astrophysics and S4_systems_algorithms from T_0
+        sname = SKILL_NAMES[extra_k]
+        pool = [it for it in t0_items_all if it.skill_name == sname]
+        if pool:
+            it = pool[(slot * 2 + extra_k) % len(pool)]
+            gen_on_prompts.append(it.prompt)
+            gen_on_skills.append(sname)
+            gen_on_task_ids.append(f"T0_{sname}")
+    off_pool = list(c1.off_test_texts)
+    gen_off_prompts = [off_pool[(slot * 8 + j) % len(off_pool)] for j in range(min(8, len(off_pool)))]
+
+    gen_samples: dict[str, dict[str, list[str]]] = {}
+    t_gen_tot = 0.0
+
+    def _gen_arm(
+        name: str,
+        g_mod: nn.Module | None = None,
+        g_ml: dict[int, nn.Module] | None = None,
+        g_dec: TokenDecayGate | None = None,
+    ) -> None:
+        nonlocal t_gen_tot
+        tg = time.perf_counter()
+        on_c: list[str] = []
+        for st in range(0, len(gen_on_prompts), gen_bs):
+            on_c.extend(
+                generate_grafted_with_decay(
+                    runner,
+                    gen_on_prompts[st : st + gen_bs],
+                    graft_mod=g_mod,
+                    layer_grafts=g_ml,
+                    decay_gate=g_dec,
+                    max_new_tokens=max_new,
+                )
+            )
+        off_c: list[str] = []
+        for st in range(0, len(gen_off_prompts), gen_bs):
+            off_c.extend(
+                generate_grafted_with_decay(
+                    runner,
+                    gen_off_prompts[st : st + gen_bs],
+                    graft_mod=g_mod,
+                    layer_grafts=g_ml,
+                    decay_gate=g_dec,
+                    max_new_tokens=max_new,
+                )
+            )
+        gen_samples[name] = {"on_completions": on_c, "off_completions": off_c}
+        t_gen_tot += float(time.perf_counter() - tg)
+
+    # Generate fresh ungrafted base completions BEFORE attaching any PEFT adapter
+    _gen_arm("base", None, None, None)
+
+    # Prepare padded splits for fused on+off PEFT training (reuse pre-padded splits when available)
+    if "off_dorm_pad" in splits and all(f"t{i}_train_pad" in splits for i in range(1, 7)):
+        c1_off_pad = splits["off_dorm_pad"]
+        c1_tr_pad = [splits[f"t{i}_train_pad"] for i in range(1, 7)]
+    else:
+        c1_pad_len = max(
+            [splits["off_dorm"]["cache"].seq_len] + [splits[f"t{i}_train"]["cache"].seq_len for i in range(1, 7)]
+        )
+        c1_off_pad = _pad_split_to_seq_len(runner, splits["off_dorm"], c1_pad_len)
+        c1_tr_pad = [_pad_split_to_seq_len(runner, splits[f"t{i}_train"], c1_pad_len) for i in range(1, 7)]
+
+    # Load Wave-1 Suite A evolved UFR topology (T_0 warm-start only; trained FRESH on clean LG-04 T_1..T_6!)
+    ufr_dag_sd: dict[str, Any] | None = None
+    if p3_a_ckpt_dir is not None and (p3_a_ckpt_dir / f"seed_{int(seed)}.pt").exists():
+        ck_path = p3_a_ckpt_dir / f"seed_{int(seed)}.pt"
+        ck = torch.load(ck_path, map_location="cpu", weights_only=False)
+        g_raw = ck["ufr_efe_graft"].get("genome_dict") or ck["ufr_efe_graft"]["genome"]
+        ufr_genome = _deserialize_genome(g_raw)
+        ufr_dag_sd = ck["ufr_efe_graft"]["diff_dag_state_dict"]
+        rho_cal = float(ck["rho_cal"])
+        p3_rho_cap = float(ck.get("rho_cap", 1.5 * rho_cal))
+        p3_tau_gate = float(ck.get("tau_gate", 0.15))
+        p3_delta_dz = float(ck.get("delta_dz", 0.05))
+    else:
+        ufr_genome = create_initial_graft_genome(
+            num_inputs=int(w_hook.d_out),
+            num_outputs=int(atom_bank.num_atoms),
+            rng=random.Random(int(seed)),
+        )
+        rho_cal = float(c1_cfg.get("p3_rho_cal_fallback", 0.05))
+        p3_rho_cap = float(c1_cfg.get("p3_rho_cap_fallback", 1.5 * rho_cal))
+        p3_tau_gate = 0.15
+        p3_delta_dz = 0.05
+
+    arms: dict[str, Any] = {}
+
+    # 0a. Fresh Post-Audit p3_ufr_adam (bounded K=8 Sparse-DAG UFR trained FRESH across clean LG-04 T_1..T_6)
+    p3_ufr_dag = DifferentiableDAG(ufr_genome, output_mode="identity")
+    if ufr_dag_sd is not None:
+        p3_ufr_dag.load_state_dict(ufr_dag_sd)
+    p3_ufr_mod = SAESpanResidualGraft(
+        p3_ufr_dag,
+        atom_bank.decoder_atoms,
+        w_hook,
+        gamma_tilde=rho_cal,
+        tau_gate=p3_tau_gate,
+        delta_dz=p3_delta_dz,
+        rho=p3_rho_cap,
+        cap_mode="smooth",
+    )
+
+    def _train_c1_p3_ufr(step_t: int) -> dict[str, float]:
+        return train_sae_span_k8_task(
+            runner,
+            p3_ufr_mod,
+            splits[f"t{step_t}_train"],
+            splits["off_dorm"],
+            steps=steps,
+            batch_size=bs,
+            lr=lr_p3_ufr,
+            lambda_dorm=lambda_dorm_ufr,
+            tau_margin=tau_margin_ufr,
+            leaky_ste_eps=leaky_ste_ufr,
+            seed=seed * 100 + step_t * 17,
+        )
+
+    arms["p3_ufr_adam"] = run_six_task_continual_arm(
+        "p3_ufr_adam",
+        safe_eval=safe_eval,
+        task_ids=task_ids,
+        splits=splits,
+        base_integrity=base_integrity,
+        base_step0_cache=base_step0_cache,
+        step_train_fn=_train_c1_p3_ufr,
+        get_eval_handles_fn=lambda: (p3_ufr_mod, None, p3_ufr_mod.num_trainable_parameters()),
+        strict_kl_guard=True,
+        eval_step0_live=(ufr_dag_sd is not None),
+    )
+    arms["p3_ufr_adam"]["source"] = "fresh_clean_c1_post_audit"
+    _gen_arm("p3_ufr_adam", p3_ufr_mod, None, None)
+
+    # 0b. Fresh Post-Audit p3_loreft_r4 (trained FRESH on clean LG-04 T_1..T_6)
+    c1_loreft_ctl = build_p4_loreft(runner, rank=lora_rank, seed=seed)
+
+    def _train_c1_loreft(step_t: int) -> dict[str, float]:
+        return train_peft_task(
+            runner,
+            c1_loreft_ctl,
+            c1_tr_pad[step_t - 1],
+            c1_off_pad,
+            steps=steps,
+            batch_size=bs,
+            off_batch_size=4,
+            lr=lr_loreft,
+            lambda_off_kl=lambda_off_kl,
+            seed=seed * 100 + step_t * 17,
+        )
+
+    arms["p3_loreft_r4"] = run_six_task_continual_arm(
+        "p3_loreft_r4",
+        safe_eval=safe_eval,
+        task_ids=task_ids,
+        splits=splits,
+        base_integrity=base_integrity,
+        base_step0_cache=base_step0_cache,
+        step_train_fn=_train_c1_loreft,
+        get_eval_handles_fn=lambda: (c1_loreft_ctl.loreft, None, c1_loreft_ctl.num_active_parameters()),
+        strict_kl_guard=False,
+    )
+    arms["p3_loreft_r4"]["source"] = "fresh_clean_c1_post_audit"
+    _gen_arm("p3_loreft_r4", c1_loreft_ctl.loreft, None, None)
+
+    # 0c. Fresh Post-Audit p3_continual_olora_qv (LG-01 true cumulative frozen_delta O-LoRA!)
+    with build_p4_olora(
+        runner,
+        rank=lora_rank,
+        alpha=lora_alpha,
+        lambda_orth=lambda_olora_orth,
+        seed=seed,
+    ) as c1_olora_ctl:
+
+        def _train_c1_olora(step_t: int) -> dict[str, float]:
+            tr_i = train_peft_task(
+                runner,
+                c1_olora_ctl,
+                c1_tr_pad[step_t - 1],
+                c1_off_pad,
+                steps=steps,
+                batch_size=bs,
+                off_batch_size=4,
+                lr=lr_lora,
+                lambda_off_kl=lambda_off_kl,
+                seed=seed * 100 + step_t * 17,
+            )
+            n_rec = c1_olora_ctl.on_task_complete()
+            tr_i["olora_recorded_tasks"] = float(n_rec)
+            return tr_i
+
+        def _extras_c1_olora(_summ: dict[str, Any]) -> dict[str, Any]:
+            assert c1_olora_ctl.olora is not None
+            olora_layers = [ad for _, ad in c1_olora_ctl.olora.adapters if isinstance(ad, OLoRAAdapterLayer)]
+            frozen_max = max((float(ad.frozen_delta.abs().max().item()) for ad in olora_layers), default=0.0)
+            all_frozen = bool(olora_layers) and all(bool(ad._has_frozen_delta) for ad in olora_layers)
+            return {
+                "olora_recorded_tasks": int(c1_olora_ctl.olora.num_recorded_tasks),
+                "olora_all_adapters_frozen_delta": bool(all_frozen),
+                "olora_frozen_delta_abs_max": float(frozen_max),
+            }
+
+        arms["p3_continual_olora_qv"] = run_six_task_continual_arm(
+            "p3_continual_olora_qv",
+            safe_eval=safe_eval,
+            task_ids=task_ids,
+            splits=splits,
+            base_integrity=base_integrity,
+            base_step0_cache=base_step0_cache,
+            step_train_fn=_train_c1_olora,
+            get_eval_handles_fn=lambda: (None, None, c1_olora_ctl.num_active_parameters()),
+            compute_step6_extras_fn=_extras_c1_olora,
+            strict_kl_guard=False,
+        )
+        arms["p3_continual_olora_qv"]["source"] = "fresh_clean_c1_post_audit"
+        _gen_arm("p3_continual_olora_qv", None, None, None)
+
+    # 0d. Fresh Post-Audit p3_continual_lora_qv (trained FRESH on clean LG-04 T_1..T_6)
+    with build_p4_lora(
+        runner,
+        rank=lora_rank,
+        alpha=lora_alpha,
+        seed=seed,
+    ) as c1_lora_ctl:
+
+        def _train_c1_lora(step_t: int) -> dict[str, float]:
+            return train_peft_task(
+                runner,
+                c1_lora_ctl,
+                c1_tr_pad[step_t - 1],
+                c1_off_pad,
+                steps=steps,
+                batch_size=bs,
+                off_batch_size=4,
+                lr=lr_lora,
+                lambda_off_kl=lambda_off_kl,
+                seed=seed * 100 + step_t * 17,
+            )
+
+        arms["p3_continual_lora_qv"] = run_six_task_continual_arm(
+            "p3_continual_lora_qv",
+            safe_eval=safe_eval,
+            task_ids=task_ids,
+            splits=splits,
+            base_integrity=base_integrity,
+            base_step0_cache=base_step0_cache,
+            step_train_fn=_train_c1_lora,
+            get_eval_handles_fn=lambda: (None, None, c1_lora_ctl.num_active_parameters()),
+            strict_kl_guard=False,
+        )
+        arms["p3_continual_lora_qv"]["source"] = "fresh_clean_c1_post_audit"
+        _gen_arm("p3_continual_lora_qv", None, None, None)
 
     def _make_primary_router() -> HybridSAEKeyGate:
         rtr = _build_hybrid_router(bg_by_layer[hook_layer], sae_by_layer[hook_layer], rcfg)
@@ -1780,9 +2120,17 @@ def run_suite_c1_seed(
     # 1. Fixed K=8 Radius-Only Control
     rtr_l1 = _make_primary_router()
     rtr_dag = DifferentiableDAG(ufr_genome, output_mode="identity")
-    rtr_dag.load_state_dict(ck["ufr_efe_graft"]["diff_dag_state_dict"])
+    if ufr_dag_sd is not None:
+        rtr_dag.load_state_dict(ufr_dag_sd)
     base_g_l1 = SAESpanResidualGraft(
-        rtr_dag, atom_bank.decoder_atoms, w_hook, gamma_tilde=rho_cal, tau_gate=0.15, delta_dz=0.05, rho=rho_cap, cap_mode="smooth"
+        rtr_dag,
+        atom_bank.decoder_atoms,
+        w_hook,
+        gamma_tilde=rho_cal,
+        tau_gate=p3_tau_gate,
+        delta_dz=p3_delta_dz,
+        rho=rho_cap,
+        cap_mode="smooth",
     )
     mod_l1 = TriggerGatedRadiusOnlyK8(base_g_l1, rtr_l1, rho_cap=rho_cap)
 
@@ -2081,20 +2429,7 @@ def run_suite_c1_seed(
         get_eval_handles_fn=lambda: (wise_mod, None, wise_mod.num_active_parameters()),
     )
 
-    # 8. Step-T6 48-Token KV-Cached Generation
-    gen_on_prompts: list[str] = list(p3_gen["on_prompts"])
-    gen_on_skills: list[str] = list(p3_gen.get("on_skills", []))
-    gen_on_task_ids: list[str] = list(p3_gen.get("on_task_ids", []))
-    gen_off_prompts: list[str] = list(p3_gen["off_prompts"])
-    max_new = int(c1_cfg["gen_max_new_tokens"])
-
-    gen_samples: dict[str, dict[str, list[str]]] = {
-        "base": p3_gen["samples"]["base"],
-        "p3_ufr_adam": p3_gen["samples"]["ufr_efe_graft_adam"],
-        "p3_loreft_r4": p3_gen["samples"]["loreft_r4"],
-        "p3_continual_olora_qv": p3_gen["samples"]["continual_olora_qv"],
-        "p3_continual_lora_qv": p3_gen["samples"]["continual_lora_qv"],
-    }
+    # 8. Step-T6 48-Token KV-Cached Generation for Remaining Paper 4 Arms
     gen_specs: list[tuple[str, nn.Module | None, dict[int, nn.Module] | None, TokenDecayGate | None]] = [
         ("dyn_sae_m256", dyn_sae_m256_mod, None, None),
         ("dyn_sae_m256_decay", dyn_sae_m256_mod, None, decay_gate),
@@ -2109,15 +2444,8 @@ def run_suite_c1_seed(
     for cname, cmod in ctrl_sae_mods.items():
         gen_specs.append((cname, cmod, None, None))
 
-    t_gen = time.perf_counter()
     for g_name, g_mod, g_ml, g_dec in gen_specs:
-        on_c = generate_grafted_with_decay(
-            runner, gen_on_prompts, graft_mod=g_mod, layer_grafts=g_ml, decay_gate=g_dec, max_new_tokens=max_new
-        )
-        off_c = generate_grafted_with_decay(
-            runner, gen_off_prompts, graft_mod=g_mod, layer_grafts=g_ml, decay_gate=g_dec, max_new_tokens=max_new
-        )
-        gen_samples[g_name] = {"on_completions": on_c, "off_completions": off_c}
+        _gen_arm(g_name, g_mod, g_ml, g_dec)
 
     coherence: dict[str, Any] = {
         "primary_m64": compute_cross_block_coherence([recruited_atoms[hook_layer][t][64] for t in range(6)]),
@@ -2146,7 +2474,7 @@ def run_suite_c1_seed(
             "on_task_ids": gen_on_task_ids,
             "off_prompts": gen_off_prompts,
             "samples": gen_samples,
-            "gen_wall_time_s": float(time.perf_counter() - t_gen),
+            "gen_wall_time_s": float(t_gen_tot),
         },
         "bf16_sanity_guard": safe_eval.snapshot_stats(),
         "wall_time_s": float(time.perf_counter() - t_seed),
@@ -3083,7 +3411,8 @@ def run_suite_c3_seed(
     base_integrity: dict[str, float],
     base_step0_cache: dict[str, Any],
     *,
-    p3_b_dir: Path,
+    c1_runs_dir: Path | None = None,
+    c1_run: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     t_seed = time.perf_counter()
     _reset_safe_eval(safe_eval)
@@ -3118,13 +3447,22 @@ def run_suite_c3_seed(
             )
         )
 
-    with open(p3_b_dir / f"seed_{int(seed)}.json", "r", encoding="utf-8") as f:
-        p3_data = json.load(f)
-    p3_low_rho_anchors = {
-        "p3_ufr_adam": dict(p3_data["suite_b2"]["arms"]["ufr_efe_graft_adam"]["summary"]),
-        "p3_random_sparse_mask": dict(p3_data["suite_b2"]["arms"]["random_sparse_mask"]["summary"]),
-        "p3_dense_mlp_1216": dict(p3_data["suite_b2"]["arms"]["dense_mlp_1216"]["summary"]),
-    }
+    # Populate optional low-rho UFR anchor strictly from fresh post-audit Suite C1 JSON
+    # (NEVER reads stale pre-fix outputs/p3_suite_b_*/runs/seed_*.json!)
+    p3_low_rho_anchors: dict[str, Any] = {}
+    c1_anchor_data: dict[str, Any] | None = c1_run
+    if c1_anchor_data is None and c1_runs_dir is not None:
+        c1_path = c1_runs_dir / f"c1_seed_{int(seed)}.json"
+        if c1_path.exists():
+            with open(c1_path, "r", encoding="utf-8") as f:
+                c1_anchor_data = json.load(f)
+    if (
+        isinstance(c1_anchor_data, dict)
+        and isinstance(c1_anchor_data.get("arms"), dict)
+        and isinstance(c1_anchor_data["arms"].get("p3_ufr_adam"), dict)
+        and isinstance(c1_anchor_data["arms"]["p3_ufr_adam"].get("summary"), dict)
+    ):
+        p3_low_rho_anchors["p3_ufr_adam"] = dict(c1_anchor_data["arms"]["p3_ufr_adam"]["summary"])
 
     c3_specs: list[tuple[str, str, float, str, float]] = [
         ("shared_ufr_adam", "ufr", 0.0, "adam", float(c3_cfg["lr_adam"])),
@@ -3764,7 +4102,7 @@ def _make_summary_figures(
     ):
         names = [a for a, d in agg.items() if metric in d]
         means = [float(agg[a][metric]["mean"]) * 100.0 for a in names]
-        sds = [float(agg[a][metric]["sd"]) * 100.0 for a in names]
+        sds = [float(agg[a][metric].get("sd_ddof1", agg[a][metric].get("sd", 0.0))) * 100.0 for a in names]
         fig, ax = plt.subplots(figsize=(8.0, 4.2))
         y = np.arange(len(names))
         ax.barh(y, means, xerr=sds, color="#2E6F95", alpha=0.88, capsize=3)
@@ -3794,7 +4132,15 @@ def _write_summary_csv(
         for arm, md in agg.items():
             for mk, mv in md.items():
                 if isinstance(mv, dict) and "mean" in mv:
-                    rows.append({"suite": suite_lbl, "arm": arm, "metric": mk, "mean": mv["mean"], "sd": mv["sd"]})
+                    rows.append(
+                        {
+                            "suite": suite_lbl,
+                            "arm": arm,
+                            "metric": mk,
+                            "mean": mv["mean"],
+                            "sd": mv.get("sd_ddof1", mv.get("sd", 0.0)),
+                        }
+                    )
     with open(out_path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=["suite", "arm", "metric", "mean", "sd"])
         w.writeheader()
@@ -3956,7 +4302,11 @@ def build_p4_arg_parser(default_config: str, description: str) -> argparse.Argum
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="Override seed list from config")
     ap.add_argument("--num-threads", type=int, default=None, help="Override CPU thread count from config")
     ap.add_argument("--resume", action="store_true", help="Skip seeds with existing checkpoint JSONs")
-    ap.add_argument("--dry-run", action="store_true", help="Verify config, datasets, SHA-256 overlap, and P3 anchors only")
+    ap.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify config, datasets, SHA-256 overlap, Phase 0 artifacts, and Suite A T0 UFR checkpoints only",
+    )
     return ap
 
 
@@ -3988,12 +4338,14 @@ def run_p4_cli(
     fig_dir.mkdir(parents=True, exist_ok=True)
 
     p3_phase0_path = _resolve_repo_path(exp_cfg["p3_phase0_artifacts"])
-    p3_b_runs_dir = _resolve_repo_path(exp_cfg["p3_suite_b_runs_dir"])
-    p3_a_ckpt_dir = (
-        _resolve_repo_path(exp_cfg["p3_suite_a_ckpt_dir"])
-        if "p3_suite_a_ckpt_dir" in exp_cfg
-        else p3_b_runs_dir.parent.parent / p3_b_runs_dir.parent.name.replace("suite_b", "suite_a") / "checkpoints"
-    )
+    p3_a_ckpt_dir: Path | None = None
+    if exp_cfg.get("p3_suite_a_ckpt_dir"):
+        p3_a_ckpt_dir = _resolve_repo_path(exp_cfg["p3_suite_a_ckpt_dir"])
+    elif exp_cfg.get("p3_suite_b_runs_dir"):
+        # Legacy YAML key used strictly to derive sibling Suite A T_0 UFR checkpoint dir;
+        # ZERO pre-fix outputs/p3_suite_b_*/runs/seed_*.json files are ever checked or read!
+        _legacy_b = _resolve_repo_path(exp_cfg["p3_suite_b_runs_dir"])
+        p3_a_ckpt_dir = _legacy_b.parent.parent / _legacy_b.parent.name.replace("suite_b", "suite_a") / "checkpoints"
 
     suite_a = build_suite_a_dataset(seed=42, use_wikitext=bool(exp_cfg.get("use_wikitext", True)))
     c1 = build_suite_c1_stream(suite_a)
@@ -4010,19 +4362,23 @@ def run_p4_cli(
     need_c2 = [s for s in seeds if args.suite in ("c2", "all") and not (args.resume and (runs_dir / f"c2_seed_{s}.json").exists())]
     need_c3 = [s for s in seeds if args.suite in ("c3", "all") and not (args.resume and (runs_dir / f"c3_seed_{s}.json").exists())]
 
-    # Guard .pt / Phase-0 anchor checks behind active execution (so --suite aggregate never fails! — LG-31)
+    # Guard .pt / Phase-0 checks behind active execution (so --suite aggregate never fails! — LG-31).
+    # NEVER require or load pre-fix outputs/p3_suite_b_*/runs/seed_*.json!
     if need_c1 or need_c2 or need_c3 or args.dry_run:
         if not p3_phase0_path.exists():
             raise FileNotFoundError(f"Missing Paper 3 Phase 0 artifact: {p3_phase0_path}")
-        if need_c1 or need_c3 or args.dry_run:
+        if (need_c1 or args.dry_run) and p3_a_ckpt_dir is not None:
             for s in seeds:
-                p3_b = p3_b_runs_dir / f"seed_{s}.json"
                 p3_a = p3_a_ckpt_dir / f"seed_{s}.pt"
-                if not p3_b.exists() or not p3_a.exists():
-                    raise FileNotFoundError(f"Missing Paper 3 read-only anchor for seed {s}: {p3_b} or {p3_a}")
+                if not p3_a.exists():
+                    raise FileNotFoundError(f"Missing Paper 3 Suite A T0 UFR checkpoint for seed {s}: {p3_a}")
 
     if args.dry_run:
-        print(f"[{exp_cfg['name']}] DRY-RUN PASS: config, zero-leakage, and {len(seeds)} P3 anchors verified.", flush=True)
+        print(
+            f"[{exp_cfg['name']}] DRY-RUN PASS: config, zero-leakage, Phase 0 artifact, and "
+            f"{len(seeds)} Suite A T0 UFR checkpoints verified (0 stale P3 Suite B JSONs used).",
+            flush=True,
+        )
         return {"dry_run": True, "zero_leakage": zl_report, "seeds": seeds}
 
     if need_c1 or need_c2 or need_c3:
@@ -4143,6 +4499,17 @@ def run_p4_cli(
                     )
                     recruited_atoms_controls[cname].append(atoms_by_m)
 
+            if need_c1:
+                c1_pad_len = max(
+                    [c1_splits["off_dorm"]["cache"].seq_len]
+                    + [c1_splits[f"t{i}_train"]["cache"].seq_len for i in range(1, 7)]
+                )
+                c1_splits["off_dorm_pad"] = _pad_split_to_seq_len(runner, c1_splits["off_dorm"], c1_pad_len)
+                for i_t in range(1, 7):
+                    c1_splits[f"t{i_t}_train_pad"] = _pad_split_to_seq_len(
+                        runner, c1_splits[f"t{i_t}_train"], c1_pad_len
+                    )
+
             for s in need_c1:
                 res_c1 = run_suite_c1_seed(
                     s,
@@ -4161,7 +4528,6 @@ def run_p4_cli(
                     recruited_atoms_controls,
                     base_integrity,
                     base_step0_cache,
-                    p3_b_dir=p3_b_runs_dir,
                     p3_a_ckpt_dir=p3_a_ckpt_dir,
                 )
                 atomic_write_json(runs_dir / f"c1_seed_{s}.json", res_c1)
@@ -4178,7 +4544,7 @@ def run_p4_cli(
                     recruited_atoms[hook_layer],
                     base_integrity,
                     base_step0_cache,
-                    p3_b_dir=p3_b_runs_dir,
+                    c1_runs_dir=runs_dir,
                 )
                 atomic_write_json(runs_dir / f"c3_seed_{s}.json", res_c3)
 
@@ -4253,7 +4619,7 @@ __all__ = [
     "C2_ALL_ARM_ORDER",
     "C3_ALL_ARM_ORDER",
     "DEFAULT_SEEDS",
-    "P3_ANCHOR_MAP",
+    "FRESH_P3_BASELINE_ARMS",
     "TriggerGatedRadiusOnlyK8",
     "atomic_write_json",
     "build_p4_arg_parser",
@@ -4279,6 +4645,7 @@ __all__ = [
     "train_multilayer_ensemble_task",
     "train_peft_task",
     "train_radius_only_k8_task",
+    "train_sae_span_k8_task",
     "train_shared_bank_task",
     "train_wise_task",
     "verify_decay_4tok_parity",

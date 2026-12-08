@@ -888,3 +888,259 @@ def test_p4_runner_core_training_and_eval_helpers_smoke() -> None:
         tr_p = train_peft_task(runner, ctl, tr_pad, off_pad, steps=2, batch_size=2, off_batch_size=2, lr=0.01, seed=5)
         assert math.isfinite(tr_p["train_ce_end"]) and math.isfinite(tr_p["train_off_kl_end"])
         ctl.on_task_complete()
+
+
+def test_p4_c1_c3_zero_stale_p3_json_and_fresh_cumulative_olora(tmp_path: Path) -> None:
+    """Verify Paper 4 C1/C3 NEVER load pre-fix Paper 3 JSONs & run fresh LG-01/LG-04 arms."""
+    import copy
+    import json
+
+    import yaml
+
+    from llm_efe_picbreeder.grafting.atom_curator import CuratedAtomBank
+    from llm_efe_picbreeder.grafting.benchmark_suites import SKILL_NAMES
+    from llm_efe_picbreeder.plasticity import p4_runner_core as core
+    from llm_efe_picbreeder.plasticity.dynamic_sae_graft import recruit_nested_sae_atoms
+
+    # 1. Stale P3 Suite B JSON loader is completely removed from p4_runner_core!
+    assert not hasattr(core, "_load_p3_anchors")
+
+    # 2. Build tiny synthetic Gemma-3 + clean LG-04 disjoint Suite C1 / C3 slices
+    runner = _make_tiny_runner(d_model=32, num_layers=4, hook_layer=1)
+    safe_eval = SafeTailEvaluator(runner)
+    sae = _make_tiny_sae(d_model=32, d_sae=256, seed=19)
+    w_hook = FrozenWhiteningProjection(r_rogue=0, d_out=8).fit(
+        torch.randn(64, 32, generator=torch.Generator().manual_seed(11))
+    )
+    atoms_8 = F.normalize(sae.W_dec[:8].clone(), p=2, dim=-1)
+    atom_bank = CuratedAtomBank(
+        skill_names=list(SKILL_NAMES),
+        sae_feature_ids=torch.arange(8, dtype=torch.long),
+        decoder_atoms=atoms_8,
+        causal_lifts=torch.ones(8),
+        on_ppl_ratios=torch.ones(8),
+        off_topic_kls=torch.zeros(8),
+        off_topic_ppl_ratios=torch.ones(8),
+        top_logit_lens_tokens=[["tok"]] * 8,
+        mutual_coherence=0.1,
+        gershgorin_bound=1.1,
+        gram_matrix=atoms_8 @ atoms_8.T,
+        rho_cal=0.05,
+    )
+
+    suite_a = build_suite_a_dataset(seed=42, n_whitening_ref=64, use_wikitext=False)
+    c1_full = build_suite_c1_stream(suite_a)
+    c3_full = build_suite_c3_stream(suite_a)
+    # Trim split item counts for a fast (~2s) end-to-end smoke while keeping clean LG-04 disjoint pools
+    c1 = copy.deepcopy(c1_full)
+    for t in c1.tasks:
+        t.train = t.train[:4]
+        t.test = t.test[:4]
+    c1.dormancy_train_texts = c1.dormancy_train_texts[:8]
+    c1.off_test_texts = c1.off_test_texts[:8]
+    c1.integrity_probe_32 = c1.integrity_probe_32[:6]
+    c3 = copy.deepcopy(c3_full)
+    c3.tasks = c1.tasks
+    c3.dormancy_train_texts = c1.dormancy_train_texts
+    c3.off_test_texts = c1.off_test_texts
+    c3.integrity_probe_32 = c1.integrity_probe_32
+
+    t0_evo_items = [suite_a.evo_v0[s][0] for s in SKILL_NAMES]
+    t0_test_items = [suite_a.test_std[s][0] for s in SKILL_NAMES]
+    splits: dict[str, Any] = {
+        "t0_evo": core.cache_prompt_continuation_split(
+            runner, safe_eval, t0_evo_items, w_hook=w_hook, max_length=24, compute_base_tail=False, tag="t0_evo"
+        ),
+        "t0_test": core.cache_prompt_continuation_split(
+            runner, safe_eval, t0_test_items, w_hook=w_hook, max_length=24, compute_base_tail=True, tag="t0_test"
+        ),
+        "off_dorm": core.cache_off_topic_split(
+            runner, safe_eval, c1.dormancy_train_texts, w_hook=w_hook, max_length=24, last_k=4, tag="off_dorm"
+        ),
+        "off_test_wiki": core.cache_off_topic_split(
+            runner, safe_eval, c1.off_test_texts, w_hook=w_hook, max_length=24, last_k=4, tag="off_wiki"
+        ),
+        "integrity_32": core.cache_integrity_probe(
+            runner, safe_eval, c1.integrity_probe_32, w_hook=w_hook, max_length=28, max_target_tokens=4
+        ),
+    }
+    for i_t, task in enumerate(c1.tasks, start=1):
+        splits[f"t{i_t}_train"] = core.cache_prompt_continuation_split(
+            runner, safe_eval, task.train, w_hook=w_hook, max_length=24, compute_base_tail=False, tag=f"t{i_t}_tr"
+        )
+        splits[f"t{i_t}_test"] = core.cache_prompt_continuation_split(
+            runner, safe_eval, task.test, w_hook=w_hook, max_length=24, compute_base_tail=True, tag=f"t{i_t}_te"
+        )
+
+    bg1 = fit_layer_background_stats(1, splits["off_dorm"]["h_layers"][1], splits["off_dorm"]["cache"].content_mask, sae=sae)
+    base_integrity = core.evaluate_integrity_probe_base(splits["integrity_32"])
+    m0_base, lg0_base = core.eval_continuation_split(safe_eval, splits["t0_test"], single_mod=None, tag="b_t0", return_logits=True)
+    wk0_base = core.eval_off_topic_kl(safe_eval, splits["off_test_wiki"], single_mod=None, tag="b_wk")
+    assert lg0_base is not None
+    base_step0_cache = {"t0_metrics": m0_base, "t0_logits": lg0_base.detach().clone(), "wiki": wk0_base}
+
+    recruited: list[dict[int, torch.Tensor]] = []
+    for i_t in range(1, 7):
+        h_tr = core._gather_pred_h(splits[f"t{i_t}_train"], 1)
+        _, atoms_by_m, _ = recruit_nested_sae_atoms(bg1, sae, h_tr, m_values=(8, 16, 64, 256), lambda_bg=2.0)
+        recruited.append(atoms_by_m)
+
+    cfg: dict[str, Any] = {
+        "model": {"hook_layer": 1, "multilayer_sites": [1]},
+        "routing": {
+            "shrinkage": 1.0,
+            "sae_weight": 0.35,
+            "key_atoms_per_task": 8,
+            "lambda_bg": 2.0,
+            "std_margin": 0.60,
+            "pos_blend": 0.25,
+            "beta_soft": 2.0,
+            "t0_anchor_gamma": 0.85,
+            "use_union_bound": False,
+            "alpha_fp": 0.01,
+            "grace_tight_quantile": 0.15,
+            "grace_loose_std_margin": 0.60,
+        },
+        "token_decay": {"mode": "exponential", "s0": 3, "decay_lambda": 0.5, "min_alpha_cutoff": 0.0},
+        "suite_c1": {
+            "batch_size": 4,
+            "steps_per_task": 2,
+            "max_length": 24,
+            "rho_cap": 1.0,
+            "read_rank": 2,
+            "m_grid": [16, 64, 256],
+            "kv_ranks": [4],
+            "lr_modular": 0.01,
+            "lr_grace": 0.01,
+            "lr_wise": 0.01,
+            "wise_d_side": 8,
+            "wise_shard_density": 0.5,
+            "wise_merge_mode": "ties",
+            "gen_max_new_tokens": 4,
+            "gen_batch_size": 8,
+            "lora_rank": 2,
+            "lora_alpha": 4.0,
+            "lr_loreft": 0.005,
+            "lr_lora": 0.005,
+            "lambda_off_kl": 1.0,
+            "lambda_olora_orth": 0.5,
+        },
+        "suite_c3": {
+            "batch_size": 4,
+            "steps_per_task": 1,
+            "n_tasks": 6,
+            "in_per_task": 4,
+            "hid_per_task": 2,
+            "atoms_per_task": 64,
+            "rho_cap": 1.0,
+            "tau_gate": 0.15,
+            "delta_dz": 0.05,
+            "tau_margin": 0.10,
+            "leaky_ste_eps": 0.05,
+            "input_scale": 4.0,
+            "bridge_frac_ablation": 0.05,
+            "lr_adam": 0.01,
+            "lr_sgd": 0.05,
+            "sgd_momentum": 0.9,
+            "lambda_dorm": 1.0,
+        },
+    }
+
+    base_weights_before = [p.detach().clone() for p in runner.model.parameters()]
+
+    # Run Suite C1 completely fresh with ZERO p3_suite_b_* files!
+    res_c1 = core.run_suite_c1_seed(
+        42,
+        cfg,
+        runner,
+        safe_eval,
+        {1: sae},
+        {},
+        atom_bank,
+        w_hook,
+        c1,
+        splits,
+        {1: bg1},
+        {},
+        {1: recruited},
+        {},
+        base_integrity,
+        base_step0_cache,
+        p3_a_ckpt_dir=None,
+    )
+
+    # Base model weights 100% restored after LoRA & O-LoRA!
+    for p_now, p_ref in zip(runner.model.parameters(), base_weights_before):
+        assert torch.equal(p_now.detach(), p_ref)
+
+    # All 4 P3 comparison arms ran FRESH post-audit on clean LG-04 splits
+    for fresh_arm in ("p3_ufr_adam", "p3_loreft_r4", "p3_continual_olora_qv", "p3_continual_lora_qv"):
+        assert fresh_arm in res_c1["arms"]
+        assert res_c1["arms"][fresh_arm]["source"] == "fresh_clean_c1_post_audit"
+        assert len(res_c1["arms"][fresh_arm]["steps"]) == 7
+        assert math.isfinite(float(res_c1["arms"][fresh_arm]["summary"]["final_avg_top1_t1_t6"]))
+        assert fresh_arm in res_c1["generation_samples"]["samples"]
+        assert len(res_c1["generation_samples"]["samples"][fresh_arm]["on_completions"]) == len(
+            res_c1["generation_samples"]["on_prompts"]
+        )
+
+    # Confirm LG-01 true cumulative frozen_delta O-LoRA ran across all 6 tasks!
+    olora_ext = res_c1["arms"]["p3_continual_olora_qv"]["extras"]
+    assert olora_ext["olora_recorded_tasks"] == 6
+    assert olora_ext["olora_all_adapters_frozen_delta"] is True
+    assert olora_ext["olora_frozen_delta_abs_max"] > 0.0
+
+    # Confirm generation prompts come strictly from clean LG-04 c1 / t0_test pools and base was freshly generated
+    valid_on_prompts = {it.prompt for t in c1.tasks for it in t.test} | {it.prompt for it in t0_test_items}
+    assert all(p in valid_on_prompts for p in res_c1["generation_samples"]["on_prompts"])
+    assert "base" in res_c1["generation_samples"]["samples"]
+
+    # 3. Suite C3 reads fresh c1_seed_42.json when present and stays cleanly optional when absent!
+    core.atomic_write_json(tmp_path / "c1_seed_42.json", res_c1)
+    res_c3_with = core.run_suite_c3_seed(
+        42, cfg, runner, safe_eval, c3, splits, bg1, recruited, base_integrity, base_step0_cache, c1_runs_dir=tmp_path
+    )
+    assert res_c3_with["p3_low_rho_anchors"]["p3_ufr_adam"]["final_avg_top1_t1_t6"] == pytest.approx(
+        res_c1["arms"]["p3_ufr_adam"]["summary"]["final_avg_top1_t1_t6"]
+    )
+    res_c3_without = core.run_suite_c3_seed(
+        42,
+        cfg,
+        runner,
+        safe_eval,
+        c3,
+        splits,
+        bg1,
+        recruited,
+        base_integrity,
+        base_step0_cache,
+        c1_runs_dir=tmp_path / "nonexistent_dir",
+    )
+    assert res_c3_without["p3_low_rho_anchors"] == {}
+
+    # 4. --dry-run passes with ZERO outputs/p3_suite_b_*/runs/seed_*.json files present!
+    fake_phase0 = tmp_path / "phase0.pt"
+    fake_phase0.write_bytes(b"ok")
+    dry_cfg = {
+        "experiment": {
+            "name": "p4_dry_no_p3b",
+            "seeds": [42, 137],
+            "output_root": str(tmp_path / "out_dry"),
+            "p3_phase0_artifacts": str(fake_phase0),
+            # Intentionally point p3_suite_a_ckpt_dir to absent / unset and NO p3_suite_b_runs_dir at all!
+            "use_wikitext": False,
+        }
+    }
+    dry_cfg_path = tmp_path / "dry.yaml"
+    dry_cfg_path.write_text(yaml.safe_dump(dry_cfg), encoding="utf-8")
+    dry_res = core.run_p4_cli(str(dry_cfg_path), argv=["--config", str(dry_cfg_path), "--dry-run"])
+    assert dry_res is not None and dry_res["dry_run"] is True and dry_res["zero_leakage"]["total_overlap"] == 0
+
+    # 5. Summary figures & CSV helpers handle summarize_seeds's "sd_ddof1" key cleanly (no KeyError: 'sd')!
+    mock_agg = {"dyn_sae_m256": {"final_avg_top1_t1_t6": core.summarize_seeds([0.80, 0.82])}}
+    mock_agg_c2 = {"dyn_sae_m256_hybrid": {"final_avg_top1_t1_t12": core.summarize_seeds([0.75, 0.77])}}
+    figs = core._make_summary_figures("test_tag", mock_agg, mock_agg_c2, mock_agg, tmp_path / "figs")
+    assert set(figs.keys()) == {"c1", "c2", "c3"}
+    csv_out = tmp_path / "summary.csv"
+    core._write_summary_csv(mock_agg, mock_agg_c2, mock_agg, csv_out)
+    assert "dyn_sae_m256" in csv_out.read_text(encoding="utf-8")
