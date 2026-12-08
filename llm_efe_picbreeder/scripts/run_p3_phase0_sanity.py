@@ -1166,10 +1166,22 @@ def _render_markdown_report(summary: dict[str, Any]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Paper 3 Phase 0 live sanity gates on Gemma-3-1B and Gemma-2-2B.")
-    parser.add_argument("--num-threads", type=int, default=6)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_phase0_sanity.yaml"))
+    parser.add_argument("--num-threads", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--output-dir", type=str, default=str(OUT_DIR))
     args = parser.parse_args()
+    cfg_p = Path(args.config)
+    cfg: dict[str, Any] = {}
+    if cfg_p.exists():
+        import yaml
+        with open(cfg_p, "r", encoding="utf-8") as cf:
+            cfg = yaml.safe_load(cf) or {}
+    exp = cfg.get("experiment", {})
+    if args.num_threads is None:
+        args.num_threads = int(exp.get("num_threads", 6))
+    if args.seed is None:
+        args.seed = int(exp.get("seed", 42))
 
     t_start = time.perf_counter()
     try:
@@ -1243,8 +1255,12 @@ def main() -> None:
     }
 
     summary_path = out_dir / "summary.json"
-    with open(summary_path, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
+    tmp_summary = summary_path.with_suffix(".json.tmp")
+    with open(tmp_summary, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, allow_nan=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_summary, summary_path)
 
     report_md = _render_markdown_report(summary)
     report_path = out_dir / "PHASE0_SANITY_REPORT.md"

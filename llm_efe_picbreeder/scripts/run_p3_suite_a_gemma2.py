@@ -1901,29 +1901,51 @@ def generate_48tok_for_arm(
 
 @torch.no_grad()
 def _score_causal_nll_per_text(
-    model: nn.Module, tokenizer: Any, texts: Sequence[str], *, max_length: int = 96
+    model: nn.Module,
+    tokenizer: Any,
+    texts: Sequence[str],
+    *,
+    max_length: int = 96,
+    batch_size: int = 32,
 ) -> torch.Tensor:
+    """Compute per-text causal NLL with consistent BOS prepending, chunking, & short-seq masking (LG-14/LG-34)."""
+    if not texts:
+        return torch.empty((0,), dtype=torch.float32)
     pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id)
-    seqs = []
-    for t in texts:
-        ids = [int(x) for x in tokenizer.encode(str(t), add_special_tokens=False)][: max_length]
-        if len(ids) < 2:
-            ids = ids + [pad_id] * (2 - len(ids))
-        seqs.append(ids)
-    max_s = max(len(s) for s in seqs)
-    inp = torch.full((len(seqs), max_s), pad_id, dtype=torch.long)
-    att = torch.zeros((len(seqs), max_s), dtype=torch.long)
-    for i, s in enumerate(seqs):
-        inp[i, : len(s)] = torch.tensor(s, dtype=torch.long)
-        att[i, : len(s)] = 1
-    out = model(input_ids=inp, attention_mask=att, use_cache=False)
-    logits = out.logits[:, :-1, :].float()
-    tgts = inp[:, 1:]
-    mask = att[:, 1:].float()
-    tok_loss = F.cross_entropy(
-        logits.reshape(-1, logits.shape[-1]), tgts.reshape(-1), reduction="none"
-    ).reshape(len(seqs), -1)
-    return (tok_loss * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
+    bos_id = tokenizer.bos_token_id
+    out_chunks: list[torch.Tensor] = []
+    bs = max(1, int(batch_size))
+    for start in range(0, len(texts), bs):
+        batch = texts[start : start + bs]
+        seqs: list[list[int]] = []
+        real_lens: list[int] = []
+        for t in batch:
+            ids = [int(x) for x in tokenizer.encode(str(t), add_special_tokens=False)]
+            if bos_id is not None and (not ids or ids[0] != int(bos_id)):
+                ids = [int(bos_id)] + ids
+            ids = ids[: int(max_length)]
+            rlen = len(ids)
+            real_lens.append(rlen)
+            if rlen < 2:
+                ids = ids + [pad_id] * (2 - rlen)
+            seqs.append(ids)
+        max_s = max(len(s) for s in seqs)
+        inp = torch.full((len(seqs), max_s), pad_id, dtype=torch.long)
+        att = torch.zeros((len(seqs), max_s), dtype=torch.long)
+        loss_att = torch.zeros((len(seqs), max_s), dtype=torch.long)
+        for i, (s, rlen) in enumerate(zip(seqs, real_lens)):
+            inp[i, : len(s)] = torch.tensor(s, dtype=torch.long)
+            att[i, : len(s)] = 1
+            loss_att[i, :rlen] = 1
+        out = model(input_ids=inp, attention_mask=att, use_cache=False)
+        logits = out.logits[:, :-1, :].float()
+        tgts = inp[:, 1:]
+        mask = loss_att[:, 1:].float()
+        tok_loss = F.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]), tgts.reshape(-1), reduction="none"
+        ).reshape(len(seqs), -1)
+        out_chunks.append((tok_loss * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1.0))
+    return torch.cat(out_chunks, dim=0)
 
 
 @torch.no_grad()
@@ -2319,6 +2341,18 @@ def run_single_seed(
             tr_pooled[[i for i, s in enumerate(tr_full["skill_indices"]) if s == k]]
             for k in range(8)
         ]
+        # Per-token last-4 content residuals for CAST (matching Gemma-3 granularity — LG-14!)
+        pos_tok_by_skill: list[torch.Tensor] = []
+        h_tr_f = tr_c.hidden_at_hook.float()
+        cm_tr_b = tr_c.content_mask.bool()
+        for k in range(8):
+            toks_k = []
+            for i, s in enumerate(tr_full["skill_indices"]):
+                if s == k:
+                    v_toks = h_tr_f[i][cm_tr_b[i]]
+                    if int(v_toks.shape[0]) > 0:
+                        toks_k.append(v_toks[-4:])
+            pos_tok_by_skill.append(torch.cat(toks_k, dim=0) if toks_k else pos_res_by_skill[k])
     static_caa = StaticSteeringBaseline.fit_caa_directions(
         pos_res_by_skill, off_pooled, rho=rho_cal, cap_mode="smooth"
     )
@@ -2327,11 +2361,11 @@ def run_single_seed(
     )
     cond_cast = ConditionalCASTBaseline.fit_conditions(
         atom_bank.decoder_atoms,
-        pos_res_by_skill,
+        pos_tok_by_skill,
         off_d_c.hidden_at_hook[off_d_c.content_mask],
         whitening=w_hook,
-        off_quantile=0.92,
-        gamma_tilde=gamma_tilde,
+        off_quantile=0.95,
+        gamma_tilde=2.0 * gamma_tilde,
         rho=rho_cap,
         gate_mode="relu_excess",
     )
@@ -2450,7 +2484,7 @@ def run_single_seed(
         ("ufr_efe_graft", graft_efe, False, {**_from_mod(mod_efe, efe_active_params, max(efe_lay_diff, efe_diff_diff)), "evo_lift": res_efe["evo_lift"], "paraphrase_gap": abs(res_efe["evo_lift"])}),
         ("direct_goal_neat", graft_dir, False, {**_from_mod(mod_dir, dir_active_params, max(dir_lay_diff, dir_diff_diff)), "evo_lift": res_dir["evo_lift"], "paraphrase_gap": abs(res_dir["evo_lift"])}),
         ("static_caa", static_caa, True, _zero_mod(8 * runner.d_model, 8 * runner.d_model)),
-        ("static_sae_clamp", static_sae, True, _zero_mod(8, 8)),
+        ("static_sae_clamp", static_sae, True, _zero_mod(int(static_sae.directions.numel()), int(static_sae.directions.numel()))),
         ("conditional_cast", cond_cast, False, _zero_mod(8 * 16 + 8, 8 * 16 + 8)),
         ("dense_mlp_1216", dense_1216, False, _from_mod(mod_d1216, dense_1216.num_trainable_parameters(), 0.0)),
         ("dense_mlp_9220", dense_9220, False, _from_mod(mod_d9220, dense_9220.num_trainable_parameters(), 0.0)),
@@ -3285,17 +3319,33 @@ def write_markdown_report(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Paper 3 Tier-2 Gemma-2-2B Suite A (11 Arms, 5 Seeds)")
-    parser.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
+    parser.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_gemma2_2b_full.yaml"), help="YAML config providing default P3 hyperparameters")
+    parser.add_argument("--seeds", type=int, nargs="+", default=None)
     parser.add_argument("--outer-gens", type=int, default=16)
     parser.add_argument("--inner-gens", type=int, default=12)
     parser.add_argument("--inner-pop", type=int, default=44)
     parser.add_argument("--m-live", type=int, default=6)
     parser.add_argument("--baseline-steps", type=int, default=45)
-    parser.add_argument("--rho-cap", type=float, default=0.10)
-    parser.add_argument("--gen-max-new-tokens", type=int, default=48)
+    parser.add_argument("--rho-cap", type=float, default=None)
+    parser.add_argument("--gen-max-new-tokens", type=int, default=None)
     parser.add_argument("--resume", action="store_true", help="Resume from completed per-seed JSON checkpoints")
     parser.add_argument("--skip-final-audit", action="store_true", help="Skip cross-family audit & report (for quick single-seed probe)")
     args = parser.parse_args()
+    cfg_p = Path(args.config)
+    cfg: dict[str, Any] = {}
+    if cfg_p.exists():
+        import yaml
+        with open(cfg_p, "r", encoding="utf-8") as cf:
+            cfg = yaml.safe_load(cf) or {}
+    exp = cfg.get("experiment", {})
+    sa = cfg.get("suite_a", {})
+    gr = cfg.get("graft", {})
+    if args.seeds is None:
+        args.seeds = [int(s) for s in exp.get("seeds", DEFAULT_SEEDS)]
+    if args.rho_cap is None:
+        args.rho_cap = float(gr.get("rho", 0.10))
+    if args.gen_max_new_tokens is None:
+        args.gen_max_new_tokens = int(sa.get("gen_max_new_tokens", 48))
 
     t_all = time.perf_counter()
     OUT_DIR.mkdir(parents=True, exist_ok=True)

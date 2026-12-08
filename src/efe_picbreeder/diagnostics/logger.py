@@ -1,12 +1,103 @@
-"""Structured run logging: JSONL telemetry, lineage graph, and checkpointing."""
+"""Structured run logging: JSONL telemetry, lineage graph, and safe atomic checkpointing."""
 
 from __future__ import annotations
 
 import json
+import os
+import warnings
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import torch
+
+from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
+
+
+def serialize_population(population: Sequence[Any]) -> list[dict[str, Any]]:
+    """Serialize a list of ``Genome`` instances (or plain dicts) to plain dicts for safe saving."""
+    out: list[dict[str, Any]] = []
+    for item in population:
+        if isinstance(item, Genome):
+            out.append(item.to_dict())
+        elif isinstance(item, dict):
+            out.append(item)
+        else:
+            raise TypeError(f"Unsupported population entry type for serialization: {type(item).__name__}")
+    return out
+
+
+def deserialize_population(raw_pop: Sequence[Any]) -> list[Genome]:
+    """Deserialize a checkpoint ``population`` list (plain dicts or legacy ``Genome`` objects)."""
+    out: list[Genome] = []
+    for item in raw_pop:
+        if isinstance(item, Genome):
+            out.append(item)
+        elif isinstance(item, dict):
+            out.append(Genome.from_dict(item))
+        else:
+            raise TypeError(f"Unsupported population entry type in checkpoint: {type(item).__name__}")
+    return out
+
+
+def _legacy_safe_globals() -> list[Any]:
+    """Strict allowlist of project data classes permitted when loading legacy checkpoints."""
+    allowed: list[Any] = [Genome, NodeGene, ConnGene, NodeKind, frozenset]
+    try:
+        from efe_picbreeder.engine.branching_archive import NicheEntry
+
+        allowed.append(NicheEntry)
+    except Exception:
+        pass
+    try:
+        from efe_picbreeder.diagnostics.gallery import GenomeRecord
+
+        allowed.append(GenomeRecord)
+    except Exception:
+        pass
+    return allowed
+
+
+def safe_load_checkpoint(
+    path: str | Path,
+    *,
+    map_location: Any = "cpu",
+    allow_legacy_safe_globals: bool = True,
+    deserialize_genomes: bool = True,
+) -> dict[str, Any]:
+    """Load a PyTorch checkpoint safely with ``weights_only=True`` (VA-01).
+
+    1. First attempts pure ``torch.load(..., weights_only=True)`` (plain dicts/tensors).
+    2. If legacy pickled ``Genome``/``NicheEntry`` objects are present and
+       ``allow_legacy_safe_globals=True``, retries with ``weights_only=True`` inside a
+       strict ``torch.serialization.safe_globals(...)`` allowlist of project dataclasses
+       (still blocking arbitrary pickle code execution).
+    3. Converts dict-encoded ``payload["population"]`` entries back into ``Genome`` objects
+       when ``deserialize_genomes=True``.
+    """
+    ckpt_path = Path(path)
+    try:
+        payload = torch.load(ckpt_path, map_location=map_location, weights_only=True)
+    except Exception as first_exc:
+        if not allow_legacy_safe_globals:
+            raise
+        safe_ctx = getattr(torch.serialization, "safe_globals", None)
+        if safe_ctx is None:
+            raise first_exc
+        with safe_ctx(_legacy_safe_globals()):
+            payload = torch.load(ckpt_path, map_location=map_location, weights_only=True)
+
+    if isinstance(payload, dict) and deserialize_genomes:
+        raw_pop = payload.get("population")
+        if isinstance(raw_pop, (list, tuple)):
+            payload = dict(payload)
+            payload["population"] = deserialize_population(raw_pop)
+    return payload
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    tmp_path.write_text(text, encoding="utf-8")
+    os.replace(tmp_path, path)
 
 
 class RunLogger:
@@ -37,8 +128,10 @@ class RunLogger:
         self._lineage_records: list[dict[str, Any]] = []
 
         if config_dict is not None:
-            with (self.run_dir / "config.json").open("w", encoding="utf-8") as f:
-                json.dump(config_dict, f, indent=2, default=str)
+            _atomic_write_text(
+                self.run_dir / "config.json",
+                json.dumps(config_dict, indent=2, default=str),
+            )
 
     def log_generation(self, record: dict[str, Any]) -> None:
         """Append one generation's scalar metrics to ``metrics.jsonl``."""
@@ -52,34 +145,50 @@ class RunLogger:
             self.save_lineage()
 
     def save_lineage(self) -> None:
-        """Write full accumulated lineage records to ``lineage.json``."""
-        with self.lineage_path.open("w", encoding="utf-8") as f:
-            json.dump(self._lineage_records, f, indent=2, default=str)
+        """Atomically write full accumulated lineage records to ``lineage.json`` (VE-17)."""
+        _atomic_write_text(
+            self.lineage_path,
+            json.dumps(self._lineage_records, indent=2, default=str),
+        )
 
     @property
     def lineage(self) -> list[dict[str, Any]]:
         return self._lineage_records
 
     def save_checkpoint(self, generation: int, payload: dict[str, Any]) -> Path:
-        """Save a PyTorch checkpoint at ``checkpoints/gen_{generation:04d}.pt``."""
+        """Atomically save a safe plain-dict checkpoint at ``checkpoints/gen_{generation:04d}.pt``."""
         path = self.checkpoints_dir / f"gen_{generation:04d}.pt"
-        torch.save(payload, path)
+        safe_payload = dict(payload)
+        if "population" in safe_payload and isinstance(safe_payload["population"], (list, tuple)):
+            safe_payload["population"] = serialize_population(safe_payload["population"])
+        tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+        torch.save(safe_payload, tmp_path)
+        os.replace(tmp_path, path)
         return path
 
     def load_metrics(self) -> list[dict[str, Any]]:
-        """Read all logged generation records from ``metrics.jsonl``."""
+        """Read all valid logged generation records from ``metrics.jsonl`` (VE-17)."""
         if not self.metrics_path.exists():
             return []
         records: list[dict[str, Any]] = []
         with self.metrics_path.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    records.append(json.loads(line))
+            for line_no, line in enumerate(f, start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    records.append(json.loads(stripped))
+                except json.JSONDecodeError:
+                    warnings.warn(
+                        f"Ignoring malformed JSONL line {line_no} in {self.metrics_path}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    break
         return records
 
     def truncate_from_gen(self, start_gen: int) -> int:
-        """Remove any rows in ``metrics.jsonl`` with ``gen >= start_gen``.
+        """Remove any rows in ``metrics.jsonl`` with ``gen >= start_gen`` atomically.
 
         Called during ``--resume`` so resumed generations never duplicate existing
         JSONL entries. Returns the number of rows removed.
@@ -99,7 +208,6 @@ class RunLogger:
             kept.append(rec)
         removed = len(records) - len(kept)
         if removed > 0:
-            with self.metrics_path.open("w", encoding="utf-8") as f:
-                for rec in kept:
-                    f.write(json.dumps(rec, default=str) + "\n")
+            lines = "".join(json.dumps(rec, default=str) + "\n" for rec in kept)
+            _atomic_write_text(self.metrics_path, lines)
         return removed

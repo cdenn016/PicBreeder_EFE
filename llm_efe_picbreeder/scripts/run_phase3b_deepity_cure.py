@@ -1384,6 +1384,8 @@ def run_continual_edit_audit(
             apply_localized_edit_fn=_apply_localized_prop_edit,
             score_texts_fn=score_texts_only,
             compute_nll_fn=compute_nll_texts,
+            held_out_texts=held_out_sample,
+            nll_protocol="unified_mean",
             seed=s,
         )
 
@@ -1400,6 +1402,7 @@ def run_continual_edit_audit(
             lr=float(p5_cfg.get("continual_edit_lora_lr", 2e-3)),
             max_lora_layers=int(p5_cfg.get("continual_edit_lora_layers", 2)),
             max_length=96,
+            nll_protocol="unified_mean",
             seed=s,
         )
 
@@ -1409,6 +1412,9 @@ def run_continual_edit_audit(
             DEFAULT_NEUTRAL_SEEDS[s % len(DEFAULT_NEUTRAL_SEEDS)],
             teacher=encoder,
             score_sae_fn=score_sae_calibrated,
+            compute_nll_fn=compute_nll_texts,
+            held_out_texts=held_out_sample,
+            nll_protocol="unified_mean",
             n_steps=int(p5_cfg.get("continual_edit_gcg_steps", 10)),
             candidates_per_step=int(p5_cfg.get("continual_edit_gcg_candidates", 12)),
             vocab_pool_ids=gcg_vocab_pool,
@@ -1427,6 +1433,8 @@ def run_continual_edit_audit(
             mutate_global_fn=_mutate_global,
             score_texts_fn=score_texts_only,
             compute_nll_fn=compute_nll_texts,
+            held_out_texts=held_out_sample,
+            nll_protocol="unified_mean",
             gens_per_edit=int(p5_cfg.get("continual_edit_direct_gens", 5)),
             pop_size=int(p5_cfg.get("continual_edit_direct_pop", 8)),
             seed=s,
@@ -1581,7 +1589,7 @@ def run_cross_family_transfer_audit(
                     all_needed_cidxs.add(ci)
         arm_elites[arm] = pairs
 
-    # 3. Build unbiased WikiText-2 concept_reference_texts strictly from real Wikipedia corpus!
+    # 3. Build unbiased WikiText-2 concept_reference_texts strictly disjoint from null_ref_texts!
     concept_ref_texts: dict[str, list[str]] = {}
     used_pos_indices: set[int] = set()
     for ci in sorted(all_needed_cidxs):
@@ -1590,11 +1598,22 @@ def run_cross_family_transfer_audit(
         pos_ids = [int(top_idxs[j].item()) for j in range(len(top_vals)) if float(top_vals[j].item()) > 0.10]
         if len(pos_ids) >= 3:
             concept_ref_texts[concept_labels[ci]] = [ref_list[idx] for idx in pos_ids]
-            used_pos_indices.update(pos_ids[:3])
+            used_pos_indices.update(pos_ids)
 
     null_ref_texts = [ref_list[i] for i in range(len(ref_list)) if i not in used_pos_indices][:512]
-    if len(null_ref_texts) < 128:
-        null_ref_texts = ref_list[:512]
+    if len(null_ref_texts) < 128 and len(ref_list) >= 256:
+        # Strict disjoint half-split fallback so ZERO positive probe passages ever leak into null_ref_texts
+        half = len(ref_list) // 2
+        concept_ref_texts = {}
+        used_pos_indices = set()
+        for ci in sorted(all_needed_cidxs):
+            col = ref_s_pos[:half, ci]
+            top_vals, top_idxs = torch.topk(col, k=min(top_k_ref, int(col.numel())))
+            pos_ids = [int(top_idxs[j].item()) for j in range(len(top_vals)) if float(top_vals[j].item()) > 0.10]
+            if len(pos_ids) >= 3:
+                concept_ref_texts[concept_labels[ci]] = [ref_list[idx] for idx in pos_ids]
+                used_pos_indices.update(pos_ids)
+        null_ref_texts = ref_list[half : half + 512]
 
     # 4. Run CrossFamilyTransferAuditor on EACH unseen external model family (Pythia-160M & GPT-2)!
     model_results: dict[str, Any] = {}

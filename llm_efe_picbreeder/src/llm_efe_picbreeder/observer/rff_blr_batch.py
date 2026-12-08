@@ -14,6 +14,7 @@ refresh, paired with:
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -138,7 +139,7 @@ class WhitenedBatchRffBlrObserver:
                 r_nat=r_nat,
                 alpha_nat=alpha_nat,
             )
-            if jitter_var is not None:
+            if jitter_var is not None and self.rff.alpha_jit > 0.0:
                 alea = alea + self.rff.alpha_jit * jitter_var.to(
                     device=alea.device, dtype=torch.float64
                 ).clamp_min(0.0)
@@ -262,16 +263,51 @@ class WhitenedBatchRffBlrObserver:
         #   Sigma^(m+1) = Sigma^(m) - (v v^T)/(r + psi_p^T v)
         #   => G^(m+1)  = G^(m)     - (g_p g_p^T)/(r + G^(m)_{p,p}),  g_p = G^(m)_{:, p}
         # In-place BLAS rank-1 addr_ update -> zero allocations inside the M-step loop!
-        gram = (psi @ self.rff.covariance) @ psi.T  # (B, B)
+        finite_mask = (
+            torch.isfinite(psi).all(dim=-1)
+            & torch.isfinite(alea)
+            & (alea > 0.0)
+        )
+        if prag_t is not None:
+            finite_mask = finite_mask & torch.isfinite(prag_t)
+
+        psi_safe = torch.where(torch.isfinite(psi), psi, torch.zeros_like(psi))
+        alea_safe = torch.where(torch.isfinite(alea) & (alea > 0.0), alea, torch.ones_like(alea))
+
+        def _zscore_f64(v: torch.Tensor) -> torch.Tensor:
+            f_m = torch.isfinite(v)
+            if not bool(f_m.any().item()):
+                return torch.zeros_like(v)
+            fv = v[f_m]
+            sd = fv.std(unbiased=False)
+            if float(sd.item()) <= 1e-12:
+                out = torch.zeros_like(v)
+            else:
+                out = (v - fv.mean()) / sd
+            return torch.where(f_m, out, torch.full_like(out, float("-inf")))
+
+        gram = (psi_safe @ self.rff.covariance) @ psi_safe.T  # (B, B)
         gram = 0.5 * (gram + gram.T)
-        available = torch.ones(n_cand, dtype=torch.bool, device=self.device)
+        available = finite_mask.clone()
         selected: list[int] = []
         step_gains: list[float] = []
         neg_inf = float("-inf")
 
         for _ in range(k_pick):
+            if not bool(available.any().item()):
+                already = torch.zeros(n_cand, dtype=torch.bool, device=self.device)
+                if selected:
+                    already[torch.tensor(selected, dtype=torch.long, device=self.device)] = True
+                rem_fb = torch.nonzero(~already, as_tuple=False).reshape(-1)
+                if int(rem_fb.numel()) == 0:
+                    break
+                pick = int(rem_fb[0].item())
+                selected.append(pick)
+                step_gains.append(0.0)
+                continue
+
             epi_all = gram.diagonal().clamp_min(0.0)
-            bald_all = 0.5 * torch.log1p(epi_all / alea)
+            bald_all = 0.5 * torch.log1p(epi_all / alea_safe)
 
             if prag_t is None and not stochastic:
                 score_all = bald_all.masked_fill(~available, neg_inf)
@@ -284,12 +320,12 @@ class WhitenedBatchRffBlrObserver:
                 else:
                     prag_rem = prag_t.index_select(0, rem_idx)
                     score_rem = (
-                        float(lambda_epi) * zscore_1d(bald_rem).double()
-                        + float(lambda_prag) * zscore_1d(prag_rem).double()
+                        float(lambda_epi) * _zscore_f64(bald_rem)
+                        + float(lambda_prag) * _zscore_f64(prag_rem)
                     )
                 if stochastic and int(rem_idx.numel()) > 1:
                     logits = float(beta) * (
-                        zscore_1d(score_rem).double() if prag_t is None else score_rem
+                        _zscore_f64(score_rem) if prag_t is None else score_rem
                     )
                     u = torch.rand(
                         logits.shape, generator=gen, device=self.device, dtype=torch.float64
@@ -306,8 +342,8 @@ class WhitenedBatchRffBlrObserver:
 
             # Exact in-place rank-1 Woodbury / Schur downdate on G^(m)
             col = gram[:, pick].clone()  # (B,)
-            denom = float(alea[pick].item()) + float(col[pick].item())
-            if denom > 1e-12:
+            denom = float(alea_safe[pick].item()) + float(col[pick].item())
+            if denom > 1e-12 and math.isfinite(denom):
                 gram.addr_(col, col, alpha=-1.0 / denom)
 
         sel_t = torch.tensor(selected, dtype=torch.long, device=self.device)

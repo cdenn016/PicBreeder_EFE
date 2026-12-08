@@ -59,12 +59,24 @@ from efe_picbreeder.diagnostics.weight_space import (
 from efe_picbreeder.encoder.base import BaseEncoder
 
 
-def _mean_std(vals: Sequence[float]) -> tuple[float, float]:
-    n = len(vals)
+def _finite_mean(vals: Sequence[float]) -> float:
+    """Return arithmetic mean of finite values, or ``nan`` when no finite values exist (VE-09)."""
+    fin = [float(v) for v in vals if math.isfinite(v)]
+    if not fin:
+        return float("nan")
+    return float(sum(fin) / len(fin))
+
+
+def _mean_std(vals: Sequence[float], empty_val: float = 0.0) -> tuple[float, float]:
+    fin = [float(v) for v in vals if math.isfinite(v)]
+    n = len(fin)
     if n == 0:
-        return 0.0, 0.0
-    m = sum(vals) / n
-    var = sum((v - m) ** 2 for v in vals) / n
+        return float(empty_val), float(empty_val)
+    m = sum(fin) / n
+    if n > 1:
+        var = sum((v - m) ** 2 for v in fin) / (n - 1)
+    else:
+        var = 0.0
     return float(m), float(math.sqrt(max(var, 0.0)))
 
 
@@ -102,6 +114,7 @@ class LayerNeuronSpec:
     neat_node_id: int
     is_novel: bool
     activation_id: int
+    is_output: bool = False
 
 
 class LayerizedCPPN(nn.Module):
@@ -177,14 +190,20 @@ class LayerizedCPPN(nn.Module):
 
         self.num_layers: int = len(self.layers)
 
-        # Register per-layer activation groups and inverse permutations as buffers
+        # Register per-layer activation groups, novel masks, and non-output masks as buffers
         self._layer_act_groups: list[list[tuple[int, str]]] = []
         self._layer_inv_perm_names: list[str | None] = []
         for idx in range(self.num_layers):
             aids = self._layer_act_ids_list[idx].to(dtype=torch.long)
             nov = self._is_novel_mask_list[idx].to(dtype=torch.bool)
+            # VE-03: Track which slots in layer (idx + 1) belong to non-output nodes
+            non_out = torch.tensor(
+                [not spec.is_output for spec in self.layer_specs[idx + 1]],
+                dtype=torch.bool,
+            )
             self.register_buffer(f"_act_ids_{idx}", aids)
             self.register_buffer(f"_is_novel_{idx}", nov)
+            self.register_buffer(f"_is_non_output_{idx}", non_out)
 
             unique_acts = sorted(set(aids.tolist()))
             if len(unique_acts) == 1:
@@ -214,9 +233,17 @@ class LayerizedCPPN(nn.Module):
         return [getattr(self, f"_is_novel_{idx}") for idx in range(self.num_layers)]
 
     @property
+    def hidden_is_non_output_masks(self) -> list[torch.Tensor]:
+        """Per-layer boolean masks for hidden layers ``1 .. L-1`` excluding early outputs (VE-03)."""
+        return [getattr(self, f"_is_non_output_{idx}") for idx in range(max(0, self.num_layers - 1))]
+
+    @property
     def hidden_is_novel_masks(self) -> list[torch.Tensor]:
-        """Per-layer boolean novel-neuron masks for hidden layers ``1 .. L-1``."""
-        return [getattr(self, f"_is_novel_{idx}") for idx in range(max(0, self.num_layers - 1))]
+        """Per-layer boolean novel-neuron masks for hidden layers ``1 .. L-1`` (excluding early outputs)."""
+        return [
+            getattr(self, f"_is_novel_{idx}") & getattr(self, f"_is_non_output_{idx}")
+            for idx in range(max(0, self.num_layers - 1))
+        ]
 
     @property
     def layer_act_ids(self) -> list[torch.Tensor]:
@@ -285,7 +312,7 @@ class LayerizedCPPN(nn.Module):
 
         # Hidden layers 1 .. L-1: real NEAT nodes born at depth l, followed by
         # identity pass-throughs for nodes born at depth < l still needed at > l
-        # (including early outputs carried to layer L).
+        # (including early outputs carried to layer L, explicitly tagged is_output=True).
         for l_idx in range(1, L):
             specs_l: list[LayerNeuronSpec] = []
             # Real NEAT nodes at depth l_idx (hidden nodes + any early output nodes)
@@ -296,6 +323,7 @@ class LayerizedCPPN(nn.Module):
                             neat_node_id=nid,
                             is_novel=True,
                             activation_id=genome.nodes[nid].activation_id,
+                            is_output=(nid in out_set),
                         )
                     )
             # Identity pass-throughs for skip connections and early outputs
@@ -307,6 +335,7 @@ class LayerizedCPPN(nn.Module):
                                 neat_node_id=nid,
                                 is_novel=False,
                                 activation_id=identity_id,
+                                is_output=(nid in out_set),
                             )
                         )
             layer_specs.append(specs_l)
@@ -320,6 +349,7 @@ class LayerizedCPPN(nn.Module):
                         neat_node_id=oid,
                         is_novel=True,
                         activation_id=genome.nodes[oid].activation_id,
+                        is_output=True,
                     )
                 )
             else:
@@ -329,6 +359,7 @@ class LayerizedCPPN(nn.Module):
                         neat_node_id=oid,
                         is_novel=False,
                         activation_id=identity_id,
+                        is_output=True,
                     )
                 )
         layer_specs.append(final_specs)
@@ -425,7 +456,7 @@ class LayerizedCPPN(nn.Module):
             - ``rgb``: tensor of shape ``(1, 3, H, W)`` in ``[0, 1]``.
         """
         size = self.renderer.cfg.render_size if render_size is None else render_size
-        h = self.renderer._get_grid(size)  # (H*W, 4)
+        h = self.renderer._get_grid(size)[:, : self.num_inputs]  # (H*W, num_inputs)
 
         hidden_maps: list[torch.Tensor] = []
         for idx, layer in enumerate(self.layers):
@@ -441,7 +472,7 @@ class LayerizedCPPN(nn.Module):
     def forward(self, render_size: int | None = None) -> torch.Tensor:
         """Render the layerized dense MLP to an RGB image ``(1, 3, H, W)`` in ``[0, 1]``."""
         size = self.renderer.cfg.render_size if render_size is None else render_size
-        h = self.renderer._get_grid(size)
+        h = self.renderer._get_grid(size)[:, : self.num_inputs]
         for idx, layer in enumerate(self.layers):
             h = self._apply_layer_activation(idx, layer(h))
         raw_out = h.transpose(0, 1).reshape(1, self.num_outputs, size, size)
@@ -583,7 +614,7 @@ class ReLUCPPN(nn.Module):
     ) -> tuple[list[torch.Tensor], torch.Tensor, torch.Tensor]:
         """Run forward pass returning ``(hidden_layer_maps, raw_out_map, rgb)``."""
         size = self.renderer.cfg.render_size if render_size is None else render_size
-        h = self.renderer._get_grid(size)
+        h = self.renderer._get_grid(size)[:, : self.num_inputs]
         hidden_maps: list[torch.Tensor] = []
         for idx, layer in enumerate(self.layers):
             h = layer(h)
@@ -597,7 +628,7 @@ class ReLUCPPN(nn.Module):
     def forward(self, render_size: int | None = None) -> torch.Tensor:
         """Render the ReLU MLP to an RGB image ``(1, 3, H, W)`` in ``[0, 1]``."""
         size = self.renderer.cfg.render_size if render_size is None else render_size
-        h = self.renderer._get_grid(size)
+        h = self.renderer._get_grid(size)[:, : self.num_inputs]
         for idx, layer in enumerate(self.layers):
             h = layer(h)
             if idx < self.num_layers - 1:
@@ -1105,7 +1136,7 @@ def sweep_layer_column(
     num_pixels = size * size
 
     # 1. Prefix pass ONCE (B = 1) through layers 0 .. layer_idx - 1
-    h = model.renderer._get_grid(size)
+    h = model.renderer._get_grid(size)[:, : model.num_inputs]
     if h.device != dev or h.dtype != dtype:
         h = h.to(device=dev, dtype=dtype)
     for idx in range(layer_idx):
@@ -1121,21 +1152,16 @@ def sweep_layer_column(
     chunk_size = max(1, min(num_steps, int(max_chunk_elements) // elems_per_step))
 
     base_w = layer.weight.detach()  # (out_dim, in_dim)
-    orig_col = base_w[:, col_idx]   # (out_dim,)
-    bias_row = layer.bias.detach().view(1, 1, out_dim)
-    u_row = u.unsqueeze(0)          # (1, out_dim)
+    # VE-22: Rank-1 update F.linear(h, W, b) + delta * (h[:, col] @ u^T) avoids C full GEMMs
+    base_pre = F.linear(h, base_w, layer.bias.detach())  # (P, out_dim)
+    h_col_u = h[:, col_idx : col_idx + 1] * u.unsqueeze(0)  # (P, out_dim)
 
     frame_chunks: list[torch.Tensor] = []
     for start in range(0, num_steps, chunk_size):
         d_chunk = delta_t[start : start + chunk_size]  # (C,)
         c = int(d_chunk.numel())
 
-        # Exact perturbed weight batch W_batch[s] = W + delta_s * u @ e_col^T
-        W_batch = base_w.unsqueeze(0).expand(c, out_dim, in_dim).clone()
-        W_batch[:, :, col_idx] = orig_col.unsqueeze(0) + d_chunk.unsqueeze(1) * u_row
-
-        h_exp = h.unsqueeze(0).expand(c, num_pixels, in_dim)
-        pre = torch.bmm(h_exp, W_batch.transpose(1, 2)) + bias_row  # (C, P, out_dim)
+        pre = base_pre.unsqueeze(0) + d_chunk.view(c, 1, 1) * h_col_u.unsqueeze(0)  # (C, P, out_dim)
         h_s = pre.reshape(c * num_pixels, out_dim)
 
         if is_layerized:
@@ -1349,11 +1375,11 @@ def run_layer_column_sweeps(
     m_bcorr, _ = _mean_std([x.mean_sweep_bilat_corr for x in per_sweep])
     active_sweeps = [x for x in per_sweep if x.is_active]
     n_active = len(active_sweeps)
-    act_str, _ = _mean_std([x.path_straightness for x in active_sweeps])
-    act_jit, _ = _mean_std([x.mid_sweep_jitter for x in active_sweeps])
-    act_id, _ = _mean_std([x.min_identity_retention for x in active_sweeps])
-    act_spres, _ = _mean_std([x.sym_preservation for x in active_sweeps])
-    act_sym, _ = _mean_std([x.mean_sweep_sym_energy for x in active_sweeps])
+    act_str, _ = _mean_std([x.path_straightness for x in active_sweeps], empty_val=float("nan"))
+    act_jit, _ = _mean_std([x.mid_sweep_jitter for x in active_sweeps], empty_val=float("nan"))
+    act_id, _ = _mean_std([x.min_identity_retention for x in active_sweeps], empty_val=float("nan"))
+    act_spres, _ = _mean_std([x.sym_preservation for x in active_sweeps], empty_val=float("nan"))
+    act_sym, _ = _mean_std([x.mean_sweep_sym_energy for x in active_sweeps], empty_val=float("nan"))
 
     return LayerColumnSweepReport(
         num_sweeps=len(per_sweep),
@@ -1545,11 +1571,28 @@ def extract_layer_maps_and_pca(
         deduplicating maps with ``|rho| > corr_threshold`` (default ``0.98``).
     """
     size = renderer.cfg.render_size if render_size is None else render_size
-    grid = renderer._get_grid(size).detach().float().cpu()  # (P, 4)
+    grid = renderer._get_grid(size)[:, : renderer.cfg.num_inputs].detach().float().cpu()
     input_maps = grid.transpose(0, 1).reshape(renderer.cfg.num_inputs, size, size)
 
     raw_hidden_dev, raw_out_dev, rgb_dev = model.forward_with_activations(render_size=size)
-    raw_layer_maps = [m.detach().float().cpu() for m in raw_hidden_dev]
+    raw_hidden_all = [m.detach().float().cpu() for m in raw_hidden_dev]
+
+    # VE-03: Exclude early output nodes (and their pass-throughs) from hidden-layer diagnostics
+    non_out_masks: list[torch.Tensor] | None = (
+        [m.detach().cpu() for m in model.hidden_is_non_output_masks]
+        if hasattr(model, "hidden_is_non_output_masks")
+        else None
+    )
+    if non_out_masks is not None:
+        raw_layer_maps = [m[mask] for m, mask in zip(raw_hidden_all, non_out_masks)]
+        struct_masks = [
+            m.detach().cpu()[mask].clone()
+            for m, mask in zip(model.hidden_is_novel_masks, non_out_masks)
+        ]
+    else:
+        raw_layer_maps = raw_hidden_all
+        struct_masks = [m.detach().cpu().clone() for m in model.hidden_is_novel_masks]
+
     output_raw_maps = raw_out_dev.detach().float().cpu()
     rgb_image = rgb_dev.squeeze(0).detach().float().cpu()
 
@@ -1567,6 +1610,13 @@ def extract_layer_maps_and_pca(
     num_pixels = size * size
     for lmap in raw_layer_maps:
         w_l = int(lmap.shape[0])
+        if w_l == 0:
+            per_layer_raw_sym.append(float("nan"))
+            pca_layer_maps.append(torch.empty((0, size, size), dtype=torch.float32))
+            per_layer_evr.append([])
+            per_layer_pca_sym.append(float("nan"))
+            continue
+
         # Raw neuron bilateral symmetry
         l_raw_syms: list[float] = []
         for j in range(w_l):
@@ -1577,13 +1627,14 @@ def extract_layer_maps_and_pca(
             l_raw_syms.append(es)
             if var_h > active_var_eps:
                 raw_active_syms.append(es)
-        per_layer_raw_sym.append(sum(l_raw_syms) / max(1, len(l_raw_syms)))
+        per_layer_raw_sym.append(_finite_mean(l_raw_syms))
 
-        # Orthonormal PCA on centered (P, w_l) activations
+        # Orthonormal PCA on centered (P, w_l) activations (VE-09: handle w_l > num_pixels)
         X = lmap.reshape(w_l, num_pixels).transpose(0, 1).double()  # (P, w_l)
         Xc = X - X.mean(dim=0, keepdim=True)
         U, S, _Vh = torch.linalg.svd(Xc, full_matrices=False)
-        Z = (U * S.unsqueeze(0)).float()  # (P, w_l)
+        k_pc = int(S.shape[0])  # min(P, w_l)
+        Z = (U * S.unsqueeze(0)).float()  # (P, k_pc)
 
         # Sign canonicalization for deterministic visualization
         if Z.numel() > 0:
@@ -1592,7 +1643,7 @@ def extract_layer_maps_and_pca(
             signs = torch.where(signs == 0.0, torch.ones_like(signs), signs)
             Z = Z * signs.unsqueeze(0)
 
-        pca_maps_l = Z.transpose(0, 1).reshape(w_l, size, size)
+        pca_maps_l = Z.transpose(0, 1).reshape(k_pc, size, size)
         pca_layer_maps.append(pca_maps_l)
 
         ev = (S.pow(2) / float(num_pixels)).float()
@@ -1600,14 +1651,14 @@ def extract_layer_maps_and_pca(
         if ev_sum > 1e-12:
             evr = (ev / ev_sum).tolist()
         else:
-            evr = [0.0] * w_l
+            evr = [0.0] * k_pc
         per_layer_evr.append([float(v) for v in evr])
 
         # PCA-basis bilateral symmetry (active components & variance-weighted)
         l_pca_active: list[float] = []
         l_weighted_num = 0.0
         l_weighted_den = 0.0
-        for j in range(w_l):
+        for j in range(k_pc):
             pmap = pca_maps_l[j]
             var_p = float(pmap.var(unbiased=False).item())
             es_p = _map_bilateral_symmetry_energy(pmap, eps=eps)
@@ -1616,9 +1667,7 @@ def extract_layer_maps_and_pca(
                 l_pca_active.append(es_p)
                 l_weighted_num += var_p * es_p
                 l_weighted_den += var_p
-        per_layer_pca_sym.append(
-            sum(l_pca_active) / len(l_pca_active) if l_pca_active else 0.0
-        )
+        per_layer_pca_sym.append(_finite_mean(l_pca_active))
         if l_weighted_den > 0.0:
             pca_layer_weighted_syms.append(l_weighted_num / l_weighted_den)
 
@@ -1642,7 +1691,6 @@ def extract_layer_maps_and_pca(
             if bool(nmask[j].item()):
                 raw_novel_syms.append(_map_bilateral_symmetry_energy(lmap[j], eps=eps))
 
-    struct_masks = [m.detach().cpu().clone() for m in model.hidden_is_novel_masks]
     num_structural_novel = sum(int(m.sum().item()) for m in struct_masks)
     total_hidden = sum(int(m.shape[0]) for m in raw_layer_maps)
     out_sym, out_raw_mse = _rgb_bilateral_symmetry_energy(rgb_image, eps=eps)
@@ -1657,13 +1705,11 @@ def extract_layer_maps_and_pca(
         novel_map_fraction=float(num_novel_maps / max(1, total_hidden)),
         num_novel_pca_maps=num_novel_pca_maps,
         corr_threshold=float(corr_threshold),
-        raw_hidden_sym_energy=float(sum(raw_all_syms) / max(1, len(raw_all_syms))),
-        raw_active_hidden_sym_energy=float(sum(raw_active_syms) / max(1, len(raw_active_syms))),
-        raw_novel_hidden_sym_energy=float(sum(raw_novel_syms) / max(1, len(raw_novel_syms))),
-        pca_active_hidden_sym_energy=float(sum(pca_active_syms) / max(1, len(pca_active_syms))),
-        pca_weighted_hidden_sym_energy=float(
-            sum(pca_layer_weighted_syms) / max(1, len(pca_layer_weighted_syms))
-        ),
+        raw_hidden_sym_energy=_finite_mean(raw_all_syms),
+        raw_active_hidden_sym_energy=_finite_mean(raw_active_syms),
+        raw_novel_hidden_sym_energy=_finite_mean(raw_novel_syms),
+        pca_active_hidden_sym_energy=_finite_mean(pca_active_syms),
+        pca_weighted_hidden_sym_energy=_finite_mean(pca_layer_weighted_syms),
         output_sym_energy=out_sym,
         output_raw_sym_mse=out_raw_mse,
         per_layer_raw_sym=per_layer_raw_sym,

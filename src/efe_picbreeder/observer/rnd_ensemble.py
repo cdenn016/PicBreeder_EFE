@@ -32,20 +32,35 @@ if TYPE_CHECKING:
     from efe_picbreeder.encoder.base import EncodedBatch
 
 
+class _ScaleInput(nn.Module):
+    """Constant coordinate rescaling so unit-sphere inputs have O(1) per-dim variance."""
+
+    def __init__(self, scale: float) -> None:
+        super().__init__()
+        self.scale = float(scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * self.scale
+
+
 def _make_frozen_mlp(
     in_dim: int,
     hidden_dim: int,
     out_dim: int,
     gen: torch.Generator,
 ) -> nn.Sequential:
+    scale_in = _ScaleInput(math.sqrt(max(1, int(in_dim))))
     l1 = nn.Linear(in_dim, hidden_dim)
     l2 = nn.Linear(hidden_dim, out_dim)
+    # Match row norm across in_dim vs hidden_dim so unit-sphere inputs yield O(1) output variance
+    l1_gain = math.sqrt(2.0 * max(1.0, float(hidden_dim) / float(max(1, in_dim))))
+    l2_gain = math.sqrt(max(1.0, float(out_dim) / float(max(1, hidden_dim))))
     with torch.no_grad():
-        nn.init.orthogonal_(l1.weight, gain=math.sqrt(2.0), generator=gen)
+        nn.init.orthogonal_(l1.weight, gain=l1_gain, generator=gen)
         nn.init.zeros_(l1.bias)
-        nn.init.orthogonal_(l2.weight, gain=1.0, generator=gen)
+        nn.init.orthogonal_(l2.weight, gain=l2_gain, generator=gen)
         nn.init.zeros_(l2.bias)
-    net = nn.Sequential(l1, nn.GELU(), l2)
+    net = nn.Sequential(scale_in, l1, nn.GELU(), l2)
     for p in net.parameters():
         p.requires_grad_(False)
     return net
@@ -66,28 +81,37 @@ class _HeteroscedasticMember(nn.Module):
         init_log_var: float = math.log(0.05),
     ) -> None:
         super().__init__()
-        self.out_dim = out_dim
-        self.alpha_prior = alpha_prior
-        self.log_var_min = log_var_min
-        self.log_var_max = log_var_max
+        self.in_dim = int(in_dim)
+        self.out_dim = int(out_dim)
+        self.alpha_prior = float(alpha_prior)
+        self.log_var_min = float(log_var_min)
+        self.log_var_max = float(log_var_max)
 
         self.prior = _make_frozen_mlp(in_dim, hidden_dim, out_dim, gen)
 
+        scale_in = _ScaleInput(math.sqrt(max(1, int(in_dim))))
         l1 = nn.Linear(in_dim, hidden_dim)
         l2 = nn.Linear(hidden_dim, hidden_dim)
         head = nn.Linear(hidden_dim, 2 * out_dim)
+        l1_gain = math.sqrt(2.0 * max(1.0, float(hidden_dim) / float(max(1, in_dim))))
         with torch.no_grad():
-            nn.init.orthogonal_(l1.weight, gain=math.sqrt(2.0), generator=gen)
+            nn.init.orthogonal_(l1.weight, gain=l1_gain, generator=gen)
             nn.init.zeros_(l1.bias)
             nn.init.orthogonal_(l2.weight, gain=math.sqrt(2.0), generator=gen)
             nn.init.zeros_(l2.bias)
             nn.init.orthogonal_(head.weight, gain=0.1, generator=gen)
             nn.init.zeros_(head.bias)
-            # Initialize log-variance bias from configured sigma0_sq (clamped to valid range)
-            clamped_init = max(log_var_min, min(log_var_max, float(init_log_var)))
-            head.bias[out_dim:].fill_(clamped_init)
+            # Initialize smooth sigmoid log-variance bias to match init_log_var
+            span = self.log_var_max - self.log_var_min
+            if span > 1e-8:
+                p_init = (float(init_log_var) - self.log_var_min) / span
+                p_init = max(1e-4, min(1.0 - 1e-4, p_init))
+                raw_init = math.log(p_init / (1.0 - p_init))
+            else:
+                raw_init = 0.0
+            head.bias[out_dim:].fill_(raw_init)
 
-        self.net = nn.Sequential(l1, nn.GELU(), l2, nn.GELU(), head)
+        self.net = nn.Sequential(scale_in, l1, nn.GELU(), l2, nn.GELU(), head)
 
         # Store frozen anchor snapshot theta_{k,0}
         self._anchor_names: list[str] = []
@@ -102,7 +126,10 @@ class _HeteroscedasticMember(nn.Module):
         with torch.no_grad():
             prior_mu = self.prior(z)
         mu = delta_mu + self.alpha_prior * prior_mu
-        log_var = raw_log_var.clamp(min=self.log_var_min, max=self.log_var_max)
+        # Smooth bounded log-variance avoids zero-gradient dead zones of hard clamp()
+        log_var = self.log_var_min + (self.log_var_max - self.log_var_min) * torch.sigmoid(
+            raw_log_var
+        )
         return mu, log_var
 
     def anchor_penalty(self) -> torch.Tensor:
@@ -142,6 +169,12 @@ class RndEnsembleObserver(BaseObserver):
             raise ValueError(f"ensemble_size must be >= 2, got {ensemble_size}")
         if sigma0_sq <= 0.0:
             raise ValueError(f"sigma0_sq must be positive, got {sigma0_sq}")
+        if sigma_min_sq <= 0.0 or sigma_max_sq < sigma_min_sq:
+            raise ValueError(
+                f"Expected 0 < sigma_min_sq <= sigma_max_sq, got ({sigma_min_sq}, {sigma_max_sq})"
+            )
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
 
         self.embed_dim = int(embed_dim)
         self.hidden_dim = int(hidden_dim)
@@ -204,7 +237,16 @@ class RndEnsembleObserver(BaseObserver):
         """Compute moment-matched Gaussian BALD upper bound I_t^UB(o_i; theta)."""
         out_device = batch.embeddings.device
         out_dtype = batch.embeddings.dtype
-        z = batch.embeddings.to(device=self.device, dtype=torch.float32)
+        z_raw = batch.embeddings.to(device=self.device, dtype=torch.float32)
+        valid_mask = torch.isfinite(z_raw).all(dim=-1)
+        z = torch.where(valid_mask.unsqueeze(-1), z_raw, torch.zeros_like(z_raw))
+
+        jv_clean: torch.Tensor | None = None
+        if self.alpha_jit > 0.0 and batch.jitter_var is not None:
+            jv_raw = batch.jitter_var.to(device=self.device, dtype=torch.float32)
+            valid_jv = torch.isfinite(jv_raw)
+            valid_mask = valid_mask & valid_jv
+            jv_clean = torch.where(valid_jv, jv_raw, torch.ones_like(jv_raw)).clamp_min(0.0)
 
         means_list: list[torch.Tensor] = []
         vars_list: list[torch.Tensor] = []
@@ -217,24 +259,34 @@ class RndEnsembleObserver(BaseObserver):
         means = torch.stack(means_list, dim=0)  # (K, B, m)
         variances = torch.stack(vars_list, dim=0)  # (K, B, m)
 
-        if self.alpha_jit > 0.0 and batch.jitter_var is not None:
-            jv = batch.jitter_var.to(device=self.device, dtype=torch.float32).clamp_min(0.0)
-            variances = variances + self.alpha_jit * jv.view(1, -1, 1)
+        if jv_clean is not None:
+            # With sqrt(in_dim) input scaling, per-output-dim jitter variance matches
+            # empirical jv = mean_v ||z_v - z_bar||_2^2 in O(1) units without double-counting.
+            variances = variances + self.alpha_jit * jv_clean.view(1, -1, 1)
 
         # Law of Total Variance requires population variance (unbiased=False, 1/K)
         epi_var = means.var(dim=0, unbiased=False)  # (B, m)
         alea_var = variances.mean(dim=0)            # (B, m)
-        mean_log_var = torch.log(variances).mean(dim=0)  # (B, m)
+        mean_log_var = torch.log(variances.clamp_min(1e-12)).mean(dim=0)  # (B, m)
 
         # Moment-matched BALD upper bound:
         # 0.5 * sum_j [ log(sigma^2_{epi,j} + sigma^2_{alea,j}) - (1/K) sum_k log(sigma^2_{k,j}) ]
-        bald_per_dim = 0.5 * (torch.log(epi_var + alea_var) - mean_log_var)
+        bald_per_dim = 0.5 * (torch.log((epi_var + alea_var).clamp_min(1e-12)) - mean_log_var)
         bald = bald_per_dim.sum(dim=-1).clamp_min(0.0)  # (B,)
+        epi_mean = epi_var.mean(dim=-1)
+        alea_mean = alea_var.mean(dim=-1)
+
+        if not bool(valid_mask.all().item()):
+            bald = torch.where(valid_mask, bald, torch.full_like(bald, float("-inf")))
+            epi_mean = torch.where(valid_mask, epi_mean, torch.zeros_like(epi_mean))
+            alea_mean = torch.where(
+                valid_mask, alea_mean, torch.full_like(alea_mean, self.sigma_max_sq)
+            )
 
         return ObserverScores(
             score=bald.to(device=out_device, dtype=out_dtype),
-            epistemic=epi_var.mean(dim=-1).to(device=out_device, dtype=out_dtype),
-            aleatoric=alea_var.mean(dim=-1).to(device=out_device, dtype=out_dtype),
+            epistemic=epi_mean.to(device=out_device, dtype=out_dtype),
+            aleatoric=alea_mean.to(device=out_device, dtype=out_dtype),
         )
 
     def update(
@@ -248,40 +300,86 @@ class RndEnsembleObserver(BaseObserver):
         if selected.embeddings.shape[0] == 0:
             return {"ensemble_loss": 0.0, "replay_size": float(len(self.replay))}
 
-        new_z = selected.embeddings.detach()
-        new_views = (
+        raw_z = selected.embeddings.detach()
+        raw_views = (
             selected.view_embeddings.detach()
             if selected.view_embeddings is not None
             else None
         )
 
-        total_loss = 0.0
+        # VC-05: Filter non-finite inputs before training and before replay.add()
+        valid_mask = torch.isfinite(raw_z).all(dim=-1)
+        if raw_views is not None:
+            valid_mask = valid_mask & torch.isfinite(raw_views).reshape(raw_views.shape[0], -1).all(dim=-1)
+        if not bool(valid_mask.all().item()):
+            new_z = raw_z[valid_mask]
+            new_views = raw_views[valid_mask] if raw_views is not None else None
+        else:
+            new_z = raw_z
+            new_views = raw_views
+
+        if new_z.shape[0] == 0:
+            return {"ensemble_loss": 0.0, "replay_size": float(len(self.replay))}
+
+        # VC-02: Avoid double-counting spatial jitter between update() and score().
+        # When alpha_jit > 0, explicit empirical jitter variance is added in score(),
+        # so members train cleanly against base/mean embeddings f*(z_bar).
+        # When alpha_jit == 0, members learn heteroscedastic view noise from random views.
+        use_view_targets = (self.alpha_jit <= 0.0) and (new_views is not None)
+
+        # VC-18: Pre-stage new winners once outside the update_steps loop to eliminate
+        # redundant per-step GPU->CPU->GPU transfers.
+        can_sample_on_device = (not self.use_replay) or (len(self.replay) == 0)
+        if can_sample_on_device:
+            new_z_dev = new_z.to(device=self.device, dtype=torch.float32)
+            new_views_dev = (
+                new_views.to(device=self.device, dtype=torch.float32)
+                if (use_view_targets and new_views is not None)
+                else None
+            )
+            new_z_cpu = None
+            new_views_cpu = None
+        else:
+            new_z_dev = None
+            new_views_dev = None
+            new_z_cpu = new_z.to(device="cpu", dtype=torch.float32)
+            new_views_cpu = (
+                new_views.to(device="cpu", dtype=torch.float32)
+                if (use_view_targets and new_views is not None)
+                else None
+            )
+
+        total_loss_t = torch.zeros((), device=self.device, dtype=torch.float32)
+        valid_member_steps = 0
         for member in self.members:
             member.train()
 
         for _ in range(self.update_steps):
-            if self.use_replay:
+            if can_sample_on_device:
+                assert new_z_dev is not None
+                idx_new = torch.randint(
+                    0, new_z_dev.shape[0], (self.batch_size,), generator=self._sample_gen
+                ).to(self.device)
+                mb_z = new_z_dev.index_select(0, idx_new)
+                mb_views = (
+                    new_views_dev.index_select(0, idx_new)
+                    if new_views_dev is not None
+                    else None
+                )
+            else:
+                assert new_z_cpu is not None
                 mb_z, mb_views = self.replay.sample_stratified(
-                    new_embeddings=new_z,
-                    new_view_embeddings=new_views,
+                    new_embeddings=new_z_cpu,
+                    new_view_embeddings=new_views_cpu,
                     batch_size=self.batch_size,
                     new_fraction=self.new_fraction,
                     device=self.device,
                 )
-            else:
-                mb_z, mb_views = self.replay.sample_stratified(
-                    new_embeddings=new_z,
-                    new_view_embeddings=new_views,
-                    batch_size=self.batch_size,
-                    new_fraction=1.0,
-                    device=self.device,
-                )
+                mb_z = mb_z.to(device=self.device, dtype=torch.float32)
 
-            mb_z = mb_z.to(device=self.device, dtype=torch.float32)
-
-            # Construct RND target y = f*(z(T(o))) using a random view when available
+            # Construct RND target y = f*(target_in)
             with torch.no_grad():
-                if mb_views is not None:
+                if use_view_targets and mb_views is not None:
                     mb_views_f = mb_views.to(device=self.device, dtype=torch.float32)
                     num_views = mb_views_f.shape[1]
                     v_idx = torch.randint(
@@ -294,9 +392,9 @@ class RndEnsembleObserver(BaseObserver):
                     target_in = mb_z
                 y_target = self.target_net(target_in)  # (B_mb, m)
 
-            step_loss = 0.0
-            for member, opt in zip(self.members, self.optimizers):
-                opt.zero_grad(set_to_none=True)
+            # Compute per-member losses and guard optimizer.step() on finiteness (VC-05, VC-18)
+            losses: list[torch.Tensor] = []
+            for member in self.members:
                 mu, log_var = member(mb_z)
                 var = torch.exp(log_var)
 
@@ -308,19 +406,42 @@ class RndEnsembleObserver(BaseObserver):
                 loss = nll_per_dim.sum(dim=-1).mean()
                 if self.lambda_anc > 0.0:
                     loss = loss + self.lambda_anc * member.anchor_penalty()
+                losses.append(loss)
 
-                loss.backward()
-                opt.step()
-                step_loss += float(loss.item())
-
-            total_loss += step_loss / self.ensemble_size
+            loss_stack = torch.stack(losses)
+            if bool(torch.isfinite(loss_stack).all().item()):
+                for member, opt, loss in zip(self.members, self.optimizers, losses):
+                    opt.zero_grad(set_to_none=True)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(member.net.parameters(), max_norm=10.0)
+                    opt.step()
+                total_loss_t = total_loss_t + loss_stack.detach().sum()
+                valid_member_steps += self.ensemble_size
+            else:
+                for member, opt, loss in zip(self.members, self.optimizers, losses):
+                    if bool(torch.isfinite(loss).item()):
+                        opt.zero_grad(set_to_none=True)
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(member.net.parameters(), max_norm=10.0)
+                        opt.step()
+                        total_loss_t = total_loss_t + loss.detach()
+                        valid_member_steps += 1
 
         if self.use_replay:
-            self.replay.add(new_z, view_embeddings=new_views, generation=gen_idx)
+            self.replay.add(
+                new_z,
+                view_embeddings=new_views if use_view_targets else None,
+                generation=gen_idx,
+            )
 
         self.num_updates += 1
+        mean_loss = (
+            float(total_loss_t.item()) / float(valid_member_steps)
+            if valid_member_steps > 0
+            else 0.0
+        )
         return {
-            "ensemble_loss": total_loss / max(1, self.update_steps),
+            "ensemble_loss": mean_loss,
             "replay_size": float(len(self.replay)),
             "ensemble_num_updates": float(self.num_updates),
         }

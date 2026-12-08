@@ -98,6 +98,55 @@ class NicheEntry:
         if self.num_conns <= 0:
             self.num_conns = len(self.genome.enabled_connections())
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a plain dict + tensors for ``weights_only=True`` checkpoints (VA-01)."""
+        u_det = getattr(self, "u_detail_eot", None)
+        return {
+            "genome": self.genome.to_dict(),
+            "concept_label": str(self.concept_label),
+            "eot_margin": float(self.eot_margin),
+            "u_eot": float(self.u_eot),
+            "bald_score": float(self.bald_score),
+            "generation": int(self.generation),
+            "source": str(self.source),
+            "num_nodes": int(self.num_nodes),
+            "num_conns": int(self.num_conns),
+            "branch_uses": int(self.branch_uses),
+            "dino_embedding": (
+                self.dino_embedding.detach().cpu() if self.dino_embedding is not None else None
+            ),
+            "clip_embedding": (
+                self.clip_embedding.detach().cpu() if self.clip_embedding is not None else None
+            ),
+            "u_detail_eot": float(u_det) if u_det is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | "NicheEntry") -> "NicheEntry":
+        """Deserialize from a plain dict or legacy ``NicheEntry`` instance."""
+        if isinstance(data, cls):
+            if not hasattr(data, "u_detail_eot"):
+                data.u_detail_eot = None
+            return data
+        raw_g = data["genome"]
+        genome = raw_g if isinstance(raw_g, Genome) else Genome.from_dict(raw_g)
+        u_det = data.get("u_detail_eot", None)
+        return cls(
+            genome=genome,
+            concept_label=str(data["concept_label"]),
+            eot_margin=float(data["eot_margin"]),
+            u_eot=float(data["u_eot"]),
+            bald_score=float(data["bald_score"]),
+            generation=int(data["generation"]),
+            source=str(data.get("source", "niche")),
+            num_nodes=int(data.get("num_nodes", 0)),
+            num_conns=int(data.get("num_conns", 0)),
+            branch_uses=int(data.get("branch_uses", 0)),
+            dino_embedding=data.get("dino_embedding", None),
+            clip_embedding=data.get("clip_embedding", None),
+            u_detail_eot=float(u_det) if u_det is not None else None,
+        )
+
     def to_meta_dict(self) -> dict[str, Any]:
         u_det = getattr(self, "u_detail_eot", None)
         return {
@@ -499,8 +548,11 @@ class MultiNicheBranchingArchive:
             "max_frontier_size": self.max_frontier_size,
             "rank_by": self.rank_by,
             "dedup_cos_threshold": self.dedup_cos_threshold,
-            "niches": self.niches,
-            "frontier_pool": self.frontier_pool,
+            "niches": {
+                concept: [e.to_dict() for e in bucket]
+                for concept, bucket in self.niches.items()
+            },
+            "frontier_pool": [e.to_dict() for e in self.frontier_pool],
             "branch_counts": dict(self.branch_counts),
             "niche_discovery_gen": dict(self.niche_discovery_gen),
             "total_insertions": self.total_insertions,
@@ -514,16 +566,11 @@ class MultiNicheBranchingArchive:
         self.rank_by = str(state.get("rank_by", "eot_margin"))
         dedup_raw = state.get("dedup_cos_threshold", None)
         self.dedup_cos_threshold = float(dedup_raw) if dedup_raw is not None else None
-        self.niches = state["niches"]
-        self.frontier_pool = state["frontier_pool"]
-        # Backfill u_detail_eot=None for legacy unpickled NicheEntry objects
-        for bucket in self.niches.values():
-            for entry in bucket:
-                if not hasattr(entry, "u_detail_eot"):
-                    entry.u_detail_eot = None
-        for entry in self.frontier_pool:
-            if not hasattr(entry, "u_detail_eot"):
-                entry.u_detail_eot = None
+        self.niches = {
+            str(concept): [NicheEntry.from_dict(entry) for entry in bucket]
+            for concept, bucket in state["niches"].items()
+        }
+        self.frontier_pool = [NicheEntry.from_dict(entry) for entry in state["frontier_pool"]]
         self.branch_counts = dict(state["branch_counts"])
         self.niche_discovery_gen = dict(state["niche_discovery_gen"])
         self.total_insertions = int(state["total_insertions"])
@@ -913,10 +960,12 @@ class BranchingEvolutionRunner:
                 f.write(line + "\n")
 
     def _try_resume(self, ckpt_path: Path | None = None) -> None:
+        from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
         path = ckpt_path if ckpt_path is not None else self._latest_checkpoint_path()
         if path is None:
             return
-        state = torch.load(path, map_location="cpu", weights_only=False)
+        state = safe_load_checkpoint(path)
         saved_gen = int(state["generation"])
         self._start_gen = saved_gen + 1
         self.population = state["population"]
@@ -924,6 +973,11 @@ class BranchingEvolutionRunner:
         if "speciator" in state:
             self.speciator.load_state_dict(state["speciator"])
         self.observer.load_state_dict(state["observer"])
+        self.lambda_epi = float(self.observer.lambda_epi)
+        self.lambda_prag = float(self.observer.lambda_prag)
+        self.use_eot = bool(self.observer.use_eot)
+        self.tau = float(self.observer.tau)
+        self.gamma_amb = float(self.observer.gamma_amb)
         self.archive.load_state_dict(state["archive"])
         saved_gens = state.get("archive_gens", [])
         if state.get("archive_dino_embeddings") is not None:

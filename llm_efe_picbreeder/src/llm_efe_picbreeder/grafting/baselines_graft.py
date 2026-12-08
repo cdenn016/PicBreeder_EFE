@@ -412,6 +412,57 @@ class LoReFTAdapter(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+class OLoRAAdapterLayer(LoRAAdapterLayer):
+    """Cumulative O-LoRA wrapper preserving frozen prior task deltas ``sum_{m < t} scaling * (B_m @ A_m)``."""
+
+    def __init__(
+        self,
+        base_layer: nn.Module,
+        *,
+        rank: int = 4,
+        alpha: float = 8.0,
+    ) -> None:
+        super().__init__(base_layer, rank=rank, alpha=alpha)
+        dev = self.lora_A.device
+        self.register_buffer(
+            "frozen_delta",
+            torch.zeros((self.out_features, self.in_features), dtype=torch.float32, device=dev),
+        )
+        self._has_frozen_delta: bool = False
+
+    @torch.no_grad()
+    def commit_current_branch(self, *, generator: torch.Generator | None = None) -> torch.Tensor:
+        """Accumulate active ``scaling * (B @ A)`` into ``frozen_delta``, return ``A`` snapshot, & reinit ``(A, B)``."""
+        a_snap = self.lora_A.detach().clone()
+        delta_t = (self.lora_B.detach().float() @ self.lora_A.detach().float()) * self.scaling
+        if bool((delta_t != 0.0).any().item()):
+            self.frozen_delta.add_(delta_t.to(device=self.frozen_delta.device, dtype=torch.float32))
+            self._has_frozen_delta = True
+        # Reinitialize fresh branch (Kaiming uniform A, zero B) for the next task so
+        # orthogonality_loss() constrains the NEW A_t without erasing prior frozen tasks!
+        bound = 1.0 / math.sqrt(max(1, int(self.in_features)))
+        a_new = torch.empty(self.lora_A.shape, dtype=torch.float32, device="cpu").uniform_(
+            -bound, bound, generator=generator
+        )
+        self.lora_A.copy_(a_new.to(device=self.lora_A.device, dtype=self.lora_A.dtype))
+        self.lora_B.zero_()
+        return a_snap
+
+    @torch.no_grad()
+    def total_delta_matrix(self) -> torch.Tensor:
+        """Return combined ``(out_features, in_features)`` float32 delta ``frozen_delta + scaling * (B @ A)``."""
+        active = (self.lora_B.detach().float() @ self.lora_A.detach().float()) * self.scaling
+        return self.frozen_delta.detach().float() + active.to(device=self.frozen_delta.device, dtype=torch.float32)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_out = self.base_layer(x)
+        x_f32 = x.float()
+        delta = F.linear(F.linear(x_f32, self.lora_A), self.lora_B) * self.scaling
+        if self._has_frozen_delta:
+            delta = delta + F.linear(x_f32, self.frozen_delta.to(device=x_f32.device, dtype=torch.float32))
+        return base_out + delta.to(dtype=base_out.dtype)
+
+
 class ContinualTailLoRA:
     """Reversible pure-PyTorch Rank-``r`` LoRA on frozen tail layers (``q_proj``/``v_proj``).
 
@@ -453,43 +504,83 @@ class ContinualTailLoRA:
             params.extend([ad.lora_A, ad.lora_B])
         return params
 
-    def num_trainable_parameters(self) -> int:
-        return sum(int(p.numel()) for p in self.parameters())
+    def _make_adapter(self, module: nn.Module) -> LoRAAdapterLayer:
+        return LoRAAdapterLayer(module, rank=self.rank, alpha=self.alpha)
 
-    def attach(self) -> "ContinualTailLoRA":
-        """Attach reversible ``LoRAAdapterLayer`` modules to all tail layers."""
-        if self._attached:
-            return self
-        torch.manual_seed(self.seed)
-        self._handles.clear()
-        self._adapters.clear()
-
-        for rel_i, blk in enumerate(self.runner.tail_layers):
-            layer_idx = self.runner.num_prefix_layers + rel_i
-            for mod_name, module in list(blk.named_modules()):
+    def _estimate_target_parameters(self) -> int:
+        total = 0
+        for blk in self.runner.tail_layers:
+            for mod_name, module in blk.named_modules():
                 if not mod_name:
                     continue
                 leaf = mod_name.split(".")[-1]
                 if not any(kw == leaf for kw in self.target_keywords):
                     continue
-                is_supported = isinstance(module, nn.Linear) or (
-                    hasattr(module, "weight") and hasattr(module, "nf")
-                )
-                if not is_supported or isinstance(module, LoRAAdapterLayer):
-                    continue
-                parent = blk
-                parts = mod_name.split(".")
-                for p_name in parts[:-1]:
-                    parent = getattr(parent, p_name)
-                adapter = LoRAAdapterLayer(module, rank=self.rank, alpha=self.alpha)
-                setattr(parent, parts[-1], adapter)
-                self._handles.append((parent, parts[-1], module))
-                self._adapters.append((f"L{layer_idx}.{mod_name}", adapter))
+                if isinstance(module, LoRAAdapterLayer):
+                    total += int(module.lora_A.numel() + module.lora_B.numel())
+                elif isinstance(module, nn.Linear):
+                    total += self.rank * (int(module.in_features) + int(module.out_features))
+                elif hasattr(module, "weight") and hasattr(module, "nf"):
+                    total += self.rank * (int(module.weight.shape[0]) + int(module.weight.shape[1]))
+        return int(total)
 
-        if not self._adapters:
-            raise RuntimeError(
-                f"ContinualTailLoRA matched 0 modules in tail layers with target_keywords={self.target_keywords}."
-            )
+    def num_trainable_parameters(self) -> int:
+        if self._attached:
+            return sum(int(p.numel()) for p in self.parameters())
+        return self._estimate_target_parameters()
+
+    def attach(self) -> "ContinualTailLoRA":
+        """Attach reversible ``LoRAAdapterLayer`` modules to all tail layers (exception-safe, local RNG)."""
+        if self._attached:
+            return self
+        gen = torch.Generator(device="cpu").manual_seed(self.seed)
+        self._handles.clear()
+        self._adapters.clear()
+
+        try:
+            for rel_i, blk in enumerate(self.runner.tail_layers):
+                layer_idx = self.runner.num_prefix_layers + rel_i
+                for mod_name, module in list(blk.named_modules()):
+                    if not mod_name:
+                        continue
+                    leaf = mod_name.split(".")[-1]
+                    if not any(kw == leaf for kw in self.target_keywords):
+                        continue
+                    is_supported = isinstance(module, nn.Linear) or (
+                        hasattr(module, "weight") and hasattr(module, "nf")
+                    )
+                    if not is_supported or isinstance(module, LoRAAdapterLayer):
+                        continue
+                    parent = blk
+                    parts = mod_name.split(".")
+                    for p_name in parts[:-1]:
+                        parent = getattr(parent, p_name)
+                    with torch.random.fork_rng(devices=[]):
+                        adapter = self._make_adapter(module)
+                    # Deterministic local-generator Kaiming init (never mutates global torch RNG!)
+                    with torch.no_grad():
+                        bound = 1.0 / math.sqrt(max(1, int(adapter.in_features)))
+                        a_init = torch.empty(adapter.lora_A.shape, dtype=torch.float32, device="cpu").uniform_(
+                            -bound, bound, generator=gen
+                        )
+                        adapter.lora_A.copy_(a_init.to(device=adapter.lora_A.device, dtype=adapter.lora_A.dtype))
+                        adapter.lora_B.zero_()
+                    setattr(parent, parts[-1], adapter)
+                    self._handles.append((parent, parts[-1], module))
+                    self._adapters.append((f"L{layer_idx}.{mod_name}", adapter))
+
+            if not self._adapters:
+                raise RuntimeError(
+                    f"ContinualTailLoRA matched 0 modules in tail layers with target_keywords={self.target_keywords}."
+                )
+        except Exception:
+            for parent, attr_name, orig_mod in self._handles:
+                setattr(parent, attr_name, orig_mod)
+            self._handles.clear()
+            self._adapters.clear()
+            self._attached = False
+            raise
+
         self._attached = True
         return self
 
@@ -515,21 +606,27 @@ class ContinualTailLoRA:
         pairs: list[tuple[str, torch.Tensor, torch.Tensor]] = []
         for name, ad in self._adapters:
             base_w = ad.base_layer.weight.detach().cpu().float()
-            # GPT-2 Conv1D stores (in_f, out_f); nn.Linear stores (out_f, in_f)
-            if isinstance(ad.base_layer, nn.Linear):
-                delta = (ad.lora_B.detach().cpu().float() @ ad.lora_A.detach().cpu().float()) * ad.scaling
+            if isinstance(ad, OLoRAAdapterLayer):
+                raw_delta = ad.total_delta_matrix().detach().cpu().float()
             else:
-                delta = ((ad.lora_B.detach().cpu().float() @ ad.lora_A.detach().cpu().float()) * ad.scaling).T
+                raw_delta = (ad.lora_B.detach().cpu().float() @ ad.lora_A.detach().cpu().float()) * ad.scaling
+            # GPT-2 Conv1D stores (in_f, out_f); nn.Linear stores (out_f, in_f)
+            delta = raw_delta if isinstance(ad.base_layer, nn.Linear) else raw_delta.T
             pairs.append((name, base_w, base_w + delta))
         return pairs
 
 
 class ContinualOLoRA(ContinualTailLoRA):
-    """Orthogonal Subspace Learning LoRA (``O-LoRA``, Wang et al., EMNLP 2023) on tail layers.
+    """True Cumulative Orthogonal Subspace Learning LoRA (``O-LoRA``, Wang et al., EMNLP 2023).
 
-    Maintains a bank of frozen previous-task ``A_m`` subspaces (starting from ``T_0``
-    warm-start parity!) and enforces exact Frobenius orthogonality regularization:
-        ``L_orth = lambda_orth * sum_{layer} sum_{m < t} ||A_m A_t^T||_F^2``.
+    On each ``record_task_subspace()`` call after task ``t``:
+      1. Accumulates the completed task's weight delta ``scaling * (B_t @ A_t)`` into each
+         ``OLoRAAdapterLayer``'s persistent frozen delta buffer so prior tasks are permanently
+         retained during all subsequent forward passes;
+      2. Snapshots the completed ``A_t`` into the frozen previous-task orthogonality bank;
+      3. Reinitializes a fresh trainable branch ``(A_{t+1}, B_{t+1})`` (Kaiming ``A``, zero ``B``)
+         so ``L_orth = lambda_orth * sum_{layer} sum_{m < t} ||A_m A_t^T||_F^2`` pushes the NEW
+         task's subspace orthogonal to prior subspaces WITHOUT erasing prior tasks!
     """
 
     def __init__(
@@ -552,6 +649,9 @@ class ContinualOLoRA(ContinualTailLoRA):
         self.lambda_orth = float(lambda_orth)
         self.prev_subspaces: dict[str, list[torch.Tensor]] = {}
 
+    def _make_adapter(self, module: nn.Module) -> LoRAAdapterLayer:
+        return OLoRAAdapterLayer(module, rank=self.rank, alpha=self.alpha)
+
     @property
     def num_recorded_tasks(self) -> int:
         if not self.prev_subspaces:
@@ -560,11 +660,15 @@ class ContinualOLoRA(ContinualTailLoRA):
 
     @torch.no_grad()
     def record_task_subspace(self) -> int:
-        """Snapshot current ``lora_A`` matrices into the frozen previous-task orthogonal bank."""
+        """Freeze & accumulate completed ``scaling * (B @ A)``, record ``A``, & allocate fresh ``(A, B)``."""
         if not self._attached:
             raise RuntimeError("ContinualOLoRA must be attached before record_task_subspace().")
+        next_task_idx = self.num_recorded_tasks + 1
+        gen = torch.Generator(device="cpu").manual_seed(int(self.seed) + 10007 * next_task_idx)
         for name, ad in self._adapters:
-            self.prev_subspaces.setdefault(name, []).append(ad.lora_A.detach().clone())
+            assert isinstance(ad, OLoRAAdapterLayer)
+            a_snap = ad.commit_current_branch(generator=gen)
+            self.prev_subspaces.setdefault(name, []).append(a_snap)
         return self.num_recorded_tasks
 
     def orthogonality_loss(self, *, lambda_orth: float | None = None) -> torch.Tensor:
@@ -982,6 +1086,7 @@ __all__ = [
     "ContinualTailLoRA",
     "DenseMLPResidualAdapter",
     "LoReFTAdapter",
+    "OLoRAAdapterLayer",
     "RandomSparseMaskControl",
     "SphericalLockControl",
     "StaticSteeringBaseline",

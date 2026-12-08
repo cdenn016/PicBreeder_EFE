@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import random
+import zlib
 
 import pytest
 import torch
@@ -116,7 +117,8 @@ class _TinyWordTokenizer:
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         toks = []
         for w in str(text).split():
-            h = abs(hash(w.lower().strip(".,:;!?"))) % (self.vocab_size - 4) + 3
+            cleaned = w.lower().strip(".,:;!?").encode("utf-8")
+            h = (zlib.crc32(cleaned) % (self.vocab_size - 4)) + 3
             toks.append(int(h))
         if add_special_tokens:
             return [self.bos_token_id] + toks
@@ -208,6 +210,7 @@ def _make_disjoint_modular_genome(num_inputs: int = 16, num_outputs: int = 8) ->
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_fp32_tail_parity_cached_gpt2() -> None:
     """Verify exact 0.000e+00 FP32 parity on real locally cached openai-community/gpt2."""
     prev_threads = torch.get_num_threads()

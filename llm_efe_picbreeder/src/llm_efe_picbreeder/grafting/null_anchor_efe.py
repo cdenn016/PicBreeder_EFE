@@ -509,6 +509,7 @@ class NullAnchorGraftObserver:
     ) -> BatchSelectionResult:
         """Sequential rank-1 Woodbury BatchBALD/DPP parent selection with EFE scoring (Eq. M8 / 3.10)."""
         t0 = time.perf_counter()
+        raw_finite = torch.isfinite(delta_or_aug).reshape(int(delta_or_aug.shape[0]), -1).all(dim=-1)
         z_mean, psi, alea = self.compute_psi_and_aleatoric(delta_or_aug, already_lifted=already_lifted)
         n_cand = int(psi.shape[0])
         k_pick = min(int(m_parents), n_cand)
@@ -520,28 +521,51 @@ class NullAnchorGraftObserver:
             if pragmatic_scores is not None
             else None
         )
+        valid_cand = (
+            raw_finite.to(device=self.device)
+            & torch.isfinite(psi).all(dim=-1)
+            & torch.isfinite(alea)
+            & (alea > 0.0)
+        )
+        if prag_t is not None:
+            valid_cand = valid_cand & torch.isfinite(prag_t)
+
+        # Replace non-finite rows before Gram construction so NaN never contaminates valid rows!
+        psi_safe = torch.where(valid_cand.unsqueeze(-1), psi, torch.zeros_like(psi))
+        alea_safe = torch.where(valid_cand, alea, torch.ones_like(alea))
+        prag_safe = (
+            torch.where(valid_cand, prag_t, torch.zeros_like(prag_t))
+            if prag_t is not None
+            else None
+        )
+
         gen: torch.Generator | None = None
         if stochastic:
             gen = torch.Generator(device=self.device)
             if seed is not None:
                 gen.manual_seed(int(seed))
 
-        gram = (psi @ self.rff.covariance) @ psi.T
+        gram = (psi_safe @ self.rff.covariance) @ psi_safe.T
         gram = 0.5 * (gram + gram.T)
-        available = torch.ones(n_cand, dtype=torch.bool, device=self.device)
+        available = valid_cand.clone()
+        n_valid = int(valid_cand.sum().item())
+        k_eff = min(k_pick, n_valid)
+        if k_eff <= 0:
+            return BatchSelectionResult([], [], 0.0, 0.0, (time.perf_counter() - t0) * 1000.0)
+
         selected: list[int] = []
         step_gains: list[float] = []
 
-        for _ in range(k_pick):
+        for _ in range(k_eff):
             epi_all = gram.diagonal().clamp_min(0.0)
-            bald_all = 0.5 * torch.log1p(epi_all / alea)
+            bald_all = 0.5 * torch.log1p(epi_all / alea_safe)
 
             rem_idx = torch.nonzero(available, as_tuple=False).reshape(-1)
             bald_rem = bald_all.index_select(0, rem_idx)
-            if prag_t is None:
+            if prag_safe is None:
                 score_rem = bald_rem
             else:
-                prag_rem = prag_t.index_select(0, rem_idx)
+                prag_rem = prag_safe.index_select(0, rem_idx)
                 score_rem = (
                     float(lambda_epi) * zscore_1d(bald_rem).double()
                     + float(lambda_prag) * zscore_1d(prag_rem).double()
@@ -549,7 +573,7 @@ class NullAnchorGraftObserver:
 
             if stochastic and int(rem_idx.numel()) > 1:
                 logits = float(beta) * (
-                    zscore_1d(score_rem).double() if prag_t is None else score_rem
+                    zscore_1d(score_rem).double() if prag_safe is None else score_rem
                 )
                 u = torch.rand(
                     logits.shape, generator=gen, device=self.device, dtype=torch.float64
@@ -565,16 +589,16 @@ class NullAnchorGraftObserver:
             available[pick] = False
 
             col = gram[:, pick].clone()
-            denom = float(alea[pick].item()) + float(col[pick].item())
+            denom = float(alea_safe[pick].item()) + float(col[pick].item())
             if denom > 1e-12:
                 gram.addr_(col, col, alpha=-1.0 / denom)
 
         sel_t = torch.tensor(selected, dtype=torch.long, device=self.device)
         joint_mi = float(sum(step_gains))
         z_sel = F.normalize(z_mean.index_select(0, sel_t), p=2, dim=-1, eps=1e-12)
-        if k_pick >= 2:
+        if k_eff >= 2:
             sim = z_sel @ z_sel.T
-            off = ~torch.eye(k_pick, dtype=torch.bool, device=self.device)
+            off = ~torch.eye(k_eff, dtype=torch.bool, device=self.device)
             mean_cos = float(sim[off].mean().item())
         else:
             mean_cos = 0.0

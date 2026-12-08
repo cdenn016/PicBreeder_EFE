@@ -168,9 +168,11 @@ def load_run_genomes(run_dir: str | Path) -> tuple[CPPNConfig, list[GenomeRecord
         cfg_dict = json.loads(cfg_path.read_text(encoding="utf-8"))
     cppn_cfg = _cppn_config_from_dict(cfg_dict)
 
+    from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
     archive_path = run_path / "winner_archive.pt"
     if archive_path.exists():
-        payload = torch.load(archive_path, map_location="cpu", weights_only=False)
+        payload = safe_load_checkpoint(archive_path, deserialize_genomes=False)
         raw_records = payload.get("records", payload) if isinstance(payload, dict) else payload
         records = [GenomeRecord.from_dict(r) for r in raw_records]
         return cppn_cfg, records, cfg_dict
@@ -183,23 +185,37 @@ def load_run_genomes(run_dir: str | Path) -> tuple[CPPNConfig, list[GenomeRecord
             lineage_by_id[int(entry["genome_id"])] = entry
 
     ckpt_dir = run_path / "checkpoints"
-    ckpt_files = sorted(ckpt_dir.glob("gen_*.pt")) if ckpt_dir.exists() else []
+
+    def _ckpt_gen_key(p: Path) -> tuple[int, str]:
+        stem = p.stem
+        digits = stem.split("_")[-1]
+        return (int(digits) if digits.isdigit() else -1, stem)
+
+    ckpt_files = sorted(ckpt_dir.glob("gen_*.pt"), key=_ckpt_gen_key) if ckpt_dir.exists() else []
     records = []
     seen_ids: set[int] = set()
     for ckpt_file in ckpt_files:
-        ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
-        gen = int(ckpt.get("generation", 0))
+        ckpt = safe_load_checkpoint(ckpt_file)
+        saved_gen = int(ckpt.get("generation", 0))
+        is_reproduced = bool(ckpt.get("is_reproduced", False))
+        gen = saved_gen + 1 if is_reproduced else saved_gen
+        last_scores = ckpt.get("last_scores") if not is_reproduced else None
         if not cfg_dict and "config" in ckpt:
             cfg_dict = ckpt["config"]
             cppn_cfg = _cppn_config_from_dict(cfg_dict)
         pop: list[Genome] = ckpt.get("population", [])
         gen_records: list[GenomeRecord] = []
-        for g in pop:
+        for idx, g in enumerate(pop):
             gid = int(g.genome_id)
             if gid in seen_ids:
                 continue
             seen_ids.add(gid)
             meta = lineage_by_id.get(gid, {})
+            fallback_score = (
+                float(last_scores[idx])
+                if isinstance(last_scores, (list, tuple)) and idx < len(last_scores)
+                else 0.0
+            )
             gen_records.append(
                 GenomeRecord(
                     genome=g,
@@ -207,7 +223,7 @@ def load_run_genomes(run_dir: str | Path) -> tuple[CPPNConfig, list[GenomeRecord
                     genome_id=gid,
                     parent_ids=tuple(int(p) for p in g.parent_ids),
                     species_id=int(meta.get("species_id", g.species_id)),
-                    bald_score=float(meta.get("bald_score", 0.0)),
+                    bald_score=float(meta.get("bald_score", fallback_score)),
                     epistemic=float(meta.get("epistemic", 0.0)),
                     aleatoric=float(meta.get("aleatoric", 0.0)),
                     num_nodes=g.num_nodes,

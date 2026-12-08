@@ -1195,6 +1195,7 @@ def run_cross_family_transfer_audits(
 
     label_to_idx = {lbl: idx for idx, lbl in enumerate(concept_labels)}
     concept_ref_texts: dict[str, list[str]] = {}
+    used_pos_indices: set[int] = set()
     for lbl in sorted(occupied_labels):
         c_idx = label_to_idx.get(lbl)
         if c_idx is None:
@@ -1202,6 +1203,23 @@ def run_cross_family_transfer_audits(
         col = ref_s_pos[:, c_idx]
         top_rows = torch.argsort(col, descending=True)[:top_k_ref].tolist()
         concept_ref_texts[lbl] = [ref_texts[ri] for ri in top_rows]
+        used_pos_indices.update(int(ri) for ri in top_rows)
+
+    # Strictly exclude ALL positive probe passages from null_ref_texts (zero probe leakage)
+    null_ref_texts = [ref_texts[i] for i in range(len(ref_texts)) if i not in used_pos_indices][:512]
+    if len(null_ref_texts) < 128 and len(ref_texts) >= 256:
+        half = len(ref_texts) // 2
+        concept_ref_texts = {}
+        used_pos_indices = set()
+        for lbl in sorted(occupied_labels):
+            c_idx = label_to_idx.get(lbl)
+            if c_idx is None:
+                continue
+            col = ref_s_pos[:half, c_idx]
+            top_rows = torch.argsort(col, descending=True)[:top_k_ref].tolist()
+            concept_ref_texts[lbl] = [ref_texts[ri] for ri in top_rows]
+            used_pos_indices.update(int(ri) for ri in top_rows)
+        null_ref_texts = ref_texts[half : half + 512]
 
     out_models: dict[str, Any] = {}
     for m_spec in cfg["audits"]["cross_family_models"]:
@@ -1216,10 +1234,21 @@ def run_cross_family_transfer_audits(
                 hook_site=h_site,
                 local_files_only=bool(cfg["experiment"].get("local_files_only", True)),
             )
+            # Fit consistent frozen whitening on disjoint null_ref_texts (matching Phases 3B & 5B)
+            null_raw = enc_fn(null_ref_texts)
+            ext_white: FrozenWhiteningProjection | None = None
+            n_null, d_ext = int(null_raw.shape[0]), int(null_raw.shape[-1])
+            d_white = min(128, d_ext // 2, max(0, n_null - 6))
+            if d_white >= 8 and n_null > d_white + 4:
+                ext_white = FrozenWhiteningProjection(
+                    r_rogue=4, d_out=d_white, eta_shrinkage=0.10
+                ).fit(null_raw)
             auditor = CrossFamilyTransferAuditor(
-                external_model_name=m_name, encode_residuals_fn=enc_fn
+                external_model_name=m_name,
+                encode_residuals_fn=enc_fn,
+                whitening=ext_white,
             )
-            auditor.fit_probes(concept_ref_texts, ref_texts)
+            auditor.fit_probes(concept_ref_texts, null_ref_texts)
 
             per_arm_res: dict[str, Any] = {}
             for arm, pairs in arm_elites.items():

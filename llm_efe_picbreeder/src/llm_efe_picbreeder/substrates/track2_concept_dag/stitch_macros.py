@@ -205,6 +205,33 @@ class MacroLibrary:
                 total += 1
         return total
 
+    def expanded_internal_edge_count(self, macro_id: str, *, _depth: int = 0) -> int:
+        """Return net additional internal edges when expanding ``macro_id`` recursively."""
+        if _depth > 6:
+            return 0
+        m = self.macros.get(macro_id)
+        if m is None:
+            return 0
+        total = max(0, len(m.template_edges) - len(m.arg_slots))
+        for node in m.template_nodes.values():
+            if node.kind == ConceptNodeKind.MACRO_CALL and node.macro_id:
+                total += self.expanded_internal_edge_count(node.macro_id, _depth=_depth + 1)
+        return total
+
+    def collect_transitive_macro_ids(
+        self, macro_id: str, *, _seen: set[str] | None = None
+    ) -> set[str]:
+        """Return ``macro_id`` plus all transitively called nested macro IDs."""
+        seen = _seen if _seen is not None else set()
+        if macro_id in seen or macro_id not in self.macros:
+            return seen
+        seen.add(macro_id)
+        m = self.macros[macro_id]
+        for node in m.template_nodes.values():
+            if node.kind == ConceptNodeKind.MACRO_CALL and node.macro_id:
+                self.collect_transitive_macro_ids(node.macro_id, _seen=seen)
+        return seen
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "next_id": int(self._next_id),
@@ -831,13 +858,10 @@ def compute_mdl_reuse_stats(
             node = dag.nodes[nid]
             if node.kind == ConceptNodeKind.MACRO_CALL and node.macro_id:
                 total_macro_calls += 1
-                used_macro_ids.add(node.macro_id)
+                used_macro_ids.update(macro_library.collect_transitive_macro_ids(node.macro_id))
                 exp_nodes = macro_library.expanded_node_count(node.macro_id)
                 n_raw += exp_nodes
-                m = macro_library.get(node.macro_id)
-                if m is not None:
-                    # Replace arg edges with internal template edges
-                    e_raw += max(0, len(m.template_edges) - len(m.arg_slots))
+                e_raw += macro_library.expanded_internal_edge_count(node.macro_id)
             else:
                 n_raw += 1
 

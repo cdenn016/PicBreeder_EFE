@@ -65,7 +65,9 @@ def load_winner_from_run(
     ckpt_path = run_dir / "checkpoints" / ckpt_name
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Missing checkpoint: {ckpt_path}")
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+    ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
     population: list[Genome] = ckpt.get("population", [])
     if not population:
         raise ValueError(f"Checkpoint has an empty population: {ckpt_path}")

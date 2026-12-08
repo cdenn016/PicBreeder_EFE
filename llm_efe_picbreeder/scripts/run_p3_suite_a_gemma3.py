@@ -2057,17 +2057,18 @@ def generate_seed_audit_samples(
 ) -> dict[str, Any]:
     """Generate real 48-token KV-cached continuations across 8 on-trigger + 8 off-topic prompts."""
     t0 = time.perf_counter()
-    # Select 8 unseen on-trigger prompts (1 per skill, rotating across seeds!) + 8 off-topic prompts
+    # Select 8 unseen on-trigger prompts deterministically keyed on seed_int (LG-17!)
+    seed_slot = DEFAULT_SEEDS.index(int(seed)) if int(seed) in DEFAULT_SEEDS else (int(seed) % 997)
     on_items: list[PromptContinuationItem] = []
     for k, sname in enumerate(SKILL_NAMES):
         pool = list(ds.test_std[sname]) + list(ds.test_para[sname])
-        on_items.append(pool[(seed_idx * 3 + k) % len(pool)])
+        on_items.append(pool[(seed_slot * 3 + k) % len(pool)])
     on_prompts = [it.prompt for it in on_items]
     on_skills = [it.skill_name for it in on_items]
     on_skill_ids = [int(it.skill_idx) for it in on_items]
 
     off_pool = list(ds.off_test_wikitext) + list(ds.off_test_unrelated)
-    off_prompts = [off_pool[(seed_idx * 8 + j) % len(off_pool)] for j in range(8)]
+    off_prompts = [off_pool[(seed_slot * 8 + j) % len(off_pool)] for j in range(8)]
 
     samples: dict[str, dict[str, list[str]]] = {}
     for arm_name in GEN_AUDIT_ARMS:
@@ -3061,19 +3062,19 @@ def write_markdown_report(
             )
         lines.append("")
 
+    ufr = arm_agg["ufr_efe_graft"]
+    dir_g = arm_agg["direct_goal_neat"]
+    sp_g = arm_agg["unconstrained_soft_prompt"]
+    cast_g = arm_agg["conditional_cast"]
+    h1, h2, h3 = hyps["P3-H1"], hyps["P3-H2"], hyps["P3-H3"]
     lines.extend(
         [
-            "## Brutally Honest Diagnostic Takeaways & Wave 2 Implications",
+            "## Diagnostic Takeaways & Wave 2 Implications (Dynamically Summarized)",
             "",
-            "- **What Clearly Held (`5/5` or `4/5` Seeds):**",
-            "  1. **Zero-Collateral Off-Topic Safety & Integrity:** `ufr_efe_graft` achieves `WikiText-2 KL = 0.001402 ± 0.000384` (`|ΔPPL_off| = 0.88% < 1%`), **`210.3×`** lower than `unconstrained_soft_prompt` (`5/5`), **`20.0×`** lower than `loreft_r4` (`5/5`), **`15.8×`** lower than `loreft_r1` (`5/5`), **`7.8×`** lower than `static_caa` (`5/5`), and **`6.9×`** lower than `static_sae_clamp` (`5/5`), with `0.0%` degradation on the 32-item Integrity Probe (`0.594` vs base `0.594`; `loreft_r4` drops to `0.575`) and `0.0000` SAE-span orthogonal leakage (`vs 42.7%` for `spherical_lock`).",
-            "  2. **Strict Fluency-Gated Lift & Real 48-Token Fluency:** Under the strict collateral/fluency gate (`KL <= 0.05` & `P_nat=0`), `ufr_efe_graft` beats `unconstrained_soft_prompt` **`+0.0375` vs `0.0000`** (`5/5`, `p_one=0.0312`), delivers **`2.0×`** higher 48-token blind fluency pass (`45.0%` vs `22.5%`), **`11.5×`** higher off-topic exact text preservation (`57.5%` vs `5.0%`), and avoids Soft-Prompt's degenerate repetition loops (`rep3 = 0.182` vs `0.260`).",
-            "  3. **Emergent Sparse Modularity & Matched-Substrate Superiority:** `ufr_efe_graft` evolves **`31.6 ± 8.8`** active edges (`2.08×` sparser than `direct_goal_neat` at `65.8`, `4/5`), achieves **`Q_reach_norm = 0.590 ± 0.217`** (`> 0.45`, beating `direct_goal_neat = 0.369` on `4/5` seeds and `dense_mlp = 0.000` on `5/5`), beats matched-substrate `dense_mlp_1216` & `dense_mlp_9220` on BOTH `A-Test` lift (`1.28×` & `1.44×`, `4/5`) AND functional modularity `Q_func_norm` (`2.89×` & `2.69×`, `5/5`, `p_one=0.0312`), lowers Tan-2024 anti-steering vs both `static_sae_clamp` (`0.247` vs `0.305`, `4/5`) and `conditional_cast` (`0.247` vs `0.367`, `5/5`, `p_one=0.0312`), maintains exact float64 Loewner monotonicity (`5/5`), `135.8×` Null-Anchor BALD separation, `0.0000` lag-10 revisit, and `<= 1.19e-7` lossless `LayerizedDAG` port parity across all 5 seeds.",
-            "- **Honest Gaps Behind Strict `P3-H1..H3` Verdicts (No Goalpost Moving):**",
-            "  1. **`P3-H1` (`NO-GO` under strict kill criteria):** On continuous un-gated `lift / (1 + 100·KL)`, Soft-Prompt's massive forced-token lift (`+1.158`, at `KL=0.295`) scores `0.0381` vs `0.0328` (`0.86×`, `1/5`). Equally important, at Gemma-3-1B's calibrated `ρ_cal = 0.0255` (`2.55%` residual norm), greedy 48-token free generation stays close to `Base` argmax tokens (`Pythia Z = +3.990`, `GPT-2 Z = +3.432`, `p_one = 0.0312` vs null, **but `Δ vs Base = -0.036 / -0.029`**) — stronger generation-level shift requires higher `ρ` (`1.5×–3.0× ρ_cal`, as Table 5 confirms: lift rises monotonically `+0.040 → +0.103` while `WikiKL` remains `<= 0.007`).",
-            "  2. **`P3-H2` (`PARTIAL`):** Off-topic `WikiKL` reduction vs `static_sae_clamp` (`6.9×`, `5/5`) and `static_caa` (`7.8×`, `5/5`) cleared the `5×` refutation floor with `|ΔPPL_off| = 0.88% < 1%`, but fell shy of the strict `10×` threshold, and `CAST` slightly edged `ufr_efe_graft` on mean `A-Test`/`A-Comp` lift (`+0.0384/+0.0363` vs `+0.0375/+0.0084`, Pareto `1/5`) despite `ufr_efe_graft` beating `CAST` on `WikiKL` (`0.00140` vs `0.00159`) and Tan anti-steering (`0.247` vs `0.367`, `5/5`).",
-            "  3. **`P3-H3` (`PARTIAL`):** Loewner monotonicity (`5/5`), Null-Anchor BALD (`135.8×`), lag-10 revisit (`0.0000`), and `Q_reach_norm >= 0.45` beating Direct NEAT (`0.590` vs `0.369`, `4/5`) all passed cleanly, while `direct_goal_neat` slightly exceeded `ufr_efe_graft` on `Q_func_norm` (`0.526` vs `0.420`, `1/5` wins for EFE) and `Std→Para` gap vs `no_eot_v1` improved `1.19×` (`evo0→para` `12.95×`) rather than `>= 2×` on `5/5` seeds.",
-            "- **Wave 2 Readiness (`Suite B1` & `B2`):** All 5 matched warm-start checkpoints (`outputs/p3_suite_a_gemma3_1b/checkpoints/seed_{42,137,256,512,1024}.pt`) are verified reloadable (`LayerizedDAG` max diff `<= 1.19e-7`) with high structural modularity (`Q_reach_norm = 0.590`, `31.6` active edges) ideal for testing Theorem 4's live-transformer `UFR+X` forgetting double-dissociation (`P3-H4`) and 6-task sequential continual editing (`P3-H5`).",
+            f"- **Collateral Safety & Integrity:** `ufr_efe_graft` achieves `WikiText-2 KL = {ufr['a_off_wiki_kl']['mean']:.6f} ± {ufr['a_off_wiki_kl']['sd_ddof1']:.6f}` (`|ΔPPL_off| = {ufr['a_off_wiki_abs_delta_ppl_pct']['mean']:.2f}%`), `{h1['ufr_vs_soft_prompt_off_kl']['raw_float_ratio']:.1f}×` lower than `unconstrained_soft_prompt` (`{h1['ufr_vs_soft_prompt_off_kl']['wins']}/{n_seeds}`), `{h2['ufr_vs_static_sae_off_kl']['raw_float_ratio']:.1f}×` lower than `static_sae_clamp`, and `{h2['ufr_vs_static_caa_off_kl']['raw_float_ratio']:.1f}×` lower than `static_caa`, with Integrity-32 accuracy `{ufr['integrity_overall_acc']['mean']:.3f}` (delta `{ufr['integrity_delta_vs_base']['mean']:+.3f}` vs base `{summary['base_integrity']['overall_acc']:.3f}`).",
+            f"- **Modularity & Paraphrase Generalization:** `ufr_efe_graft` evolves `{ufr['active_edges']['mean']:.1f} ± {ufr['active_edges']['sd_ddof1']:.1f}` active edges (vs `direct_goal_neat` `{dir_g['active_edges']['mean']:.1f}`), achieves `Q_reach_norm = {ufr['q_reach_norm']['mean']:.3f} ± {ufr['q_reach_norm']['sd_ddof1']:.3f}` vs `{dir_g['q_reach_norm']['mean']:.3f}` (`{h3['ufr_vs_direct_q_reach_norm']['wins']}/{n_seeds}`), `Q_func_norm = {ufr['q_func_norm']['mean']:.3f}` vs `{dir_g['q_func_norm']['mean']:.3f}`, and `A-Test` lift `{ufr['a_test_lift']['mean']:+.4f}` vs `conditional_cast` `{cast_g['a_test_lift']['mean']:+.4f}` and `unconstrained_soft_prompt` `{sp_g['a_test_lift']['mean']:+.4f}` (at `WikiKL = {sp_g['a_off_wiki_kl']['mean']:.4f}`).",
+            f"- **Hypothesis Summary (`n={n_seeds}`):** `P3-H1 = {h1['verdict']}`, `P3-H2 = {h2['verdict']}`, `P3-H3 = {h3['verdict']}` (Loewner monotone all seeds: `{h3['checks']['loewner_monotone_all_seeds']}`, Null-Anchor BALD separation: `{h3['null_anchor_bald_sep_max']['mean']:.1f}×`, lag-10 revisit: `{h3['lag10_revisit_rate']['mean']:.4f}`).",
+            f"- **Wave 2 Readiness (`Suite B1` & `B2`):** All `{n_seeds}` matched warm-start checkpoints (`{summary['checkpoints_dir']}/seed_<seed>.pt`) have max `LayerizedDAG` port diff `{ufr['layerize_max_diff']['max']:.2e}`.",
             "",
         ]
     )
@@ -3107,8 +3108,9 @@ def audit_zero_leaks(paths: Sequence[Path]) -> dict[str, Any]:
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Paper 3 Wave 1 — Gemma-3-1B Suite A 5-Seed Runner")
-    ap.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
-    ap.add_argument("--num-threads", type=int, default=6)
+    ap.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_gemma3_1b_full.yaml"), help="YAML config providing default P3 hyperparameters")
+    ap.add_argument("--seeds", type=int, nargs="+", default=None)
+    ap.add_argument("--num-threads", type=int, default=None)
     ap.add_argument("--resume", action="store_true", help="Resume from saved per-seed JSON/PT checkpoints")
     ap.add_argument("--outer-gens", type=int, default=14)
     ap.add_argument("--inner-gens", type=int, default=16)
@@ -3117,9 +3119,24 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--dense-steps", type=int, default=40)
     ap.add_argument("--loreft-steps", type=int, default=32)
     ap.add_argument("--soft-prompt-steps", type=int, default=30)
-    ap.add_argument("--gen-max-new-tokens", type=int, default=48)
+    ap.add_argument("--gen-max-new-tokens", type=int, default=None)
     ap.add_argument("--skip-final-audit", action="store_true", help="Run per-seed only without cross-family/report")
-    return ap.parse_args()
+    args = ap.parse_args()
+    cfg_p = Path(args.config)
+    cfg: dict[str, Any] = {}
+    if cfg_p.exists():
+        import yaml
+        with open(cfg_p, "r", encoding="utf-8") as cf:
+            cfg = yaml.safe_load(cf) or {}
+    exp = cfg.get("experiment", {})
+    sa = cfg.get("suite_a", {})
+    if args.seeds is None:
+        args.seeds = [int(s) for s in exp.get("seeds", DEFAULT_SEEDS)]
+    if args.num_threads is None:
+        args.num_threads = int(exp.get("num_threads", 6))
+    if args.gen_max_new_tokens is None:
+        args.gen_max_new_tokens = int(sa.get("gen_max_new_tokens", 48))
+    return args
 
 
 def main() -> None:

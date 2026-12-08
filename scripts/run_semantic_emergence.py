@@ -59,6 +59,7 @@ if _EARLY_THREADS is not None:
 import argparse
 import csv
 import dataclasses
+import hashlib
 import itertools
 import json
 import math
@@ -92,6 +93,7 @@ from efe_picbreeder.config import (
 from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.diagnostics.gallery import load_run_genomes
+from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
 from efe_picbreeder.diagnostics.metrics import (
     effective_rank,
     koleo_entropy,
@@ -208,7 +210,7 @@ def _load_checkpoint_population(
     ckpt_path: Path,
     source_label: str,
 ) -> list[ArchivedCandidate]:
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
     gen = int(ckpt.get("generation", -1))
     cppn_cfg = _cppn_cfg_from_dict(ckpt.get("config", {}))
     pop: list[Genome] = ckpt.get("population", [])
@@ -558,7 +560,6 @@ def build_base_config(
             dinov2_pool="cls",
             use_amp_bf16=True,
             cpu_bf16=True,
-            sigma0_sq=0.05,
             alpha_jit=2.0,
             jitter_views=jitter_views,
             jitter_max_shift_px=1.0,
@@ -2270,6 +2271,37 @@ def _build_regime_components(
     raise ValueError(f"Unknown regime_key: {regime_key!r}")
 
 
+def _compute_run_fingerprint(args: argparse.Namespace, seed: int, regime_key: str) -> str:
+    """Canonical SHA-256 fingerprint of effective hyperparameters for cache validation."""
+    payload = {
+        "seed": int(seed),
+        "regime_key": str(regime_key),
+        "pop_size": int(args.pop_size),
+        "num_parents": int(args.num_parents),
+        "generations": int(args.generations),
+        "render_size": int(args.render_size),
+        "jitter_views": int(args.jitter_views),
+        "lambda_prag": float(args.lambda_prag),
+        "tau": float(args.tau),
+        "top_k_ufr": int(args.top_k_ufr),
+        "ufr_sweeps": int(args.ufr_sweeps),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _deserialize_saved_genomes(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize saved genome dicts/instances into live ``Genome`` objects."""
+    def _to_genome(item: Any) -> Genome:
+        return item if isinstance(item, Genome) else Genome.from_dict(item)
+
+    return {
+        "top1_final": _to_genome(raw["top1_final"]),
+        "peak_archive": _to_genome(raw["peak_archive"]),
+        "gallery_5": [_to_genome(g) for g in raw.get("gallery_5", [])],
+    }
+
+
 def _run_or_resume_seed_regime(
     seed: int,
     regime_key: str,
@@ -2286,15 +2318,26 @@ def _run_or_resume_seed_regime(
     cache_dir.mkdir(parents=True, exist_ok=True)
     json_cache = cache_dir / f"seed_{seed}_{regime_key}.json"
     pt_cache = cache_dir / f"seed_{seed}_{regime_key}_genomes.pt"
+    expected_fp = _compute_run_fingerprint(args, seed, regime_key)
+    allow_cache = bool(getattr(args, "resume", False) or getattr(args, "replot_only", False))
 
-    if (not args.force) and json_cache.exists() and pt_cache.exists():
+    if allow_cache and (not args.force) and json_cache.exists() and pt_cache.exists():
+        rec = json.loads(json_cache.read_text(encoding="utf-8"))
+        cached_fp = rec.get("config_fingerprint")
+        if args.replot_only or cached_fp == expected_fp:
+            print(
+                f"[Resume] Loaded saved seed={seed} regime={regime_key} from {_repo_rel_posix(json_cache)}",
+                flush=True,
+            )
+            saved_genomes = _deserialize_saved_genomes(
+                safe_load_checkpoint(pt_cache, map_location="cpu")
+            )
+            return rec, saved_genomes, None
         print(
-            f"[Resume] Loaded saved seed={seed} regime={regime_key} from {_repo_rel_posix(json_cache)}",
+            f"[Cache Mismatch] Ignoring stale cache for seed={seed} regime={regime_key} "
+            f"(cached_fp={cached_fp!r} != expected_fp={expected_fp!r}); recomputing.",
             flush=True,
         )
-        rec = json.loads(json_cache.read_text(encoding="utf-8"))
-        saved_genomes = torch.load(pt_cache, map_location="cpu", weights_only=False)
-        return rec, saved_genomes, None
 
     if args.replot_only:
         raise FileNotFoundError(
@@ -2365,6 +2408,18 @@ def _run_or_resume_seed_regime(
     rec = {
         "seed": int(seed),
         "regime_key": regime_key,
+        "config_fingerprint": expected_fp,
+        "run_config": {
+            "pop_size": int(args.pop_size),
+            "num_parents": int(args.num_parents),
+            "generations": int(args.generations),
+            "render_size": int(args.render_size),
+            "jitter_views": int(args.jitter_views),
+            "lambda_prag": float(args.lambda_prag),
+            "tau": float(args.tau),
+            "top_k_ufr": int(args.top_k_ufr),
+            "ufr_sweeps": int(args.ufr_sweeps),
+        },
         "summary": run.summary,
         "ufr_audit": ufr,
         "raw_jitter_audit": raw_jitter,
@@ -2376,9 +2431,14 @@ def _run_or_resume_seed_regime(
         "peak_archive": run.winner_genomes[peak_arch_idx].clone(),
         "gallery_5": [g.clone() for g in gallery_genomes],
     }
+    saved_genomes_serialized = {
+        "top1_final": saved_genomes["top1_final"].to_dict(),
+        "peak_archive": saved_genomes["peak_archive"].to_dict(),
+        "gallery_5": [g.to_dict() for g in saved_genomes["gallery_5"]],
+    }
 
     json_cache.write_text(json.dumps(rec, indent=2), encoding="utf-8")
-    torch.save(saved_genomes, pt_cache)
+    torch.save(saved_genomes_serialized, pt_cache)
     print(
         f"  [Saved] {_repo_rel_posix(json_cache)} + {_repo_rel_posix(pt_cache)}",
         flush=True,
@@ -2434,6 +2494,11 @@ def main() -> None:
         "--skip-stage1",
         action="store_true",
         help="Skip Stage 1 audit of pre-existing outputs/hero_run archives.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse cached per_seed outputs whose hyperparameter fingerprint matches the current CLI args.",
     )
     parser.add_argument(
         "--force",

@@ -362,10 +362,56 @@ def verify_zero_prompt_trigger_leakage(
         hits = sorted(words & trig_set)
         overlaps[op_name] = hits
     return {
-        "local_refine_is_concept_agnostic": True,
+        "local_refine_is_concept_agnostic": len(overlaps.get("local_refine", ())) == 0,
         "operator_word_overlaps": overlaps,
         "total_overlap_words": sum(len(v) for v in overlaps.values()),
     }
+
+
+_ABBREV_ENDINGS: frozenset[str] = frozenset(
+    {
+        "dr.",
+        "mr.",
+        "mrs.",
+        "ms.",
+        "prof.",
+        "st.",
+        "jr.",
+        "sr.",
+        "vs.",
+        "etc.",
+        "e.g.",
+        "i.e.",
+        "u.s.",
+        "u.k.",
+        "no.",
+        "fig.",
+        "vol.",
+        "al.",
+        "inc.",
+        "ltd.",
+    }
+)
+
+
+def _ends_with_complete_sentence(decoded: str, min_words: int = 8) -> bool:
+    """Return True iff ``decoded`` ends with sentence-final punctuation (not an abbreviation/decimal)."""
+    s = decoded.strip()
+    if not s or s[-1] not in ".!?":
+        return False
+    tokens = s.split()
+    if len(tokens) < max(1, int(min_words)):
+        return False
+    if s[-1] in "!?":
+        return True
+    last_tok = tokens[-1].strip("\"'()[]")
+    low = last_tok.lower()
+    if low in _ABBREV_ENDINGS:
+        return False
+    # Reject single-letter initials (e.g. "U.", "A.", "U.S.") and decimal prefixes ("3.")
+    if re.search(r"(?:^|\.)[A-Za-z]\.$", last_tok) or re.search(r"\d\.$", last_tok):
+        return False
+    return True
 
 
 def _normalize_for_dedup(text: str) -> str:
@@ -430,13 +476,26 @@ class BaseLLMMutator:
 
         if self.tokenizer is not None:
             self.tokenizer.padding_side = "left"
-            if self.tokenizer.pad_token_id is None and self.tokenizer.eos_token_id is not None:
-                self.tokenizer.pad_token = self.tokenizer.eos_token
+            raw_eos = getattr(self.tokenizer, "eos_token_id", None)
+            if self.tokenizer.pad_token_id is None and raw_eos is not None:
+                if isinstance(raw_eos, (list, tuple)):
+                    if raw_eos:
+                        self.tokenizer.pad_token_id = int(raw_eos[0])
+                elif getattr(self.tokenizer, "eos_token", None) is not None:
+                    self.tokenizer.pad_token = self.tokenizer.eos_token
+                else:
+                    self.tokenizer.pad_token_id = int(raw_eos)
             nl_ids = self.tokenizer.encode("\n", add_special_tokens=False)
             self._newline_token_id = int(nl_ids[-1]) if nl_ids else None
-            eos = []
-            if self.tokenizer.eos_token_id is not None:
-                eos.append(int(self.tokenizer.eos_token_id))
+            eos: list[int] = []
+            if isinstance(raw_eos, (list, tuple, set)):
+                for eid in raw_eos:
+                    if eid is not None:
+                        ei = int(eid)
+                        if ei not in eos:
+                            eos.append(ei)
+            elif raw_eos is not None:
+                eos.append(int(raw_eos))
             if self._newline_token_id is not None and self._newline_token_id not in eos:
                 eos.append(self._newline_token_id)
             self._eos_ids = eos
@@ -511,33 +570,40 @@ class BaseLLMMutator:
         temp = max(0.2, float(self.cfg.temperature) + float(temperature_boost))
         top_p = float(self.cfg.top_p)
         seed_val = rng.randrange(1, 2**31 - 1)
-        torch.manual_seed(seed_val)
 
-        # Fast KV-cached prefix generation when batch_size >= 2 and prefix cache exists;
+        # Fast KV-cached prefix generation when prefix cache exists;
         # falls back cleanly to standard model.generate if cache API differs.
         if self.cfg.use_prefix_kv_cache and op_name in self._prefix_kv_caches:
-            return self._generate_with_prefix_kv(
-                op_name=op_name,
-                suffixes=suffixes,
-                temperature=temp,
-                top_p=top_p,
-                seed=seed_val,
-            )
+            try:
+                return self._generate_with_prefix_kv(
+                    op_name=op_name,
+                    suffixes=suffixes,
+                    temperature=temp,
+                    top_p=top_p,
+                    seed=seed_val,
+                )
+            except (AttributeError, TypeError, RuntimeError):
+                pass
 
         prefix = MUTATION_OPERATOR_PREFIXES[op_name]
         prompts = [prefix + s for s in suffixes]
         enc = self.tokenizer(prompts, return_tensors="pt", padding=True)
+        model_dev = next(self.model.parameters()).device
+        enc = {k: v.to(model_dev) for k, v in enc.items()}
         prompt_len = int(enc["input_ids"].shape[1])
-        out = self.model.generate(
-            **enc,
-            max_new_tokens=int(self.cfg.max_new_tokens),
-            do_sample=True,
-            temperature=temp,
-            top_p=top_p,
-            pad_token_id=self.tokenizer.pad_token_id,
-            eos_token_id=self._eos_ids if self._eos_ids else self.tokenizer.eos_token_id,
-            use_cache=True,
-        )
+        fork_devs = [model_dev.index if model_dev.index is not None else 0] if model_dev.type == "cuda" else []
+        with torch.random.fork_rng(devices=fork_devs):
+            torch.manual_seed(seed_val)
+            out = self.model.generate(
+                **enc,
+                max_new_tokens=int(self.cfg.max_new_tokens),
+                do_sample=True,
+                temperature=temp,
+                top_p=top_p,
+                pad_token_id=self.tokenizer.pad_token_id,
+                eos_token_id=self._eos_ids if self._eos_ids else self.tokenizer.eos_token_id,
+                use_cache=True,
+            )
         return [
             self.tokenizer.decode(out[i, prompt_len:], skip_special_tokens=True)
             for i in range(bs)
@@ -556,11 +622,12 @@ class BaseLLMMutator:
         """Batched top-p nucleus sampling reusing precomputed few-shot prefix KV cache.
 
         Eliminates redundant prefix forward compute on every mutation batch while
-        stopping early as soon as all items emit a newline or EOS token.
+        preserving exact left-padded RoPE position_ids and abbreviation-safe early stopping.
         """
         assert self.model is not None and self.tokenizer is not None
         base_kv, p_len = self._prefix_kv_caches[op_name]
         bs = len(suffixes)
+        model_dev = next(self.model.parameters()).device
 
         # Tokenize suffix batch (left-padded so last token is always the prompt colon!)
         suf_enc = self.tokenizer(
@@ -569,36 +636,75 @@ class BaseLLMMutator:
             padding=True,
             add_special_tokens=False,
         )
-        suf_ids = suf_enc["input_ids"]
-        suf_attn = suf_enc["attention_mask"]
-        full_attn = torch.cat([torch.ones((bs, p_len), dtype=suf_attn.dtype), suf_attn], dim=1)
+        suf_ids = suf_enc["input_ids"].to(model_dev)
+        suf_attn = suf_enc["attention_mask"].to(model_dev)
+        suf_len = int(suf_ids.shape[1])
+        full_attn = torch.cat(
+            [torch.ones((bs, p_len), dtype=suf_attn.dtype, device=model_dev), suf_attn],
+            dim=1,
+        )
+        # Explicit left-padding-aware position_ids aligned immediately past prefix length p_len!
+        full_pos = (full_attn.long().cumsum(dim=-1) - 1).clamp_min(0)
+        suf_pos = full_pos[:, p_len:]
+        prefill_cache_pos = torch.arange(p_len, p_len + suf_len, dtype=torch.long, device=model_dev)
 
         kv = copy.deepcopy(base_kv)
         if bs > 1:
             kv.batch_repeat_interleave(bs)
 
-        eos_id = int(self.tokenizer.eos_token_id) if self.tokenizer.eos_token_id is not None else 1
+        # Normalize scalar or list-valued eos_token_id cleanly
+        raw_eos = getattr(self.tokenizer, "eos_token_id", None)
+        if isinstance(raw_eos, (list, tuple)):
+            eos_ids_set = {int(x) for x in raw_eos if x is not None}
+            eos_id = int(raw_eos[0]) if raw_eos else 1
+        elif raw_eos is not None:
+            eos_id = int(raw_eos)
+            eos_ids_set = {eos_id}
+        else:
+            eos_id = 1
+            eos_ids_set = {1}
+        if self._eos_ids:
+            eos_ids_set.update(int(x) for x in self._eos_ids)
+        eos_ids_t = torch.tensor(sorted(eos_ids_set), dtype=torch.long, device=model_dev)
+
         nl_id = self._newline_token_id
-        # Collect period/exclamation/question token IDs for fast early-stopping once a full sentence completes!
+        # Collect period/exclamation/question token IDs for abbreviation-safe early-stopping
         stop_punct_ids: set[int] = set()
         for p_ch in (".", "!", "?"):
             pids = self.tokenizer.encode(p_ch, add_special_tokens=False)
             if pids:
                 stop_punct_ids.add(int(pids[-1]))
-        stop_punct_t = torch.tensor(sorted(stop_punct_ids), dtype=torch.long) if stop_punct_ids else None
+        stop_punct_t = (
+            torch.tensor(sorted(stop_punct_ids), dtype=torch.long, device=model_dev)
+            if stop_punct_ids
+            else None
+        )
         gen = torch.Generator(device="cpu").manual_seed(int(seed))
 
-        out = self.model(
-            input_ids=suf_ids,
-            attention_mask=full_attn,
-            past_key_values=kv,
-            use_cache=True,
-        )
+        try:
+            out = self.model(
+                input_ids=suf_ids,
+                attention_mask=full_attn,
+                position_ids=suf_pos,
+                cache_position=prefill_cache_pos,
+                past_key_values=kv,
+                use_cache=True,
+            )
+            supports_cache_pos = True
+        except TypeError:
+            out = self.model(
+                input_ids=suf_ids,
+                attention_mask=full_attn,
+                position_ids=suf_pos,
+                past_key_values=kv,
+                use_cache=True,
+            )
+            supports_cache_pos = False
         kv = out.past_key_values
         next_logits = out.logits[:, -1, :].float()
 
         generated: list[torch.Tensor] = []
-        finished = torch.zeros((bs,), dtype=torch.bool)
+        finished = torch.zeros((bs,), dtype=torch.bool, device=model_dev)
 
         for step_i in range(int(self.cfg.max_new_tokens)):
             scaled = next_logits / float(temperature)
@@ -612,30 +718,51 @@ class BaseLLMMutator:
             mask[:, 0] = False
             filtered = top_vals.masked_fill(mask, -1e9)
             sample_probs = torch.softmax(filtered, dim=-1)
-            sampled_pos = torch.multinomial(sample_probs, num_samples=1, generator=gen)
+            sampled_pos = torch.multinomial(sample_probs.cpu(), num_samples=1, generator=gen).to(model_dev)
             next_tok = top_idx.gather(-1, sampled_pos)  # (bs, 1)
 
             next_tok = torch.where(finished.unsqueeze(1), torch.full_like(next_tok, eos_id), next_tok)
             generated.append(next_tok)
 
             tok_flat = next_tok.squeeze(1)
-            finished = finished | (tok_flat == eos_id)
+            is_eos = (tok_flat.unsqueeze(1) == eos_ids_t.unsqueeze(0)).any(dim=1)
+            finished = finished | is_eos
             if nl_id is not None:
                 finished = finished | (tok_flat == nl_id)
-            # Stop each row as soon as it completes a >=12-token sentence ending in '.', '!', or '?'!
+            # Abbreviation-safe early stop once a full sentence completes
             if stop_punct_t is not None and step_i >= 11:
-                is_punct = (tok_flat.unsqueeze(1) == stop_punct_t.unsqueeze(0)).any(dim=1)
-                finished = finished | is_punct
+                is_punct = (tok_flat.unsqueeze(1) == stop_punct_t.unsqueeze(0)).any(dim=1) & (~finished)
+                if bool(is_punct.any().item()):
+                    gen_so_far = torch.cat(generated, dim=1)
+                    for row_i in torch.nonzero(is_punct, as_tuple=False).reshape(-1).tolist():
+                        dec_row = self.tokenizer.decode(gen_so_far[row_i], skip_special_tokens=True)
+                        if _ends_with_complete_sentence(dec_row, min_words=self.cfg.soft_min_words):
+                            finished[row_i] = True
             if bool(finished.all().item()):
                 break
 
             full_attn = torch.cat([full_attn, (~finished).long().unsqueeze(1)], dim=1)
-            out = self.model(
-                input_ids=next_tok,
-                attention_mask=full_attn,
-                past_key_values=kv,
-                use_cache=True,
-            )
+            next_pos = (full_attn.long().sum(dim=-1, keepdim=True) - 1).clamp_min(0)
+            if supports_cache_pos:
+                dec_cache_pos = torch.tensor(
+                    [p_len + suf_len + step_i], dtype=torch.long, device=model_dev
+                )
+                out = self.model(
+                    input_ids=next_tok,
+                    attention_mask=full_attn,
+                    position_ids=next_pos,
+                    cache_position=dec_cache_pos,
+                    past_key_values=kv,
+                    use_cache=True,
+                )
+            else:
+                out = self.model(
+                    input_ids=next_tok,
+                    attention_mask=full_attn,
+                    position_ids=next_pos,
+                    past_key_values=kv,
+                    use_cache=True,
+                )
             kv = out.past_key_values
             next_logits = out.logits[:, -1, :].float()
 
@@ -651,6 +778,50 @@ class BaseLLMMutator:
         """Clean fallback preserving exact natural prose if retries fail cleanliness bounds."""
         self.total_fallbacks += 1
         return parent_text
+
+    def _validate_and_build_child(
+        self,
+        *,
+        raw_text: str,
+        op_name: str,
+        pa: PropositionGenome,
+        pb: PropositionGenome | None,
+        tracker: PropositionIDTracker,
+        generation: int,
+    ) -> PropositionGenome | None:
+        """Unified validation & depth computation shared identically by primary and retry paths."""
+        cleaned = clean_generated_proposition(
+            raw_text,
+            min_words=self.cfg.min_words,
+            max_words=self.cfg.max_words,
+            soft_min_words=self.cfg.soft_min_words,
+        )
+        if cleaned is None:
+            return None
+        norm_clean = _normalize_for_dedup(cleaned)
+        is_copy = norm_clean == _normalize_for_dedup(pa.text) or (
+            pb is not None and norm_clean == _normalize_for_dedup(pb.text)
+        )
+        if is_copy:
+            return None
+        p_ids = (pa.genome_id, pb.genome_id) if pb is not None else (pa.genome_id,)
+        depth = (
+            min(6, pa.elaboration_depth + 1)
+            if op_name == "elaborate_detail"
+            else (
+                min(6, max(pa.elaboration_depth, pb.elaboration_depth) + 1)
+                if pb is not None
+                else pa.elaboration_depth
+            )
+        )
+        return PropositionGenome(
+            genome_id=tracker.next_genome_id(),
+            text=cleaned,
+            parents=p_ids,
+            generation=int(generation),
+            operator=op_name,
+            elaboration_depth=depth,
+        )
 
     def apply_batch_mutations(
         self,
@@ -688,40 +859,21 @@ class BaseLLMMutator:
             retry_positions: list[int] = []
             for local_j, req_i in enumerate(idxs):
                 _, pa, pb = requests[req_i]
-                cleaned = clean_generated_proposition(
-                    raw_outs[local_j],
-                    min_words=self.cfg.min_words,
-                    max_words=self.cfg.max_words,
-                    soft_min_words=self.cfg.soft_min_words,
+                child = self._validate_and_build_child(
+                    raw_text=raw_outs[local_j],
+                    op_name=op_name,
+                    pa=pa,
+                    pb=pb,
+                    tracker=tracker,
+                    generation=generation,
                 )
-                is_copy = (
-                    cleaned is not None
-                    and _normalize_for_dedup(cleaned) == _normalize_for_dedup(pa.text)
-                )
-                if cleaned is not None and not is_copy:
+                if child is not None:
                     self.total_clean_first_try += 1
-                    p_ids = (pa.genome_id, pb.genome_id) if pb is not None else (pa.genome_id,)
-                    depth = (
-                        min(6, pa.elaboration_depth + 1)
-                        if op_name == "elaborate_detail"
-                        else (
-                            min(6, max(pa.elaboration_depth, pb.elaboration_depth) + 1)
-                            if pb is not None
-                            else pa.elaboration_depth
-                        )
-                    )
-                    results[req_i] = PropositionGenome(
-                        genome_id=tracker.next_genome_id(),
-                        text=cleaned,
-                        parents=p_ids,
-                        generation=int(generation),
-                        operator=op_name,
-                        elaboration_depth=depth,
-                    )
+                    results[req_i] = child
                 else:
                     retry_positions.append(local_j)
 
-            # Single lightweight retry strictly on malformed/copied subset
+            # Single lightweight retry strictly on malformed/copied subset using IDENTICAL validation
             if retry_positions and self.cfg.max_retries > 0:
                 self.total_retries += len(retry_positions)
                 retry_suffixes = [suffixes[j] for j in retry_positions]
@@ -731,32 +883,36 @@ class BaseLLMMutator:
                 for r_k, local_j in enumerate(retry_positions):
                     req_i = idxs[local_j]
                     _, pa, pb = requests[req_i]
-                    cleaned = clean_generated_proposition(
-                        retry_outs[r_k],
-                        min_words=self.cfg.min_words,
-                        max_words=self.cfg.max_words,
-                        soft_min_words=self.cfg.soft_min_words,
+                    child = self._validate_and_build_child(
+                        raw_text=retry_outs[r_k],
+                        op_name=op_name,
+                        pa=pa,
+                        pb=pb,
+                        tracker=tracker,
+                        generation=generation,
                     )
-                    if cleaned is None:
-                        cleaned = self._fallback_variation(pa.text, op_name, rng)
-                    p_ids = (pa.genome_id, pb.genome_id) if pb is not None else (pa.genome_id,)
-                    results[req_i] = PropositionGenome(
-                        genome_id=tracker.next_genome_id(),
-                        text=cleaned,
-                        parents=p_ids,
-                        generation=int(generation),
-                        operator=op_name,
-                        elaboration_depth=min(6, pa.elaboration_depth + (1 if op_name == "elaborate_detail" else 0)),
-                    )
+                    if child is not None:
+                        results[req_i] = child
+                    else:
+                        fb_text = self._fallback_variation(pa.text, op_name, rng)
+                        p_ids = (pa.genome_id, pb.genome_id) if pb is not None else (pa.genome_id,)
+                        results[req_i] = PropositionGenome(
+                            genome_id=tracker.next_genome_id(),
+                            text=fb_text,
+                            parents=p_ids,
+                            generation=int(generation),
+                            operator=op_name,
+                            elaboration_depth=pa.elaboration_depth,
+                        )
             elif retry_positions:
                 for local_j in retry_positions:
                     req_i = idxs[local_j]
                     _, pa, pb = requests[req_i]
-                    cleaned = self._fallback_variation(pa.text, op_name, rng)
+                    fb_text = self._fallback_variation(pa.text, op_name, rng)
                     p_ids = (pa.genome_id, pb.genome_id) if pb is not None else (pa.genome_id,)
                     results[req_i] = PropositionGenome(
                         genome_id=tracker.next_genome_id(),
-                        text=cleaned,
+                        text=fb_text,
                         parents=p_ids,
                         generation=int(generation),
                         operator=op_name,

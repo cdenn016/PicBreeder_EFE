@@ -145,6 +145,10 @@ class PureTorchSAE(nn.Module):
         self.metadata = metadata
         self._slice_cache: dict[tuple[Any, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
+    def _apply(self, fn: Any, recurse: bool = True) -> "PureTorchSAE":
+        self._slice_cache.clear()
+        return super()._apply(fn, recurse=recurse)
+
     def _get_concept_slice(
         self, concept_idx: torch.Tensor, *, fused: bool
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -229,7 +233,7 @@ class PureTorchSAE(nn.Module):
             lead_shape = x_in.shape[:-1]
             pre = torch.addmm(b_eff, x_in.reshape(-1, self.d_model), W_eff)
             if self.kind == "jumprelu":
-                pre.masked_fill_(pre <= thr, 0.0)
+                pre.masked_fill_(~(pre > thr), 0.0)
                 pre.clamp_min_(0.0)
             else:
                 F.relu_(pre)
@@ -277,15 +281,35 @@ class PureTorchSAE(nn.Module):
         return acts, h_hat
 
     @torch.inference_mode()
+    def _encode_preprocessed_full(self, h: torch.Tensor) -> torch.Tensor:
+        """Full-dictionary encode on already-preprocessed residual tensor ``h``."""
+        h_in = (h - self.b_dec) if self.apply_b_dec_to_input else h
+        lead_shape = h_in.shape[:-1]
+        pre = torch.addmm(self.b_enc, h_in.reshape(-1, self.d_model), self.W_enc).reshape(
+            *lead_shape, self.d_sae
+        )
+        if self.kind == "jumprelu":
+            return torch.where(pre > self.threshold, F.relu(pre), torch.zeros_like(pre))
+        if self.kind == "relu":
+            return F.relu(pre)
+        if self.kind == "topk":
+            assert self.k is not None
+            vals, idx = torch.topk(pre, k=self.k, dim=-1)
+            out = torch.zeros_like(pre)
+            return out.scatter_(-1, idx, F.relu(vals))
+        raise ValueError(f"Unsupported SAE kind {self.kind!r}")
+
+    @torch.inference_mode()
     def dark_matter_ratio(self, x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
         """Compute per-vector SAE dark-matter ratio ``||h - h_hat||_2 / (||h||_2 + eps)``.
 
         Operates on the preprocessed residual ``h`` (applying ``center_input_mean``
-        if enabled) so the ratio measures exact unexplained residual norm in the
-        SAE's native coordinate frame.
+        if enabled) with a single ``preprocess_input`` pass so the ratio measures
+        exact unexplained residual norm in the SAE's native coordinate frame.
         """
         h = self.preprocess_input(x)
-        _, h_hat = self.reconstruct(x)
+        acts = self._encode_preprocessed_full(h)
+        h_hat = self.decode(acts)
         err_norm = torch.linalg.vector_norm((h - h_hat).float(), dim=-1)
         ref_norm = torch.linalg.vector_norm(h.float(), dim=-1).clamp_min(eps)
         return err_norm / ref_norm

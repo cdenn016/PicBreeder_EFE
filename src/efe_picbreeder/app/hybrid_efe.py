@@ -37,6 +37,7 @@ from efe_picbreeder.cppn import (
     CPPNRenderer,
     Genome,
     InnovationTracker,
+    Speciator,
     boltzmann_select,
     create_initial_genome,
     reproduce_population,
@@ -44,6 +45,7 @@ from efe_picbreeder.cppn import (
 from efe_picbreeder.encoder.base import BaseEncoder, EncodedBatch
 from efe_picbreeder.encoder.pixel import PixelEncoder
 from efe_picbreeder.observer.rff_blr import RffBlrObserver
+from efe_picbreeder.observer.semantic_efe import zscore_1d
 
 
 def _validate_finite_lambda(value: float) -> float:
@@ -56,15 +58,8 @@ def _validate_finite_lambda(value: float) -> float:
 
 
 def _zscore_1d(x: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    """Within-generation standardization ``(x - mu) / (sigma + eps)``."""
-    x_f = x.detach().to(dtype=torch.float32, device="cpu").reshape(-1)
-    if x_f.numel() == 0:
-        return x_f
-    mean = x_f.mean()
-    std = x_f.std(unbiased=False)
-    if float(std.item()) <= eps:
-        return torch.zeros_like(x_f)
-    return (x_f - mean) / (std + eps)
+    """Within-generation standardization ``(x - mu) / (sigma + eps)`` with NaN/Inf safety."""
+    return zscore_1d(x.detach().to(dtype=torch.float32, device="cpu"), eps=eps)
 
 
 @dataclass
@@ -248,7 +243,6 @@ class HybridEfeSession:
             jitter_views=2,
             jitter_max_shift_px=1.0,
             alpha_jit=2.0,
-            sigma0_sq=0.05,
         )
         self.observer_cfg = ObserverConfig(
             kind="rff_blr",
@@ -261,6 +255,7 @@ class HybridEfeSession:
         self.renderer: CPPNRenderer | None = None
         self.observer: RffBlrObserver | None = None
         self.tracker: InnovationTracker | None = None
+        self.speciator: Speciator | None = None
 
         self.rng = random.Random(self.seed)
         self.torch_gen = torch.Generator(device="cpu").manual_seed(self.seed + 101)
@@ -289,6 +284,7 @@ class HybridEfeSession:
                 device=self.device,
                 pooling=self.encoder_cfg.dinov2_pool,
                 use_amp_bf16=self.encoder_cfg.use_amp_bf16,
+                cpu_bf16=self.encoder_cfg.cpu_bf16,
             )
         elif self.encoder_backend == "pixel":
             self.encoder = PixelEncoder(
@@ -333,6 +329,7 @@ class HybridEfeSession:
         self.tracker = InnovationTracker(
             initial_node_id=self.cppn_cfg.num_inputs + self.cppn_cfg.num_outputs
         )
+        self.speciator = Speciator(self.neat_cfg)
         self.observer = RffBlrObserver(
             embed_dim=self.encoder.dim,
             num_features=self.observer_cfg.rff_dim,
@@ -362,6 +359,8 @@ class HybridEfeSession:
             create_initial_genome(self.cppn_cfg, self.tracker, self.rng)
             for _ in range(self.pop_size)
         ]
+        assert self.speciator is not None
+        self.speciator.speciate(self.population, self.rng)
         self._evaluate_current_population()
 
     def _evaluate_current_population(self) -> None:
@@ -448,24 +447,50 @@ class HybridEfeSession:
         assert self._current_obs_scores is not None
         assert self.observer is not None
         assert self.tracker is not None
+        assert self.renderer is not None
+        if self.speciator is None:
+            self.speciator = Speciator(self.neat_cfg)
+            self.speciator.speciate(self.population, self.rng)
 
-        if lambda_prag is not None:
-            self.set_lambda_prag(lambda_prag)
+        effective_lambda = (
+            _validate_finite_lambda(lambda_prag) if lambda_prag is not None else self.lambda_prag
+        )
         if starred_indices is not None:
-            self.starred_indices = {
-                int(i) for i in starred_indices if 0 <= int(i) < len(self.population)
-            }
+            validated_stars: set[int] = set()
+            for raw_i in starred_indices:
+                idx = int(raw_i)
+                if idx < 0 or idx >= len(self.population):
+                    raise IndexError(
+                        f"Starred index {idx} out of range [0, {len(self.population) - 1}]."
+                    )
+                validated_stars.add(idx)
+            effective_stars = validated_stars
+        else:
+            effective_stars = set(self.starred_indices)
 
-        # Commit currently starred images into persistent pragmatic preference prior C
+        # Build candidate preference additions without mutating state yet (VA-04 atomicity)
         cur_z = self._current_encoded.embeddings.detach().float().cpu()
-        for idx in sorted(self.starred_indices):
+        new_pref_gids: list[int] = []
+        new_pref_embs: list[torch.Tensor] = []
+        seen_pref_gids = set(self._preference_genome_ids)
+        for idx in sorted(effective_stars):
             gid = self.population[idx].genome_id
-            if gid not in self._preference_genome_ids:
-                self._preference_genome_ids.add(gid)
-                self._preference_embs.append(F.normalize(cur_z[idx], p=2, dim=-1))
+            if gid not in seen_pref_gids:
+                seen_pref_gids.add(gid)
+                new_pref_gids.append(gid)
+                new_pref_embs.append(F.normalize(cur_z[idx], p=2, dim=-1))
+
+        all_pref_embs = list(self._preference_embs) + new_pref_embs
+        pref_tensor = torch.stack(all_pref_embs, dim=0) if all_pref_embs else None
 
         # Compute hybrid scores & Boltzmann parent selection
-        breakdown = self.current_breakdown()
+        breakdown = compute_hybrid_scores(
+            bald_raw=self._current_obs_scores.score,
+            embeddings=self._current_encoded.embeddings,
+            preference_embeddings=pref_tensor,
+            lambda_prag=effective_lambda,
+            agg=self.pragmatic_agg,
+        )
         sel = boltzmann_select(
             breakdown.hybrid_score,
             self.selection_cfg,
@@ -473,7 +498,30 @@ class HybridEfeSession:
         )
         winner_idx = sel.parent_indices
 
-        # Record completed generation telemetry
+        # Ensure population is speciated before reproduction (VA-07)
+        if any(g.species_id < 0 for g in self.population):
+            self.speciator.speciate(self.population, self.rng)
+
+        # Reproduce & render/encode next generation BEFORE mutating persistent session state (VA-04)
+        next_pop = reproduce_population(
+            population=self.population,
+            scores=breakdown.hybrid_score.tolist(),
+            parent_indices=winner_idx,
+            pop_size=self.pop_size,
+            neat_cfg=self.neat_cfg,
+            cppn_cfg=self.cppn_cfg,
+            tracker=self.tracker,
+            rng=self.rng,
+        )
+        next_images = self.renderer.render_batch(next_pop, render_size=self.render_size)
+        next_encoded = self._encode(next_images)
+
+        # Commit persistent state atomically now that render/encode succeeded
+        self.lambda_prag = effective_lambda
+        for gid, emb in zip(new_pref_gids, new_pref_embs):
+            self._preference_genome_ids.add(gid)
+            self._preference_embs.append(emb)
+
         self.history.append(
             {
                 "gen": self.generation,
@@ -485,28 +533,22 @@ class HybridEfeSession:
                 "hybrid_max": float(breakdown.hybrid_score.max().item()),
                 "lambda_prag": self.lambda_prag,
                 "preference_count": len(self._preference_embs),
-                "starred_count": len(self.starred_indices),
+                "starred_count": len(effective_stars),
                 "n_eff": float(sel.n_eff),
             }
         )
 
-        # Online exact Bayesian posterior update on selected winners
         self.observer.update(self._current_encoded, winner_idx, generation=self.generation)
+        next_obs_scores = self.observer.score(next_encoded)
 
-        # Reproduce next generation
-        self.population = reproduce_population(
-            population=self.population,
-            scores=breakdown.hybrid_score.tolist(),
-            parent_indices=winner_idx,
-            pop_size=self.pop_size,
-            neat_cfg=self.neat_cfg,
-            cppn_cfg=self.cppn_cfg,
-            tracker=self.tracker,
-            rng=self.rng,
-        )
+        # Speciate newly produced generation every step (VA-07)
+        self.speciator.speciate(next_pop, self.rng)
+        self.population = next_pop
         self.generation += 1
         self.starred_indices.clear()
-        self._evaluate_current_population()
+        self._current_images = next_images.detach().cpu()
+        self._current_encoded = next_encoded
+        self._current_obs_scores = next_obs_scores
 
         return self.get_state_summary()
 

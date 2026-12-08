@@ -1,8 +1,8 @@
 """Phase 7A: 3-Seed UFR & Catastrophic Forgetting Experiment for EFE-Picbreeder.
 
 Evaluates automated EFE-RFF-BLR evolution (HSV) vs. exact-topology pixel-identical
-SGD Twins (PSNR >= 30 dB) across 3 matched seeds [42, 137, 256]:
-  - Seed 42:  Reuses ``outputs/hero_run/checkpoints/gen_0199.pt`` (200 gens)
+SGD Twins (PSNR >= 30 dB) across 3 matched seeds [42, 137, 256] (all at 150 gens):
+  - Seed 42:  Reuses ``outputs/hero_run/checkpoints/gen_0149.pt`` (matched 150 gens)
   - Seed 137: Evolves 150-gen HSV ``full_rff_blr`` into ``outputs/ufr_forgetting/runs/``
   - Seed 256: Evolves 150-gen HSV ``full_rff_blr`` into ``outputs/ufr_forgetting/runs/``
 
@@ -41,6 +41,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from efe_picbreeder.config import CPPNConfig, load_config, resolve_device
 from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.cppn.renderer import CPPNRenderer
+from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
 from efe_picbreeder.diagnostics.ufr_tests import (
     compute_bilateral_symmetry_energy,
     make_masked_target_edit,
@@ -67,11 +68,15 @@ EDIT_TYPE = "warm_shift"
 
 
 def mean_std(values: list[float]) -> dict[str, float]:
-    n = len(values)
+    """Compute finite mean and unbiased sample standard deviation (ddof=1 when n > 1)."""
+    finite = [float(v) for v in values if math.isfinite(float(v))]
+    n = len(finite)
     if n == 0:
-        return {"mean": 0.0, "std": 0.0}
-    m = sum(values) / n
-    var = sum((v - m) ** 2 for v in values) / n
+        return {"mean": float("nan"), "std": 0.0}
+    m = sum(finite) / n
+    if n == 1:
+        return {"mean": float(m), "std": 0.0}
+    var = sum((v - m) ** 2 for v in finite) / (n - 1)
     return {"mean": float(m), "std": float(math.sqrt(max(var, 0.0)))}
 
 
@@ -97,7 +102,7 @@ def load_winner_from_run(
     ckpt_path = run_dir / "checkpoints" / ckpt_name
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Missing checkpoint: {ckpt_path}")
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
     population: list[Genome] = ckpt.get("population", [])
     if not population:
         raise ValueError(f"Checkpoint has an empty population: {ckpt_path}")
@@ -107,12 +112,15 @@ def load_winner_from_run(
     lineage_path = run_dir / "lineage.json"
     winner: Genome | None = None
     winner_score = float("nan")
+    ckpt_gen = int(ckpt.get("generation", -1))
     if lineage_path.exists():
         lineage = json.loads(lineage_path.read_text(encoding="utf-8"))
         if lineage:
-            max_gen = max(int(e["gen"]) for e in lineage)
-            final_entries = [e for e in lineage if int(e["gen"]) == max_gen]
-            top_entry = max(final_entries, key=lambda e: float(e.get("bald_score", 0.0)))
+            gen_entries = [e for e in lineage if int(e["gen"]) == ckpt_gen] if ckpt_gen >= 0 else []
+            if not gen_entries:
+                max_gen = max(int(e["gen"]) for e in lineage)
+                gen_entries = [e for e in lineage if int(e["gen"]) == max_gen]
+            top_entry = max(gen_entries, key=lambda e: float(e.get("bald_score", 0.0)))
             top_id = int(top_entry["genome_id"])
             winner_score = float(top_entry.get("bald_score", 0.0))
             for g in population:
@@ -145,12 +153,13 @@ def ensure_evolved_run(
     encoder: DINOv2Encoder,
     device: torch.device,
 ) -> tuple[Path, str]:
-    """Return ``(run_dir, ckpt_name)`` for a seed, evolving if not yet present."""
+    """Return ``(run_dir, ckpt_name)`` for a seed at the matched horizon, evolving if needed."""
+    matched_ckpt = f"gen_{NEW_RUN_GENERATIONS - 1:04d}.pt"
     if seed == 42:
-        return ROOT / "outputs" / "hero_run", "gen_0199.pt"
+        return ROOT / "outputs" / "hero_run", matched_ckpt
 
     run_dir = runs_dir / f"full_rff_blr_hsv_seed{seed}"
-    ckpt_name = f"gen_{NEW_RUN_GENERATIONS - 1:04d}.pt"
+    ckpt_name = matched_ckpt
     ckpt_path = run_dir / "checkpoints" / ckpt_name
 
     if ckpt_path.exists():

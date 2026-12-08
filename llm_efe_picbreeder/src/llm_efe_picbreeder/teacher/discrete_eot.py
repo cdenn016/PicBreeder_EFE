@@ -315,7 +315,7 @@ class MultiWrapperDiscreteEoT:
         top_q: float = 0.20,
         max_length: int = 128,
         return_hidden_at_hook_v0: bool = True,
-        return_dark_matter: bool = True,
+        return_dark_matter: bool = False,
     ) -> MultiViewEoTBatch:
         """Encode ``texts`` across all V KV-cached wrapper prefixes."""
         text_list = [str(t) for t in texts]

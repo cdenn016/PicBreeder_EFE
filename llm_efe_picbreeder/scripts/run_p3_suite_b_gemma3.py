@@ -1156,17 +1156,16 @@ def audit_intruder_dimensions_arm(
         }
 
     if isinstance(mod, LoReFTAdapter):
+        # LoReFT acts in activation space (not weight space), so do NOT run degenerate SVD on I_d (LG-14!)
         d = mod.d_model
-        wb = torch.eye(d, dtype=torch.float32)
-        wa = wb + mod.effective_delta_matrix()
-        svd_m = compute_intruder_dimension_svd(wb, wa, top_k=8, intruder_cos_threshold=0.50)
+        d_eff = mod.effective_delta_matrix()
         orth_leak = compute_subspace_orth_leak(mod, sample_pack["cache"], q_basis, sample_pack["u"])
         return {
-            "mean_intruder_count": float(svd_m["intruder_count"]),
-            "total_intruder_count": float(svd_m["intruder_count"]),
-            "mean_intruder_frac": float(svd_m["intruder_frac"]),
-            "mean_top_k_cos": float(svd_m["mean_top_k_cos"]),
-            "mean_rel_frob_delta": float(svd_m["rel_frobenius_delta"]),
+            "mean_intruder_count": 0.0,
+            "total_intruder_count": 0.0,
+            "mean_intruder_frac": 0.0,
+            "mean_top_k_cos": 1.0,
+            "mean_rel_frob_delta": float(d_eff.norm().item() / math.sqrt(float(d))),
             "subspace_orth_leak_rel": float(orth_leak),
         }
 
@@ -1758,25 +1757,26 @@ def run_suite_b2_seed(
         f"(CE {ws_stats['train_ce_start']:.3f} -> {ws_stats['train_ce_end']:.3f}, offKL={ws_stats['train_off_kl_end']:.4f})"
     )
 
-    # Select Step-T6 48-token generation audit prompts (8 on-task spanning T1..T6 + T0, 8 WikiText-2 off-topic)
+    # Select Step-T6 48-token generation prompts deterministically keyed on seed_int (LG-17!)
+    seed_slot = DEFAULT_SEEDS.index(int(seed)) if int(seed) in DEFAULT_SEEDS else (int(seed) % 997)
     gen_on_prompts: list[str] = []
     gen_on_skills: list[str] = []
     gen_on_task_ids: list[str] = []
     for t_i, task in enumerate(b2_stream.tasks):
-        it = task.test[(seed_idx * 3 + t_i) % len(task.test)]
+        it = task.test[(seed_slot * 3 + t_i) % len(task.test)]
         gen_on_prompts.append(it.prompt)
         gen_on_skills.append(SKILL_NAMES[int(task.primary_skills[0])])
         gen_on_task_ids.append(task.task_id)
     for extra_k in (0, 3):  # S1_astrophysics and S4_systems_algorithms from T_0
         sname = SKILL_NAMES[extra_k]
         pool = list(ds.test_std[sname]) + list(ds.test_para[sname])
-        it = pool[(seed_idx * 2 + extra_k) % len(pool)]
+        it = pool[(seed_slot * 2 + extra_k) % len(pool)]
         gen_on_prompts.append(it.prompt)
         gen_on_skills.append(sname)
         gen_on_task_ids.append(f"T0_{sname}")
 
     off_pool = list(b2_stream.off_test_texts)
-    gen_off_prompts = [off_pool[(seed_idx * 8 + j) % len(off_pool)] for j in range(8)]
+    gen_off_prompts = [off_pool[(seed_slot * 8 + j) % len(off_pool)] for j in range(8)]
 
     # Base Step-T6 generations (once per seed!)
     t_gb = time.perf_counter()
@@ -3322,10 +3322,34 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--resume", action="store_true", help="Resume from saved per-seed JSON checkpoints")
     ap.add_argument("--stage", choices=("all", "b1", "b2", "aggregate"), default="all")
     ap.add_argument("--b1-steps", type=int, default=60)
-    ap.add_argument("--b2-t0-steps", type=int, default=120)
-    ap.add_argument("--b2-steps-per-task", type=int, default=50)
-    ap.add_argument("--gen-max-new-tokens", type=int, default=48)
-    return ap.parse_args()
+    ap.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_gemma3_1b_full.yaml"), help="YAML config providing default P3 hyperparameters")
+    ap.add_argument("--b2-t0-steps", type=int, default=None)
+    ap.add_argument("--b2-steps-per-task", type=int, default=None)
+    ap.add_argument("--lr-loreft", type=float, default=None)
+    ap.add_argument("--lr-lora", type=float, default=None)
+    ap.add_argument("--gen-max-new-tokens", type=int, default=None)
+    args = ap.parse_args()
+    cfg_p = Path(args.config)
+    cfg: dict[str, Any] = {}
+    if cfg_p.exists():
+        import yaml
+        with open(cfg_p, "r", encoding="utf-8") as cf:
+            cfg = yaml.safe_load(cf) or {}
+    sb1 = cfg.get("suite_b1", {})
+    sb2 = cfg.get("suite_b2", {})
+    if args.b2_t0_steps is None:
+        args.b2_t0_steps = int(sb2.get("t0_warmstart_steps", 120))
+    if args.b2_steps_per_task is None:
+        args.b2_steps_per_task = int(sb2.get("steps_per_task", 50))
+    if args.lr_loreft is None:
+        args.lr_loreft = float(sb2.get("lr_loreft", 0.002))
+    if args.lr_lora is None:
+        args.lr_lora = float(sb2.get("lr_lora", 0.001))
+    if args.gen_max_new_tokens is None:
+        args.gen_max_new_tokens = int(sb2.get("gen_max_new_tokens", 48))
+    if getattr(args, "b1_steps", None) is None:
+        args.b1_steps = int(sb1.get("steps", 60))
+    return args
 
 
 def main() -> None:
@@ -3500,6 +3524,9 @@ def main() -> None:
                     base_integrity,
                     t0_lora_steps=int(args.b2_t0_steps),
                     steps_per_task=int(args.b2_steps_per_task),
+                    lr_loreft_r1=float(args.lr_loreft),
+                    lr_loreft_r4=float(args.lr_loreft),
+                    lr_lora=float(args.lr_lora),
                     gen_max_new_tokens=int(args.gen_max_new_tokens),
                 )
                 g_b1 = b1_data.get("bf16_sanity_guard_b1", {})

@@ -1628,10 +1628,14 @@ def _train_multioutput_parity_model(
 
     assert best_model is not None
     if polish_steps > 0 and (best_stats[0] < target_mean_r2 or best_stats[1] < target_min_r2):
+        pre_polish_state = copy.deepcopy(best_model.state_dict())
         mr2, minr2, mse, psnr, ran = _run_opt(best_model, int(polish_steps), float(lr) * 0.4)
         total_steps += ran
         if 0.6 * mr2 + 0.4 * minr2 > best_key:
+            best_key = 0.6 * mr2 + 0.4 * minr2
             best_stats = (mr2, minr2, mse, psnr)
+        else:
+            best_model.load_state_dict(pre_polish_state)
 
     with torch.no_grad():
         pf = best_model(x_dev)
@@ -2071,6 +2075,7 @@ class SharedEditResult:
     same_channel_outside_mse: float
     prev_edited_forgetting_mse: float = 0.0  # Populated on compat_seq3
     cumulative_untouched5_mse: float = 0.0  # Populated on compat_seq3
+    cumulative_untouched5_val_mse: float = 0.0  # Populated on compat_seq3 (unseen val)
     step1_wL_row_awaken_frac: float = 0.0  # Prop. 6 Step-1 W^(L) row-c1 off-support awakening!
     step1_active_grad_awaken_frac: float = 0.0  # Prop. 6 Step-1 all active-grad off-support awakening!
     step2_cascade_awaken_frac: float = 0.0  # Prop. 6 Step-2 upstream cascade awakening!
@@ -2089,6 +2094,7 @@ class SharedEditResult:
             "same_channel_outside_mse": float(self.same_channel_outside_mse),
             "prev_edited_forgetting_mse": float(self.prev_edited_forgetting_mse),
             "cumulative_untouched5_mse": float(self.cumulative_untouched5_mse),
+            "cumulative_untouched5_val_mse": float(self.cumulative_untouched5_val_mse),
             "step1_wL_row_awaken_frac": float(self.step1_wL_row_awaken_frac),
             "step1_active_grad_awaken_frac": float(self.step1_active_grad_awaken_frac),
             "step2_cascade_awaken_frac": float(self.step2_cascade_awaken_frac),
@@ -2369,10 +2375,11 @@ def _run_compat_seq3_edit(
         target_mse_final=_avg(step_finals),
         target_adapt_ratio=_avg(adapt_ratios),
         other_channels_forgetting_mse=_avg(step_other_tr),
-        other_channels_val_forgetting_mse=cum_untouched_va,
+        other_channels_val_forgetting_mse=_avg(step_other_va),
         same_channel_outside_mse=_avg(step_same_out),
         prev_edited_forgetting_mse=_avg(prev_edit_drifts),
         cumulative_untouched5_mse=cum_untouched_tr,
+        cumulative_untouched5_val_mse=cum_untouched_va,
     )
 
 
@@ -2441,13 +2448,17 @@ def _run_incompat_entangled_edit(
             (((pred_tr_1.index_select(1, edit_idx) - pred_tr_0.index_select(1, edit_idx)) ** 2) * inv_m).sum().item()
             / max(1.0, inv_sum * 4.0)
         )
-        # Drift on the 4 untouched channels (both train and unseen WikiText val!)
-        untouched_tr = float(
-            (pred_tr_1.index_select(1, untouched_idx) - pred_tr_0.index_select(1, untouched_idx)).pow(2).mean().item()
-        )
-        untouched_va = float(
-            (pred_va_1.index_select(1, untouched_idx) - pred_va_0.index_select(1, untouched_idx)).pow(2).mean().item()
-        )
+        # Drift on the untouched channels (both train and unseen WikiText val!)
+        if int(untouched_idx.numel()) > 0:
+            untouched_tr = float(
+                (pred_tr_1.index_select(1, untouched_idx) - pred_tr_0.index_select(1, untouched_idx)).pow(2).mean().item()
+            )
+            untouched_va = float(
+                (pred_va_1.index_select(1, untouched_idx) - pred_va_0.index_select(1, untouched_idx)).pow(2).mean().item()
+            )
+        else:
+            untouched_tr = 0.0
+            untouched_va = 0.0
 
     return SharedEditResult(
         model_kind=model_kind,
@@ -2457,9 +2468,9 @@ def _run_incompat_entangled_edit(
         target_mse_init=mse_init,
         target_mse_final=mse_final,
         target_adapt_ratio=float(mse_final / max(mse_init, 1e-12)),
-        other_channels_forgetting_mse=outside_4,  # Outside-mask forgetting on entangled 4-concept edit
+        other_channels_forgetting_mse=untouched_tr,
         other_channels_val_forgetting_mse=untouched_va,
-        same_channel_outside_mse=untouched_tr,
+        same_channel_outside_mse=outside_4,
     )
 
 

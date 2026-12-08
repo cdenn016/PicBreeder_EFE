@@ -147,8 +147,9 @@ def vendi_score(
     if abs(float(q) - 1.0) < 1e-9:
         ent = -float((p * torch.log(p)).sum().item())
         return float(math.exp(ent))
-    power_sum = float(p.pow(float(q)).sum().item())
-    return float(power_sum ** (1.0 / (1.0 - float(q))))
+    log_p = torch.log(p)
+    log_sum = float(torch.logsumexp(float(q) * log_p, dim=0).item())
+    return float(math.exp(log_sum / (1.0 - float(q))))
 
 
 @torch.no_grad()
@@ -205,19 +206,21 @@ def semantic_entropy_details(
         }
 
     # Deterministic online centroid-basin clustering (prevents single-linkage chaining)
-    centroid_sums: list[torch.Tensor] = []
-    centroids_unit: list[torch.Tensor] = []
+    d_dim = int(z.shape[1])
+    centroid_sums = torch.empty((n, d_dim), dtype=torch.float64)
+    centroids_unit = torch.empty((n, d_dim), dtype=torch.float64)
     counts: list[int] = []
+    n_c = 0
 
     for i in range(n):
         zi = z[i]
-        if not centroids_unit:
-            centroid_sums.append(zi.clone())
-            centroids_unit.append(zi.clone())
+        if n_c == 0:
+            centroid_sums[0] = zi
+            centroids_unit[0] = zi
             counts.append(1)
+            n_c = 1
             continue
-        c_mat = torch.stack(centroids_unit, dim=0)  # (C, d)
-        sims = c_mat @ zi
+        sims = centroids_unit[:n_c] @ zi
         best_val, best_idx = torch.max(sims, dim=0)
         if float(best_val.item()) >= float(cos_threshold):
             ci = int(best_idx.item())
@@ -225,9 +228,10 @@ def semantic_entropy_details(
             centroids_unit[ci] = F.normalize(centroid_sums[ci], p=2, dim=-1, eps=eps)
             counts[ci] += 1
         else:
-            centroid_sums.append(zi.clone())
-            centroids_unit.append(zi.clone())
+            centroid_sums[n_c] = zi
+            centroids_unit[n_c] = zi
             counts.append(1)
+            n_c += 1
 
     probs = torch.tensor(counts, dtype=torch.float64) / float(n)
     probs = probs[probs > eps]
@@ -432,26 +436,41 @@ def exact_sign_flip_pvalue(
     diffs: Sequence[float],
     *,
     higher_is_better: bool = True,
+    max_exact_n: int = 16,
+    n_mc_perms: int = 10_000,
+    seed: int = 42,
 ) -> tuple[float, float]:
-    """Return ``(p_two_sided, p_one_sided)`` from the exact ``2^n`` sign-flip permutation test."""
+    """Return ``(p_two_sided, p_one_sided)`` from sign-flip permutation test (exact for ``n <= max_exact_n``, MC fallback above)."""
     ds = [float(d) for d in diffs]
     n = len(ds)
     if n == 0:
         raise ValueError("diffs must be non-empty.")
+    if any(not math.isfinite(d) for d in ds):
+        return float("nan"), float("nan")
     d_mean = sum(ds) / n
     obs_abs = abs(d_mean)
     obs_dir = d_mean if higher_is_better else -d_mean
-    total = 1 << n
-    ge_two = 0
-    ge_one = 0
-    for signs in itertools.product((-1.0, 1.0), repeat=n):
-        pm = sum(s * d for s, d in zip(signs, ds)) / n
-        if abs(pm) >= obs_abs - 1e-15:
-            ge_two += 1
-        p_dir = pm if higher_is_better else -pm
-        if p_dir >= obs_dir - 1e-15:
-            ge_one += 1
-    return float(ge_two / total), float(ge_one / total)
+    if n <= int(max_exact_n):
+        total = 1 << n
+        ge_two = 0
+        ge_one = 0
+        for signs in itertools.product((-1.0, 1.0), repeat=n):
+            pm = sum(s * d for s, d in zip(signs, ds)) / n
+            if abs(pm) >= obs_abs - 1e-15:
+                ge_two += 1
+            p_dir = pm if higher_is_better else -pm
+            if p_dir >= obs_dir - 1e-15:
+                ge_one += 1
+        return float(ge_two / total), float(ge_one / total)
+    d_t = torch.tensor(ds, dtype=torch.float64)
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    mc_n = max(1, int(n_mc_perms))
+    signs_mc = torch.randint(0, 2, (mc_n, n), generator=gen).double() * 2.0 - 1.0
+    perm_means = (signs_mc * d_t.unsqueeze(0)).mean(dim=1)
+    perm_dirs = perm_means if higher_is_better else -perm_means
+    p_two = float(((perm_means.abs() >= obs_abs - 1e-15).sum().item() + 1) / (mc_n + 1))
+    p_one = float(((perm_dirs >= obs_dir - 1e-15).sum().item() + 1) / (mc_n + 1))
+    return p_two, p_one
 
 
 def paired_bootstrap_ci(

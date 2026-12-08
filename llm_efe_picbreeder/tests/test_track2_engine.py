@@ -22,6 +22,7 @@ from __future__ import annotations
 import copy
 import math
 import random
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -844,8 +845,11 @@ def test_diversity_metrics_erank_vendi_koleo_semantic_revisit_fp() -> None:
     assert vendi_score(ortho, q=1.0, kernel="rbf") > vendi_score(ident, q=1.0, kernel="rbf")
 
     # KoLeo: orthogonal sphere points strictly exceed tightly clustered points
+    gen_tight = torch.Generator(device="cpu").manual_seed(42)
     tight = torch.nn.functional.normalize(
-        torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 8) + 0.01 * torch.randn(8, 4), p=2, dim=-1
+        torch.tensor([[1.0, 0.0, 0.0, 0.0]] * 8) + 0.01 * torch.randn((8, 4), generator=gen_tight),
+        p=2,
+        dim=-1,
     )
     assert koleo_entropy(ortho) > koleo_entropy(tight)
 
@@ -1101,7 +1105,13 @@ def test_continual_edit_retention_benchmark_all_4_arms_synthetic() -> None:
         score_texts_fn=lambda txts: _score_teacher_texts(teacher, txts),
     )
     assert res_dag.method_name == "track2_concept_dag"
-    assert res_dag.mean_delta_unrel == pytest.approx(0.0, abs=1e-7)
+    # LC-01 fix: off-diagonal cross-concept drift on the edited artifact is genuinely measured
+    # (NOT tautological 0.0!), while untouched library niches remain isolated (0.0).
+    assert res_dag.mean_delta_unrel > 0.0
+    assert res_dag.steps[0].extra["library_other_niche_drift_mean"] == pytest.approx(0.0, abs=1e-7)
+    assert res_dag.steps[0].extra["artifact_offdiag_unrel_mean"] == pytest.approx(
+        res_dag.steps[0].delta_unrel_mean, abs=1e-7
+    )
 
     # Arm 2: Continual Rank-4 LoRA-SFT on frozen GPT-2 Conv1D layers
     probe_map = {k: v.tag for k, v in archive_dags.items()}
@@ -1175,7 +1185,7 @@ def test_cross_family_transfer_auditor() -> None:
         out: list[torch.Tensor] = []
         for idx, txt in enumerate(texts):
             low = txt.lower()
-            loc_gen = torch.Generator().manual_seed(abs(hash(low)) % 100000 + idx)
+            loc_gen = torch.Generator().manual_seed((zlib.crc32(low.encode("utf-8")) % 100000) + idx)
             vec = 0.25 * torch.randn((d_ext,), generator=loc_gen)
             for cname, axis in concept_axes.items():
                 if cname in low:

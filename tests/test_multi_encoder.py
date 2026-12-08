@@ -135,4 +135,8 @@ def test_real_dinov2_clip_build_encoder_and_rff_observer() -> None:
     assert scores.score.shape == (2,)
     assert torch.isfinite(scores.score).all()
     stats = obs.update(batch, [0], generation=0)
-    assert "obs_logdet_delta" in stats or len(stats) >= 0
+    assert stats["rff_num_updates"] == 1.0
+    assert stats["rff_num_observations"] == 1.0
+    assert stats["rff_trace_cov"] > 0.0
+    scores_after = obs.score(batch)
+    assert float(scores_after.score[0].item()) < float(scores.score[0].item())

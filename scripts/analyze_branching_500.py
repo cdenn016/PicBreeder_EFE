@@ -497,7 +497,9 @@ def main() -> None:
     # Load final checkpoint & reconstruct archive
     ckpt_path = find_latest_checkpoint(target_dir)
     print(f"Loading checkpoint: {ckpt_path}")
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+    ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
 
     archive = MultiNicheBranchingArchive()
     archive.load_state_dict(ckpt["archive"])

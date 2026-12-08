@@ -406,8 +406,14 @@ def compute_bilateral_symmetry_energy(
         if var_h > active_var_eps:
             active_vals.append(float(e_sym))
 
-    hidden_mean, hidden_std = _mean_std(all_vals)
-    active_mean, _ = _mean_std(active_vals)
+    if len(all_vals) == 0:
+        hidden_mean, hidden_std = float("nan"), float("nan")
+    else:
+        hidden_mean, hidden_std = _mean_std(all_vals)
+    if len(active_vals) == 0:
+        active_mean = float("nan")
+    else:
+        active_mean, _ = _mean_std(active_vals)
 
     # Output image bilateral symmetry (normalized per RGB channel + raw MSE)
     rgb_flip = torch.flip(rgb, dims=[-1])

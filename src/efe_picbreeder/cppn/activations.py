@@ -119,6 +119,8 @@ def get_activation_fns(
 
 def get_activation_ids(names: list[str]) -> list[int]:
     """Convert a list of activation names to validated integer IDs."""
+    if not names:
+        raise ValueError("CPPN activations list must be non-empty.")
     ids: list[int] = []
     for name in names:
         if name not in ACTIVATION_NAME_TO_ID:

@@ -212,7 +212,7 @@ class CuratedConceptBank:
         sc_pos = self.pos_scales.to(device=a_pos.device, dtype=torch.float32).clamp_min(1e-4)
         sc_neg = self.neg_scales.to(device=a_neg.device, dtype=torch.float32).clamp_min(1e-4)
 
-        s_pos_list = [torch.tanh(a_pos / sc_pos)]
+        s_pos_list = [torch.tanh(a_pos / sc_pos)] if m_pos > 0 else []
         s_neg_list = [torch.tanh(a_neg / sc_neg)] if m_neg > 0 else []
 
         if z_white is not None:
@@ -221,7 +221,11 @@ class CuratedConceptBank:
             if self.neg_diffmean_probes is not None and len(self.neg_diffmean_probes.names) > 0:
                 s_neg_list.append(self.neg_diffmean_probes.score(z_white).to(device=a_pos.device))
 
-        s_pos = torch.cat(s_pos_list, dim=-1)  # (..., M_total)
+        lead_shape = sae_pooled_all.shape[:-1]
+        if s_pos_list:
+            s_pos = torch.cat(s_pos_list, dim=-1)  # (..., M_total)
+        else:
+            s_pos = torch.zeros((*lead_shape, 1), dtype=torch.float32, device=a_pos.device)
         if s_neg_list:
             s_neg = torch.cat(s_neg_list, dim=-1)  # (..., A_total)
         else:
@@ -419,6 +423,9 @@ def curate_concept_bank(
     doc_acts_neg_chunks: list[torch.Tensor] = []
     token_id_hist: list[dict[int, int]] = [{} for _ in range(len(stage4_survivors))]
 
+    has_degen_examples = bool(degeneracy_examples) and any(
+        bool(exs) for exs in degeneracy_examples.values()
+    )
     for h_cpu, c_mask, suf_ids in doc_hidden_chunks:
         h_dev = h_cpu.to(encoder.device)
         if cand_idx_t.numel() > 0:
@@ -436,7 +443,7 @@ def curate_concept_bank(
                 hist = token_id_hist[c_i]
                 hist[tid] = hist.get(tid, 0) + 1
 
-        if degeneracy_examples is None and neg_pool_t.numel() > 0:
+        if (not has_degen_examples) and neg_pool_t.numel() > 0:
             per_tok_n = sae.encode_concepts(h_dev, neg_pool_t).cpu()
             pooled_n = trimmed_top_q_pool(per_tok_n, c_mask, q=cfg.top_q)
             doc_acts_neg_chunks.append(pooled_n)
@@ -559,7 +566,8 @@ def curate_concept_bank(
     neg_diffmean: DiffMeanProbeBank | None = None
     pos_set = set(selected_feat_ids)
 
-    if degeneracy_examples:
+    if has_degen_examples:
+        assert degeneracy_examples is not None
         neg_z_map: dict[str, torch.Tensor] = {}
         cat_acts_map: dict[str, torch.Tensor] = {}
         all_deg_acts_list: list[torch.Tensor] = []
@@ -634,7 +642,7 @@ def curate_concept_bank(
                         break
                 if not progressed:
                     break
-    elif neg_pool_t.numel() > 0:
+    elif neg_pool_t.numel() > 0 and int(doc_acts_neg.shape[1]) > 0:
         # Fallback when no degeneracy_examples are given: only keep non-alphabetic latents that
         # are NOT ubiquitous in normal reference prose (ref_doc_frac <= 0.25).
         neg_is_degen: list[bool] = []

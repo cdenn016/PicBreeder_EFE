@@ -170,7 +170,11 @@ def _apply_node_op(
         else:
             raw = weighted_inputs[0][1]
     elif op == ProgramOp.SUB:
-        if len(weighted_inputs) >= 2:
+        role_map = {role: arr for role, arr in weighted_inputs}
+        if "arg0" in role_map or "arg1" in role_map:
+            zeros = np.zeros_like(t_arr, dtype=np.float64)
+            raw = role_map.get("arg0", zeros) - role_map.get("arg1", zeros)
+        elif len(weighted_inputs) >= 2:
             raw = weighted_inputs[0][1] - weighted_inputs[1][1]
         else:
             raw = -weighted_inputs[0][1]
@@ -181,15 +185,30 @@ def _apply_node_op(
             a = weighted_inputs[0][1]
             raw = a * a
     elif op == ProgramOp.MOD_SAFE:
-        a = weighted_inputs[0][1]
-        if len(weighted_inputs) >= 2:
-            b = weighted_inputs[1][1]
-            denom = np.clip(np.abs(b), 1.0, 32.0)
+        role_map = {role: arr for role, arr in weighted_inputs}
+        zeros = np.zeros_like(t_arr, dtype=np.float64)
+        if "arg0" in role_map or "arg1" in role_map:
+            a = role_map.get("arg0", zeros)
+            b = role_map.get("arg1", None)
+            denom = np.clip(np.abs(b), 1.0, 32.0) if b is not None else 2.0
         else:
-            denom = 2.0
+            a = weighted_inputs[0][1]
+            if len(weighted_inputs) >= 2:
+                b = weighted_inputs[1][1]
+                denom = np.clip(np.abs(b), 1.0, 32.0)
+            else:
+                denom = 2.0
         raw = np.fmod(a, denom)
     elif op == ProgramOp.IF_GT:
-        if len(weighted_inputs) >= 3:
+        # Bind IF_GT inputs strictly by explicit edge role name (cond / then / else)
+        role_map = {role: arr for role, arr in weighted_inputs}
+        zeros = np.zeros_like(t_arr, dtype=np.float64)
+        if "cond" in role_map or "then" in role_map or "else" in role_map:
+            cond_arr = role_map.get("cond", zeros)
+            then_arr = role_map.get("then", zeros)
+            else_arr = role_map.get("else", zeros)
+            raw = np.where(cond_arr > 0.0, then_arr, else_arr)
+        elif len(weighted_inputs) >= 3:
             raw = np.where(weighted_inputs[0][1] > 0.0, weighted_inputs[1][1], weighted_inputs[2][1])
         elif len(weighted_inputs) == 2:
             raw = np.where(weighted_inputs[0][1] > 0.0, weighted_inputs[1][1], 0.0)
@@ -206,7 +225,7 @@ def _apply_node_op(
 
 def _eval_macro_on_grid(
     macro: ASTStitchMacro,
-    arg_arrays: list[np.ndarray],
+    arg_inputs: Sequence[tuple[str, np.ndarray]] | Sequence[np.ndarray],
     *,
     t_arr: np.ndarray,
     x_arr: np.ndarray,
@@ -217,14 +236,33 @@ def _eval_macro_on_grid(
     input_used_flag: list[bool],
     depth: int,
 ) -> np.ndarray:
-    """Losslessly evaluate a ``Stitch`` macro template with bound boundary arguments."""
+    """Losslessly evaluate a ``Stitch`` macro template with explicit role-bound boundary arguments."""
     if depth > _MAX_MACRO_DEPTH:
         diverged_flag[0] = True
         return np.zeros_like(t_arr, dtype=np.float64)
 
     vals: dict[int, np.ndarray] = {}
-    for idx, arr in enumerate(arg_arrays):
-        vals[-(idx + 1)] = arr
+    pos_fallback: list[np.ndarray] = []
+    for item in arg_inputs:
+        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+            role, arr = item
+            if role.startswith("arg_") and role[4:].isdigit():
+                vals[-(int(role[4:]) + 1)] = arr
+            elif role.startswith("arg") and role[3:].isdigit():
+                vals[-(int(role[3:]) + 1)] = arr
+            else:
+                pos_fallback.append(arr)
+        else:
+            pos_fallback.append(item)  # type: ignore[arg-type]
+
+    fb_iter = iter(pos_fallback)
+    for slot_i in range(max(len(macro.arg_slots), len(arg_inputs))):
+        ph = -(slot_i + 1)
+        if ph not in vals:
+            nxt = next(fb_iter, None)
+            if nxt is None:
+                break
+            vals[ph] = nxt
 
     def _eval_local(lid: int) -> np.ndarray:
         if lid in vals:
@@ -253,7 +291,7 @@ def _eval_macro_on_grid(
             if sub_m is not None:
                 res = _eval_macro_on_grid(
                     sub_m,
-                    [arr for _, arr in w_inps],
+                    w_inps,
                     t_arr=t_arr,
                     x_arr=x_arr,
                     y_arr=y_arr,
@@ -321,7 +359,7 @@ def _eval_ast_on_coords(
             if macro is not None:
                 vals[nid] = _eval_macro_on_grid(
                     macro,
-                    [arr for _, arr in w_inps],
+                    w_inps,
                     t_arr=t_arr,
                     x_arr=x_arr,
                     y_arr=y_arr,

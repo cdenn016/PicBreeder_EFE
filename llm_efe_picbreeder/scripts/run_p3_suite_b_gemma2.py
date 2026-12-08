@@ -218,7 +218,9 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(_json_sanitize(payload), f, indent=2)
+        json.dump(_json_sanitize(payload), f, indent=2, allow_nan=False)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
@@ -1090,7 +1092,7 @@ def eval_pair_pack_guarded(
             "ppl_ratio": float(cm_m["ppl_ratio"]),
             "steering_win_rate": float(cm_m["steering_win_rate"]),
             "anti_steering_rate": float(cm_m["anti_steering_rate"]),
-            "sae_span_orth_leak": float(max(orth_leak_vals)) if orth_leak_vals else 0.0,
+            "sae_span_orth_leak": 1.0 if is_tail_weight_adapter else (float(max(orth_leak_vals)) if orth_leak_vals else 0.0),
             "mean_rel_norm": float(sum(mean_rel_norm_vals) / max(1, len(mean_rel_norm_vals))),
             "logits": full_lg,
             "per_prompt_lift": cm_m["per_prompt_lift"],
@@ -2333,17 +2335,10 @@ def run_suite_b2_for_seed(
             active_params = int(model_obj.directions.numel())
         elif arm_name == "continual_lora_qv":
             lora_obj = ContinualTailLoRA(runner, rank=4, alpha=8.0, target_keywords=("q_proj", "v_proj"), seed=seed)
-            lora_obj.attach()
-            _load_lora_weights(lora_obj, lora_t0_snap)
-            active_params = int(lora_obj.num_trainable_parameters())
         elif arm_name == "continual_olora_qv":
             lora_obj = ContinualOLoRA(
                 runner, rank=4, alpha=8.0, lambda_orth=lambda_olora_orth, target_keywords=("q_proj", "v_proj"), seed=seed
             )
-            lora_obj.attach()
-            _load_lora_weights(lora_obj, lora_t0_snap)
-            lora_obj.record_task_subspace()  # Records A_{T_0} inside frozen orthogonal subspace bank!
-            active_params = int(lora_obj.num_trainable_parameters())
         else:
             raise ValueError(f"Unknown B2 arm {arm_name!r}")
 
@@ -2357,6 +2352,13 @@ def run_suite_b2_for_seed(
         step_logs: list[dict[str, Any]] = []
 
         try:
+            # Exception-safe LoRA / O-LoRA attachment strictly INSIDE try...finally (LG-15!)
+            if lora_obj is not None:
+                lora_obj.attach()
+                _load_lora_weights(lora_obj, lora_t0_snap)
+                if isinstance(lora_obj, ContinualOLoRA):
+                    lora_obj.record_task_subspace()
+                active_params = int(lora_obj.num_trainable_parameters())
             for t_step in range(7):
                 train_meta: dict[str, Any] = {}
                 if t_step > 0:
@@ -2462,7 +2464,8 @@ def run_suite_b2_for_seed(
                 else:
                     for i_task in range(t_step + 1):
                         epack = eval_packs_0_to_6[i_task]
-                        static_ov = (7 + i_task) if (arm_name == "static_caa" and i_task > 0) else None
+                        # Non-oracle continual CAA (reconciled with Gemma-3 ContinualStaticCAA — LG-14!)
+                        static_ov = (int(model_obj.directions.shape[0]) - 1) if (arm_name == "static_caa" and t_step > 0 and isinstance(model_obj, StaticSteeringBaseline)) else None
                         ev_i = eval_pair_pack_guarded(
                             runner,
                             epack,
@@ -3894,21 +3897,58 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Optional list of '<seed>:<arm>' specs to surgically re-run with full consensus guard and patch into runs/seed_<S>.json.",
     )
-    p.add_argument("--b1-steps", type=int, default=40)
-    p.add_argument("--b2-steps", type=int, default=30)
-    p.add_argument("--t0-lora-steps", type=int, default=120)
-    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_gemma2_2b_full.yaml"), help="YAML config providing default P3 hyperparameters")
+    p.add_argument("--b1-steps", type=int, default=None)
+    p.add_argument("--b2-steps", type=int, default=None)
+    p.add_argument("--t0-lora-steps", type=int, default=None)
+    p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--off-batch-size", type=int, default=4)
-    p.add_argument("--lr-adam", type=float, default=0.005)
-    p.add_argument("--lr-sgd", type=float, default=0.05)
-    p.add_argument("--lr-loreft", type=float, default=0.002)
-    p.add_argument("--lr-lora", type=float, default=0.001)
-    p.add_argument("--lambda-dorm", type=float, default=1.0)
-    p.add_argument("--lambda-off-kl", type=float, default=1.0)
-    p.add_argument("--lambda-olora-orth", type=float, default=0.5)
-    p.add_argument("--gen-max-new-tokens", type=int, default=48)
-    p.add_argument("--num-threads", type=int, default=6)
-    return p.parse_args()
+    p.add_argument("--lr-adam", type=float, default=None)
+    p.add_argument("--lr-sgd", type=float, default=None)
+    p.add_argument("--lr-loreft", type=float, default=None)
+    p.add_argument("--lr-lora", type=float, default=None)
+    p.add_argument("--lambda-dorm", type=float, default=None)
+    p.add_argument("--lambda-off-kl", type=float, default=None)
+    p.add_argument("--lambda-olora-orth", type=float, default=None)
+    p.add_argument("--gen-max-new-tokens", type=int, default=None)
+    p.add_argument("--num-threads", type=int, default=None)
+    args = p.parse_args()
+    cfg_p = Path(args.config)
+    cfg: dict[str, Any] = {}
+    if cfg_p.exists():
+        import yaml
+        with open(cfg_p, "r", encoding="utf-8") as cf:
+            cfg = yaml.safe_load(cf) or {}
+    sb1 = cfg.get("suite_b1", {})
+    sb2 = cfg.get("suite_b2", {})
+    exp = cfg.get("experiment", {})
+    if args.b1_steps is None:
+        args.b1_steps = int(sb1.get("steps", 40))
+    if args.b2_steps is None:
+        args.b2_steps = int(sb2.get("steps_per_task", 40))
+    if args.t0_lora_steps is None:
+        args.t0_lora_steps = int(sb2.get("t0_warmstart_steps", 120))
+    if args.batch_size is None:
+        args.batch_size = int(sb2.get("batch_size", 16))
+    if args.lr_adam is None:
+        args.lr_adam = float(sb2.get("lr_adam", 0.005))
+    if args.lr_sgd is None:
+        args.lr_sgd = float(sb2.get("lr_sgd", 0.05))
+    if args.lr_loreft is None:
+        args.lr_loreft = float(sb2.get("lr_loreft", 0.002))
+    if args.lr_lora is None:
+        args.lr_lora = float(sb2.get("lr_lora", 0.001))
+    if args.lambda_dorm is None:
+        args.lambda_dorm = float(sb2.get("lambda_dorm", 1.0))
+    if args.lambda_off_kl is None:
+        args.lambda_off_kl = float(sb2.get("lambda_off_kl", 1.0))
+    if args.lambda_olora_orth is None:
+        args.lambda_olora_orth = float(sb2.get("lambda_olora_orth", 0.5))
+    if args.gen_max_new_tokens is None:
+        args.gen_max_new_tokens = int(sb2.get("gen_max_new_tokens", 48))
+    if args.num_threads is None:
+        args.num_threads = int(exp.get("num_threads", 6))
+    return args
 
 
 def _merge_guard_stats(dst: SanityGuardStats, src_dict: dict[str, Any]) -> None:

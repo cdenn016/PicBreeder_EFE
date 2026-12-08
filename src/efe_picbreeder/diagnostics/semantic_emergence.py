@@ -42,6 +42,7 @@ from efe_picbreeder.diagnostics.layerize import (
 from efe_picbreeder.encoder.base import BaseEncoder, EncodedBatch
 from efe_picbreeder.observer.base import BaseObserver, ObserverScores
 from efe_picbreeder.observer.rff_blr import RffBlrObserver
+from efe_picbreeder.observer.semantic_efe import _extract_dino_subbatch, zscore_1d
 
 _CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
 _CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
@@ -124,18 +125,6 @@ ABSTRACT_SHORT_LABELS: tuple[str, ...] = (
 )
 
 SKULL_PROMPT = "a drawing of a skull"
-
-
-def zscore_1d(values: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    """Within-generation standardization ``(x - mu) / (sigma + eps)``."""
-    x = values.detach().float().reshape(-1)
-    if x.numel() == 0:
-        return x
-    mean = x.mean()
-    std = x.std(unbiased=False)
-    if float(std.item()) <= eps:
-        return torch.zeros_like(x)
-    return (x - mean) / (std + eps)
 
 
 def compute_broad_pragmatic_utility(
@@ -436,28 +425,6 @@ class CLIPSemanticScorer(BaseEncoder):
 # ---------------------------------------------------------------------------
 
 
-def _extract_dino_subbatch(batch: EncodedBatch, dino_dim: int) -> EncodedBatch:
-    """Slice exact L2-normalized DINOv2 embeddings and exact DINOv2 jitter variance from a concatenated batch."""
-    z_dino = F.normalize(batch.embeddings[:, :dino_dim].float(), p=2, dim=-1, eps=1e-12)
-    dino_views: torch.Tensor | None = None
-    dino_jitter: torch.Tensor | None = None
-
-    if batch.view_embeddings is not None:
-        dino_views = F.normalize(
-            batch.view_embeddings[:, :, :dino_dim].float(), p=2, dim=-1, eps=1e-12
-        )
-        z_mean = dino_views.mean(dim=1, keepdim=True)
-        dino_jitter = (dino_views - z_mean).pow(2).sum(dim=-1).mean(dim=1).clamp_min(0.0)
-    elif batch.jitter_var is not None:
-        dino_jitter = batch.jitter_var
-
-    return EncodedBatch(
-        embeddings=z_dino,
-        jitter_var=dino_jitter,
-        view_embeddings=dino_views,
-    )
-
-
 def _extract_clip_embeddings(batch: EncodedBatch, dino_dim: int, clip_dim: int) -> torch.Tensor:
     """Slice exact L2-normalized CLIP embeddings from a concatenated ``[z_dino; z_clip]`` batch."""
     return F.normalize(
@@ -499,7 +466,6 @@ class BroadSemanticEfeObserver(BaseObserver):
         device: str | torch.device = "cpu",
     ) -> None:
         self.dino_dim = int(dino_dim)
-        self.clip_dim = int(clip_dim)
         self.lambda_prag = float(lambda_prag)
         self.tau = float(tau)
         self.device = torch.device(device)
@@ -509,6 +475,11 @@ class BroadSemanticEfeObserver(BaseObserver):
             p=2,
             dim=-1,
             eps=1e-12,
+        )
+        self.clip_dim = (
+            int(self.object_text_embeds.shape[-1])
+            if self.object_text_embeds.ndim == 2 and int(self.object_text_embeds.shape[-1]) > 0
+            else int(clip_dim)
         )
         self.abstract_text_embeds = F.normalize(
             abstract_text_embeds.detach().to(device=self.device, dtype=torch.float32),
@@ -556,17 +527,22 @@ class BroadSemanticEfeObserver(BaseObserver):
 
         bald_z = zscore_1d(rff_scores.score)
         u_broad = prag_out["u_broad"].detach().float()
-        u_broad_z = zscore_1d(u_broad)
-        neg_efe = bald_z + self.lambda_prag * u_broad_z
+        if self.lambda_prag == 0.0:
+            neg_efe = bald_z
+        else:
+            u_broad_z = zscore_1d(u_broad)
+            neg_efe = bald_z + self.lambda_prag * u_broad_z
 
         margin = prag_out["objectness_margin"].detach().float()
+        raw_bald_f = rff_scores.score.detach().float()
+        fin_bald = raw_bald_f[torch.isfinite(raw_bald_f)]
         self._last_stats = {
-            "raw_bald_mean": float(rff_scores.score.detach().float().mean().item()),
-            "raw_bald_max": float(rff_scores.score.detach().float().max().item()),
-            "u_broad_mean": float(u_broad.mean().item()),
-            "u_broad_max": float(u_broad.max().item()),
-            "pop_margin_mean": float(margin.mean().item()),
-            "pop_margin_max": float(margin.max().item()),
+            "raw_bald_mean": float(fin_bald.mean().item()) if fin_bald.numel() else 0.0,
+            "raw_bald_max": float(fin_bald.max().item()) if fin_bald.numel() else 0.0,
+            "u_broad_mean": float(u_broad.mean().item()) if u_broad.numel() else 0.0,
+            "u_broad_max": float(u_broad.max().item()) if u_broad.numel() else 0.0,
+            "pop_margin_mean": float(margin.mean().item()) if margin.numel() else 0.0,
+            "pop_margin_max": float(margin.max().item()) if margin.numel() else 0.0,
         }
 
         return ObserverScores(
@@ -595,6 +571,8 @@ class BroadSemanticEfeObserver(BaseObserver):
             "clip_dim": self.clip_dim,
             "lambda_prag": self.lambda_prag,
             "tau": self.tau,
+            "object_text_embeds": self.object_text_embeds.detach().cpu(),
+            "abstract_text_embeds": self.abstract_text_embeds.detach().cpu(),
             "rff_observer": self.rff_observer.state_dict(),
         }
 
@@ -603,6 +581,14 @@ class BroadSemanticEfeObserver(BaseObserver):
         self.clip_dim = int(state["clip_dim"])
         self.lambda_prag = float(state["lambda_prag"])
         self.tau = float(state["tau"])
+        if "object_text_embeds" in state:
+            self.object_text_embeds = state["object_text_embeds"].to(
+                device=self.device, dtype=torch.float32
+            )
+        if "abstract_text_embeds" in state:
+            self.abstract_text_embeds = state["abstract_text_embeds"].to(
+                device=self.device, dtype=torch.float32
+            )
         self.rff_observer.load_state_dict(state["rff_observer"])
 
 
@@ -872,13 +858,13 @@ def summarize_ufr_audits(audits: Sequence[GenomeUFRAudit]) -> dict[str, dict[str
         "col_sweep_sym_energy",
     )
     out: dict[str, dict[str, float]] = {}
-    n = len(audits)
     for k in keys:
-        vals = [float(getattr(a, k)) for a in audits]
-        if n == 0:
-            out[k] = {"mean": 0.0, "std": 0.0}
+        vals = [float(getattr(a, k)) for a in audits if math.isfinite(float(getattr(a, k)))]
+        n_fin = len(vals)
+        if n_fin == 0:
+            out[k] = {"mean": float("nan"), "std": float("nan")}
         else:
-            m = sum(vals) / n
-            var = sum((v - m) ** 2 for v in vals) / n
+            m = sum(vals) / n_fin
+            var = sum((v - m) ** 2 for v in vals) / (n_fin - 1) if n_fin > 1 else 0.0
             out[k] = {"mean": float(m), "std": float(math.sqrt(max(var, 0.0)))}
     return out

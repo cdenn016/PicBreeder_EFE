@@ -84,24 +84,31 @@ def mutate_genome(
                 )
                 break
 
-    # 4. Structural mutation: add node (split an enabled connection)
+    # 4. Structural mutation: add node (split an enabled connection; avoid double-split VC-13)
     if (
         rng.random() < neat_cfg.add_node_rate
         and len(genome.nodes) < neat_cfg.max_nodes
         and len(genome.connections) + 2 <= neat_cfg.max_conns
     ):
         enabled = genome.enabled_connections()
-        if enabled:
-            conn = rng.choice(enabled)
+        splittable = [
+            c
+            for c in enabled
+            if (
+                c.innovation_id not in tracker._gen_split_innovs
+                or tracker._gen_split_innovs[c.innovation_id][0] not in genome.nodes
+            )
+        ]
+        if splittable:
+            conn = rng.choice(splittable)
             conn.enabled = False
             new_node_id, innov_in, innov_out = tracker.get_split_innovation(conn.innovation_id)
-            if new_node_id not in genome.nodes:
-                genome.nodes[new_node_id] = NodeGene(
-                    id=new_node_id,
-                    kind=NodeKind.HIDDEN,
-                    activation_id=rng.choice(valid_act_ids),
-                    bias=0.0,
-                )
+            genome.nodes[new_node_id] = NodeGene(
+                id=new_node_id,
+                kind=NodeKind.HIDDEN,
+                activation_id=rng.choice(valid_act_ids),
+                bias=0.0,
+            )
             genome.connections[innov_in] = ConnGene(
                 in_id=conn.in_id,
                 out_id=new_node_id,
@@ -125,6 +132,45 @@ def mutate_genome(
     return genome
 
 
+def _would_create_cycle(adj: dict[int, list[int]], in_id: int, out_id: int) -> bool:
+    """Return True if adding directed edge in_id -> out_id creates a cycle in adj."""
+    if in_id == out_id:
+        return True
+    stack = [out_id]
+    visited = {out_id}
+    while stack:
+        curr = stack.pop()
+        for nxt in adj.get(curr, ()):
+            if nxt == in_id:
+                return True
+            if nxt not in visited:
+                visited.add(nxt)
+                stack.append(nxt)
+    return False
+
+
+def _recombine_node(
+    nid: int,
+    p1: Genome,
+    p2: Genome,
+    rng: random.Random,
+) -> NodeGene | None:
+    """Clone or recombine a node gene (50/50 activation_id & bias on matching non-input nodes)."""
+    n1 = p1.nodes.get(nid)
+    n2 = p2.nodes.get(nid)
+    if n1 is not None and n2 is not None and n1.kind != NodeKind.INPUT and n1.kind == n2.kind:
+        act_src = n1 if rng.random() < 0.5 else n2
+        bias_src = n1 if rng.random() < 0.5 else n2
+        return NodeGene(
+            id=nid,
+            kind=n1.kind,
+            activation_id=act_src.activation_id,
+            bias=bias_src.bias,
+        )
+    src = n1 if n1 is not None else n2
+    return src.clone() if src is not None else None
+
+
 def crossover(
     parent1: Genome,
     parent2: Genome,
@@ -132,20 +178,36 @@ def crossover(
     score2: float,
     tracker: InnovationTracker,
     rng: random.Random,
+    max_nodes: int | None = None,
+    max_conns: int | None = None,
 ) -> Genome:
-    """NEAT gene-aligned crossover preserving the strict feedforward DAG invariant."""
-    # Ensure p1 is the higher-scoring (fitter) parent
-    if score2 > score1:
+    """NEAT gene-aligned crossover preserving the strict feedforward DAG invariant.
+
+    - Uses symmetric tie-breaking when ``|score1 - score2| < 1e-12`` (VC-07).
+    - Crosses over matching non-input node genes (``activation_id`` and ``bias``).
+    - Enforces ``max_nodes`` and ``max_conns`` caps on ties when provided.
+    - Maintains incremental adjacency for fast cycle checking (VC-21).
+    """
+    tie = abs(score1 - score2) < 1e-12
+    if tie:
+        if rng.random() < 0.5:
+            p1, p2 = parent2, parent1
+        else:
+            p1, p2 = parent1, parent2
+    elif score2 > score1:
         p1, p2 = parent2, parent1
-        tie = False
     else:
         p1, p2 = parent1, parent2
-        tie = abs(score1 - score2) < 1e-12
 
-    # Inherit base nodes from fitter parent
-    child_nodes: dict[int, NodeGene] = {nid: n.clone() for nid, n in p1.nodes.items()}
+    # Seed base INPUT and OUTPUT nodes (recombining matching OUTPUT node genes)
+    child_nodes: dict[int, NodeGene] = {}
+    for nid, n1 in p1.nodes.items():
+        if n1.kind in (NodeKind.INPUT, NodeKind.OUTPUT):
+            recombined = _recombine_node(nid, p1, p2, rng)
+            if recombined is not None:
+                child_nodes[nid] = recombined
+
     child_conns: dict[int, ConnGene] = {}
-
     child = Genome(
         genome_id=tracker.next_genome_id(),
         nodes=child_nodes,
@@ -153,8 +215,12 @@ def crossover(
         parent_ids=(parent1.genome_id, parent2.genome_id),
     )
 
+    edge_pairs: set[tuple[int, int]] = set()
+    adj: dict[int, list[int]] = {}
     all_innovs = sorted(set(p1.connections.keys()) | set(p2.connections.keys()))
     for innov in all_innovs:
+        if max_conns is not None and len(child.connections) >= max_conns:
+            break
         c1 = p1.connections.get(innov)
         c2 = p2.connections.get(innov)
         chosen: ConnGene | None = None
@@ -173,19 +239,31 @@ def crossover(
             continue
 
         # Guard against parallel (in_id, out_id) edges and cycles BEFORE adding endpoint nodes
-        if child.has_connection(chosen.in_id, chosen.out_id):
+        pair = (chosen.in_id, chosen.out_id)
+        if pair in edge_pairs:
             continue
-        if child.creates_cycle(chosen.in_id, chosen.out_id):
+        if _would_create_cycle(adj, chosen.in_id, chosen.out_id):
             continue
 
-        # Ensure endpoints exist in child.nodes
-        for nid in (chosen.in_id, chosen.out_id):
-            if nid not in child.nodes:
-                src_node = p1.nodes.get(nid) or p2.nodes.get(nid)
-                if src_node is not None:
-                    child.nodes[nid] = src_node.clone()
+        # Check node endpoints and enforce max_nodes cap
+        missing_nids = [nid for nid in (chosen.in_id, chosen.out_id) if nid not in child.nodes]
+        if max_nodes is not None and len(child.nodes) + len(missing_nids) > max_nodes:
+            continue
+
+        # Verify source node is not an OUTPUT node
+        src_in = child.nodes.get(chosen.in_id) or p1.nodes.get(chosen.in_id) or p2.nodes.get(chosen.in_id)
+        src_out = child.nodes.get(chosen.out_id) or p1.nodes.get(chosen.out_id) or p2.nodes.get(chosen.out_id)
+        if src_in is None or src_out is None or src_in.kind == NodeKind.OUTPUT:
+            continue
+
+        for nid in missing_nids:
+            recombined = _recombine_node(nid, p1, p2, rng)
+            if recombined is not None:
+                child.nodes[nid] = recombined
 
         child.connections[innov] = chosen
+        edge_pairs.add(pair)
+        adj.setdefault(chosen.in_id, []).append(chosen.out_id)
 
     return child
 
@@ -361,6 +439,8 @@ def reproduce_population(
             new_genome_id=tracker.next_genome_id(),
             parent_ids=(parent.genome_id,),
         )
+        # Mark zero-mutation elitism clones so cascade lineage tracking never miscounts them (VE-02)
+        setattr(elite, "_is_elitism_clone", True)
         next_pop.append(elite)
 
     # Group selected parents by species to encourage intra-species crossover
@@ -368,9 +448,25 @@ def reproduce_population(
     for idx in parent_indices:
         by_species.setdefault(population[idx].species_id, []).append(idx)
 
+    # VC-08: Explicit NEAT species fitness sharing (Stanley & Miikkulainen, 2002):
+    # weight parent sampling inversely by population species size so smaller structural
+    # species receive protected offspring slots when use_species_sharing=True.
+    parent_weights: list[float] | None = None
+    if neat_cfg.use_species_sharing and len(by_species) > 1:
+        sp_sizes: dict[int, int] = {}
+        for g in population:
+            sp_sizes[g.species_id] = sp_sizes.get(g.species_id, 0) + 1
+        parent_weights = [
+            1.0 / float(max(1, sp_sizes.get(population[idx].species_id, 1)))
+            for idx in parent_indices
+        ]
+
     # 2. Fill remaining slots
     while len(next_pop) < pop_size:
-        i1 = rng.choice(parent_indices)
+        if parent_weights is not None:
+            i1 = rng.choices(parent_indices, weights=parent_weights, k=1)[0]
+        else:
+            i1 = rng.choice(parent_indices)
         p1 = population[i1]
         if len(parent_indices) > 1 and rng.random() < neat_cfg.crossover_rate:
             same_sp = [j for j in by_species.get(p1.species_id, ()) if j != i1]
@@ -378,8 +474,23 @@ def reproduce_population(
                 i2 = rng.choice(same_sp)
             else:
                 others = [j for j in parent_indices if j != i1]
-                i2 = rng.choice(others)
-            child = crossover(p1, population[i2], scores[i1], scores[i2], tracker, rng)
+                i2 = rng.choice(others) if others else i1
+            if i2 != i1:
+                child = crossover(
+                    p1,
+                    population[i2],
+                    scores[i1],
+                    scores[i2],
+                    tracker,
+                    rng,
+                    max_nodes=neat_cfg.max_nodes,
+                    max_conns=neat_cfg.max_conns,
+                )
+            else:
+                child = p1.clone(
+                    new_genome_id=tracker.next_genome_id(),
+                    parent_ids=(p1.genome_id,),
+                )
         else:
             child = p1.clone(
                 new_genome_id=tracker.next_genome_id(),

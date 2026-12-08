@@ -558,6 +558,103 @@ def validate_dag_invariants(
                 f"ConceptDAG {dag.genome_id} enabled depth {d_en} > max_depth={max_depth}."
             )
 
+    # Enforce operator arity and single-occupancy role uniqueness over enabled edges
+    enabled_in_by_node: dict[int, list[ConceptEdge]] = {nid: [] for nid in dag.nodes}
+    for edge in dag.edges.values():
+        if edge.enabled:
+            enabled_in_by_node[edge.out_id].append(edge)
+
+    for nid, en_inc in enabled_in_by_node.items():
+        kind = dag.nodes[nid].kind
+        roles = [e.role for e in en_inc]
+        if kind == ConceptNodeKind.MOD_OP:
+            if sum(1 for r in roles if r == "primary") > 1:
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} MOD_OP node {nid} has duplicate 'primary' edges: {roles}."
+                )
+            if sum(1 for r in roles if r == "modifier") > 2:
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} MOD_OP node {nid} exceeds 2 'modifier' edges: {roles}."
+                )
+        elif kind == ConceptNodeKind.REL_OP:
+            if sum(1 for r in roles if r in ("subject", "primary")) > 1:
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} REL_OP node {nid} has duplicate subject/primary edges: {roles}."
+                )
+            if sum(1 for r in roles if r == "object") > 1:
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} REL_OP node {nid} has duplicate 'object' edges: {roles}."
+                )
+            if len(en_inc) > 2:
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} REL_OP node {nid} has {len(en_inc)} enabled edges > arity 2."
+                )
+        elif kind == ConceptNodeKind.CLAUSE_JOIN:
+            if sum(1 for r in roles if r == "left") > 1 or sum(1 for r in roles if r == "right") > 1:
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} CLAUSE_JOIN node {nid} has duplicate left/right edges: {roles}."
+                )
+            if len(en_inc) > 3:
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} CLAUSE_JOIN node {nid} has {len(en_inc)} enabled edges > arity 3."
+                )
+        elif kind == ConceptNodeKind.MACRO_CALL:
+            if len(roles) != len(set(roles)):
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} MACRO_CALL node {nid} has duplicate enabled roles: {roles}."
+                )
+        elif kind == ConceptNodeKind.ROOT:
+            if sum(1 for r in roles if r == "context") > 1:
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} ROOT node {nid} has duplicate 'context' edges."
+                )
+            if sum(1 for r in roles if r == "primary") > 1:
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} ROOT node {nid} has duplicate 'primary' edges."
+                )
+
+
+def _can_enable_edge_dag(dag: ConceptDAG, edge: ConceptEdge) -> bool:
+    """Return True iff enabling ``edge`` preserves arity and single-occupancy role uniqueness."""
+    out_node = dag.nodes.get(edge.out_id)
+    if out_node is None or out_node.kind in LEAF_KINDS:
+        return False
+    inc = [
+        e
+        for e in dag.incoming_edges(edge.out_id, enabled_only=True)
+        if e.innovation != edge.innovation
+    ]
+    roles = [e.role for e in inc]
+    kind = out_node.kind
+    role = edge.role
+    if kind == ConceptNodeKind.MOD_OP:
+        if role == "primary" and any(r == "primary" for r in roles):
+            return False
+        if role == "modifier" and sum(1 for r in roles if r == "modifier") >= 2:
+            return False
+        return len(inc) < 3
+    if kind == ConceptNodeKind.REL_OP:
+        if role in ("subject", "primary") and any(r in ("subject", "primary") for r in roles):
+            return False
+        if role == "object" and any(r == "object" for r in roles):
+            return False
+        return len(inc) < 2
+    if kind == ConceptNodeKind.CLAUSE_JOIN:
+        if role in ("left", "right") and role in roles:
+            return False
+        return len(inc) < 3
+    if kind == ConceptNodeKind.MACRO_CALL:
+        return role not in roles
+    if kind == ConceptNodeKind.ROOT:
+        if role == "context" and "context" in roles:
+            return False
+        if role == "primary" and "primary" in roles:
+            return False
+        if role != "context" and sum(1 for r in roles if r != "context") >= 3:
+            return False
+        return True
+    return True
+
 
 # ---------------------------------------------------------------------------
 # Minimal Seed Initialization
@@ -1248,9 +1345,11 @@ def mutate_toggle_or_prune(
 
     for edge in all_edges:
         if not edge.enabled:
-            # Re-enabling a disabled edge is guaranteed acyclic by full-graph creates_cycle!
-            edge.enabled = True
-            return True
+            # Only re-enable a disabled edge if doing so respects arity & single-occupancy roles!
+            if _can_enable_edge_dag(dag, edge):
+                edge.enabled = True
+                return True
+            continue
 
         out_node = dag.nodes[edge.out_id]
         siblings = [
@@ -1426,6 +1525,9 @@ def crossover(
         is_burst_refined=False,
     )
 
+    p1_occupied = {(e.out_id, e.role) for e in p1.edges.values() if e.enabled}
+    p2_occupied = {(e.out_id, e.role) for e in p2.edges.values() if e.enabled}
+
     all_innovs = sorted(set(p1.edges.keys()) | set(p2.edges.keys()))
     for innov in all_innovs:
         e1 = p1.edges.get(innov)
@@ -1441,7 +1543,11 @@ def crossover(
                 chosen = e2.clone()
                 preferred_parent = p2
             if not e1.enabled or not e2.enabled:
-                chosen.enabled = rng.random() >= 0.75
+                slot = (chosen.out_id, chosen.role)
+                if slot in p1_occupied or slot in p2_occupied:
+                    chosen.enabled = False
+                else:
+                    chosen.enabled = rng.random() >= 0.75
         elif e1 is not None:
             chosen = e1.clone()
             preferred_parent = p1
@@ -1458,12 +1564,12 @@ def crossover(
         if u_node is None or v_node is None:
             continue
 
-        # Enforce strict endpoint kind invariants
-        if u_node.kind == ConceptNodeKind.ROOT or v_node.kind in LEAF_KINDS:
+        # Enforce strict endpoint kind invariants against existing child nodes if already present
+        eff_u = child.nodes.get(chosen.in_id, u_node)
+        eff_v = child.nodes.get(chosen.out_id, v_node)
+        if eff_u.kind == ConceptNodeKind.ROOT or eff_v.kind in LEAF_KINDS:
             continue
-        if v_node.kind == ConceptNodeKind.ROOT and chosen.out_id != rid:
-            continue
-        if u_node.kind == ConceptNodeKind.ROOT:
+        if eff_v.kind == ConceptNodeKind.ROOT and chosen.out_id != rid:
             continue
 
         # Enforce no-duplicate-edges, no-cycles, max_nodes, max_depth BEFORE committing
@@ -1488,6 +1594,8 @@ def crossover(
             child.nodes[chosen.in_id] = u_node.clone()
         if chosen.out_id not in child.nodes:
             child.nodes[chosen.out_id] = v_node.clone()
+        if chosen.enabled and not _can_enable_edge_dag(child, chosen):
+            chosen.enabled = False
         child.edges[innov] = chosen
 
     # Fallback guarantee: ensure ROOT has at least one enabled incoming path

@@ -101,7 +101,7 @@ class LayerizedDAG(nn.Module):
         self.num_inputs = int(num_inputs)
         self.num_outputs = int(num_outputs)
         self.output_mode: Literal["sigmoid", "identity", "tanh"] = output_mode
-        self.device = torch.device(device)
+        init_device = torch.device(device)
 
         if genome is not None:
             (
@@ -171,7 +171,13 @@ class LayerizedDAG(nn.Module):
                 self._layer_act_groups.append(groups)
                 self._layer_inv_perm_names.append(inv_name)
 
-        self.to(self.device)
+        self.to(init_device)
+
+    @property
+    def device(self) -> torch.device:
+        if len(self.layers) > 0:
+            return self.layers[0].weight.device
+        return torch.device("cpu")
 
     @property
     def is_novel_mask(self) -> list[torch.Tensor]:
@@ -445,7 +451,7 @@ class DifferentiableDAG(nn.Module):
         device: str | torch.device = "cpu",
     ) -> None:
         super().__init__()
-        self.device = torch.device(device)
+        init_device = torch.device(device)
         self.output_mode: Literal["sigmoid", "identity", "tanh"] = output_mode
         self.input_ids = genome.input_ids()
         self.output_ids = genome.output_ids()
@@ -470,15 +476,21 @@ class DifferentiableDAG(nn.Module):
                 self._depth_groups.append(nids_d)
 
         self.weights = nn.Parameter(
-            torch.tensor([float(c.weight) for c in self.enabled_conns], dtype=torch.float32, device=self.device)
+            torch.tensor([float(c.weight) for c in self.enabled_conns], dtype=torch.float32, device=init_device)
         )
         self.biases = nn.Parameter(
             torch.tensor(
                 [float(genome.nodes[nid].bias) for nid in self.non_input_ids],
                 dtype=torch.float32,
-                device=self.device,
+                device=init_device,
             )
         )
+
+    @property
+    def device(self) -> torch.device:
+        if self.weights.numel() > 0:
+            return self.weights.device
+        return self.biases.device
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
         x = coords.to(device=self.device, dtype=torch.float32)
@@ -524,7 +536,7 @@ class ReLUDAG(nn.Module):
         self.num_inputs = widths[0]
         self.num_outputs = widths[-1]
         self.output_mode: Literal["sigmoid", "identity", "tanh"] = output_mode
-        self.device = torch.device(device)
+        init_device = torch.device(device)
 
         self.layers = nn.ModuleList(
             [nn.Linear(widths[i], widths[i + 1], bias=True) for i in range(len(widths) - 1)]
@@ -532,8 +544,14 @@ class ReLUDAG(nn.Module):
         self.num_layers = len(self.layers)
         for idx, w in enumerate(widths[1:]):
             self.register_buffer(f"_is_novel_{idx}", torch.ones(w, dtype=torch.bool))
-        self.to(self.device)
+        self.to(init_device)
         self.reinitialize(seed=seed, init_mode=init_mode)
+
+    @property
+    def device(self) -> torch.device:
+        if len(self.layers) > 0:
+            return self.layers[0].weight.device
+        return torch.device("cpu")
 
     @property
     def is_novel_mask(self) -> list[torch.Tensor]:

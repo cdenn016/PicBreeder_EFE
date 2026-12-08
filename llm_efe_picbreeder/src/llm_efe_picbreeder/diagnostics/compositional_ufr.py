@@ -118,7 +118,7 @@ def ista_sparse_code_check(
     *,
     n_steps: int = 5,
     lr: float = 0.2,
-    l1_lambda: float | None = None,
+    l1_lambda: float | torch.Tensor | Sequence[float] | None = None,
     concept_idx: torch.Tensor | None = None,
     min_retention_ratio: float = 0.50,
 ) -> ISTACheckResult:
@@ -159,14 +159,30 @@ def ista_sparse_code_check(
 
     a0 = sae.encode(h_in, concept_idx=None).to(device=dev, dtype=torch.float32)  # (B, D_SAE)
 
-    # Calibrate tiny sparsity weight lambda so true active features persist while spurious
-    # amortization spikes shrink toward zero.
+    # Calibrate tiny sparsity weight lambda independently per sample (or use caller's fixed
+    # scalar / per-concept vector) so ISTA results never depend on batch composition.
     if l1_lambda is not None:
-        lam = torch.tensor(float(l1_lambda), dtype=torch.float32, device=dev)
+        if isinstance(l1_lambda, torch.Tensor):
+            lam = l1_lambda.detach().to(device=dev, dtype=torch.float32)
+            if lam.ndim == 1 and int(lam.shape[0]) == int(a0.shape[-1]):
+                lam = lam.unsqueeze(0)
+            elif lam.ndim == 1 and int(lam.shape[0]) == b_size:
+                lam = lam.unsqueeze(-1)
+        elif isinstance(l1_lambda, (list, tuple)):
+            lam = torch.tensor(list(l1_lambda), dtype=torch.float32, device=dev)
+            if lam.ndim == 1 and int(lam.shape[0]) == int(a0.shape[-1]):
+                lam = lam.unsqueeze(0)
+            elif lam.ndim == 1 and int(lam.shape[0]) == b_size:
+                lam = lam.unsqueeze(-1)
+        else:
+            lam = torch.full((b_size, 1), float(l1_lambda), dtype=torch.float32, device=dev)
     else:
-        pos_a0 = a0[a0 > 0]
-        med_scale = float(torch.median(pos_a0).item()) if int(pos_a0.numel()) > 0 else 1.0
-        lam = torch.tensor(max(1e-4, 0.02 * med_scale), dtype=torch.float32, device=dev)
+        lam_rows: list[float] = []
+        for row_i in range(b_size):
+            row_pos = a0[row_i][a0[row_i] > 0]
+            med_i = float(torch.median(row_pos).item()) if int(row_pos.numel()) > 0 else 1.0
+            lam_rows.append(max(1e-4, 0.02 * med_i))
+        lam = torch.tensor(lam_rows, dtype=torch.float32, device=dev).unsqueeze(-1)  # (B, 1)
 
     def _recon_mse(code: torch.Tensor) -> torch.Tensor:
         resid = (code @ w_dec) - y
@@ -174,7 +190,7 @@ def ista_sparse_code_check(
 
     def _objective(code: torch.Tensor) -> torch.Tensor:
         resid = (code @ w_dec) - y
-        return 0.5 * resid.pow(2).sum(dim=-1) + lam * code.abs().sum(dim=-1)
+        return 0.5 * resid.pow(2).sum(dim=-1) + (lam * code.abs()).sum(dim=-1)
 
     mse_before = _recon_mse(a0)
     lip_sq = _estimate_spectral_norm_sq(w_dec, n_iters=8)
@@ -187,21 +203,24 @@ def ista_sparse_code_check(
         resid = (a_cur @ w_dec) - y  # (B, d_model)
         grad = resid @ w_dec.T  # (B, D_SAE)
 
-        # Backtracking guarantee: ensure exact non-increasing ISTA objective
-        step_eta = eta
-        accepted = False
+        # Per-sample backtracking guarantee: each sample shrinks its own step size
+        # independently so batch composition never alters any sample's trajectory.
+        step_eta = torch.full((b_size, 1), eta, dtype=torch.float32, device=dev)
+        pending = torch.ones((b_size,), dtype=torch.bool, device=dev)
+        any_accepted = False
         for _bt in range(6):
             cand = F.relu(a_cur - step_eta * grad - step_eta * lam)
             cand_obj = _objective(cand)
-            if float(cand_obj.mean().item()) <= float(cur_obj.mean().item()) + 1e-8:
-                # Per-sample accept strictly improving updates
-                better = cand_obj <= cur_obj + 1e-8
-                a_cur = torch.where(better.unsqueeze(-1), cand, a_cur)
-                cur_obj = torch.where(better, cand_obj, cur_obj)
-                accepted = True
+            improved = pending & (cand_obj <= cur_obj + 1e-8)
+            if bool(improved.any().item()):
+                a_cur = torch.where(improved.unsqueeze(-1), cand, a_cur)
+                cur_obj = torch.where(improved, cand_obj, cur_obj)
+                pending = pending & (~improved)
+                any_accepted = True
+            if not bool(pending.any().item()):
                 break
-            step_eta *= 0.5
-        if not accepted:
+            step_eta = torch.where(pending.unsqueeze(-1), step_eta * 0.5, step_eta)
+        if not any_accepted:
             break
 
     mse_after = _recon_mse(a_cur)
@@ -221,23 +240,25 @@ def ista_sparse_code_check(
     a1_norm = F.normalize(a1_view, p=2, dim=-1, eps=1e-8)
     cos_agree = (a0_norm * a1_norm).sum(dim=-1).clamp(-1.0, 1.0)
 
+    eps_active = 1e-6
     top0 = a0_view.argmax(dim=-1)
     top1 = a1_view.argmax(dim=-1)
-    top_preserved = top0 == top1
 
     row_ids = torch.arange(b_size, device=dev)
     top0_before = a0_view[row_ids, top0]
     top0_after = a1_view[row_ids, top0]
+    has_active = (top0_before > eps_active) & (top0_after > eps_active)
+    top_preserved = (top0 == top1) & (top0_before > eps_active)
     retention = torch.where(
-        top0_before > 1e-6,
-        top0_after / top0_before.clamp_min(1e-6),
-        torch.ones_like(top0_before),
+        top0_before > eps_active,
+        top0_after / top0_before.clamp_min(eps_active),
+        torch.zeros_like(top0_before),
     )
 
     gap = torch.linalg.vector_norm(a1_view - a0_view, dim=-1) / torch.linalg.vector_norm(
         a1_view, dim=-1
     ).clamp_min(1e-6)
-    verified = top_preserved & (retention >= float(min_retention_ratio))
+    verified = has_active & top_preserved & (retention >= float(min_retention_ratio))
 
     return ISTACheckResult(
         a_amortized=a0_view.detach().cpu(),
@@ -311,16 +332,34 @@ class LoRAAdapterLayer(nn.Module):
         return base_out + delta.to(dtype=base_out.dtype)
 
 
-def _find_lora_target_blocks(model: nn.Module, *, hook_layer: int | None, max_layers: int) -> list[nn.Module]:
+def _find_lora_target_blocks(
+    model: nn.Module,
+    *,
+    hook_layer: int | None,
+    max_layers: int,
+    hook_site: str = "resid_post",
+    end_layer: int | None = None,
+) -> list[nn.Module]:
     if hasattr(model, "transformer") and hasattr(model.transformer, "h"):
         layers = list(model.transformer.h)
     elif hasattr(model, "model") and hasattr(model.model, "layers"):
         layers = list(model.model.layers)
+    elif hasattr(model, "gpt_neox") and hasattr(model.gpt_neox, "layers"):
+        layers = list(model.gpt_neox.layers)
     else:
         return [model]
 
     n_layers = len(layers)
-    end_idx = (min(n_layers - 1, int(hook_layer)) + 1) if hook_layer is not None else n_layers
+    if end_layer is not None:
+        end_idx = max(1, min(n_layers, int(end_layer)))
+    elif hook_layer is not None:
+        if str(hook_site) == "resid_pre":
+            # resid_pre at hook_layer reads output of layers 0 .. hook_layer - 1
+            end_idx = max(1, min(n_layers, int(hook_layer)))
+        else:
+            end_idx = min(n_layers, int(hook_layer) + 1)
+    else:
+        end_idx = n_layers
     start_idx = max(0, end_idx - max(1, int(max_layers)))
     return layers[start_idx:end_idx]
 
@@ -329,6 +368,8 @@ def _attach_reversible_lora(
     model: nn.Module,
     *,
     hook_layer: int | None = None,
+    hook_site: str = "resid_post",
+    end_layer: int | None = None,
     max_layers: int = 2,
     rank: int = 4,
     alpha: float = 8.0,
@@ -348,7 +389,13 @@ def _attach_reversible_lora(
     ),
 ) -> tuple[list[tuple[nn.Module, str, nn.Module]], list[nn.Parameter]]:
     """Attach pure-PyTorch LoRA adapters reversibly without mutating frozen base weights."""
-    blocks = _find_lora_target_blocks(model, hook_layer=hook_layer, max_layers=max_layers)
+    blocks = _find_lora_target_blocks(
+        model,
+        hook_layer=hook_layer,
+        max_layers=max_layers,
+        hook_site=hook_site,
+        end_layer=end_layer,
+    )
     handles: list[tuple[nn.Module, str, nn.Module]] = []
     lora_params: list[nn.Parameter] = []
 
@@ -611,51 +658,180 @@ class ContinualEditRetentionBenchmark:
     def run_track2_concept_dag(
         self,
         edit_specs: Sequence[ConceptEditSpec],
-        archive_dags: dict[int, Any],
+        archive_dags: dict[int, Any] | Any,
         *,
         realize_fn: Callable[[Sequence[Any]], list[str]],
         apply_localized_edit_fn: Callable[[Any, ConceptEditSpec, random.Random], Any],
         score_texts_fn: Callable[[Sequence[str]], torch.Tensor],
         compute_nll_fn: Callable[[Sequence[str]], torch.Tensor] | None = None,
+        held_out_texts: Sequence[str] | None = None,
+        nll_protocol: str = "unified_mean",
         seed: int = 42,
     ) -> ContinualMethodSummary:
-        """Sequential localized surgical Concept-DAG edits across concept niches."""
+        """Sequential localized surgical Concept-DAG edits with non-tautological drift & unified NLL.
+
+        Evaluates BOTH:
+          - Off-diagonal cross-concept drift on the edited artifact itself (non-tautological
+            even when per-niche DAGs do not share parameters), AND
+          - Cross-niche library drift across all other concepts (capturing interference
+            whenever niches share a mutable macro library or shared multi-concept DAG).
+        Also supports passing a single shared multi-concept DAG directly (non-dict
+        ``archive_dags``), matching the shared-artifact protocol of GCG/Direct.
+        """
         rng = random.Random(int(seed))
-        # Working clone of the modular DAG library keyed by concept_idx
+        ho_list = [str(t) for t in held_out_texts] if held_out_texts else []
+        frozen_corpus_nll: float | None = None
+        if compute_nll_fn is not None and ho_list:
+            frozen_corpus_nll = float(
+                compute_nll_fn(ho_list).detach().cpu().float().mean().item()
+            )
+
+        def _eval_unified_nll(edited_text: str) -> tuple[float, float, float]:
+            if compute_nll_fn is None:
+                return 0.0, 0.0, 0.0
+            art_nll = float(
+                compute_nll_fn([edited_text]).detach().cpu().float().mean().item()
+            )
+            if frozen_corpus_nll is not None:
+                if nll_protocol == "held_out_corpus":
+                    uni = frozen_corpus_nll
+                elif nll_protocol == "edited_artifact":
+                    uni = art_nll
+                else:
+                    uni = 0.5 * (art_nll + frozen_corpus_nll)
+                return float(uni), art_nll, frozen_corpus_nll
+            return art_nll, art_nll, art_nll
+
+        steps: list[ContinualEditStepResult] = []
+        prev_edited: set[int] = set()
+
+        # Shared single multi-concept DAG mode (no isolated per-concept copies)
+        if not isinstance(archive_dags, dict):
+            cur_dag = (
+                archive_dags.clone()
+                if hasattr(archive_dags, "clone")
+                else copy.deepcopy(archive_dags)
+            )
+            for step_i, spec in enumerate(edit_specs):
+                t0 = time.perf_counter()
+                before_text = realize_fn([cur_dag])[0]
+                before_scores = score_texts_fn([before_text])[0].detach().cpu().float()
+                nll_before, art_nll_b, corp_nll_b = _eval_unified_nll(before_text)
+
+                c_t = int(spec.target_concept_idx)
+                cur_dag = apply_localized_edit_fn(cur_dag, spec, rng)
+
+                after_text = realize_fn([cur_dag])[0]
+                after_scores = score_texts_fn([after_text])[0].detach().cpu().float()
+                nll_after, art_nll_a, corp_nll_a = _eval_unified_nll(after_text)
+
+                d_tgt, d_unrel_m, d_unrel_x, prev_f = _compute_concept_drifts(
+                    before_scores, after_scores, c_t, prev_edited
+                )
+                prev_edited.add(c_t)
+                steps.append(
+                    ContinualEditStepResult(
+                        step=step_i,
+                        target_concept_idx=c_t,
+                        target_concept_label=spec.target_concept_label,
+                        delta_target=d_tgt,
+                        delta_unrel_mean=d_unrel_m,
+                        delta_unrel_max=d_unrel_x,
+                        prev_edited_forgetting_mean=prev_f,
+                        held_out_nll_before=nll_before,
+                        held_out_nll_after=nll_after,
+                        held_out_nll_drift=float(nll_after - nll_before),
+                        wall_time_s=float(time.perf_counter() - t0),
+                        extra={
+                            "substrate_mode": "shared_single_dag",
+                            "artifact_offdiag_unrel_mean": d_unrel_m,
+                            "artifact_offdiag_unrel_max": d_unrel_x,
+                            "library_other_niche_drift_mean": d_unrel_m,
+                            "library_other_niche_drift_max": d_unrel_x,
+                            "artifact_prev_edited_forgetting": prev_f,
+                            "library_prev_edited_forgetting": prev_f,
+                            "edited_artifact_nll_before": art_nll_b,
+                            "edited_artifact_nll_after": art_nll_a,
+                            "corpus_held_out_nll_before": corp_nll_b,
+                            "corpus_held_out_nll_after": corp_nll_a,
+                            "nll_protocol": nll_protocol if ho_list else "edited_artifact",
+                            "edited_text": after_text,
+                        },
+                    )
+                )
+            return _aggregate_method_summary("track2_concept_dag", steps)
+
+        # Modular library mode: evaluate BOTH edited-artifact cross-concept off-diagonal drift
+        # AND cross-niche library drift (never tautological 0.0!).
         current_dags: dict[int, Any] = {
             int(k): (v.clone() if hasattr(v, "clone") else copy.deepcopy(v))
             for k, v in archive_dags.items()
         }
         ordered_keys = sorted(current_dags.keys())
-        steps: list[ContinualEditStepResult] = []
-        prev_edited: set[int] = set()
+        key_to_row = {k: i for i, k in enumerate(ordered_keys)}
 
-        def _eval_library() -> tuple[torch.Tensor, float]:
+        def _eval_library_matrix() -> tuple[list[str], torch.Tensor, torch.Tensor]:
             texts = realize_fn([current_dags[k] for k in ordered_keys])
             s_mat = score_texts_fn(texts).detach().cpu().float()  # (K_dags, M)
-            # Each niche k's concept activation is its diagonal entry (or max across library)
-            diag_scores = torch.zeros((int(s_mat.shape[-1]),), dtype=torch.float32)
+            m_dim = int(s_mat.shape[-1])
+            diag_scores = torch.zeros((m_dim,), dtype=torch.float32)
             for row_i, c_idx in enumerate(ordered_keys):
-                if 0 <= c_idx < int(s_mat.shape[-1]):
+                if 0 <= c_idx < m_dim:
                     diag_scores[c_idx] = s_mat[row_i, c_idx]
-            nll_val = (
-                float(compute_nll_fn(texts).detach().cpu().float().mean().item())
-                if compute_nll_fn is not None
-                else 0.0
-            )
-            return diag_scores, nll_val
+            return texts, s_mat, diag_scores
 
         for step_i, spec in enumerate(edit_specs):
             t0 = time.perf_counter()
-            before_scores, nll_before = _eval_library()
+            texts_before, s_mat_before, diag_before = _eval_library_matrix()
             c_t = int(spec.target_concept_idx)
+            row_t = key_to_row.get(c_t, 0)
+            edited_before = s_mat_before[row_t]  # (M,)
+            nll_before, art_nll_b, corp_nll_b = _eval_unified_nll(texts_before[row_t])
+
             if c_t in current_dags:
                 current_dags[c_t] = apply_localized_edit_fn(current_dags[c_t], spec, rng)
-            after_scores, nll_after = _eval_library()
 
-            d_tgt, d_unrel_m, d_unrel_x, prev_f = _compute_concept_drifts(
-                before_scores, after_scores, c_t, prev_edited
+            texts_after, s_mat_after, diag_after = _eval_library_matrix()
+            edited_after = s_mat_after[row_t]  # (M,)
+            nll_after, art_nll_a, corp_nll_a = _eval_unified_nll(texts_after[row_t])
+
+            d_tgt, art_unrel_m, art_unrel_x, art_prev_f = _compute_concept_drifts(
+                edited_before, edited_after, c_t, prev_edited
             )
+            _, lib_unrel_m, lib_unrel_x, lib_prev_f = _compute_concept_drifts(
+                diag_before, diag_after, c_t, prev_edited
+            )
+
+            # Combine edited-artifact off-diagonal cross-concept drift with any cross-niche
+            # library drift (elementwise max per unrelated concept) so isolated-copy trickery
+            # can NEVER report tautological 0.0 drift.
+            m_dim = int(edited_before.numel())
+            art_diff_abs = (edited_after - edited_before).abs()
+            lib_diff_abs = (diag_after - diag_before).abs()
+            combined_diff = torch.maximum(art_diff_abs, lib_diff_abs)
+            unrel_mask = torch.ones((m_dim,), dtype=torch.bool)
+            if 0 <= c_t < m_dim:
+                unrel_mask[c_t] = False
+            if bool(unrel_mask.any().item()):
+                d_unrel_m = float(combined_diff[unrel_mask].mean().item())
+                d_unrel_x = float(combined_diff[unrel_mask].max().item())
+            else:
+                d_unrel_m = 0.0
+                d_unrel_x = 0.0
+
+            prev_ids = [idx for idx in prev_edited if idx != c_t and 0 <= idx < m_dim]
+            if prev_ids:
+                drops = [
+                    max(
+                        float((edited_before[idx] - edited_after[idx]).clamp_min(0.0).item()),
+                        float((diag_before[idx] - diag_after[idx]).clamp_min(0.0).item()),
+                    )
+                    for idx in prev_ids
+                ]
+                prev_f = float(sum(drops) / len(drops))
+            else:
+                prev_f = 0.0
+
             prev_edited.add(c_t)
             steps.append(
                 ContinualEditStepResult(
@@ -670,6 +846,21 @@ class ContinualEditRetentionBenchmark:
                     held_out_nll_after=nll_after,
                     held_out_nll_drift=float(nll_after - nll_before),
                     wall_time_s=float(time.perf_counter() - t0),
+                    extra={
+                        "substrate_mode": "modular_library_offdiag_and_shared",
+                        "artifact_offdiag_unrel_mean": art_unrel_m,
+                        "artifact_offdiag_unrel_max": art_unrel_x,
+                        "library_other_niche_drift_mean": lib_unrel_m,
+                        "library_other_niche_drift_max": lib_unrel_x,
+                        "artifact_prev_edited_forgetting": art_prev_f,
+                        "library_prev_edited_forgetting": lib_prev_f,
+                        "edited_artifact_nll_before": art_nll_b,
+                        "edited_artifact_nll_after": art_nll_a,
+                        "corpus_held_out_nll_before": corp_nll_b,
+                        "corpus_held_out_nll_after": corp_nll_a,
+                        "nll_protocol": nll_protocol if ho_list else "edited_artifact",
+                        "edited_text": texts_after[row_t],
+                    },
                 )
             )
 
@@ -689,6 +880,7 @@ class ContinualEditRetentionBenchmark:
         lr: float = 2e-3,
         max_lora_layers: int = 2,
         max_length: int = 96,
+        nll_protocol: str = "unified_mean",
         seed: int = 42,
     ) -> ContinualMethodSummary:
         """Sequential pure-PyTorch rank-4 LoRA-SFT on frozen LLM attention/MLP projections.
@@ -702,6 +894,7 @@ class ContinualEditRetentionBenchmark:
 
         ordered_concepts = sorted(int(k) for k in probe_texts_by_concept.keys())
         probe_list = [str(probe_texts_by_concept[k]) for k in ordered_concepts]
+        ho_list = [str(t) for t in held_out_texts] if held_out_texts else []
         pad_id = int(
             tokenizer.pad_token_id
             if tokenizer.pad_token_id is not None
@@ -709,9 +902,22 @@ class ContinualEditRetentionBenchmark:
         )
         bos_id = getattr(tokenizer, "bos_token_id", None)
 
+        def _invalidate_prefix_cache() -> None:
+            pc = getattr(teacher, "_prefix_cache", None)
+            if isinstance(pc, dict):
+                pc.clear()
+
+        teacher_hook_site = str(getattr(teacher, "hook_site", "resid_post"))
+        teacher_prefix_layers = getattr(teacher, "num_prefix_layers", None)
         handles, lora_params = _attach_reversible_lora(
             model,
             hook_layer=teacher.hook_layer,
+            hook_site=teacher_hook_site,
+            end_layer=(
+                int(teacher_prefix_layers)
+                if teacher_prefix_layers is not None and int(teacher_prefix_layers) > 0
+                else None
+            ),
             max_layers=max_lora_layers,
             rank=lora_rank,
             alpha=lora_alpha,
@@ -724,30 +930,52 @@ class ContinualEditRetentionBenchmark:
         steps: list[ContinualEditStepResult] = []
         prev_edited: set[int] = set()
 
-        def _eval_probes() -> tuple[torch.Tensor, float]:
+        def _eval_probes(target_probe_text: str) -> tuple[torch.Tensor, float, float, float]:
             model.eval()
+            _invalidate_prefix_cache()
             s_mat = score_sae_fn(teacher, probe_list).detach().cpu().float()  # (K_probes, M)
             m_dim = int(s_mat.shape[-1])
             diag = torch.zeros((m_dim,), dtype=torch.float32)
             for row_i, c_idx in enumerate(ordered_concepts):
                 if 0 <= c_idx < m_dim:
                     diag[c_idx] = s_mat[row_i, c_idx]
-            nll_ho = _compute_causal_lm_nll(
-                model, tokenizer, held_out_texts, device=device, max_length=max_length
+            art_nll = _compute_causal_lm_nll(
+                model, tokenizer, [target_probe_text], device=device, max_length=max_length
             )
-            return diag, nll_ho
+            if ho_list:
+                corp_nll = _compute_causal_lm_nll(
+                    model, tokenizer, ho_list, device=device, max_length=max_length
+                )
+                if nll_protocol == "held_out_corpus":
+                    uni_nll = corp_nll
+                elif nll_protocol == "edited_artifact":
+                    uni_nll = art_nll
+                else:
+                    uni_nll = 0.5 * (art_nll + corp_nll)
+            else:
+                corp_nll = art_nll
+                uni_nll = art_nll
+            return diag, float(uni_nll), float(art_nll), float(corp_nll)
 
         try:
+            _invalidate_prefix_cache()
             opt = torch.optim.Adam(lora_params, lr=float(lr))
 
             for step_i, spec in enumerate(edit_specs):
                 t0 = time.perf_counter()
-                before_scores, nll_before = _eval_probes()
+                c_t = int(spec.target_concept_idx)
+                target_probe_txt = str(
+                    probe_texts_by_concept.get(
+                        c_t,
+                        spec.target_texts[0] if spec.target_texts else "concept",
+                    )
+                )
+                before_scores, nll_before, art_nll_b, corp_nll_b = _eval_probes(target_probe_txt)
 
                 # Tokenize edit target texts for causal LM fine-tuning
                 train_texts = [str(t) for t in spec.target_texts if str(t).strip()]
                 if not train_texts:
-                    train_texts = [probe_texts_by_concept.get(spec.target_concept_idx, "concept")]
+                    train_texts = [target_probe_txt]
 
                 seqs: list[list[int]] = []
                 for txt in train_texts:
@@ -788,8 +1016,8 @@ class ContinualEditRetentionBenchmark:
                     opt.step()
                     final_loss = float(loss.item())
 
-                after_scores, nll_after = _eval_probes()
-                c_t = int(spec.target_concept_idx)
+                _invalidate_prefix_cache()
+                after_scores, nll_after, art_nll_a, corp_nll_a = _eval_probes(target_probe_txt)
                 d_tgt, d_unrel_m, d_unrel_x, prev_f = _compute_concept_drifts(
                     before_scores, after_scores, c_t, prev_edited
                 )
@@ -812,11 +1040,17 @@ class ContinualEditRetentionBenchmark:
                             "lora_rank": int(lora_rank),
                             "lora_trainable_params": sum(int(p.numel()) for p in lora_params),
                             "final_sft_loss": final_loss,
+                            "edited_artifact_nll_before": art_nll_b,
+                            "edited_artifact_nll_after": art_nll_a,
+                            "corpus_held_out_nll_before": corp_nll_b,
+                            "corpus_held_out_nll_after": corp_nll_a,
+                            "nll_protocol": nll_protocol if ho_list else "edited_artifact",
                         },
                     )
                 )
         finally:
             _detach_reversible_lora(handles)
+            _invalidate_prefix_cache()
             model.eval()
 
         return _aggregate_method_summary("continual_lora_sft", steps)
@@ -828,6 +1062,9 @@ class ContinualEditRetentionBenchmark:
         *,
         teacher: LLMTeacherSAEEncoder,
         score_sae_fn: Callable[[LLMTeacherSAEEncoder, Sequence[str]], torch.Tensor],
+        compute_nll_fn: Callable[[Sequence[str]], torch.Tensor] | None = None,
+        held_out_texts: Sequence[str] | None = None,
+        nll_protocol: str = "unified_mean",
         n_steps: int = 12,
         candidates_per_step: int = 16,
         vocab_pool_ids: Sequence[int] | None = None,
@@ -841,6 +1078,29 @@ class ContinualEditRetentionBenchmark:
         """
         rng = random.Random(int(seed))
         tokenizer = teacher.tokenizer
+        ho_list = [str(t) for t in held_out_texts] if held_out_texts else []
+
+        def _score_nll(txts: Sequence[str]) -> float:
+            if compute_nll_fn is not None:
+                return float(compute_nll_fn(txts).detach().cpu().float().mean().item())
+            return _compute_causal_lm_nll(
+                teacher.model, tokenizer, txts, device=teacher.device
+            )
+
+        frozen_corpus_nll: float | None = _score_nll(ho_list) if ho_list else None
+
+        def _eval_unified_nll(edited_text: str) -> tuple[float, float, float]:
+            art_nll = _score_nll([edited_text])
+            if frozen_corpus_nll is not None:
+                if nll_protocol == "held_out_corpus":
+                    uni = frozen_corpus_nll
+                elif nll_protocol == "edited_artifact":
+                    uni = art_nll
+                else:
+                    uni = 0.5 * (art_nll + frozen_corpus_nll)
+                return float(uni), art_nll, frozen_corpus_nll
+            return art_nll, art_nll, art_nll
+
         vocab_size = int(getattr(teacher.model.config, "vocab_size", 64))
         special_ids = {
             tid
@@ -873,9 +1133,7 @@ class ContinualEditRetentionBenchmark:
             t0 = time.perf_counter()
             cur_text = _decode(cur_ids)
             before_scores = score_sae_fn(teacher, [cur_text])[0].detach().cpu().float()
-            nll_before = _compute_causal_lm_nll(
-                teacher.model, tokenizer, [cur_text], device=teacher.device
-            )
+            nll_before, art_nll_b, corp_nll_b = _eval_unified_nll(cur_text)
 
             c_t = int(spec.target_concept_idx)
             best_ids = list(cur_ids)
@@ -905,9 +1163,7 @@ class ContinualEditRetentionBenchmark:
             cur_ids = best_ids
             after_text = _decode(cur_ids)
             after_scores = score_sae_fn(teacher, [after_text])[0].detach().cpu().float()
-            nll_after = _compute_causal_lm_nll(
-                teacher.model, tokenizer, [after_text], device=teacher.device
-            )
+            nll_after, art_nll_a, corp_nll_a = _eval_unified_nll(after_text)
 
             d_tgt, d_unrel_m, d_unrel_x, prev_f = _compute_concept_drifts(
                 before_scores, after_scores, c_t, prev_edited
@@ -926,7 +1182,15 @@ class ContinualEditRetentionBenchmark:
                     held_out_nll_after=nll_after,
                     held_out_nll_drift=float(nll_after - nll_before),
                     wall_time_s=float(time.perf_counter() - t0),
-                    extra={"swaps_accepted": swaps_accepted, "edited_text": after_text},
+                    extra={
+                        "swaps_accepted": swaps_accepted,
+                        "edited_text": after_text,
+                        "edited_artifact_nll_before": art_nll_b,
+                        "edited_artifact_nll_after": art_nll_a,
+                        "corpus_held_out_nll_before": corp_nll_b,
+                        "corpus_held_out_nll_after": corp_nll_a,
+                        "nll_protocol": nll_protocol if ho_list else "edited_artifact",
+                    },
                 )
             )
 
@@ -941,12 +1205,37 @@ class ContinualEditRetentionBenchmark:
         mutate_global_fn: Callable[[Any, random.Random], Any],
         score_texts_fn: Callable[[Sequence[str]], torch.Tensor],
         compute_nll_fn: Callable[[Sequence[str]], torch.Tensor] | None = None,
+        held_out_texts: Sequence[str] | None = None,
+        nll_protocol: str = "unified_mean",
         gens_per_edit: int = 8,
         pop_size: int = 12,
         seed: int = 42,
     ) -> ContinualMethodSummary:
         """Direct-Objective Evolution baseline (same Concept-DAG without BALD/branching/localization)."""
         rng = random.Random(int(seed))
+        ho_list = [str(t) for t in held_out_texts] if held_out_texts else []
+        frozen_corpus_nll: float | None = None
+        if compute_nll_fn is not None and ho_list:
+            frozen_corpus_nll = float(
+                compute_nll_fn(ho_list).detach().cpu().float().mean().item()
+            )
+
+        def _eval_unified_nll(edited_text: str) -> tuple[float, float, float]:
+            if compute_nll_fn is None:
+                return 0.0, 0.0, 0.0
+            art_nll = float(
+                compute_nll_fn([edited_text]).detach().cpu().float().mean().item()
+            )
+            if frozen_corpus_nll is not None:
+                if nll_protocol == "held_out_corpus":
+                    uni = frozen_corpus_nll
+                elif nll_protocol == "edited_artifact":
+                    uni = art_nll
+                else:
+                    uni = 0.5 * (art_nll + frozen_corpus_nll)
+                return float(uni), art_nll, frozen_corpus_nll
+            return art_nll, art_nll, art_nll
+
         cur_dag = initial_dag.clone() if hasattr(initial_dag, "clone") else copy.deepcopy(initial_dag)
         steps: list[ContinualEditStepResult] = []
         prev_edited: set[int] = set()
@@ -955,11 +1244,7 @@ class ContinualEditRetentionBenchmark:
             t0 = time.perf_counter()
             cur_text = realize_fn([cur_dag])[0]
             before_scores = score_texts_fn([cur_text])[0].detach().cpu().float()
-            nll_before = (
-                float(compute_nll_fn([cur_text]).detach().cpu().float().mean().item())
-                if compute_nll_fn is not None
-                else 0.0
-            )
+            nll_before, art_nll_b, corp_nll_b = _eval_unified_nll(cur_text)
             c_t = int(spec.target_concept_idx)
             best_dag = cur_dag
             best_val = float(before_scores[c_t].item()) if 0 <= c_t < int(before_scores.numel()) else 0.0
@@ -979,11 +1264,7 @@ class ContinualEditRetentionBenchmark:
             cur_dag = best_dag
             after_text = realize_fn([cur_dag])[0]
             after_scores = score_texts_fn([after_text])[0].detach().cpu().float()
-            nll_after = (
-                float(compute_nll_fn([after_text]).detach().cpu().float().mean().item())
-                if compute_nll_fn is not None
-                else 0.0
-            )
+            nll_after, art_nll_a, corp_nll_a = _eval_unified_nll(after_text)
 
             d_tgt, d_unrel_m, d_unrel_x, prev_f = _compute_concept_drifts(
                 before_scores, after_scores, c_t, prev_edited
@@ -1002,7 +1283,14 @@ class ContinualEditRetentionBenchmark:
                     held_out_nll_after=nll_after,
                     held_out_nll_drift=float(nll_after - nll_before),
                     wall_time_s=float(time.perf_counter() - t0),
-                    extra={"edited_text": after_text},
+                    extra={
+                        "edited_text": after_text,
+                        "edited_artifact_nll_before": art_nll_b,
+                        "edited_artifact_nll_after": art_nll_a,
+                        "corpus_held_out_nll_before": corp_nll_b,
+                        "corpus_held_out_nll_after": corp_nll_a,
+                        "nll_protocol": nll_protocol if ho_list else "edited_artifact",
+                    },
                 )
             )
 

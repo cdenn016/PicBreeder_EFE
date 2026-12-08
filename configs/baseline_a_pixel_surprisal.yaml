@@ -1,4 +1,4 @@
-# Baseline A: Static Pixel Surprisal (raw downsampled pixel-space reconstruction/surprisal)
+# Baseline A: Online Multi-Scale Pixel Surprisal (raw unnormalized pixel-space reconstruction residual)
 evolution:
   pop_size: 64
   generations: 300
@@ -19,16 +19,17 @@ selection:
 encoder:
   backend: pixel
   pixel_downsample_size: 32
-  sigma0_sq: 0.05
+  pixel_normalize: false
   alpha_jit: 0.0
   jitter_views: 1
   jitter_max_shift_px: 0.0
 
 observer:
   kind: pixel_surprisal
-  knn_k: 15
-  knn_metric: l2
-  max_archive_size: 10000
+  pixel_surprisal_static: false
+  pixel_surprisal_bottleneck_dim: 32
+  pixel_surprisal_lr: 0.001
+  pixel_surprisal_update_steps: 5
 
 diagnostics:
   output_dir: runs

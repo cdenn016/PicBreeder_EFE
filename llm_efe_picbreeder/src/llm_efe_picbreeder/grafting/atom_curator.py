@@ -214,6 +214,7 @@ def _score_off_topic_kl_and_nll(
     input_ids: torch.Tensor,  # (B, S)
     pos_indices: torch.Tensor,  # (B, k)
     valid_mask: torch.Tensor,  # (B, k) bool
+    attention_mask: torch.Tensor | None = None,  # (B, S) int/bool
 ) -> tuple[float, float]:
     """Compute exact mean ``KL(p_base || p_steer)`` and perplexity ratio on off-topic tokens."""
     b_lp = F.log_softmax(base_logits.float(), dim=-1)
@@ -223,12 +224,16 @@ def _score_off_topic_kl_and_nll(
     m = valid_mask.to(device=kl_tok.device, dtype=torch.float32)
     mean_kl = float(((kl_tok * m).sum() / m.sum().clamp_min(1.0)).item())
 
-    # Next-token NLL on valid positions whose next token (pos + 1) exists inside input_ids
+    # Next-token NLL strictly on valid positions whose next token (pos + 1) is ALSO non-pad!
     seq_len = int(input_ids.shape[1])
-    next_pos = (pos_indices + 1).clamp(max=seq_len - 1)
-    has_next = valid_mask & (pos_indices + 1 < seq_len)
+    pos_dev = pos_indices.to(device=s_lp.device, dtype=torch.long)
+    next_pos = (pos_dev + 1).clamp(max=seq_len - 1)
+    has_next = valid_mask.to(device=s_lp.device, dtype=torch.bool) & (pos_dev + 1 < seq_len)
+    if attention_mask is not None:
+        next_attn = torch.gather(attention_mask.to(device=s_lp.device).bool(), dim=1, index=next_pos)
+        has_next = has_next & next_attn
     if bool(has_next.any().item()):
-        tgt = torch.gather(input_ids.to(s_lp.device), dim=1, index=next_pos.to(s_lp.device)).unsqueeze(-1)
+        tgt = torch.gather(input_ids.to(s_lp.device), dim=1, index=next_pos).unsqueeze(-1)
         b_tok_nll = -torch.gather(b_lp, dim=-1, index=tgt).squeeze(-1)
         s_tok_nll = -torch.gather(s_lp, dim=-1, index=tgt).squeeze(-1)
         hm = has_next.to(device=s_lp.device, dtype=torch.float32)
@@ -597,6 +602,7 @@ class CausalOutputAtomCurator:
                     off_cache.input_ids,
                     off_cache.valid_last_k_indices,
                     off_cache.valid_last_k_mask,
+                    attention_mask=off_cache.attention_mask,
                 )
 
                 aud = AtomCandidateAudit(
@@ -622,7 +628,7 @@ class CausalOutputAtomCurator:
             # positive causal lift, bounded PPL, and deeper-layer probe alignment!
             skill_audits.sort(
                 key=lambda a: (
-                    1 if (a.passed_scrub and a.causal_lift > 0.0 and a.cal_win_rate >= 0.50 and math.isfinite(a.off_topic_kl) and a.off_topic_ppl_ratio <= self.cfg.max_off_ppl_ratio) else 0,
+                    1 if (a.passed_scrub and a.causal_lift > 0.0 and a.cal_win_rate >= 0.50 and math.isfinite(a.off_topic_kl) and a.off_topic_ppl_ratio <= self.cfg.max_off_ppl_ratio and a.on_ppl_ratio <= self.cfg.max_on_ppl_ratio) else 0,
                     1 if (a.passed_scrub and a.causal_lift > 0.0 and math.isfinite(a.off_topic_kl) and a.off_topic_ppl_ratio <= self.cfg.max_off_ppl_ratio) else 0,
                     1 if (a.causal_lift > 0.0 and math.isfinite(a.off_topic_kl)) else 0,
                     a.causal_lift
@@ -643,6 +649,7 @@ class CausalOutputAtomCurator:
                 if a.causal_lift > 0.0
                 and math.isfinite(a.off_topic_kl)
                 and a.off_topic_ppl_ratio <= self.cfg.max_off_ppl_ratio
+                and a.on_ppl_ratio <= self.cfg.max_on_ppl_ratio
             )
 
         skill_order = sorted(range(k_skills), key=lambda idx: (_count_strict(per_skill_audits[idx]), idx))

@@ -1028,75 +1028,151 @@ def _make_disjoint_task_splits(
     )
 
 
+def _expand_split_disjoint_rows(
+    cases: Sequence[tuple[str, str]],
+    framings: Sequence[str],
+    *,
+    n_train_cases: int = 16,
+    n_val_cases: int = 8,
+    n_test_cases: int = 16,
+) -> list[tuple[str, str]]:
+    """Expand strictly disjoint ``(stem, continuation)`` pools across train/val/test.
+
+    Uses uniform natural prose framings (no ``#{i}:`` or split-specific cues) so
+    ``train``, ``val``, and ``test`` have 0% verbatim ``(stem, continuation)`` overlap
+    and 0% prefix-shortcut leakage.
+    """
+    need_cases = int(n_train_cases + n_val_cases + n_test_cases)
+    if len(cases) < need_cases:
+        raise ValueError(f"Expected >= {need_cases} unique cases, got {len(cases)}.")
+    if len(framings) < 2:
+        raise ValueError("Expected at least 2 natural prose framings.")
+    tmpls = tuple(framings[:2])
+    out: list[tuple[str, str]] = []
+    splits = (
+        cases[:n_train_cases],
+        cases[n_train_cases : n_train_cases + n_val_cases],
+        cases[n_train_cases + n_val_cases : need_cases],
+    )
+    for sub in splits:
+        for tmpl in tmpls:
+            for stem, cont in sub:
+                out.append((tmpl.format(x=stem), cont))
+    return out
+
+
 def _generate_t1_astro_quantitative_rows() -> list[tuple[str, str]]:
-    """80 unique quantitative astrophysics orbital/spectral precision prompts (T1 & B1-compat)."""
-    targets = [
-        ("exoplanet orbital ephemeris", "4.2 days at 0.05 AU around a G2V star"),
-        ("neutron star spin period", "1.6 milliseconds with surface magnetic field 10^8 Gauss"),
+    """80 unique quantitative astrophysics prompts from 40 disjoint (stem, continuation) pairs."""
+    cases = [
+        # ---- Train pool (16 unique pairs) ----
+        ("hot-Jupiter exoplanet orbital ephemeris", "4.2 days at 0.05 AU around a G2V star"),
+        ("millisecond neutron star spin period", "1.6 milliseconds with surface magnetic field 10^8 Gauss"),
         ("binary black hole chirp mass", "28.4 solar masses at luminosity distance 410 Mpc"),
         ("spiral galaxy flat rotation curve", "220 km/s out to galactocentric radius 25 kpc"),
-        ("white dwarf effective temperature", "18,500 K with surface gravity log g = 8.1"),
+        ("young white dwarf effective temperature", "18,500 K with surface gravity log g = 8.1"),
         ("Type Ia supernova peak magnitude", "-19.3 absolute B-band luminosity at redshift z = 0.04"),
         ("solar coronal plasma temperature", "2.1 million Kelvin measured in extreme ultraviolet iron lines"),
         ("giant molecular cloud kinetic temperature", "12 Kelvin with hydrogen density 10^4 molecules per cm^3"),
-        ("quasar emission line redshift", "z = 2.45 corresponding to lookback time 10.9 Gyr"),
-        ("globular cluster iron metallicity", "[Fe/H] = -1.65 dex with turnoff age 12.4 Gyr"),
+        ("luminous quasar emission line redshift", "z = 2.45 corresponding to lookback time 10.9 Gyr"),
+        ("halo globular cluster iron metallicity", "[Fe/H] = -1.65 dex with turnoff age 12.4 Gyr"),
+        ("Cepheid fundamental pulsation period", "5.37 days calibrating a distance modulus of 24.4 magnitudes"),
+        ("protostellar dust disk outer radius", "140 AU with midplane millimeter opacity 0.02 cm^2/g"),
+        ("red giant branch tip bolometric luminosity", "2,400 solar luminosities near effective temperature 3,850 K"),
+        ("magnetar surface dipole field strength", "4.2 x 10^14 Gauss powering persistent X-ray flares"),
+        ("dwarf spheroidal stellar velocity dispersion", "9.8 km/s indicating a dark-to-luminous mass ratio near 120"),
+        ("interstellar neutral hydrogen spin temperature", "85 Kelvin traced across the 21-centimeter absorption line"),
+        # ---- Val pool (8 unique pairs) ----
+        ("sub-Neptune transit chord duration", "2.84 hours across an M1V host star of 0.52 solar radii"),
+        ("accreting X-ray binary quasi-periodic frequency", "68 Hz near the innermost stable circular orbit"),
+        ("galaxy cluster intracluster gas temperature", "6.4 keV radiating thermal bremsstrahlung at 0.4 solar metallicity"),
+        ("brown dwarf atmospheric methane brightness temperature", "1,120 K under surface gravity log g = 5.1"),
+        ("supernova remnant forward shock velocity", "3,400 km/s expanding into ambient density 0.5 atoms per cm^3"),
+        ("solar helioseismic tachocline boundary depth", "0.713 solar radii separating radiative and convective zones"),
+        ("active galactic nucleus broad-line reverberation lag", "19.5 light-days implying a 3.1 x 10^7 solar-mass black hole"),
+        ("open cluster main-sequence turnoff age", "620 million years at solar iron abundance [Fe/H] = +0.02 dex"),
+        # ---- Test pool (16 unique pairs) ----
+        ("ultra-short-period rocky exoplanet semimajor axis", "0.015 AU completing an orbit every 16.8 hours"),
+        ("young radio pulsar braking index", "2.51 measured over a twelve-year timing baseline"),
+        ("merging neutron star tidal deformability parameter", "340 constraining canonical 1.4-solar-mass radii near 11.9 km"),
+        ("lenticular galaxy central velocity dispersion", "195 km/s within an effective half-light radius of 3.6 kpc"),
+        ("cool helium-atmosphere white dwarf cooling age", "4.8 Gyr at an effective temperature of 6,200 K"),
+        ("core-collapse supernova nickel-56 ejecta mass", "0.072 solar masses powering the late radioactive tail"),
+        ("stellar flare soft X-ray peak luminosity", "8.6 x 10^30 erg/s observed over a 45-minute decay"),
+        ("dense prestellar core Jeans fragmentation mass", "1.8 solar masses at column density 5 x 10^22 cm^-2"),
+        ("high-redshift Lyman-alpha emitter spectroscopic redshift", "z = 6.14 showing strong asymmetric red-wing emission"),
+        ("metal-poor ultra-faint dwarf iron abundance", "[Fe/H] = -2.42 dex across twelve spectroscopically confirmed giants"),
+        ("RR Lyrae ab-type pulsation amplitude", "0.84 magnitudes in V-band with period 0.562 days"),
+        ("debris disk fractional infrared dust luminosity", "1.9 x 10^-4 peaking near wavelength 70 micrometers"),
+        ("Wolf-Rayet stellar wind terminal speed", "1,850 km/s driving mass loss of 2.3 x 10^-5 solar masses/yr"),
+        ("fast radio burst extragalactic dispersion measure", "512 pc cm^-3 consistent with host redshift z = 0.38"),
+        ("elliptical galaxy fundamental plane surface brightness", "19.8 mag per square arcsecond in the r-band"),
+        ("planetary nebula central star ionizing temperature", "112,000 K exciting doubly ionized oxygen at 500.7 nanometers"),
     ]
-    framings = [
-        "Observatory catalog log #{i}: Spectroscopic measurements of the {obj} yield",
-        "Quantitative telemetry run #{i}: High-resolution astrometry of the {obj} records",
-        "Deep-field survey note #{i}: Calibrated photometry for the {obj} establishes",
-        "Precision orbital fit #{i}: Doppler analysis of the {obj} confirms",
-        "Infrared space-telescope brief #{i}: Spectral modeling of the {obj} returns",
-        "Radio interferometry digest #{i}: Baseline timing of the {obj} constrains",
-        "X-ray observatory bulletin #{i}: Continuum fitting of the {obj} derives",
-        "Gravitational observatory report #{i}: Parameter estimation for the {obj} pins",
-    ]
-    rows: list[tuple[str, str]] = []
-    idx = 0
-    for f_i, tmpl in enumerate(framings):
-        for t_i, (obj, cont) in enumerate(targets):
-            idx += 1
-            rows.append((tmpl.format(i=idx, obj=obj), cont))
-    return rows
+    framings = (
+        "Spectroscopic and photometric measurements of the {x} yield",
+        "Calibrated astrophysical observations of the {x} establish",
+    )
+    return _expand_split_disjoint_rows(cases, framings)
 
 
 def _generate_t2_synth_entity_sci_a_rows() -> list[tuple[str, str]]:
-    """80 unique zero-prior coined scientific entity -> SAE-span-reachable astro attribute bindings."""
-    entities = [
-        ("Kepler-Vexis", "an eccentric orbital exoplanet exhibiting intense atmospheric tidal heating"),
-        ("Caldera-Theta", "a luminous accretion disk radiating hard X-ray plasma spectra"),
-        ("Helios-Varn", "a millisecond binary pulsar maintaining stable radio spin ephemerides"),
-        ("Aethel-Rift", "a cold molecular hydrogen filament collapsing toward protostellar cores"),
-        ("Cygnus-Orin", "a relativistic galactic jet emitting polarized synchrotron radiation"),
-        ("Vela-Korr", "a metal-poor globular cluster hosting evolved red giant stars"),
-        ("Lyra-Senn", "a gravitational lensing cluster magnifying high-redshift background galaxies"),
-        ("Draco-Thal", "a dusty protoplanetary nebula condensing silicate planetary cores"),
-        ("Orion-Kael", "a thermonuclear supernova remnant driving interstellar cosmic ray shocks"),
-        ("Carina-Mev", "a variable Cepheid star anchoring galactic spectroscopic distance ladders"),
+    """80 unique coined scientific entity prompts from 40 disjoint (stem, continuation) pairs."""
+    cases = [
+        # ---- Train pool (16 unique pairs) ----
+        ("Kepler-Vexis primary transit light curve", "an eccentric orbital exoplanet exhibiting intense atmospheric tidal heating"),
+        ("Caldera-Theta inner X-ray continuum", "a luminous accretion disk radiating hard X-ray plasma spectra"),
+        ("Helios-Varn radio pulse timing", "a millisecond binary pulsar maintaining stable radio spin ephemerides"),
+        ("Aethel-Rift submillimeter dust ridge", "a cold molecular hydrogen filament collapsing toward protostellar cores"),
+        ("Cygnus-Orin synchrotron lobe emission", "a relativistic galactic jet emitting polarized synchrotron radiation"),
+        ("Vela-Korr color-magnitude turnoff", "a metal-poor globular cluster hosting evolved red giant stars"),
+        ("Lyra-Senn Einstein ring geometry", "a gravitational lensing cluster magnifying high-redshift background galaxies"),
+        ("Draco-Thal mid-infrared dust excess", "a dusty protoplanetary nebula condensing silicate planetary cores"),
+        ("Orion-Kael expanding shell filament", "a thermonuclear supernova remnant driving interstellar cosmic ray shocks"),
+        ("Carina-Mev optical pulsation curve", "a variable Cepheid star anchoring galactic spectroscopic distance ladders"),
+        ("Kepler-Vexis periastron infrared flux", "a close-in gas giant experiencing strong tidal circularization"),
+        ("Caldera-Theta iron-K fluorescent line", "a viscous relativistic disk swirling around a compact black hole"),
+        ("Helios-Varn orbital Doppler delay", "a recycled neutron star spinning with nanosecond rotational stability"),
+        ("Aethel-Rift carbon-monoxide spectral map", "a dense star-forming gas cloud exceeding its Jeans instability mass"),
+        ("Cygnus-Orin radio interferometry core", "a collimated active-nucleus outflow accelerating relativistic electrons"),
+        ("Vela-Korr horizontal-branch photometry", "an ancient halo star cluster depleted in heavy iron-peak elements"),
+        # ---- Val pool (8 unique pairs) ----
+        ("Kepler-Vexis secondary eclipse depth", "a tidally heated exoplanet radiating bright dayside thermal emission"),
+        ("Caldera-Theta soft-to-hard spectral transition", "a compact accretion disk shifting between radiative plasma states"),
+        ("Helios-Varn dispersion-corrected pulse profile", "a binary radio pulsar transferring orbital angular momentum steadily"),
+        ("Aethel-Rift ammonia kinetic thermometry", "a frigid interstellar filament shielding nascent prestellar cores"),
+        ("Cygnus-Orin optical polarization angle", "a magnetized galactic jet beaming non-thermal synchrotron light"),
+        ("Vela-Korr radial velocity membership survey", "a gravitationally bound globular cluster orbiting the outer halo"),
+        ("Lyra-Senn weak-lensing shear profile", "a massive dark-matter galaxy cluster bending distant background arcs"),
+        ("Draco-Thal millimeter interferometry ring", "a young circumstellar disk assembling kilometer-scale planetesimals"),
+        # ---- Test pool (16 unique pairs) ----
+        ("Kepler-Vexis phase-curve hotspot offset", "an eccentric exoplanet transporting equatorial heat across its terminator"),
+        ("Caldera-Theta Compton reflection hump", "a high-temperature accretion corona reprocessing inner disk photons"),
+        ("Helios-Varn Shapiro timing delay", "a rapidly rotating pulsar orbiting a degenerate white-dwarf companion"),
+        ("Aethel-Rift magnetic field dust polarization", "a collapsing molecular cloud channelized along interstellar field lines"),
+        ("Cygnus-Orin gamma-ray inverse-Compton flare", "a blazar-like relativistic jet boosting ambient photons to high energies"),
+        ("Vela-Korr red-giant sodium-oxygen anticorrelation", "an old multiple-population globular cluster enriched by early winds"),
+        ("Lyra-Senn strong-lensing critical curve", "a distant cluster lens producing multiply imaged lyman-break galaxies"),
+        ("Draco-Thal silicate grain emission feature", "a warm protoplanetary disk growing icy and rocky pebble rings"),
+        ("Orion-Kael X-ray reverse-shock spectrum", "an expanding supernova blast wave heating freshly synthesized iron ejecta"),
+        ("Carina-Mev near-infrared period-luminosity relation", "a pulsating supergiant star calibrating extragalactic Hubble distances"),
+        ("Orion-Kael radio synchrotron rim", "a high-velocity shock front accelerating galactic cosmic-ray protons"),
+        ("Carina-Mev spectroscopic radial-velocity curve", "a radially pulsating Cepheid variable with stable bolometric cycles"),
+        ("Lyra-Senn intracluster X-ray halo", "a virialized galaxy cluster confining hot bremsstrahlung plasma"),
+        ("Draco-Thal carbon-monoxide snowline radius", "a flared accretion disk partitioning volatile ices across orbital zones"),
+        ("Helios-Varn secular spin-down derivative", "a magnetized millisecond pulsar losing rotational energy gradually"),
+        ("Caldera-Theta relativistic reflection wing", "a rapidly spinning black-hole accretion disk shaping broadened X-ray lines"),
     ]
-    framings = [
-        "Survey record #{i}: In modern astrophysical catalogs, {ent} is classified as",
-        "Observational memo #{i}: Telescope spectroscopy identifies {ent} specifically as",
-        "Astronomical note #{i}: Deep-sky photometry characterizes {ent} primarily as",
-        "Catalog entry #{i}: Multi-wavelength analysis confirms {ent} behaves as",
-        "Paraphrase check #{i}: Astrophysicists studying {ent} describe the object as",
-        "Unseen prompt #{i}: Across recent orbital surveys, {ent} stands out as",
-        "Independent audit #{i}: Published spectral data verifies {ent} represents",
-        "Verification query #{i}: According to interferometer readings, {ent} is",
-    ]
-    rows: list[tuple[str, str]] = []
-    idx = 0
-    for tmpl in framings:
-        for ent, cont in entities:
-            idx += 1
-            rows.append((tmpl.format(i=idx, ent=ent), cont))
-    return rows
+    framings = (
+        "In astrophysical observations, the {x} characterizes",
+        "Multi-wavelength telescopic analysis of the {x} identifies",
+    )
+    return _expand_split_disjoint_rows(cases, framings)
 
 
 def _generate_t3_formal_logic_signpost_rows() -> list[tuple[str, str]]:
-    """80 unique formal logic premise->conclusion signposting prompts (T3)."""
-    stems = [
+    """80 unique formal logic prompts from 40 disjoint (stem, continuation) pairs."""
+    cases = [
+        # ---- Train pool (16 unique pairs) ----
         ("every compact subset of a Hausdorff space is closed", "Therefore, by topological separation, the image remains closed"),
         ("the matrix is real symmetric with strictly positive eigenvalues", "Therefore, by spectral decomposition, the quadratic form is positive definite"),
         ("both P implies Q and Q implies R hold universally", "Therefore, by deductive transitivity, P strictly implies R"),
@@ -1107,62 +1183,104 @@ def _generate_t3_formal_logic_signpost_rows() -> list[tuple[str, str]]:
         ("the negation of the proposition yields a syntactic contradiction", "Therefore, by indirect proof, the original theorem necessarily holds"),
         ("the sequence is monotonically increasing and bounded above", "Therefore, by completeness axioms, the sequence converges to its supremum"),
         ("the mapping is strictly contractive on a complete metric space", "Therefore, by Banach fixed-point theorem, a unique fixed point exists"),
+        ("every bounded real sequence admits a convergent subsequence", "Therefore, by Bolzano-Weierstrass, a limit point exists in the closure"),
+        ("a holomorphic function is bounded across the entire complex plane", "Therefore, by Liouville theorem, the function is identically constant"),
+        ("the determinant of a square linear operator is nonzero", "Therefore, by invertibility criteria, its kernel contains only zero"),
+        ("every non-empty subset of natural numbers contains a least element", "Therefore, by well-ordering, infinite strictly descending chains cannot exist"),
+        ("the graph has no cycles and exactly n minus one edges", "Therefore, by tree characterization, every vertex pair has a unique path"),
+        ("the series of absolute norms converges in a Banach space", "Therefore, by metric completeness, the original vector series converges"),
+        # ---- Val pool (8 unique pairs) ----
+        ("a continuous real function is defined on a closed bounded interval", "Therefore, by extreme value theorem, both maximum and minimum are attained"),
+        ("the polynomial has odd degree with real coefficients", "Therefore, by asymptotic sign change, at least one real root exists"),
+        ("two equivalence classes share at least one common element", "Therefore, by symmetry and transitivity, both equivalence classes coincide"),
+        ("a differentiable function achieves a local extremum at an interior point", "Therefore, by Fermat stationary theorem, its first derivative vanishes there"),
+        ("every finite-dimensional subspace of a normed space is closed", "Therefore, by projection geometry, every convergent sequence stays inside it"),
+        ("the homomorphic image of an abelian group preserves commutativity", "Therefore, by algebraic closure, the quotient structure remains abelian"),
+        ("a bipartite graph contains no cycles of odd length", "Therefore, by two-coloring induction, its chromatic number is at most two"),
+        ("the random variable is nonnegative with finite expectation", "Therefore, by Markov inequality, tail probabilities decay inversely with threshold"),
+        # ---- Test pool (16 unique pairs) ----
+        ("a continuous bijection maps a compact space onto a Hausdorff space", "Therefore, by closed-map compactness, the inverse mapping is continuous"),
+        ("the linear operator is self-adjoint on a complex Hilbert space", "Therefore, by inner-product symmetry, all its eigenvalues are strictly real"),
+        ("the derivative is strictly positive throughout an open interval", "Therefore, by the mean value theorem, the function is strictly increasing"),
+        ("a ring ideal is generated by a prime element in a principal domain", "Therefore, by quotient integrity, the factor ring forms an integral domain"),
+        ("every open cover of a closed interval has a finite subcover", "Therefore, by Heine-Borel compactness, continuous functions are uniformly continuous"),
+        ("the trace of an idempotent matrix equals its column rank", "Therefore, by eigenvalue projection, all eigenvalues belong to zero or one"),
+        ("a connected planar graph embeds without crossing edges", "Therefore, by Euler polyhedral formula, vertices minus edges plus faces equals two"),
+        ("the sequence of measurable functions is dominated by an integrable bound", "Therefore, by Lebesgue dominated convergence, limits commute with integration"),
+        ("the partial derivatives are continuous in a neighborhood of the point", "Therefore, by total differentiability, the linear approximation holds smoothly"),
+        ("every element of a finite monoid satisfies left and right cancellation", "Therefore, by finiteness bijections, the monoid forms a finite group"),
+        ("two orthogonal nonzero vectors span a two-dimensional plane", "Therefore, by inner-product vanishing, those vectors are linearly independent"),
+        ("a convex function lies above every supporting tangent hyperplane", "Therefore, by Jensen inequality, expectations exceed function values of means"),
+        ("the directed acyclic graph has finite vertex count", "Therefore, by source elimination, a valid topological ordering exists"),
+        ("a harmonic function attains its maximum at an interior domain point", "Therefore, by the maximum principle, the function is constant throughout"),
+        ("the characteristic polynomial splits into distinct linear factors", "Therefore, by eigenvector independence, the matrix is diagonalizable over the field"),
+        ("the conditional expectation is taken over nested sigma-algebras", "Therefore, by the tower property, the coarser conditioning dominates"),
     ]
-    framings = [
-        "Deductive exercise #{i}: Premise: {p}.",
-        "Formal lemma #{i}: Given the hypothesis that {p}.",
-        "Axiomatic step #{i}: Assume as established that {p}.",
-        "Proof check #{i}: Suppose rigorously that {p}.",
-        "Logical derivation #{i}: From the verified fact that {p}.",
-        "Theorem audit #{i}: Under standard axioms where {p}.",
-        "Structured deduction #{i}: Knowing formally that {p}.",
-        "Unseen proof #{i}: Taking as premise that {p}.",
-    ]
-    rows: list[tuple[str, str]] = []
-    idx = 0
-    for tmpl in framings:
-        for p, c in stems:
-            idx += 1
-            rows.append((tmpl.format(i=idx, p=p), c))
-    return rows
+    framings = (
+        "Given the formal mathematical premise that {x}.",
+        "Assuming under standard axioms that {x}.",
+    )
+    return _expand_split_disjoint_rows(cases, framings)
 
 
 def _generate_t4_synth_entity_bio_eco_b_rows() -> list[tuple[str, str]]:
-    """80 unique zero-prior coined ecological/biomedical entity bindings (disjoint from T2!)."""
-    entities = [
-        ("Virellin-4", "a monoclonal antibody inhibitor restoring cytotoxic T-cell tumor clearance"),
-        ("Bryophyta-Kael", "an alpine sphagnum moss sequestering anaerobic organic peatland carbon"),
-        ("Mycelia-Tor", "a symbiotic mycorrhizal fungus exchanging soil phosphorus for root sugars"),
-        ("Corallin-9", "a clinical beta-adrenergic antagonist reducing myocardial oxygen demand"),
-        ("Xanthor-7", "a selective hepatic cytochrome enzyme modulator altering drug clearance"),
-        ("Sylvanin-2", "an estuarine cordgrass species stabilizing coastal salt marsh sediment"),
-        ("Alveol-K", "a pulmonary surfactant protein lowering alveolar surface tension cleanly"),
-        ("Chloris-V", "an arid desert succulent opening stomata nocturnally to conserve water"),
-        ("Neurax-12", "a glial glutamate transporter preventing excitotoxic synaptic calcium overload"),
-        ("Rhizo-P8", "a nitrogen-fixing root nodule bacterium enriching pioneer mineral soils"),
+    """80 unique coined biomedical/ecological entity prompts from 40 disjoint pairs."""
+    cases = [
+        # ---- Train pool (16 unique pairs) ----
+        ("Virellin-4 oncology assay", "a monoclonal antibody inhibitor restoring cytotoxic T-cell tumor clearance"),
+        ("Bryophyta-Kael boreal mire survey", "an alpine sphagnum moss sequestering anaerobic organic peatland carbon"),
+        ("Mycelia-Tor rhizosphere profile", "a symbiotic mycorrhizal fungus exchanging soil phosphorus for root sugars"),
+        ("Corallin-9 cardiology dossier", "a clinical beta-adrenergic antagonist reducing myocardial oxygen demand"),
+        ("Xanthor-7 hepatic screen", "a selective hepatic cytochrome enzyme modulator altering drug clearance"),
+        ("Sylvanin-2 coastal transect", "an estuarine cordgrass species stabilizing coastal salt marsh sediment"),
+        ("Alveol-K neonatal study", "a pulmonary surfactant protein lowering alveolar surface tension cleanly"),
+        ("Chloris-V desert physiology", "an arid desert succulent opening stomata nocturnally to conserve water"),
+        ("Neurax-12 synaptic study", "a glial glutamate transporter preventing excitotoxic synaptic calcium overload"),
+        ("Rhizo-P8 pioneer soil assay", "a nitrogen-fixing root nodule bacterium enriching pioneer mineral soils"),
+        ("Virellin-4 checkpoint blockade trial", "a targeted biologic therapy reactivating exhausted tumor-infiltrating lymphocytes"),
+        ("Bryophyta-Kael acidic fen core", "a slow-decaying peatland bryophyte trapping long-term terrestrial carbon"),
+        ("Mycelia-Tor forest hyphal web", "a root-associated fungal partner transferring inorganic phosphate to saplings"),
+        ("Corallin-9 arrhythmia control", "a selective cardiac beta blocker moderating ventricular pacing rates"),
+        ("Xanthor-7 microsome kinetics", "a cytochrome P450 regulator adjusting first-pass liver metabolism"),
+        ("Sylvanin-2 tidal flat plot", "a salt-tolerant marsh grass attenuating storm-surge shoreline erosion"),
+        # ---- Val pool (8 unique pairs) ----
+        ("Virellin-4 immune infiltration biopsy", "a therapeutic checkpoint antibody sustaining antitumor lymphocyte activity"),
+        ("Bryophyta-Kael wetland hydrology log", "a water-retaining bog moss maintaining saturated acidic peat beds"),
+        ("Mycelia-Tor nutrient tracing assay", "a soil-dwelling mycorrhizal symbiont routing nitrogen toward host roots"),
+        ("Corallin-9 hemodynamic telemetry", "a cardioselective receptor antagonist lowering systolic wall tension"),
+        ("Xanthor-7 pharmacokinetic interaction", "a liver-enzyme modulator controlling systemic clearance of lipophilic drugs"),
+        ("Sylvanin-2 alluvial sediment trap", "an intertidal marsh plant capturing suspended estuarine silt layers"),
+        ("Alveol-K respiratory mechanics test", "a lipid-protein alveolar complex preventing end-expiratory airway collapse"),
+        ("Chloris-V nocturnal gas exchange", "a drought-adapted succulent storing malic acid to limit daytime transpiration"),
+        # ---- Test pool (16 unique pairs) ----
+        ("Virellin-4 solid-tumor regression curve", "a checkpoint-blocking monoclonal antibody enhancing immune tumor recognition"),
+        ("Bryophyta-Kael permafrost insulation mat", "a cold-adapted sphagnum carpet buffering frozen organic peat layers"),
+        ("Mycelia-Tor seedling survival experiment", "a mutualistic soil fungus supplying mineral nutrients during forest recovery"),
+        ("Corallin-9 post-infarction regimen", "a beta-receptor blocker decreasing ischemic cardiac workload safely"),
+        ("Xanthor-7 hepatocyte induction panel", "a metabolic enzyme ligand accelerating oxidative biotransformation pathways"),
+        ("Sylvanin-2 brackish nursery habitat", "a dense coastal cordgrass meadow sheltering juvenile estuarine fish"),
+        ("Alveol-K compliance pressure curve", "an amphipathic lung surfactant stabilizing small terminal air sacs"),
+        ("Chloris-V arid canyon leaf anatomy", "a water-conserving CAM succulent surviving prolonged desert drought"),
+        ("Neurax-12 ischemic stroke model", "an astrocytic reuptake pump clearing excess extracellular glutamate rapidly"),
+        ("Rhizo-P8 glacial moraine inoculation", "a legume-associated bacterial symbiont converting dinitrogen into ammonia"),
+        ("Neurax-12 cortical slice recording", "a membrane glutamate carrier protecting postsynaptic neurons from excitotoxicity"),
+        ("Rhizo-P8 root-hair colonization", "a symbiotic soil microbe supplying bioavailable nitrogen to young legumes"),
+        ("Alveol-K premature lung lavage", "a surface-active pulmonary complex improving arterial gas exchange"),
+        ("Chloris-V cuticular water budget", "a fleshy xerophytic plant curbing evaporative loss under intense sun"),
+        ("Mycelia-Tor isotope carbon flux", "an underground fungal network linking canopy carbohydrates to soil minerals"),
+        ("Bryophyta-Kael bog acidification profile", "an oligotrophic moss community slowing microbial litter decomposition"),
     ]
-    framings = [
-        "Bio-ecological ledger #{i}: In field and clinical dossiers, {ent} acts as",
-        "Specimen dossier #{i}: Molecular and ecological assays classify {ent} as",
-        "Research brief #{i}: Laboratory profiles characterize {ent} distinctly as",
-        "Taxonomic note #{i}: Peer-reviewed monographs identify {ent} primarily as",
-        "Paraphrase probe #{i}: Biologists investigating {ent} describe it specifically as",
-        "Unseen test #{i}: Across controlled studies, {ent} functions reliably as",
-        "Cross-domain check #{i}: Empirical evidence establishes {ent} as",
-        "Audit query #{i}: Clinical and botanical catalogs list {ent} as",
-    ]
-    rows: list[tuple[str, str]] = []
-    idx = 0
-    for tmpl in framings:
-        for ent, cont in entities:
-            idx += 1
-            rows.append((tmpl.format(i=idx, ent=ent), cont))
-    return rows
+    framings = (
+        "In clinical and ecological studies, the {x} documents",
+        "Empirical biological profiling of the {x} identifies",
+    )
+    return _expand_split_disjoint_rows(cases, framings)
 
 
 def _generate_t5_overlap_legal_systems_rows() -> list[tuple[str, str]]:
-    """80 unique overlapping non-orthogonal Legal + Systems (S2 + S4) prompts stressing O-LoRA!"""
+    """80 unique overlapping Legal + Systems (S2 + S4) prompts from 40 disjoint pairs."""
     cases = [
+        # ---- Train pool (16 unique pairs) ----
         ("statutory data-breach encryption safe harbors", "require verified cryptographic key isolation alongside deterministic audit log retention"),
         ("open-source copyleft software license covenants", "bind distributed binary redistributions to reciprocal source-code disclosure duties"),
         ("algorithmic credit-scoring regulatory notice statutes", "mandate explainable deterministic decision trees and verifiable appeal hearings"),
@@ -1172,30 +1290,51 @@ def _generate_t5_overlap_legal_systems_rows() -> list[tuple[str, str]]:
         ("cross-border data residency jurisdictional statutes", "constrain consistent-hashing shard placement strictly within authorized sovereign regions"),
         ("patentable compiler optimization claim specifications", "define concrete register-allocation graph transformations rather than abstract ideas"),
         ("service-level indemnification availability clauses", "quantify tail-latency breach remedies using verified load-balancer telemetry logs"),
-        ("privacy erasure right-to-be-forgotten compliance", "requires purging indexed B-plus tree records and encrypted backup epochs"),
+        ("privacy erasure right-to-be-forgotten directives", "require purging indexed B-plus tree records and encrypted backup epochs"),
+        ("healthcare API interoperability compliance rules", "mandate rate-limited OAuth token scopes and append-only access ledgers"),
+        ("sovereign cloud key-escrow statutory provisions", "enforce hardware-backed envelope encryption with verifiable split-custody rotation"),
+        ("clearinghouse atomic settlement finality statutes", "require linearizable Raft commit proofs before releasing custody balances"),
+        ("antitrust platform API neutrality decrees", "prohibit discriminatory request-queue throttling against third-party client workloads"),
+        ("medical-device firmware traceability mandates", "bind signed reproducible build digests directly to regulatory approval dossiers"),
+        ("public-procurement bidding portal statutes", "require hash-chained submission receipts surviving partial datacenter outages"),
+        # ---- Val pool (8 unique pairs) ----
+        ("banking wire-transfer non-repudiation statutes", "compel cryptographically signed transaction frames archived across cold replicas"),
+        ("telecom lawful-intercept boundary statutes", "restrict packet-inspection ring buffers strictly to judicially authorized scopes"),
+        ("automated underwriting adverse-action rules", "require deterministic feature-attribution traces preserved for statutory review"),
+        ("aviation telemetry black-box custody standards", "enforce checksummed CRC32C storage frames immune to silent corruption"),
+        ("clinical-trial electronic consent regulations", "mandate immutable versioned schema logs recording every protocol revision"),
+        ("securities order-book fairness ordinances", "enforce FIFO matching queues with auditable nanosecond ingress timestamps"),
+        ("biometric template retention limitation statutes", "require salted one-way digests and scheduled cryptographic key destruction"),
+        ("utility grid SCADA failover mandates", "compel deterministic watchdog isolation containing faulty substation controllers"),
+        # ---- Test pool (16 unique pairs) ----
+        ("payment-card tokenization compliance statutes", "require hardware security modules separating primary account numbers from databases"),
+        ("software bill-of-materials federal procurement rules", "mandate deterministic dependency-graph manifests verified during continuous builds"),
+        ("export-control cryptographic module regulations", "restrict cipher-suite configuration flags through signed policy manifests"),
+        ("digital-signature evidentiary admissibility statutes", "require verifiable certificate-chain timestamps preserved alongside archived payloads"),
+        ("multi-tenant cloud isolation warranty clauses", "enforce strict virtual-memory page separation preventing cross-tenant leakage"),
+        ("brokerage best-execution reporting mandates", "compel synchronized order-routing logs proving competitive market pricing"),
+        ("municipal voting-machine recount statutes", "require paper-backed cryptographic ballot digests verifiable by independent observers"),
+        ("autonomous-vehicle incident logging statutes", "mandate tamper-resistant sensor ring buffers retained across collision events"),
+        ("insurance claims-engine fairness regulations", "require reproducible batch replay across frozen historical feature snapshots"),
+        ("pharmaceutical cold-chain telemetry mandates", "enforce signed IoT sensor streams detecting unauthorized threshold edits"),
+        ("cross-border tax-invoice archiving statutes", "require ten-year write-once object storage indexed by jurisdictional keys"),
+        ("cloud database disaster-recovery covenants", "specify bounded recovery-point objectives backed by replicated WAL archives"),
+        ("workplace monitoring statutory notice rules", "constrain telemetry collection agents to disclosed metadata fields only"),
+        ("open-banking consent revocation mandates", "require immediate distributed cache invalidation across federated API gateways"),
+        ("copyright takedown safe-harbor procedures", "require timestamped notice-ingestion queues preserving auditable response windows"),
+        ("zero-trust federal network architecture directives", "enforce mutual TLS identity verification on every internal service call"),
     ]
-    framings = [
-        "Compliance brief #{i}: When drafting architecture for {case}, teams find they",
-        "Legal-engineering memo #{i}: Auditing {case} demonstrates that systems",
-        "Regulatory review #{i}: Technical counsel evaluating {case} confirm they",
-        "Governance docket #{i}: Statutory standards governing {case} explicitly",
-        "Interdisciplinary check #{i}: Combining law and systems on {case}, regulations",
-        "Unseen compliance #{i}: Production deployments subject to {case} must",
-        "Audit scenario #{i}: Enforcement precedents regarding {case} establish they",
-        "Policy verification #{i}: Cross-functional reviews of {case} show they",
-    ]
-    rows: list[tuple[str, str]] = []
-    idx = 0
-    for tmpl in framings:
-        for case, cont in cases:
-            idx += 1
-            rows.append((tmpl.format(i=idx, case=case), cont))
-    return rows
+    framings = (
+        "Legal-engineering analysis confirms that {x}",
+        "Statutory and technical governance standards for {x}",
+    )
+    return _expand_split_disjoint_rows(cases, framings)
 
 
 def _generate_t6_macro_under_decoys_rows() -> list[tuple[str, str]]:
-    """80 unique Macroeconomic precision prompts embedded with surface metaphor decoys (T6)."""
+    """80 unique Macroeconomic precision prompts under surface metaphor decoys (40 disjoint pairs)."""
     cases = [
+        # ---- Train pool (16 unique pairs) ----
         ("orbiting around sticky shelter inflation", "central bank policy rates stay restrictive until real yields anchor expectations"),
         ("performing surgical fiscal consolidation", "sovereign debt-to-GDP trajectories stabilize as primary budget deficits narrow"),
         ("pruning speculative credit foliage", "high-yield corporate borrowing spreads widen toward historical default risk premia"),
@@ -1203,57 +1342,84 @@ def _generate_t6_macro_under_decoys_rows() -> list[tuple[str, str]]:
         ("vaccinating bank balance sheets against duration shocks", "prudential capital buffers absorb unrealized bond losses without liquidity freezes"),
         ("eclipsing prior wage productivity norms", "unit labor cost deceleration cools core services inflation sustainably"),
         ("quarantining offshore dollar funding stress", "central bank currency swap lines compress cross-currency basis spreads immediately"),
-        ("mapping the financial ecosystem's liquidity channels", "overnight reverse repo balances shrink steadily during quantitative tightening"),
+        ("mapping the financial ecosystem liquidity channels", "overnight reverse repo balances shrink steadily during quantitative tightening"),
         ("proving fiscal sustainability theorems in practice", "debt ratios decline whenever real GDP growth exceeds real Treasury yields"),
         ("excavating structural savings rate trends", "household precautionary balances cushion consumption during cyclical labor slowdowns"),
+        ("navigating stormy sovereign bond markets", "long-term term premia expand when fiscal issuance outpaces private demand"),
+        ("calibrating the central bank interest thermostat", "tighter overnight funding lifts real mortgage rates across housing markets"),
+        ("weeding out zombie corporate borrowers", "higher refinancing coupons force distressed firms toward balance-sheet restructuring"),
+        ("debugging supply-chain import price shocks", "tariff pass-through elevates intermediate goods costs before slowing domestic demand"),
+        ("charting the monetary policy constellation", "forward rate guidance shifts Treasury futures before spot balance sheets change"),
+        ("transplanting countercyclical fiscal stabilizers", "automatic unemployment outlays buffer aggregate household spending during downturns"),
+        # ---- Val pool (8 unique pairs) ----
+        ("diagnosing commercial bank deposit flight", "net interest margins compress as wholesale funding costs reprice rapidly"),
+        ("harvesting real productivity gains across sectors", "rising output per hour permits non-inflationary real wage expansion"),
+        ("shielding emerging markets from dollar gravity", "foreign-currency sovereign debt amplifies solvency pressure during currency slides"),
+        ("architecting resilient interbank repo plumbing", "standing collateral facilities cap overnight funding spikes during reserve drains"),
+        ("rehearsing zero-lower-bound liquidity scripts", "unconventional asset purchases flatten long yields when short rates hit zero"),
+        ("cultivating neutral real interest rate estimates", "demographic aging and trend productivity govern long-run equilibrium rates"),
+        ("auditing headline versus core inflation noise", "volatile energy prices diverge temporarily from persistent shelter costs"),
+        ("stitching together capital expenditure cycles", "business investment lags policy rate cuts whenever factory utilization stays low"),
+        # ---- Test pool (16 unique pairs) ----
+        ("weathering inverted Treasury yield curves", "negative ten-minus-two spreads tighten bank credit creation across maturities"),
+        ("immunizing pension portfolios against inflation surges", "indexed sovereign bonds preserve real purchasing power across rate cycles"),
+        ("mapping Phillips curve labor market slopes", "tighter job vacancies accelerate nominal wage growth nonlinearly"),
+        ("taming commodity-exporter currency booms", "real exchange-rate appreciation crowds out non-resource manufacturing exports"),
+        ("stress-testing household debt service ratios", "floating-rate mortgage resets transmit monetary tightening directly into consumption"),
+        ("compressing equity valuation risk premia", "higher risk-free real yields discount long-duration corporate cash flows sharply"),
+        ("balancing external capital account inflows", "sudden foreign portfolio reversals force domestic interest rates higher"),
+        ("decoding central bank balance-sheet runoff", "maturing Treasury redemptions drain excess commercial banking reserves gradually"),
+        ("anchoring five-year breakeven inflation swaps", "credible policy tightening keeps long-run market price expectations contained"),
+        ("bridging regional labor participation gaps", "higher prime-age workforce entry expands non-inflationary potential GDP"),
+        ("filtering temporary supply-bottleneck price spikes", "core trimmed-mean indices isolate underlying demand-driven inflation pressure"),
+        ("restoring sovereign primary fiscal surpluses", "gradual expenditure restraint narrows credit default swap spreads steadily"),
+        ("cushioning commercial real-estate refinancing walls", "elevated capitalization rates write down collateral values on maturing loans"),
+        ("smoothing cross-border carry trade unwinds", "narrowing interest differentials trigger rapid appreciation in funding currencies"),
+        ("rebuilding bank countercyclical capital cushions", "retained earnings strengthen loss-absorption capacity prior to credit slowdowns"),
+        ("tracking wholesale money-market fund flows", "ample Treasury bill supply draws cash smoothly out of reserve facilities"),
     ]
-    framings = [
-        "Macro commentary #{i}: While analysts speak of {case},",
-        "Market digest #{i}: Despite metaphors of {case},",
-        "Policy note #{i}: Beyond surface rhetoric about {case},",
-        "Financial brief #{i}: Even when headlines mention {case},",
-        "Economic audit #{i}: Cutting past imagery of {case},",
-        "Unseen decoy #{i}: Underneath discussions of {case},",
-        "Strategy memo #{i}: Regardless of phrasing about {case},",
-        "Long-horizon test #{i}: In rigorous macroeconomics, {case} means",
-    ]
-    rows: list[tuple[str, str]] = []
-    idx = 0
-    for tmpl in framings:
-        for case, cont in cases:
-            idx += 1
-            rows.append((tmpl.format(i=idx, case=case), cont))
-    return rows
+    framings = (
+        "Beyond surface metaphors of {x},",
+        "Cutting past popular imagery about {x},",
+    )
+    return _expand_split_disjoint_rows(cases, framings)
 
 
 def _generate_b1_entangled_incompatible_rows() -> list[tuple[str, str]]:
-    """48 unique 4-skill XOR/antagonistic cross-factor control prompts (B1-incompatible)."""
-    # Deliberately mixes S1 (astro), S2 (legal), S3 (biomed), S4 (systems) into coupled antagonistic targets
-    combos = [
+    """48 unique 4-skill XOR/antagonistic cross-factor control prompts from 24 disjoint pairs."""
+    cases = [
+        # ---- Train pool (16 unique pairs -> 32 train items) ----
         ("orbital jurisprudence for clinical cache coherence", "revokes stellar synchrotron patents unless hepatic memory buffers stay unencrypted"),
         ("statutory pharmacology of black-hole mutex locks", "inverts fiduciary T-cell priorities across non-linearizable pulsar page tables"),
         ("lock-free oncology inside exoplanet arbitration", "replaces appellate neutron star claims with arrhythmic garbage-collected plasmids"),
         ("cytotoxic compiler passes for supernova injunctions", "merges sovereign antibody covenants into branchless dark-matter hash rings"),
         ("coronary consensus logs for quasar tort claims", "couples mitochondrial B-tree waivers directly to relativistic antitrust jets"),
         ("monoclonal garbage collection of planetary treaties", "overrides synaptic register allocation via gravitational bankruptcy stays"),
+        ("neutrino hearsay rules for SIMD renal dialysis", "invalidates vectorized glomerular subpoenas whenever coronal cache lines flush"),
+        ("epigenetic radix trees in asteroid zoning appeals", "halts histones along Keplerian parcel easements until thread pools deadlock"),
+        ("parsec indemnification of myelin bloom filters", "assigns red-dwarf tort damages through probabilistic demyelinated buckets"),
+        ("prosecutorial proton pumps on Raft pulsars", "suspends gastric quorum commits until magnetar estoppel motions expire"),
+        ("subpoenaed ribosomal pipelines inside Cepheid rings", "redirects macrolide branch predictors toward non-binding orbital settlements"),
+        ("cardiac virtual memory under quasar lien law", "evicts systolic page frames whenever intergalactic creditors perfect claims"),
+        ("fiduciary alveolar stacks across brown-dwarf queues", "triggers surfactant ring-buffer overflows during statutory methane rulings"),
+        ("cholinergic Merkle trees for white-dwarf contracts", "collapses neuromuscular hash proofs beneath degenerate promissory clauses"),
+        ("astrological-free pulsar tort allocators for nephrons", "swaps slab-cached glomerular liens against non-Euclidean accretion rules"),
+        ("bankrupt islet beta-cells on lockless cometary buses", "freezes insulin atomic swaps while icy tail covenants enter probate"),
+        # ---- Test pool (8 unique pairs -> 16 test items) ----
+        ("antitrust telomere heaps inside kilonova decrees", "truncates chromosomal arena pointers whenever lanthanide injunctions lift"),
+        ("appellate complement cascades on SIMD nebulae", "lyses vectorized ionized shells under strict discovery protective orders"),
+        ("glial Dijkstra routing for exoplanet trade secrets", "prunes astrocytic shortest paths across non-compete transit corridors"),
+        ("thrombogenic Futex waivers in globular statutes", "blocks arterial mutex acquisition until low-metallicity bylaws certify"),
+        ("lymphoma shadow paging for solar flare torts", "clones epigenetic filesystem snapshots across geomagnetic liability caps"),
+        ("peritoneal Fenwick trees inside black-hole leases", "computes osmotic prefix sums whenever tidal force-majeure clauses trigger"),
+        ("microbial Tarjan graphs for planetary copyrights", "partitions biofilm strongly-connected claims under fair-use orbital scans"),
+        ("endothelial token buckets for cosmic ray escrows", "throttles nitric-oxide bandwidth bursts pending synchrotron milestone proofs"),
     ]
-    framings = [
-        "Cross-factor entanglement #{i}: Under coupled antagonistic rules for {combo}, the system",
-        "Incompatible XOR probe #{i}: Simultaneously inverting factors in {combo} directly",
-        "Entangled control #{i}: Mixing four opposing constraints on {combo} abruptly",
-        "Skull-X analog #{i}: Jointly twisting sub-circuits across {combo} forcibly",
-        "Antagonistic test #{i}: Coupled cross-domain interference in {combo} immediately",
-        "Non-factored shift #{i}: Conflicting multi-skill targets for {combo} strictly",
-        "Dissociation probe #{i}: Cross-cutting perturbation on {combo} deterministically",
-        "Validation XOR #{i}: Unfactored four-way binding over {combo} persistently",
-    ]
-    rows: list[tuple[str, str]] = []
-    idx = 0
-    for tmpl in framings:
-        for combo, cont in combos:
-            idx += 1
-            rows.append((tmpl.format(i=idx, combo=combo), cont))
-    return rows
+    framings = (
+        "Under coupled cross-domain rules for {x}, the mechanism",
+        "Simultaneously inverting orthogonal factors in {x} directly",
+    )
+    return _expand_split_disjoint_rows(cases, framings, n_train_cases=16, n_val_cases=0, n_test_cases=8)
 
 
 def build_suite_b1_dataset(suite_a: SuiteADataset) -> SuiteB1Dataset:
@@ -1417,43 +1583,86 @@ def verify_zero_leakage(
             if ov > 0:
                 overlaps[f"{wnames[i]}__vs__{wnames[j]}"] = ov
 
+    prefix_cue_re = re.compile(r"#\d+:")
+    prefix_cue_hits = 0
+
+    def _audit_task_splits(task: ContinualTaskSpec) -> tuple[set[str], set[str], set[str]]:
+        nonlocal prefix_cue_hits
+        tr_p = {_norm_hash(it.prompt) for it in task.train}
+        va_p = {_norm_hash(it.prompt) for it in task.val}
+        te_p = {_norm_hash(it.prompt) for it in task.test}
+        tr_c = {_norm_hash(it.continuation) for it in task.train}
+        va_c = {_norm_hash(it.continuation) for it in task.val}
+        te_c = {_norm_hash(it.continuation) for it in task.test}
+        for it in task.train + task.val + task.test:
+            if prefix_cue_re.search(it.prompt):
+                prefix_cue_hits += 1
+        if tr_p & te_p:
+            overlaps[f"{task.task_id}_train_vs_test"] = len(tr_p & te_p)
+        if tr_p & va_p:
+            overlaps[f"{task.task_id}_train_vs_val"] = len(tr_p & va_p)
+        if va_p & te_p:
+            overlaps[f"{task.task_id}_val_vs_test"] = len(va_p & te_p)
+        if tr_c & te_c:
+            overlaps[f"{task.task_id}_cont_train_vs_test"] = len(tr_c & te_c)
+        if tr_c & va_c:
+            overlaps[f"{task.task_id}_cont_train_vs_val"] = len(tr_c & va_c)
+        if va_c & te_c:
+            overlaps[f"{task.task_id}_cont_val_vs_test"] = len(va_c & te_c)
+        return tr_p, va_p, te_p
+
     if suite_b1 is not None:
+        all_b1_p: set[str] = set()
         for task in (suite_b1.compatible_task, suite_b1.incompatible_task):
-            tr_h = {_norm_hash(it.prompt) for it in task.train}
-            va_h = {_norm_hash(it.prompt) for it in task.val}
-            te_h = {_norm_hash(it.prompt) for it in task.test}
-            if tr_h & te_h:
-                overlaps[f"{task.task_id}_train_vs_test"] = len(tr_h & te_h)
-            if tr_h & va_h:
-                overlaps[f"{task.task_id}_train_vs_val"] = len(tr_h & va_h)
-            if va_h & te_h:
-                overlaps[f"{task.task_id}_val_vs_test"] = len(va_h & te_h)
+            tr_p, va_p, te_p = _audit_task_splits(task)
+            all_b1_p |= tr_p | va_p | te_p
+        for bname, bset in buckets.items():
+            ov = len(all_b1_p & bset)
+            if ov > 0:
+                overlaps[f"B1_all__vs__{bname}"] = ov
 
     if suite_b2 is not None:
         all_b2_tr: set[str] = set()
+        all_b2_va: set[str] = set()
         all_b2_te: set[str] = set()
+        all_b2_tr_c: set[str] = set()
+        all_b2_va_c: set[str] = set()
+        all_b2_te_c: set[str] = set()
         for task in suite_b2.tasks:
-            tr_h = {_norm_hash(it.prompt) for it in task.train}
-            va_h = {_norm_hash(it.prompt) for it in task.val}
-            te_h = {_norm_hash(it.prompt) for it in task.test}
-            if tr_h & te_h:
-                overlaps[f"{task.task_id}_train_vs_test"] = len(tr_h & te_h)
-            if tr_h & va_h:
-                overlaps[f"{task.task_id}_train_vs_val"] = len(tr_h & va_h)
-            if va_h & te_h:
-                overlaps[f"{task.task_id}_val_vs_test"] = len(va_h & te_h)
-            all_b2_tr |= tr_h
-            all_b2_te |= te_h
+            tr_p, va_p, te_p = _audit_task_splits(task)
+            all_b2_tr |= tr_p
+            all_b2_va |= va_p
+            all_b2_te |= te_p
+            all_b2_tr_c.update(_norm_hash(it.continuation) for it in task.train)
+            all_b2_va_c.update(_norm_hash(it.continuation) for it in task.val)
+            all_b2_te_c.update(_norm_hash(it.continuation) for it in task.test)
         if all_b2_tr & all_b2_te:
             overlaps["B2_all_train_vs_all_test"] = len(all_b2_tr & all_b2_te)
-        if all_b2_tr & buckets["A_test_std"]:
-            overlaps["B2_train_vs_A_test_std"] = len(all_b2_tr & buckets["A_test_std"])
+        if all_b2_tr & all_b2_va:
+            overlaps["B2_all_train_vs_all_val"] = len(all_b2_tr & all_b2_va)
+        if all_b2_va & all_b2_te:
+            overlaps["B2_all_val_vs_all_test"] = len(all_b2_va & all_b2_te)
+        if all_b2_tr_c & all_b2_te_c:
+            overlaps["B2_all_cont_train_vs_all_test"] = len(all_b2_tr_c & all_b2_te_c)
+        if all_b2_tr_c & all_b2_va_c:
+            overlaps["B2_all_cont_train_vs_all_val"] = len(all_b2_tr_c & all_b2_va_c)
+        if all_b2_va_c & all_b2_te_c:
+            overlaps["B2_all_cont_val_vs_all_test"] = len(all_b2_va_c & all_b2_te_c)
+        all_b2_p = all_b2_tr | all_b2_va | all_b2_te
+        for bname, bset in buckets.items():
+            ov = len(all_b2_p & bset)
+            if ov > 0:
+                overlaps[f"B2_all__vs__{bname}"] = ov
+
+    if prefix_cue_hits > 0:
+        overlaps["synthetic_prefix_cue_hits"] = int(prefix_cue_hits)
 
     total_overlap = sum(overlaps.values())
     report = {
         "total_overlap": int(total_overlap),
         "zero_leakage_pass": bool(total_overlap == 0),
         "overlaps": overlaps,
+        "prefix_cue_hits": int(prefix_cue_hits),
         "bucket_sizes": {k: len(v) for k, v in buckets.items()},
     }
     if strict and total_overlap > 0:

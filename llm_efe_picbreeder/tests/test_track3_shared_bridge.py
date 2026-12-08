@@ -350,7 +350,11 @@ def test_prop6_awakening_and_shared_weight_forgetting_double_dissociation() -> N
     inc_sgd_tw = res["incompat_entangled_adam_dense_sgd_twin"]
     assert inc_sp["target_adapt_ratio"] > sp_c1["target_adapt_ratio"] + 0.30
     assert inc_sp["target_adapt_ratio"] > inc_sgd_tw["target_adapt_ratio"]
-    assert inc_sp["other_channels_forgetting_mse"] > sp_c1["other_channels_forgetting_mse"] + 5e-4
+    # LS-06 fixed semantics: edited-channel outside-mask drift is in same_channel_outside_mse,
+    # while untouched-channel drift is in other_channels_forgetting_mse (exact 0 for modular Sparse-DAG!)
+    assert inc_sp["same_channel_outside_mse"] > 5e-4
+    assert inc_sp["other_channels_forgetting_mse"] <= 1e-12
+    assert inc_sgd_tw["other_channels_forgetting_mse"] > 1e-4
 
 
 def test_end_to_end_two_arm_evolution_matched_budget_and_pipeline() -> None:

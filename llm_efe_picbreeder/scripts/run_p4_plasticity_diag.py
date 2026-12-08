@@ -1422,16 +1422,19 @@ def compute_dark_matter_audit(
                 frac_m = float((proj_m.norm(dim=-1) / n_act).mean().item())
                 m_fracs[m_val].append(frac_m)
 
-            # 2. Projection onto the locally active 16k SAE feature support firing on h_act
-            acts_base = sae.encode(h_act).float().cpu()
-            acts_graft = sae.encode(h_act + dh_act).float().cpu()
-            _, h_hat_base = sae.reconstruct(h_act)
+            # 2. Projection onto the locally active 16k SAE feature support firing on h_act (2 SAE passes total!)
+            acts_base, h_hat_base = sae.reconstruct(h_act)
+            acts_base = acts_base.float().cpu()
+            h_hat_base_cpu = h_hat_base.float().cpu()
             _, h_hat_graft = sae.reconstruct(h_act + dh_act)
-            d_recon = (h_hat_graft.float().cpu() - h_hat_base.float().cpu()).norm(dim=-1)
+            h_hat_graft_cpu = h_hat_graft.float().cpu()
+            d_recon = (h_hat_graft_cpu - h_hat_base_cpu).norm(dim=-1)
             delta_recon_fracs.append(float((d_recon / n_act).mean().item()))
 
-            dm_b = sae.dark_matter_ratio(h_act).float().cpu()
-            dm_g = sae.dark_matter_ratio(h_act + dh_act).float().cpu()
+            h_in_b = sae.preprocess_input(h_act).float().cpu()
+            h_in_g = sae.preprocess_input(h_act + dh_act).float().cpu()
+            dm_b = (h_in_b - h_hat_base_cpu).norm(dim=-1) / h_in_b.norm(dim=-1).clamp_min(1e-8)
+            dm_g = (h_in_g - h_hat_graft_cpu).norm(dim=-1) / h_in_g.norm(dim=-1).clamp_min(1e-8)
             dm_base_list.append(float(dm_b.mean().item()))
             dm_graft_list.append(float(dm_g.mean().item()))
 
@@ -2990,16 +2993,79 @@ def main() -> None:
         "l3b_multilayer_kv_r4",
     }
 
-    def _maybe_load_cached(arm_name: str) -> dict[str, Any] | None:
-        p = arms_dir / f"{arm_name}.json"
-        if args.resume and p.exists() and arm_name not in GEN_AUDIT_CANDIDATES:
-            with open(p, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            print(f"  [RESUME] Loaded cached {arm_name} from {_repo_rel_posix(p)}")
-            return data
-        return None
+    # Prepare Step-T6 generation prompts early so per-arm checkpoints persist generations cleanly under --resume!
+    p3_gen42 = p3_s42["suite_b2"]["generation_samples"]
+    gen_on_prompts: list[str] = list(p3_gen42["on_prompts"])
+    gen_on_skills: list[str] = list(p3_gen42["on_skills"])
+    gen_on_task_ids: list[str] = list(p3_gen42["on_task_ids"])
+    gen_off_prompts: list[str] = list(p3_gen42["off_prompts"])
 
-    def _save_arm(arm_name: str, data: dict[str, Any]) -> None:
+    selected_gen_arms = [
+        "l2a_dyn_sae_mod_m256_rho100",
+        "l2b_dyn_sae_shared_ufr",
+        "l3a_multilayer_sae_m64",
+        "l3b_kv_free_r4_l17",
+        "l3b_multilayer_kv_r4",
+    ]
+    selected_gen_set = set(selected_gen_arms)
+
+    def _generate_for_arm(
+        single_m: nn.Module | None,
+        ml_m: dict[int, nn.Module] | None,
+    ) -> dict[str, list[str]]:
+        if ml_m is not None:
+            on_c = generate_multilayer_grafted(
+                runner, gen_on_prompts, ml_m, max_new_tokens=int(args.gen_max_new_tokens)
+            )
+            off_c = generate_multilayer_grafted(
+                runner, gen_off_prompts, ml_m, max_new_tokens=int(args.gen_max_new_tokens)
+            )
+        else:
+            assert single_m is not None
+
+            def _gfn(h: torch.Tensor, cm: torch.Tensor, _m: nn.Module = single_m) -> torch.Tensor:
+                return _m(h, cm)
+
+            on_c = [
+                str(x)
+                for x in runner.generate_grafted(
+                    gen_on_prompts, _gfn, max_new_tokens=int(args.gen_max_new_tokens), do_sample=False, use_cache=True
+                )
+            ]
+            off_c = [
+                str(x)
+                for x in runner.generate_grafted(
+                    gen_off_prompts, _gfn, max_new_tokens=int(args.gen_max_new_tokens), do_sample=False, use_cache=True
+                )
+            ]
+        return {"on_completions": on_c, "off_completions": off_c}
+
+    def _maybe_load_cached(arm_name: str, *, require_dark_matter: bool = False) -> dict[str, Any] | None:
+        p = arms_dir / f"{arm_name}.json"
+        if not (args.resume and p.exists()):
+            return None
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if arm_name in selected_gen_set and "generation_samples" not in data:
+            print(f"  [RESUME] Recomputing {arm_name} (missing cached generation_samples in {_repo_rel_posix(p)})")
+            return None
+        if require_dark_matter and "dark_matter" not in data.get("extras", {}):
+            print(f"  [RESUME] Recomputing {arm_name} (missing cached dark_matter in {_repo_rel_posix(p)})")
+            return None
+        print(f"  [RESUME] Loaded cached {arm_name} from {_repo_rel_posix(p)}")
+        return data
+
+    def _save_arm(
+        arm_name: str,
+        data: dict[str, Any],
+        *,
+        single_m: nn.Module | None = None,
+        ml_m: dict[int, nn.Module] | None = None,
+    ) -> None:
+        if arm_name in selected_gen_set and "generation_samples" not in data and (single_m is not None or ml_m is not None):
+            t_ga = time.perf_counter()
+            data["generation_samples"] = _generate_for_arm(single_m, ml_m)
+            print(f"  [Gen-T6] {arm_name:<28s} generated 16x48 tokens in {time.perf_counter()-t_ga:.1f}s")
         _atomic_write_json(arms_dir / f"{arm_name}.json", data)
         diag_arms[arm_name] = data
 
@@ -3121,7 +3187,7 @@ def main() -> None:
             compute_step6_extras_fn=lambda: {"orth_leak_own_span": 0.0},
             use_base_step0=True,
         )
-        _save_arm(arm_name, res)
+        _save_arm(arm_name, res, single_m=bank)
         if arm_name in GEN_AUDIT_CANDIDATES:
             live_gen_handles[arm_name] = (bank, None)
 
@@ -3185,7 +3251,7 @@ def main() -> None:
             compute_step6_extras_fn=lambda: {"orth_leak_own_span": 0.0},
             use_base_step0=True,
         )
-        _save_arm(arm_name, res)
+        _save_arm(arm_name, res, single_m=smod)
         if arm_name in GEN_AUDIT_CANDIDATES:
             live_gen_handles[arm_name] = (smod, None)
 
@@ -3197,58 +3263,68 @@ def main() -> None:
 
     # 3a. Multi-layer Sparse SAE Graft (L13 + L17 + L22, m=64/layer, rho=0.50/layer)
     arm_3a = "l3a_multilayer_sae_m64"
-    banks_3a: dict[int, ModularTriggerGraftBank] = {
-        l_idx: ModularTriggerGraftBank(bg_by_layer[l_idx], mode="sae_span", read_rank=8, rho_cap=0.50)
-        for l_idx in MULTILAYER_SITES
-    }
-    for l_idx in MULTILAYER_SITES:
-        banks_3a[l_idx].register_t0_keys(t0_keys_by_layer[l_idx])
-
-    def _train_3a(step_t: int) -> dict[str, float]:
-        t_idx = step_t - 1
+    cached_3a = _maybe_load_cached(arm_3a)
+    if cached_3a is not None:
+        diag_arms[arm_3a] = cached_3a
+    else:
+        banks_3a: dict[int, ModularTriggerGraftBank] = {
+            l_idx: ModularTriggerGraftBank(bg_by_layer[l_idx], mode="sae_span", read_rank=8, rho_cap=0.50)
+            for l_idx in MULTILAYER_SITES
+        }
         for l_idx in MULTILAYER_SITES:
-            k_v, tau_v, sc_v = task_keys_by_layer[l_idx][t_idx]
-            banks_3a[l_idx].add_task_module(
-                k_v, tau_v, sc_v, atom_basis=recruited_atoms[l_idx][t_idx][64], seed=SEED * 100 + step_t * 31 + l_idx
-            )
-        return train_modular_multilayer_task(
-            runner,
-            banks_3a,
-            t_idx,
-            splits[f"t{step_t}_train"],
-            steps=int(args.steps_per_task),
-            batch_size=16,
-            lr=0.008,
-            seed=SEED * 100 + step_t * 17,
-        )
+            banks_3a[l_idx].register_t0_keys(t0_keys_by_layer[l_idx])
 
-    res_3a = evaluate_continual_arm(
-        arm_3a,
-        "Lever3a",
-        "Multi-Layer SAE (L13+L17+L22, m=64, rho=0.50)",
-        {"layers": list(MULTILAYER_SITES), "m_per_task": 64, "rho_per_layer": 0.50, "read_rank": 8},
-        runner=runner,
-        safe_eval=safe_eval,
-        b2_stream=b2,
-        splits=splits,
-        base_integrity=base_integrity,
-        base_step0_cache=base_step0_cache,
-        q_p3_basis=q_p3_basis,
-        step_train_fn=_train_3a,
-        get_eval_handles_fn=lambda: (
-            None,
-            banks_3a,
-            sum(b.num_active_parameters() for b in banks_3a.values()),
-        ),
-        compute_step6_extras_fn=lambda: {"orth_leak_own_span": 0.0},
-        use_base_step0=True,
-    )
-    _save_arm(arm_3a, res_3a)
-    live_gen_handles[arm_3a] = (None, banks_3a)
+        def _train_3a(step_t: int) -> dict[str, float]:
+            t_idx = step_t - 1
+            for l_idx in MULTILAYER_SITES:
+                k_v, tau_v, sc_v = task_keys_by_layer[l_idx][t_idx]
+                banks_3a[l_idx].add_task_module(
+                    k_v, tau_v, sc_v, atom_basis=recruited_atoms[l_idx][t_idx][64], seed=SEED * 100 + step_t * 31 + l_idx
+                )
+            return train_modular_multilayer_task(
+                runner,
+                banks_3a,
+                t_idx,
+                splits[f"t{step_t}_train"],
+                steps=int(args.steps_per_task),
+                batch_size=16,
+                lr=0.008,
+                seed=SEED * 100 + step_t * 17,
+            )
+
+        res_3a = evaluate_continual_arm(
+            arm_3a,
+            "Lever3a",
+            "Multi-Layer SAE (L13+L17+L22, m=64, rho=0.50)",
+            {"layers": list(MULTILAYER_SITES), "m_per_task": 64, "rho_per_layer": 0.50, "read_rank": 8},
+            runner=runner,
+            safe_eval=safe_eval,
+            b2_stream=b2,
+            splits=splits,
+            base_integrity=base_integrity,
+            base_step0_cache=base_step0_cache,
+            q_p3_basis=q_p3_basis,
+            step_train_fn=_train_3a,
+            get_eval_handles_fn=lambda: (
+                None,
+                banks_3a,
+                sum(b.num_active_parameters() for b in banks_3a.values()),
+            ),
+            compute_step6_extras_fn=lambda: {"orth_leak_own_span": 0.0},
+            use_base_step0=True,
+        )
+        _save_arm(arm_3a, res_3a, ml_m=banks_3a)
+        live_gen_handles[arm_3a] = (None, banks_3a)
 
     # 3b-i. Single-Layer L17 Free-Residual KV Controls (rank-1 & rank-4 at rho=1.00)
     for rank_v in (1, 4):
         arm_name = f"l3b_kv_free_r{rank_v}_l17"
+        cached_kv = _maybe_load_cached(arm_name, require_dark_matter=True)
+        if cached_kv is not None:
+            diag_arms[arm_name] = cached_kv
+            dark_matter_summary[arm_name] = cached_kv["extras"]["dark_matter"]
+            continue
+
         bank_kv = ModularTriggerGraftBank(bg_by_layer[17], mode="free_val", read_rank=rank_v, rho_cap=1.00)
         bank_kv.register_t0_keys(t0_keys_by_layer[17])
 
@@ -3288,13 +3364,19 @@ def main() -> None:
             compute_step6_extras_fn=_dm_kv17,
             use_base_step0=True,
         )
-        _save_arm(arm_name, res_kv)
+        _save_arm(arm_name, res_kv, single_m=bank_kv)
         dark_matter_summary[arm_name] = res_kv["extras"]["dark_matter"]
         live_gen_handles[arm_name] = (bank_kv, None)
 
     # 3b-ii. Multi-Layer L13+L17+L22 Free-Residual KV Controls (rank-1 & rank-4 at rho=0.50/layer)
     for rank_v in (1, 4):
         arm_name = f"l3b_multilayer_kv_r{rank_v}"
+        cached_ml_kv = _maybe_load_cached(arm_name, require_dark_matter=True)
+        if cached_ml_kv is not None:
+            diag_arms[arm_name] = cached_ml_kv
+            dark_matter_summary[arm_name] = cached_ml_kv["extras"]["dark_matter"]
+            continue
+
         banks_kv: dict[int, ModularTriggerGraftBank] = {
             l_idx: ModularTriggerGraftBank(bg_by_layer[l_idx], mode="free_val", read_rank=rank_v, rho_cap=0.50)
             for l_idx in MULTILAYER_SITES
@@ -3345,7 +3427,7 @@ def main() -> None:
             compute_step6_extras_fn=_dm_ml_kv,
             use_base_step0=True,
         )
-        _save_arm(arm_name, res_ml_kv)
+        _save_arm(arm_name, res_ml_kv, ml_m=banks_kv)
         dark_matter_summary[arm_name] = res_ml_kv["extras"]["dark_matter"]
         live_gen_handles[arm_name] = (None, banks_kv)
 
@@ -3353,11 +3435,6 @@ def main() -> None:
     # STEP-T6 48-TOKEN BLIND GENERATION AUDIT (Top 5 Diagnostic Arms + Base + P3 Anchors)
     # =========================================================================
     print("\n================ STEP-T6 48-TOKEN GENERATION AUDIT (PYTHIA-160M & GPT-2) ================")
-    p3_gen42 = p3_s42["suite_b2"]["generation_samples"]
-    gen_on_prompts: list[str] = list(p3_gen42["on_prompts"])
-    gen_on_skills: list[str] = list(p3_gen42["on_skills"])
-    gen_on_task_ids: list[str] = list(p3_gen42["on_task_ids"])
-    gen_off_prompts: list[str] = list(p3_gen42["off_prompts"])
 
     # Reuse exact Paper 3 Seed-42 generations for Base + P3 reference anchors!
     gen_samples: dict[str, dict[str, list[str]]] = {
@@ -3368,44 +3445,20 @@ def main() -> None:
         "p3_continual_lora_qv": p3_gen42["samples"]["continual_lora_qv"],
     }
 
-    # Select top 5 diagnostic arms covering all winning levers!
-    selected_gen_arms = [
-        "l2a_dyn_sae_mod_m256_rho100",
-        "l2b_dyn_sae_shared_ufr",
-        "l3a_multilayer_sae_m64",
-        "l3b_kv_free_r4_l17",
-        "l3b_multilayer_kv_r4",
-    ]
     t_gen = time.perf_counter()
     for arm_name in selected_gen_arms:
+        cached_gs = diag_arms.get(arm_name, {}).get("generation_samples")
+        if cached_gs is not None:
+            gen_samples[arm_name] = cached_gs
+            print(f"  [Gen-T6] {arm_name:<28s} loaded cached 16x48 generations")
+            continue
+        if arm_name not in live_gen_handles:
+            raise RuntimeError(
+                f"Missing live handle and cached generation_samples for {arm_name!r}; re-run without --resume."
+            )
         single_m, ml_m = live_gen_handles[arm_name]
         t_ga = time.perf_counter()
-        if ml_m is not None:
-            on_c = generate_multilayer_grafted(
-                runner, gen_on_prompts, ml_m, max_new_tokens=int(args.gen_max_new_tokens)
-            )
-            off_c = generate_multilayer_grafted(
-                runner, gen_off_prompts, ml_m, max_new_tokens=int(args.gen_max_new_tokens)
-            )
-        else:
-            assert single_m is not None
-
-            def _gfn(h: torch.Tensor, cm: torch.Tensor, _m: nn.Module = single_m) -> torch.Tensor:
-                return _m(h, cm)
-
-            on_c = [
-                str(x)
-                for x in runner.generate_grafted(
-                    gen_on_prompts, _gfn, max_new_tokens=int(args.gen_max_new_tokens), do_sample=False, use_cache=True
-                )
-            ]
-            off_c = [
-                str(x)
-                for x in runner.generate_grafted(
-                    gen_off_prompts, _gfn, max_new_tokens=int(args.gen_max_new_tokens), do_sample=False, use_cache=True
-                )
-            ]
-        gen_samples[arm_name] = {"on_completions": on_c, "off_completions": off_c}
+        gen_samples[arm_name] = _generate_for_arm(single_m, ml_m)
         print(f"  [Gen-T6] {arm_name:<28s} generated 16x48 tokens in {time.perf_counter()-t_ga:.1f}s")
 
     gen_record = {

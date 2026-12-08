@@ -108,6 +108,22 @@ def _compute_psi_and_aleatoric_from_z(
     return z64, psi, alea.clamp_min(1e-8)
 
 
+def _safe_zscore_1d_f64(x: torch.Tensor) -> torch.Tensor:
+    """Float64 z-score with strict non-finite masking (never lets NaN poison a batch)."""
+    v = x.to(dtype=torch.float64)
+    finite = torch.isfinite(v)
+    if not bool(finite.any().item()):
+        return torch.zeros_like(v)
+    fv = v[finite]
+    mean = fv.mean()
+    std = fv.std(unbiased=False)
+    if float(std.item()) <= 1e-12:
+        out = torch.zeros_like(v)
+    else:
+        out = (v - mean) / std
+    return torch.where(finite, out, torch.full_like(out, float("-inf")))
+
+
 def _select_batch_woodbury(
     rff: RffBlrObserver,
     z_mean: torch.Tensor,
@@ -139,16 +155,40 @@ def _select_batch_woodbury(
         if seed is not None:
             gen.manual_seed(int(seed))
 
-    gram = (psi @ rff.covariance) @ psi.T
+    finite_mask = (
+        torch.isfinite(psi).all(dim=-1)
+        & torch.isfinite(alea)
+        & (alea > 0.0)
+    )
+    if prag_t is not None:
+        finite_mask = finite_mask & torch.isfinite(prag_t)
+
+    psi_safe = torch.where(torch.isfinite(psi), psi, torch.zeros_like(psi))
+    alea_safe = torch.where(torch.isfinite(alea) & (alea > 0.0), alea, torch.ones_like(alea))
+
+    gram = (psi_safe @ rff.covariance) @ psi_safe.T
     gram = 0.5 * (gram + gram.T)
-    available = torch.ones(n_cand, dtype=torch.bool, device=device)
+    available = finite_mask.clone()
     selected: list[int] = []
     step_gains: list[float] = []
     neg_inf = float("-inf")
 
     for _ in range(k_pick):
+        if not bool(available.any().item()):
+            # Fallback only if fewer than k_pick finite candidates existed
+            already = torch.zeros(n_cand, dtype=torch.bool, device=device)
+            if selected:
+                already[torch.tensor(selected, dtype=torch.long, device=device)] = True
+            rem_fallback = torch.nonzero(~already, as_tuple=False).reshape(-1)
+            if int(rem_fallback.numel()) == 0:
+                break
+            pick = int(rem_fallback[0].item())
+            selected.append(pick)
+            step_gains.append(0.0)
+            continue
+
         epi_all = gram.diagonal().clamp_min(0.0)
-        bald_all = 0.5 * torch.log1p(epi_all / alea)
+        bald_all = 0.5 * torch.log1p(epi_all / alea_safe)
 
         if prag_t is None and not stochastic:
             score_all = bald_all.masked_fill(~available, neg_inf)
@@ -161,12 +201,12 @@ def _select_batch_woodbury(
             else:
                 prag_rem = prag_t.index_select(0, rem_idx)
                 score_rem = (
-                    float(lambda_epi) * zscore_1d(bald_rem).double()
-                    + float(lambda_prag) * zscore_1d(prag_rem).double()
+                    float(lambda_epi) * _safe_zscore_1d_f64(bald_rem)
+                    + float(lambda_prag) * _safe_zscore_1d_f64(prag_rem)
                 )
             if stochastic and int(rem_idx.numel()) > 1:
                 logits = float(beta) * (
-                    zscore_1d(score_rem).double() if prag_t is None else score_rem
+                    _safe_zscore_1d_f64(score_rem) if prag_t is None else score_rem
                 )
                 u = torch.rand(
                     logits.shape, generator=gen, device=device, dtype=torch.float64
@@ -182,8 +222,8 @@ def _select_batch_woodbury(
         available[pick] = False
 
         col = gram[:, pick].clone()
-        denom = float(alea[pick].item()) + float(col[pick].item())
-        if denom > 1e-12:
+        denom = float(alea_safe[pick].item()) + float(col[pick].item())
+        if denom > 1e-12 and math.isfinite(denom):
             gram.addr_(col, col, alpha=-1.0 / denom)
 
     sel_t = torch.tensor(selected, dtype=torch.long, device=device)
@@ -523,8 +563,15 @@ def _fit_online_whitening_params(
     u_sem = eigvecs[:, start:end]
     lam_sem = eigvals[start:end]
 
-    median_lam = float(torch.median(lam_sem).item())
-    eps_white = max(1e-12, float(eta_shrinkage) * max(median_lam, 1e-10))
+    pos_lam = lam_sem[lam_sem > 1e-12]
+    if int(pos_lam.numel()) > 0:
+        median_lam = float(torch.median(pos_lam).item())
+    else:
+        top_lam = float(eigvals[0].item()) if int(eigvals.numel()) > 0 else 1.0
+        median_lam = max(top_lam * 1e-2, 1e-4)
+    # Nonzero shrinkage floor prevents nullspace rsqrt(~1e-11) ~ 3.16e5 explosion on low-rank pools
+    lambda_floor = max(1e-4, float(eta_shrinkage) * max(median_lam, 1e-4))
+    eps_white = max(lambda_floor, float(eta_shrinkage) * median_lam)
     inv_sqrt = torch.rsqrt(lam_sem + eps_white)
     w_white = inv_sqrt.unsqueeze(1) * u_sem.T
     return mu, w_white, float(eps_white)
@@ -679,13 +726,12 @@ class OnlineWhitenedRffObserver:
         if not should_refit:
             return None
         arch = self._collect_archive_residuals()
-        if int(arch.shape[0]) >= self.min_archive_for_pure_refit:
+        min_full_rank = max(self.min_archive_for_pure_refit, self.r_rogue + self.d_out + 1)
+        if int(arch.shape[0]) >= min_full_rank:
             fit_pool = arch
-        elif self._initial_corpus is not None:
+        elif self._initial_corpus is not None and int(self._initial_corpus.shape[0] + arch.shape[0]) > (self.r_rogue + self.d_out):
             # Blend initial corpus with growing archive until archive reaches full rank
             fit_pool = torch.cat([self._initial_corpus, arch], dim=0)
-        elif int(arch.shape[0]) >= 4:
-            fit_pool = arch
         else:
             return None
         return self.force_refit(fit_pool, generation=generation)
@@ -819,9 +865,10 @@ class OnlineWhitenedRffObserver:
             else:
                 h_store = h_cpu
             if selected_indices is not None:
-                sel_cpu = torch.as_tensor(
-                    list(selected_indices) if not isinstance(selected_indices, torch.Tensor) else selected_indices,
-                    dtype=torch.long,
+                sel_cpu = (
+                    selected_indices.detach().to(device="cpu", dtype=torch.long)
+                    if isinstance(selected_indices, torch.Tensor)
+                    else torch.as_tensor(list(selected_indices), dtype=torch.long, device="cpu")
                 )
                 h_store = h_store.index_select(0, sel_cpu)
             h_ok = torch.isfinite(h_store).all(dim=-1)
@@ -1307,6 +1354,7 @@ class LlmAsJudgeObserver:
         texts: Sequence[str] | None = None,
         already_whitened: bool = False,
         pragmatic_scores: torch.Tensor | None = None,
+        precomputed_scores: ObserverScores | torch.Tensor | None = None,
         lambda_epi: float = 1.0,
         lambda_prag: float = 1.0,
         beta: float = 2.0,
@@ -1314,11 +1362,20 @@ class LlmAsJudgeObserver:
         seed: int | None = None,
         **_: Any,
     ) -> BatchSelectionResult:
-        if texts is None:
-            raise ValueError("LlmAsJudgeObserver.select_batch_parents requires texts=Sequence[str].")
+        if texts is None and precomputed_scores is None:
+            raise ValueError("LlmAsJudgeObserver.select_batch_parents requires texts=Sequence[str] or precomputed_scores.")
         t0 = time.perf_counter()
-        obs = self.score_texts(texts)
-        judge_s = obs.score.to(device=self.device, dtype=torch.float64)
+        if precomputed_scores is not None:
+            raw_s = (
+                precomputed_scores.score
+                if isinstance(precomputed_scores, ObserverScores)
+                else precomputed_scores
+            )
+            judge_s = raw_s.to(device=self.device, dtype=torch.float64).reshape(-1)
+        else:
+            assert texts is not None
+            obs = self.score_texts(texts)
+            judge_s = obs.score.to(device=self.device, dtype=torch.float64)
         n_cand = int(judge_s.shape[0])
         k_pick = min(int(m_parents), n_cand)
         if k_pick <= 0:
@@ -1543,9 +1600,19 @@ class NaiveZScoreSaeScorer:
         """Compute naive unconditional z-score LSE pragmatic scores on ``(B, D_SAE)`` or ``(B, V, D_SAE)``."""
         z = self.z_scores(sae_acts)
         assert self.sigma is not None
-        d_active = max(1, int((self.sigma > self.eps).sum().item()))
-        u_raw = (torch.logsumexp(self.tau * z, dim=-1) - math.log(float(d_active))) / self.tau
-        max_z, best_idx = z.max(dim=-1)
+        active = self.sigma.to(device=z.device) > self.eps
+        n_active = int(active.sum().item())
+        if n_active == 0:
+            zero_out = torch.zeros(z.shape[:-1], dtype=torch.float64, device=z.device)
+            u_raw = zero_out
+            max_z = zero_out
+            best_idx = torch.zeros(z.shape[:-1], dtype=torch.long, device=z.device)
+        else:
+            # Mask dead/inactive features to -inf before logsumexp and max so dead z=0
+            # never biases logsumexp upward or hijacks best_concept_idx when active z < 0.
+            z_masked = z.masked_fill(~active, float("-inf"))
+            u_raw = (torch.logsumexp(self.tau * z_masked, dim=-1) - math.log(float(n_active))) / self.tau
+            max_z, best_idx = z_masked.max(dim=-1)
         out: dict[str, torch.Tensor] = {
             "z_scores": z.float(),
             "u_broad": u_raw.float(),
@@ -1560,7 +1627,10 @@ class NaiveZScoreSaeScorer:
             out["u_mean"] = eot["u_mean"].float()
             out["u_sd_pop"] = eot["u_sd_pop"].float()
             out["margin_eot"] = m_eot["u_eot"].float()
-            out["best_concept_idx_eot"] = z.mean(dim=1).argmax(dim=-1)
+            if n_active > 0:
+                out["best_concept_idx_eot"] = z.mean(dim=1).masked_fill(~active, float("-inf")).argmax(dim=-1)
+            else:
+                out["best_concept_idx_eot"] = torch.zeros((z.shape[0],), dtype=torch.long, device=z.device)
         elif r_nat is not None:
             rn = r_nat.to(device=u_raw.device, dtype=torch.float32).reshape_as(out["u_broad"])
             out["u_broad"] = out["u_broad"] + rn

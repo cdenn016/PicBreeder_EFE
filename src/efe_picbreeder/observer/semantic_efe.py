@@ -207,15 +207,31 @@ assert len(ABSTRACT_CONTROL_LABELS_10) == 10
 
 
 def zscore_1d(values: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    """Within-generation standardization ``(x - mu) / (sigma + eps)``."""
-    x = values.detach().float().reshape(-1)
+    """Within-generation standardization ``(x - mu) / (sigma + eps)`` with NaN/Inf safety.
+
+    - Preserves ``float64`` precision when input is ``float64`` (otherwise ``float32``).
+    - Computes mean and std strictly over finite entries so a single NaN/Inf never
+      poisons the entire batch (VC-06 / Seam 1).
+    - Assigns ``-inf`` to non-finite entries so downstream selection excludes them safely.
+    """
+    out_dtype = torch.float64 if values.dtype == torch.float64 else torch.float32
+    x = values.detach().to(dtype=out_dtype).reshape(-1)
     if x.numel() == 0:
         return x
-    mean = x.mean()
-    std = x.std(unbiased=False)
-    if float(std.item()) <= eps:
+    finite = torch.isfinite(x)
+    if bool(finite.all().item()):
+        mean = x.mean()
+        std = x.std(unbiased=False)
+        return torch.where(std <= eps, torch.zeros_like(x), (x - mean) / (std + eps))
+    if not bool(finite.any().item()):
         return torch.zeros_like(x)
-    return (x - mean) / (std + eps)
+    x_fin = x[finite]
+    mean = x_fin.mean()
+    std = x_fin.std(unbiased=False)
+    z_fin = torch.where(std <= eps, torch.zeros_like(x_fin), (x_fin - mean) / (std + eps))
+    out = torch.full_like(x, float("-inf"))
+    out[finite] = z_fin
+    return out
 
 
 def compute_broad_log_odds(
@@ -316,8 +332,14 @@ def compute_eot_pragmatic_utility(
     abs_sims_mean = out["abs_sims"].mean(dim=1)  # (B, A)
     max_obj_sim, best_obj_idx = obj_sims_mean.max(dim=-1)
     max_abs_sim, _ = abs_sims_mean.max(dim=-1)
-    # EoT-averaged objectness margin across views
-    eot_margin = margin_views.mean(dim=1)
+    # Canonical view-consistent EoT margin (VC-10 / VE-05):
+    # For every concept k, margin_eot(k) = mean_v[cos(z_v, t_k) - max_a cos(z_v, t_a)]
+    #                                    = mean_v[cos(z_v, t_k)] - mean_v[max_a cos(z_v, t_a)].
+    # Prevents view-flipping object inflation (VC-10) AND eliminates Jensen's inequality
+    # mismatch against burst target_margin (VE-05): when best_obj_idx == k, both agree exactly.
+    max_abs_view_mean = out["max_abs_sim"].mean(dim=1)  # (B,)
+    concept_eot_margins = obj_sims_mean - max_abs_view_mean.unsqueeze(-1)  # (B, K)
+    eot_margin = max_obj_sim - max_abs_view_mean  # (B,)
 
     return {
         "u_eot": u_eot,
@@ -325,6 +347,8 @@ def compute_eot_pragmatic_utility(
         "u_var": u_var,
         "u_views": u_views,
         "eot_margin": eot_margin,
+        "concept_eot_margins": concept_eot_margins,
+        "max_abs_view_mean": max_abs_view_mean,
         "margin_views": margin_views,
         "obj_sims_mean": obj_sims_mean,
         "abs_sims_mean": abs_sims_mean,
@@ -338,8 +362,9 @@ class CLIPTextEncoderCache:
     """Shared frozen CLIP text-only encoder with per-prompt embedding cache.
 
     Loads ``CLIPTextModelWithProjection`` + ``CLIPTokenizer`` (omitting the vision
-    tower entirely, saving ~350 MB RAM/VRAM per load) and caches L2-normalized CPU
-    text embeddings across repeated concept/template queries.
+    tower entirely, saving ~350 MB RAM/VRAM per load) and keeps the text tower on CPU
+    between calls so ~250 MB of GPU VRAM is never permanently pinned (VC-19), caching
+    L2-normalized CPU text embeddings across repeated concept/template queries.
     """
 
     def __init__(
@@ -350,7 +375,8 @@ class CLIPTextEncoderCache:
         from transformers import CLIPTextModelWithProjection, CLIPTokenizer
 
         self.model_name = str(model_name)
-        self.device = torch.device(device)
+        # Keep frozen static text encoding on CPU to avoid permanently pinning ~250 MB VRAM (VC-19)
+        self.device = torch.device("cpu")
         self.tokenizer = CLIPTokenizer.from_pretrained(self.model_name)
         self.model = CLIPTextModelWithProjection.from_pretrained(self.model_name)
         self.model.eval()
@@ -389,12 +415,12 @@ def get_clip_text_encoder_cache(
     model_name: str = "openai/clip-vit-base-patch32",
     device: str | torch.device = "cpu",
 ) -> CLIPTextEncoderCache:
-    """Return a process-wide cached ``CLIPTextEncoderCache`` for ``(model_name, device)``."""
-    dev = torch.device(device)
-    key = (str(model_name), str(dev))
+    """Return a process-wide cached ``CLIPTextEncoderCache`` for ``model_name`` (CPU-resident)."""
+    # Canonicalize to CPU key so 'cuda', 'cuda:0', and 'cpu' share one cache with 0 GPU VRAM pinned
+    key = (str(model_name), "cpu")
     cache = _GLOBAL_CLIP_TEXT_CACHE.get(key)
     if cache is None:
-        cache = CLIPTextEncoderCache(model_name=model_name, device=dev)
+        cache = CLIPTextEncoderCache(model_name=model_name, device="cpu")
         _GLOBAL_CLIP_TEXT_CACHE[key] = cache
     return cache
 
@@ -436,6 +462,16 @@ def _extract_clip_view_embeddings(
     batch: EncodedBatch, dino_dim: int, clip_dim: int
 ) -> torch.Tensor:
     """Extract ``(B, V_total, clip_dim)`` L2-normalized CLIP view embeddings."""
+    total_dim = int(
+        batch.view_embeddings.shape[-1]
+        if batch.view_embeddings is not None
+        else batch.embeddings.shape[-1]
+    )
+    if total_dim < dino_dim + clip_dim:
+        raise ValueError(
+            f"Expected concatenated embedding dim >= {dino_dim + clip_dim} "
+            f"(dino_dim={dino_dim} + clip_dim={clip_dim}), got {total_dim}."
+        )
     if batch.view_embeddings is not None:
         raw = batch.view_embeddings[:, :, dino_dim : dino_dim + clip_dim].float()
     else:
@@ -462,6 +498,7 @@ class EoTSemanticBatchDetails:
     obj_sims_mean: torch.Tensor | None = None
     abs_sims_mean: torch.Tensor | None = None
     clip_view_embeddings: torch.Tensor | None = None
+    concept_eot_margins: torch.Tensor | None = None
 
 
 class EoTSemanticEfeObserver(BaseObserver):
@@ -659,29 +696,58 @@ class EoTSemanticEfeObserver(BaseObserver):
         u_var = eot_out["u_var"].detach().to(device=self.device, dtype=torch.float32)
         eot_margin = eot_out["eot_margin"].detach().to(device=self.device, dtype=torch.float32)
 
-        u_eot_z = zscore_1d(u_eot)
-        if self.lambda_epi == 0.0:
+        if self.lambda_epi == 0.0 and self.lambda_prag == 0.0:
+            neg_efe = torch.zeros_like(u_eot)
+        elif self.lambda_epi == 0.0:
+            u_eot_z = zscore_1d(u_eot)
             neg_efe = self.lambda_prag * u_eot_z
+        elif self.lambda_prag == 0.0:
+            bald_z = zscore_1d(raw_bald)
+            neg_efe = self.lambda_epi * bald_z
         else:
             bald_z = zscore_1d(raw_bald)
+            u_eot_z = zscore_1d(u_eot)
             neg_efe = self.lambda_epi * bald_z + self.lambda_prag * u_eot_z
 
         best_idx = eot_out["best_obj_idx"].detach().cpu()
         best_labels = [self.concept_labels[int(i)] for i in best_idx.tolist()]
 
+        # VC-19: Batch all scalar telemetry into one device-to-host transfer (with finite masking)
+        if batch_size > 0:
+            fin_bald = raw_bald[torch.isfinite(raw_bald)]
+            fin_u_eot = u_eot[torch.isfinite(u_eot)]
+            fin_u_mean = u_mean[torch.isfinite(u_mean)]
+            fin_u_var = u_var[torch.isfinite(u_var)]
+            fin_margin = eot_margin[torch.isfinite(eot_margin)]
+            z0 = torch.zeros((), device=self.device, dtype=torch.float32)
+            stats_vec = torch.stack(
+                [
+                    fin_bald.mean() if fin_bald.numel() else z0,
+                    fin_bald.max() if fin_bald.numel() else z0,
+                    fin_u_eot.mean() if fin_u_eot.numel() else z0,
+                    fin_u_eot.max() if fin_u_eot.numel() else z0,
+                    fin_u_mean.mean() if fin_u_mean.numel() else z0,
+                    fin_u_var.mean() if fin_u_var.numel() else z0,
+                    fin_u_var.max() if fin_u_var.numel() else z0,
+                    fin_margin.mean() if fin_margin.numel() else z0,
+                    fin_margin.max() if fin_margin.numel() else z0,
+                    (fin_margin > 0.0).float().mean() if fin_margin.numel() else z0,
+                ]
+            ).detach().cpu().tolist()
+        else:
+            stats_vec = [0.0] * 10
+
         self._last_stats = {
-            "raw_bald_mean": float(raw_bald.mean().item()) if raw_bald.numel() else 0.0,
-            "raw_bald_max": float(raw_bald.max().item()) if raw_bald.numel() else 0.0,
-            "u_eot_mean": float(u_eot.mean().item()) if u_eot.numel() else 0.0,
-            "u_eot_max": float(u_eot.max().item()) if u_eot.numel() else 0.0,
-            "u_mean_mean": float(u_mean.mean().item()) if u_mean.numel() else 0.0,
-            "u_var_mean": float(u_var.mean().item()) if u_var.numel() else 0.0,
-            "u_var_max": float(u_var.max().item()) if u_var.numel() else 0.0,
-            "pop_eot_margin_mean": float(eot_margin.mean().item()) if eot_margin.numel() else 0.0,
-            "pop_eot_margin_max": float(eot_margin.max().item()) if eot_margin.numel() else 0.0,
-            "pop_positive_margin_frac": (
-                float((eot_margin > 0.0).float().mean().item()) if eot_margin.numel() else 0.0
-            ),
+            "raw_bald_mean": float(stats_vec[0]),
+            "raw_bald_max": float(stats_vec[1]),
+            "u_eot_mean": float(stats_vec[2]),
+            "u_eot_max": float(stats_vec[3]),
+            "u_mean_mean": float(stats_vec[4]),
+            "u_var_mean": float(stats_vec[5]),
+            "u_var_max": float(stats_vec[6]),
+            "pop_eot_margin_mean": float(stats_vec[7]),
+            "pop_eot_margin_max": float(stats_vec[8]),
+            "pop_positive_margin_frac": float(stats_vec[9]),
         }
 
         obs_scores = ObserverScores(
@@ -705,6 +771,7 @@ class EoTSemanticEfeObserver(BaseObserver):
             obj_sims_mean=eot_out["obj_sims_mean"].detach().float().cpu(),
             abs_sims_mean=eot_out["abs_sims_mean"].detach().float().cpu(),
             clip_view_embeddings=prag_views.detach().float().cpu(),
+            concept_eot_margins=eot_out["concept_eot_margins"].detach().float().cpu(),
         )
         self.last_details = details
         return details
@@ -777,3 +844,5 @@ class EoTSemanticEfeObserver(BaseObserver):
                 device=self.device, dtype=torch.float32
             )
         self.rff_observer.load_state_dict(state["rff_observer"])
+        self._last_stats = {}
+        self.last_details = None

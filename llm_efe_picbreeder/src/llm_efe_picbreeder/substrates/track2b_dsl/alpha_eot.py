@@ -363,15 +363,22 @@ class Track2BAlphaEoTEvaluator:
         self.seed_shifts_v2 = tuple(int(s) for s in seed_shifts_v2)
         self.seed_shifts_v5 = tuple(int(s) for s in seed_shifts_v5)
 
-        self.prefix_caches_v5: tuple[PrefixKVCache, ...] = tuple(
-            self.encoder.precompute_prefix_kv(w) for w in self.wrappers_v5
+        unique_pkv: dict[str, PrefixKVCache] = {}
+        for w in (*self.wrappers_v2, *self.wrappers_v5):
+            if w not in unique_pkv:
+                unique_pkv[w] = self.encoder.precompute_prefix_kv(w)
+        self.prefix_caches_v2: tuple[PrefixKVCache, ...] = tuple(
+            unique_pkv[w] for w in self.wrappers_v2
         )
-        self.prefix_caches_v2: tuple[PrefixKVCache, ...] = self.prefix_caches_v5[: len(self.wrappers_v2)]
+        self.prefix_caches_v5: tuple[PrefixKVCache, ...] = tuple(
+            unique_pkv[w] for w in self.wrappers_v5
+        )
 
         # Registry populated by hooks.realize_batch(population) mapping canonical_text -> (ast, exec)
         self._text_registry: OrderedDict[str, tuple[ProgramAST, ExecutionResult]] = OrderedDict()
-        # Exact deterministic LRU cache keyed by (structural_hash, render_mode, num_views, macro_sig)
-        self._eval_cache: OrderedDict[tuple[str, str, int, str], dict[str, Any]] = OrderedDict()
+        # Exact deterministic LRU cache keyed by
+        # (structural_hash, render_mode, num_views, transitive_macro_sig, compute_dark_matter, include_grid)
+        self._eval_cache: OrderedDict[tuple[str, str, int, str, bool, bool], dict[str, Any]] = OrderedDict()
         self.cache_hits: int = 0
         self.cache_misses: int = 0
 
@@ -427,23 +434,32 @@ class Track2BAlphaEoTEvaluator:
         mode: str,
         num_views: int,
         macro_library: ASTMacroLibrary | None,
-    ) -> tuple[str, str, int, str]:
+        *,
+        compute_dark_matter: bool = True,
+    ) -> tuple[str, str, int, str, bool, bool]:
         mac_sig = ""
         if macro_library is not None and len(macro_library) > 0:
-            used_mids = sorted(
-                {
-                    nd.macro_id
-                    for nd in ast.nodes.values()
-                    if nd.macro_id is not None and nd.macro_id in macro_library
-                }
-            )
+            used_mids_set: set[str] = set()
+            for nd in ast.nodes.values():
+                if nd.macro_id is not None and nd.macro_id in macro_library:
+                    used_mids_set.update(macro_library.collect_transitive_macro_ids(nd.macro_id))
+            used_mids = sorted(used_mids_set)
             if used_mids:
                 mac_sig = ",".join(
                     f"{mid}:{macro_library.macros[mid].canonical_hash}" for mid in used_mids
                 )
-        return (ast.structural_hash(), mode, int(num_views), mac_sig)
+        return (
+            ast.structural_hash(),
+            mode,
+            int(num_views),
+            mac_sig,
+            bool(compute_dark_matter),
+            bool(self.include_grid),
+        )
 
-    def _put_cache(self, key: tuple[str, str, int, str], val: dict[str, Any]) -> None:
+    def _put_cache(
+        self, key: tuple[str, str, int, str, bool, bool], val: dict[str, Any]
+    ) -> None:
         self._eval_cache[key] = val
         self._eval_cache.move_to_end(key)
         while len(self._eval_cache) > self.max_cache_entries:
@@ -464,23 +480,37 @@ class Track2BAlphaEoTEvaluator:
         mode = render_mode or self.render_mode
         lib = macro_library if macro_library is not None else self.macro_library
         if num_views <= 2:
+            if num_views > len(self.prefix_caches_v2) or num_views > len(self.seed_shifts_v2):
+                raise ValueError(
+                    f"num_views={num_views} exceeds configured wrappers_v2 ({len(self.prefix_caches_v2)}) "
+                    f"or seed_shifts_v2 ({len(self.seed_shifts_v2)})."
+                )
             pkvs = self.prefix_caches_v2[:num_views]
             shifts = self.seed_shifts_v2[:num_views]
         else:
+            if num_views > len(self.prefix_caches_v5) or num_views > len(self.seed_shifts_v5):
+                raise ValueError(
+                    f"num_views={num_views} exceeds configured wrappers_v5 ({len(self.prefix_caches_v5)}) "
+                    f"or seed_shifts_v5 ({len(self.seed_shifts_v5)})."
+                )
             pkvs = self.prefix_caches_v5[:num_views]
             shifts = self.seed_shifts_v5[:num_views]
 
-        keys: list[tuple[str, str, int, str]] = []
+        keys: list[tuple[str, str, int, str, bool, bool]] = []
         missing_idx: list[int] = []
-        missing_seen: set[tuple[str, str, int, str]] = set()
+        missing_seen: set[tuple[str, str, int, str, bool, bool]] = set()
         missing_asts: list[ProgramAST] = []
-        missing_keys: list[tuple[str, str, int, str]] = []
+        missing_keys: list[tuple[str, str, int, str, bool, bool]] = []
+        batch_lookup: dict[tuple[str, str, int, str, bool, bool], dict[str, Any]] = {}
 
         for idx, ast in enumerate(asts):
-            k = self._make_cache_key(ast, mode, int(num_views), lib)
+            k = self._make_cache_key(
+                ast, mode, int(num_views), lib, compute_dark_matter=compute_dark_matter
+            )
             keys.append(k)
             if use_cache and k in self._eval_cache:
                 self._eval_cache.move_to_end(k)
+                batch_lookup[k] = self._eval_cache[k]
                 self.cache_hits += 1
             else:
                 self.cache_misses += 1
@@ -602,14 +632,9 @@ class Track2BAlphaEoTEvaluator:
                 }
                 if use_cache:
                     self._put_cache(k, ent)
-                else:
-                    # Temporary lookup table for non-cached call
-                    self._eval_cache[k] = ent
+                batch_lookup[k] = ent
 
-        items = [self._eval_cache[k] for k in keys]
-        if not use_cache:
-            for k in missing_keys:
-                self._eval_cache.pop(k, None)
+        items = [batch_lookup[k] for k in keys]
 
         raw_res = torch.stack([it["raw_residuals"] for it in items], dim=0)
         peak_tok_res = torch.stack([it["peak_token_residual_v0"] for it in items], dim=0)

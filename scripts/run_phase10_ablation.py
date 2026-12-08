@@ -77,7 +77,9 @@ import argparse
 import copy
 import csv
 import dataclasses
+import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -93,6 +95,7 @@ import torch.nn.functional as F
 from efe_picbreeder.config import CPPNConfig, ExperimentConfig, load_config, resolve_device
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import effective_rank
+from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
 from efe_picbreeder.diagnostics.semantic_emergence import (
     audit_genome_kumar_ufr,
 )
@@ -182,7 +185,10 @@ def _to_repo_rel_posix(path: Path | str) -> str:
         return p.as_posix()
 
 
-def _sanitize_run_json_paths(run_dir: Path) -> None:
+def _sanitize_run_json_paths(
+    run_dir: Path,
+    config_fingerprint: str | None = None,
+) -> None:
     """Ensure per-seed summary.json and config.json contain only repo-relative POSIX paths."""
     summary_path = run_dir / "summary.json"
     if summary_path.exists():
@@ -199,6 +205,9 @@ def _sanitize_run_json_paths(run_dir: Path) -> None:
                 if data["showcase_path"] != rel_sc:
                     data["showcase_path"] = rel_sc
                     changed = True
+            if config_fingerprint is not None and data.get("config_fingerprint") != config_fingerprint:
+                data["config_fingerprint"] = config_fingerprint
+                changed = True
             if changed:
                 summary_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except Exception:
@@ -257,14 +266,66 @@ def _find_latest_checkpoint(run_dir: Path) -> Path:
     return ckpts[-1]
 
 
-def _is_run_complete(run_dir: Path, target_generations: int) -> bool:
+def _parse_dual_backbone_models(model_name: str) -> tuple[str, str]:
+    """Parse ``dinov2+clip`` dual-backbone specification from ``EncoderConfig.model_name``."""
+    raw = str(model_name or "").strip()
+    if "+" in raw:
+        dino_name, clip_name = raw.split("+", 1)
+        return (
+            dino_name.strip() or "facebook/dinov2-small",
+            clip_name.strip() or "openai/clip-vit-base-patch32",
+        )
+    if "clip" in raw.lower():
+        return "facebook/dinov2-small", raw
+    return raw or "facebook/dinov2-small", "openai/clip-vit-base-patch32"
+
+
+def _compute_run_config_fingerprint(
+    cfg: ExperimentConfig,
+    regime: AblationRegime,
+) -> str:
+    """Canonical SHA-256 fingerprint of effective evolution/regime hyperparameters."""
+    cfg_dict = dataclasses.asdict(cfg)
+    # Exclude non-algorithmic runtime/path fields so moving output dirs or switching device doesn't invalidate.
+    cfg_dict.pop("diagnostics", None)
+    if isinstance(cfg_dict.get("evolution"), dict):
+        cfg_dict["evolution"].pop("device", None)
+    payload = {
+        "schema_version": UNIFORM_EVAL_SCHEMA_VERSION,
+        "cfg": cfg_dict,
+        "regime": {
+            "key": regime.key,
+            "lambda_epi": float(regime.lambda_epi),
+            "lambda_prag": float(regime.lambda_prag),
+            "use_eot": bool(regime.use_eot),
+            "gamma_amb": float(regime.gamma_amb),
+        },
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _is_run_complete(
+    run_dir: Path,
+    target_generations: int,
+    expected_fingerprint: str | None = None,
+) -> bool:
     summary_path = run_dir / "summary.json"
     if not summary_path.exists():
+        return False
+    ckpts = list((run_dir / "checkpoints").glob("gen_*.pt"))
+    if not ckpts:
         return False
     try:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         final_gen = int(summary.get("final_metrics", {}).get("gen", -1))
-        return int(summary.get("generations", 0)) >= target_generations and final_gen >= target_generations - 1
+        if not (int(summary.get("generations", 0)) >= target_generations and final_gen >= target_generations - 1):
+            return False
+        if expected_fingerprint is not None:
+            saved_fp = summary.get("config_fingerprint")
+            if saved_fp != expected_fingerprint:
+                return False
+        return True
     except Exception:
         return False
 
@@ -285,31 +346,20 @@ def _cppn_cfg_from_ckpt(ckpt: dict[str, Any], **overrides: Any) -> CPPNConfig:
 
 def _build_run_config(
     base_cfg: ExperimentConfig,
-    generations: int,
+    generations: int | None,
     seed: int,
     device: str = "auto",
 ) -> ExperimentConfig:
+    """Build per-seed ExperimentConfig while honoring all fields loaded from ``--config``."""
     cfg = copy.deepcopy(base_cfg)
-    cfg.evolution.generations = int(generations)
-    cfg.evolution.pop_size = 48
+    if generations is not None:
+        cfg.evolution.generations = int(generations)
     cfg.evolution.seed = int(seed)
     cfg.evolution.device = str(device)
-    cfg.cppn.render_size = 112
-    cfg.cppn.color_mode = "hsv"
-    cfg.cppn.init_hidden_nodes = 2
-    cfg.selection.mode = "boltzmann"
-    cfg.selection.num_parents = 12
-    cfg.selection.beta = 2.0
-    cfg.selection.adaptive_beta = False
-    cfg.encoder.backend = "dinov2_clip"
-    cfg.encoder.model_name = "facebook/dinov2-small+openai/clip-vit-base-patch32"
-    cfg.encoder.dinov2_pool = "cls"
-    cfg.encoder.use_amp_bf16 = True
-    cfg.encoder.cpu_bf16 = True
-    cfg.encoder.jitter_views = 1
-    cfg.encoder.jitter_max_shift_px = 1.0
-    cfg.diagnostics.grid_interval = 50
-    cfg.diagnostics.checkpoint_interval = 50
+    if not cfg.encoder.backend:
+        cfg.encoder.backend = "dinov2_clip"
+    if not cfg.encoder.model_name:
+        cfg.encoder.model_name = "facebook/dinov2-small+openai/clip-vit-base-patch32"
     return cfg
 
 
@@ -524,8 +574,15 @@ def evaluate_run_uniformly(
     ufr_sweeps: int = 16,
     force_reval: bool = False,
     device: torch.device | str = "cpu",
+    clip_model_name: str | None = None,
 ) -> dict[str, Any]:
     """Run uniform 2-view EoT, 5-view EoT, multi-scale, u_detail_eot, clone & Kumar UFR audits."""
+    resolved_clip_model = str(
+        clip_model_name
+        or getattr(encoder, "clip_model_name", "openai/clip-vit-base-patch32")
+    )
+    ckpt_path = _find_latest_checkpoint(run_dir)
+    ckpt_stat = ckpt_path.stat()
     eval_path = run_dir / "uniform_eval.json"
     if eval_path.exists() and not force_reval:
         try:
@@ -533,6 +590,11 @@ def evaluate_run_uniformly(
             if (
                 cached.get("schema_version") == UNIFORM_EVAL_SCHEMA_VERSION
                 and len(cached.get("top3_ufr_audits", [])) >= 1
+                and cached.get("ckpt_name") == ckpt_path.name
+                and cached.get("ckpt_mtime_ns") == int(ckpt_stat.st_mtime_ns)
+                and cached.get("ckpt_size") == int(ckpt_stat.st_size)
+                and cached.get("ufr_sweeps") == int(ufr_sweeps)
+                and cached.get("clip_model_name") == resolved_clip_model
             ):
                 print(f"  [cached uniform eval] {regime.key} seed={seed}", flush=True)
                 return cached
@@ -541,13 +603,12 @@ def evaluate_run_uniformly(
 
     t0 = time.perf_counter()
     summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
-    ckpt_path = _find_latest_checkpoint(run_dir)
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
 
     archive = MultiNicheBranchingArchive()
     archive.load_state_dict(ckpt["archive"])
 
-    cppn_cfg = _cppn_cfg_from_ckpt(ckpt, render_size=112)
+    cppn_cfg = _cppn_cfg_from_ckpt(ckpt)
     renderer = CPPNRenderer(cppn_cfg, device=device)
 
     # 1. Collect all unique archived niche elites (+ frontier fallback for Top-8/Top-3 if sparse)
@@ -609,7 +670,7 @@ def evaluate_run_uniformly(
         images_112=ev2["images_112"],
         critic_cache=critic_cache,
         text_cache=text_cache,
-        clip_model_name="openai/clip-vit-base-patch32",
+        clip_model_name=resolved_clip_model,
         gamma_amb=50.0,
         device=device,
     )
@@ -890,6 +951,11 @@ def evaluate_run_uniformly(
         "regime": regime.key,
         "seed": int(seed),
         "run_dir": _to_repo_rel_posix(run_dir),
+        "ckpt_name": ckpt_path.name,
+        "ckpt_mtime_ns": int(ckpt_stat.st_mtime_ns),
+        "ckpt_size": int(ckpt_stat.st_size),
+        "ufr_sweeps": int(ufr_sweeps),
+        "clip_model_name": resolved_clip_model,
         "wall_time_s": float(summary["total_wall_time_s"]),
         "eval_time_s": float(time.perf_counter() - t0),
         "metrics": {
@@ -1138,24 +1204,31 @@ def aggregate_results(
     output_dir: Path,
     curves_path: Path,
     showcase_path: Path,
+    base_cfg: ExperimentConfig | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-run metrics into N-seed stats, paired tests, JSON & CSV (repo-relative paths)."""
     sample_metrics = next(iter(eval_results.values()))["metrics"]
     metric_keys = list(sample_metrics.keys())
     n_seeds = len(seeds)
 
+    def _finite_arr(values: Sequence[float]) -> np.ndarray:
+        arr = np.asarray(values, dtype=np.float64)
+        return arr[np.isfinite(arr)]
+
     regime_agg: dict[str, dict[str, Any]] = {}
     for regime in REGIMES:
         per_metric: dict[str, dict[str, Any]] = {}
         for k in metric_keys:
             vals = [float(eval_results[(regime.key, s)]["metrics"][k]) for s in seeds]
-            arr = np.asarray(vals, dtype=np.float64)
+            arr = _finite_arr(vals)
+            sample_sd = float(arr.std(ddof=1)) if arr.size > 1 else 0.0
             per_metric[k] = {
-                "mean": float(arr.mean()),
-                "std": float(arr.std(ddof=0)),
-                "std_sample": float(arr.std(ddof=1)) if arr.size > 1 else 0.0,
-                "min": float(arr.min()),
-                "max": float(arr.max()),
+                "mean": float(arr.mean()) if arr.size else float("nan"),
+                "std": sample_sd,
+                "std_sample": sample_sd,
+                "std_ddof0": float(arr.std(ddof=0)) if arr.size else 0.0,
+                "min": float(arr.min()) if arr.size else float("nan"),
+                "max": float(arr.max()) if arr.size else float("nan"),
                 "values": [float(v) for v in vals],
                 "per_seed": {str(s): float(v) for s, v in zip(seeds, vals)},
             }
@@ -1164,10 +1237,12 @@ def aggregate_results(
             [float(eval_results[(regime.key, s)]["wall_time_s"]) for s in seeds],
             dtype=np.float64,
         )
+        wall_sd = float(wall_vals.std(ddof=1)) if wall_vals.size > 1 else 0.0
         per_metric["wall_time_s"] = {
             "mean": float(wall_vals.mean()),
-            "std": float(wall_vals.std(ddof=0)),
-            "std_sample": float(wall_vals.std(ddof=1)) if wall_vals.size > 1 else 0.0,
+            "std": wall_sd,
+            "std_sample": wall_sd,
+            "std_ddof0": float(wall_vals.std(ddof=0)),
             "min": float(wall_vals.min()),
             "max": float(wall_vals.max()),
             "values": [float(v) for v in wall_vals.tolist()],
@@ -1199,13 +1274,15 @@ def aggregate_results(
             "col_sweep_sym_preservation",
         )
         for uk in ufr_keys:
-            uvals = np.asarray([float(e[uk]) for e in all_ufr_elites], dtype=np.float64)
+            uvals = _finite_arr([float(e[uk]) for e in all_ufr_elites])
+            u_sd = float(uvals.std(ddof=1)) if uvals.size > 1 else 0.0
             ufr_pooled_agg[uk] = {
-                "mean": float(uvals.mean()) if uvals.size else 0.0,
-                "std": float(uvals.std(ddof=0)) if uvals.size else 0.0,
-                "std_sample": float(uvals.std(ddof=1)) if uvals.size > 1 else 0.0,
-                "max": float(uvals.max()) if uvals.size else 0.0,
-                "min": float(uvals.min()) if uvals.size else 0.0,
+                "mean": float(uvals.mean()) if uvals.size else float("nan"),
+                "std": u_sd,
+                "std_sample": u_sd,
+                "std_ddof0": float(uvals.std(ddof=0)) if uvals.size else 0.0,
+                "max": float(uvals.max()) if uvals.size else float("nan"),
+                "min": float(uvals.min()) if uvals.size else float("nan"),
             }
 
         ufr_count_key = f"ufr_{len(all_ufr_elites)}elite_summary"
@@ -1283,8 +1360,9 @@ def aggregate_results(
                 "lhs_mean": lhs_mean,
                 "rhs_mean": rhs_mean,
                 "mean_delta": float(d_arr.mean()),
-                "std_delta": float(d_arr.std(ddof=0)),
+                "std_delta": float(d_arr.std(ddof=1)) if d_arr.size > 1 else 0.0,
                 "std_delta_sample": float(d_arr.std(ddof=1)) if d_arr.size > 1 else 0.0,
+                "std_delta_ddof0": float(d_arr.std(ddof=0)),
                 "raw_ratio": raw_ratio,
                 "inverse_ratio": inv_ratio,
                 "pct_delta": pct_delta,
@@ -1320,15 +1398,22 @@ def aggregate_results(
                     if g in by_gen:
                         last_v = by_gen[g]
                     mat[s_idx, g] = last_v
+            traj_sd = mat.std(axis=0, ddof=1).tolist() if n_seeds > 1 else [0.0] * generations
             traj_agg[regime.key][field] = {
                 "mean": mat.mean(axis=0).tolist(),
-                "std": mat.std(axis=0, ddof=0).tolist(),
-                "std_sample": mat.std(axis=0, ddof=1).tolist() if n_seeds > 1 else [0.0] * generations,
+                "std": traj_sd,
+                "std_sample": traj_sd,
+                "std_ddof0": mat.std(axis=0, ddof=0).tolist(),
             }
 
     summary_json_path = output_dir / "summary.json"
     csv_path = output_dir / "summary.csv"
 
+    proto_dino, proto_clip = (
+        _parse_dual_backbone_models(base_cfg.encoder.model_name)
+        if base_cfg is not None
+        else ("facebook/dinov2-small", "openai/clip-vit-base-patch32")
+    )
     full_summary = {
         "experiment": "phase10e_controlled_ablation",
         "schema_version": UNIFORM_EVAL_SCHEMA_VERSION,
@@ -1336,16 +1421,16 @@ def aggregate_results(
         "num_seeds": n_seeds,
         "seeds": list(seeds),
         "protocol": {
-            "clip_model": "openai/clip-vit-base-patch32",
-            "dinov2_model": "facebook/dinov2-small",
-            "render_size": 112,
-            "pop_size": 48,
-            "num_parents": 12,
-            "color_mode": "hsv",
-            "cpu_bf16": True,
-            "jitter_views": 1,
-            "jitter_max_shift_px": 1.0,
-            "std_ddof_primary": 0,
+            "clip_model": proto_clip,
+            "dinov2_model": proto_dino,
+            "render_size": int(base_cfg.cppn.render_size) if base_cfg is not None else 112,
+            "pop_size": int(base_cfg.evolution.pop_size) if base_cfg is not None else 48,
+            "num_parents": int(base_cfg.selection.num_parents) if base_cfg is not None else 12,
+            "color_mode": str(base_cfg.cppn.color_mode) if base_cfg is not None else "hsv",
+            "cpu_bf16": bool(base_cfg.encoder.cpu_bf16) if base_cfg is not None else True,
+            "jitter_views": int(base_cfg.encoder.jitter_views) if base_cfg is not None else 1,
+            "jitter_max_shift_px": float(base_cfg.encoder.jitter_max_shift_px) if base_cfg is not None else 1.0,
+            "std_ddof_primary": 1,
             "bootstrap_resamples": 10_000,
             "perm_test": f"exact_two_sided_sign_flip_2^{n_seeds}",
         },
@@ -1633,8 +1718,8 @@ def generate_seed42_showcase_figure(
 
     for row_idx, r in enumerate(REGIMES):
         run_dir = output_dir / r.key / f"seed_{seed}"
-        ckpt = torch.load(_find_latest_checkpoint(run_dir), map_location="cpu", weights_only=False)
-        cppn_cfg = _cppn_cfg_from_ckpt(ckpt, render_size=112)
+        ckpt = safe_load_checkpoint(_find_latest_checkpoint(run_dir), map_location="cpu")
+        cppn_cfg = _cppn_cfg_from_ckpt(ckpt)
         renderer = CPPNRenderer(cppn_cfg, device=device)
         archive = MultiNicheBranchingArchive()
         archive.load_state_dict(ckpt["archive"])
@@ -1656,27 +1741,45 @@ def generate_seed42_showcase_figure(
             if col_idx < len(top_items):
                 item = top_items[col_idx]
                 gid = int(item["genome_id"])
-                genome = genome_map[gid]
-                img = renderer.render_batch([genome], render_size=tile_size)[0]
-                img_np = img.detach().float().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy()
-                ax.imshow(img_np, interpolation="bilinear")
-                margin = float(item["uniform_eot_margin"])
-                u_det = float(item.get("u_detail_eot", 0.0))
-                sign = "+" if margin >= 0 else ""
-                dsign = "+" if u_det >= 0 else ""
-                ax.set_title(
-                    f"#{col_idx + 1} {item['uniform_concept_label']}\n"
-                    f"EoT {sign}{margin:.3f} | uDet {dsign}{u_det:.3f}\n"
-                    f"g{item['generation']} | {item['num_nodes']}N/{item['num_conns']}E",
-                    fontsize=7.9,
-                    color="#f1f5f9",
-                    fontweight="bold" if margin > 0 else "normal",
-                    pad=4,
-                )
-                edge_col = "#22c55e" if margin > 0 else "#64748b"
-                for spine in ax.spines.values():
-                    spine.set_edgecolor(edge_col)
-                    spine.set_linewidth(1.5 if margin > 0 else 0.9)
+                genome = genome_map.get(gid)
+                if genome is None:
+                    ax.text(
+                        0.5,
+                        0.5,
+                        f"Missing genome\n(id={gid})",
+                        ha="center",
+                        va="center",
+                        color="#94a3b8",
+                        fontsize=8.5,
+                        transform=ax.transAxes,
+                    )
+                    ax.set_title(
+                        f"#{col_idx + 1} {item.get('uniform_concept_label', '?')}\n(stale cache ID)",
+                        fontsize=7.9,
+                        color="#94a3b8",
+                        pad=4,
+                    )
+                else:
+                    img = renderer.render_batch([genome], render_size=tile_size)[0]
+                    img_np = img.detach().float().cpu().clamp(0.0, 1.0).permute(1, 2, 0).numpy()
+                    ax.imshow(img_np, interpolation="bilinear")
+                    margin = float(item["uniform_eot_margin"])
+                    u_det = float(item.get("u_detail_eot", 0.0))
+                    sign = "+" if margin >= 0 else ""
+                    dsign = "+" if u_det >= 0 else ""
+                    ax.set_title(
+                        f"#{col_idx + 1} {item['uniform_concept_label']}\n"
+                        f"EoT {sign}{margin:.3f} | uDet {dsign}{u_det:.3f}\n"
+                        f"g{item['generation']} | {item['num_nodes']}N/{item['num_conns']}E",
+                        fontsize=7.9,
+                        color="#f1f5f9",
+                        fontweight="bold" if margin > 0 else "normal",
+                        pad=4,
+                    )
+                    edge_col = "#22c55e" if margin > 0 else "#64748b"
+                    for spine in ax.spines.values():
+                        spine.set_edgecolor(edge_col)
+                        spine.set_linewidth(1.5 if margin > 0 else 0.9)
             else:
                 ax.axis("off")
             ax.set_xticks([])
@@ -1726,7 +1829,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--config", type=str, default="configs/semantic_branching_efe.yaml")
     parser.add_argument("--output-dir", type=str, default="outputs/phase10_ablation_5seed")
-    parser.add_argument("--generations", type=int, default=200)
+    parser.add_argument(
+        "--generations",
+        type=int,
+        default=None,
+        help="Override evolution.generations from --config (defaults to config value).",
+    )
     parser.add_argument(
         "--seeds",
         nargs="+",
@@ -1768,13 +1876,21 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     seeds = _parse_seeds_list(args.seeds)
     base_cfg = load_config(cfg_path)
+    effective_generations = (
+        int(args.generations)
+        if args.generations is not None
+        else int(base_cfg.evolution.generations)
+    )
+    dino_model_name, clip_model_name = _parse_dual_backbone_models(base_cfg.encoder.model_name)
 
     t_all = time.perf_counter()
     print(
         f"=== Phase 10E Controlled {len(seeds)}-Seed Ablation ===\n"
+        f"Config      : {_to_repo_rel_posix(cfg_path)}\n"
         f"Output dir  : {_to_repo_rel_posix(output_dir)}\n"
         f"Device      : {device}\n"
-        f"Generations : {args.generations}\n"
+        f"Backbones   : {dino_model_name} + {clip_model_name}\n"
+        f"Generations : {effective_generations}\n"
         f"Seeds       : {seeds}\n"
         f"Threads     : intra={torch.get_num_threads()} interop={torch.get_num_interop_threads()}\n"
         f"Regimes     : {[r.key for r in REGIMES]}",
@@ -1782,28 +1898,28 @@ def main() -> None:
     )
 
     # Load shared frozen MultiBackboneEncoder + CLIP text prototypes ONCE
-    print(f"Loading shared MultiBackboneEncoder on {device} (DINOv2-S/14 + CLIP ViT-B/32)...", flush=True)
+    print(f"Loading shared MultiBackboneEncoder on {device} ({dino_model_name} + {clip_model_name})...", flush=True)
     shared_encoder = MultiBackboneEncoder(
-        dinov2_model_name="facebook/dinov2-small",
-        clip_model_name="openai/clip-vit-base-patch32",
+        dinov2_model_name=dino_model_name,
+        clip_model_name=clip_model_name,
         device=device,
-        dinov2_pooling="cls",
-        use_amp_bf16=True,
-        cpu_bf16=True,
+        dinov2_pooling=base_cfg.encoder.dinov2_pool,
+        use_amp_bf16=base_cfg.encoder.use_amp_bf16,
+        cpu_bf16=base_cfg.encoder.cpu_bf16,
     )
     print("Encoding shared 64 concrete & 10 abstract CLIP text prototypes...", flush=True)
     obj_embeds = encode_clip_text_prototypes(
         CONCRETE_CONCEPT_PROMPTS_64,
-        model_name="openai/clip-vit-base-patch32",
+        model_name=clip_model_name,
         device=device,
     )
     abs_embeds = encode_clip_text_prototypes(
         ABSTRACT_CONTROL_PROMPTS_10,
-        model_name="openai/clip-vit-base-patch32",
+        model_name=clip_model_name,
         device=device,
     )
     text_cache = get_clip_text_encoder_cache(
-        model_name="openai/clip-vit-base-patch32",
+        model_name=clip_model_name,
         device=device,
     )
     critic_cache: dict[str, DetailAwareEoTCritic] = {}
@@ -1821,9 +1937,21 @@ def main() -> None:
             run_dir.mkdir(parents=True, exist_ok=True)
             rel_run_dir = Path(_to_repo_rel_posix(run_dir))
 
+            cfg = _build_run_config(
+                base_cfg,
+                generations=effective_generations,
+                seed=seed,
+                device=str(device),
+            )
+            cfg.observer.lambda_epi = regime.lambda_epi
+            cfg.observer.lambda_prag = regime.lambda_prag
+            cfg.observer.use_eot = regime.use_eot
+            cfg.observer.gamma_amb = regime.gamma_amb
+            run_fp = _compute_run_config_fingerprint(cfg, regime)
+
             if not args.eval_only:
-                if args.resume and _is_run_complete(run_dir, args.generations):
-                    _sanitize_run_json_paths(run_dir)
+                if args.resume and _is_run_complete(run_dir, effective_generations, expected_fingerprint=run_fp):
+                    _sanitize_run_json_paths(run_dir, config_fingerprint=run_fp)
                     print(
                         f"\n[{completed_count}/{total_runs}] SKIP already complete: {regime.key} seed={seed}",
                         flush=True,
@@ -1835,14 +1963,6 @@ def main() -> None:
                         f"use_eot={regime.use_eot}, gamma_amb={regime.gamma_amb})",
                         flush=True,
                     )
-                    cfg = _build_run_config(
-                        base_cfg,
-                        generations=args.generations,
-                        seed=seed,
-                        device=str(device),
-                    )
-                    cfg.observer.lambda_prag = regime.lambda_prag
-                    cfg.observer.gamma_amb = regime.gamma_amb
 
                     observer = EoTSemanticEfeObserver(
                         object_text_embeds=obj_embeds,
@@ -1886,7 +2006,7 @@ def main() -> None:
                         verbose=True,
                         render_showcase=False,
                     )
-                    _sanitize_run_json_paths(run_dir)
+                    _sanitize_run_json_paths(run_dir, config_fingerprint=run_fp)
 
             # Immediately run uniform 2v/5v EoT, multi-scale, u_detail_eot, clone & Kumar UFR audit
             eval_results[(regime.key, seed)] = evaluate_run_uniformly(
@@ -1901,6 +2021,7 @@ def main() -> None:
                 ufr_sweeps=args.ufr_sweeps,
                 force_reval=args.force_reval,
                 device=device,
+                clip_model_name=clip_model_name,
             )
             trajectories[(regime.key, seed)] = _load_jsonl(run_dir / "metrics.jsonl")
 
@@ -1914,10 +2035,11 @@ def main() -> None:
         eval_results=eval_results,
         trajectories=trajectories,
         seeds=seeds,
-        generations=args.generations,
+        generations=effective_generations,
         output_dir=output_dir,
         curves_path=curves_path,
         showcase_path=showcase_path,
+        base_cfg=base_cfg,
     )
 
     # Generate publication-grade figures

@@ -1883,7 +1883,7 @@ def collect_teacher_reference_concept_passages(
             pos_ids = [int(top_idxs[j].item()) for j in range(len(top_vals)) if float(top_vals[j].item()) > 0.10]
             if len(pos_ids) >= 3:
                 concept_ref_texts[lbl] = [ref_list[idx] for idx in pos_ids]
-                used_pos_indices.update(pos_ids[:3])
+                used_pos_indices.update(pos_ids)
 
     return concept_ref_texts, arm_elites, used_pos_indices
 
@@ -3494,9 +3494,12 @@ def main() -> None:
         with open(cf_ckpt, "r", encoding="utf-8") as f:
             cross_family_audits = json.load(f)
     elif need_cf and cf_concept_refs and cf_arm_elites:
+        # Exclude ALL positive probe passages from null_ref (zero positive-to-null leakage)
         null_ref = [ref_texts[i] for i in range(len(ref_texts)) if i not in cf_used_pos][:512]
-        if len(null_ref) < 128:
-            null_ref = ref_texts[:512]
+        if not null_ref:
+            # Guard against extreme edge cases where all ref texts were selected as positives
+            pos_text_set = {t for ts in cf_concept_refs.values() for t in ts}
+            null_ref = [t for t in ref_texts if t not in pos_text_set][:512]
         cross_family_audits = evaluate_cross_family_models(
             cf_concept_refs, cf_arm_elites, null_ref, cfg["audit"]["cross_family_models"]
         )
@@ -3508,7 +3511,12 @@ def main() -> None:
     all_arms = (*EXP_A_ARMS, *EXP_B_ARMS)
     runs_by_arm: dict[str, dict[int, dict[str, Any]]] = {}
     for a in all_arms:
-        smap = {s: json.load(open(_ckpt_path(a, s), encoding="utf-8")) for s in seeds if _ckpt_path(a, s).exists()}
+        smap: dict[int, dict[str, Any]] = {}
+        for s in seeds:
+            cp = _ckpt_path(a, s)
+            if cp.exists():
+                with open(cp, "r", encoding="utf-8") as f:
+                    smap[s] = json.load(f)
         if smap:
             runs_by_arm[a] = smap
 

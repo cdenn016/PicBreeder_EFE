@@ -45,6 +45,7 @@ from llm_efe_picbreeder.diagnostics.layerize_dag import (
     DifferentiableDAG,
     LayerizedDAG,
     ReLUDAG,
+    _map_output,
     compute_field_psnr,
 )
 from llm_efe_picbreeder.substrates.track1_circuit.concept_routing_dag import (
@@ -458,11 +459,7 @@ def _sweep_layer_column_fields(
             hs = F.relu(hs)
 
     raw_out = hs.reshape(s_steps, n_pts, model.num_outputs)
-    mapped = (
-        torch.sigmoid(raw_out.clamp(-50.0, 50.0))
-        if model.output_mode == "sigmoid"
-        else (torch.tanh(raw_out) if model.output_mode == "tanh" else raw_out)
-    )
+    mapped = _map_output(raw_out, model.output_mode)
     return mapped[:, :, 0].detach().cpu()  # (S, N)
 
 
@@ -633,6 +630,7 @@ class ForgettingConditionResult:
     step1_wL_awaken_frac: float = 0.0
     step1_wL_median_jump: float = 0.0
     step2_wprev_awaken_frac: float = 0.0
+    held_out_mse_vs_evolved: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -644,6 +642,7 @@ class ForgettingConditionResult:
             "in_mask_mse_final": self.in_mask_mse_final,
             "in_mask_adaptation_ratio": self.in_mask_adaptation_ratio,
             "held_out_mse": self.held_out_mse,
+            "held_out_mse_vs_evolved": self.held_out_mse_vs_evolved,
             "held_out_psnr": self.held_out_psnr,
             "teacher_cosine_drift": self.teacher_cosine_drift,
             "unrelated_sae_drift": self.unrelated_sae_drift,
@@ -832,11 +831,16 @@ def _finetune_single_condition(
     with torch.no_grad():
         after_pred = model(x_dev).reshape(-1, 1)
         in_mse_final = float((((after_pred - y_dev) ** 2) * m_dev).sum().item() / max(1.0, m_denom))
-        held_out_mse = float((((after_pred - f0_dev) ** 2) * inv_m_dev).sum().item() / max(1.0, inv_denom))
+        # Measure held-out forgetting strictly against THIS model's own pre-edit field (init_pred)
+        # so twin distillation residuals are never charged as forgetting at step 0!
+        held_out_mse = float((((after_pred - init_pred) ** 2) * inv_m_dev).sum().item() / max(1.0, inv_denom))
+        held_out_mse_vs_evolved = float(
+            (((after_pred - f0_dev) ** 2) * inv_m_dev).sum().item() / max(1.0, inv_denom)
+        )
         held_out_psnr = float(10.0 * math.log10(1.0 / max(held_out_mse, 1e-10)))
 
-        # Held-out teacher cosine drift & unrelated-concept SAE drift
-        after_held_only = m_dev * f0_dev + inv_m_dev * after_pred
+        # Held-out teacher cosine drift & unrelated-concept SAE drift (against init_pred)
+        after_held_only = m_dev * init_pred + inv_m_dev * after_pred
         z_after = F.normalize(
             scorer.score_fields(after_held_only.squeeze(-1).unsqueeze(0)).z_mean[0].cpu(), dim=-1
         )
@@ -868,6 +872,7 @@ def _finetune_single_condition(
         step1_wL_awaken_frac=step1_awaken,
         step1_wL_median_jump=step1_med_jump,
         step2_wprev_awaken_frac=step2_awaken,
+        held_out_mse_vs_evolved=held_out_mse_vs_evolved,
     )
 
 
@@ -996,14 +1001,37 @@ def paired_seed_stats(
     *,
     higher_is_better: bool = True,
     n_bootstrap: int = 10_000,
+    max_exact_n: int = 16,
+    n_mc_perms: int = 10_000,
     seed: int = 42,
 ) -> PairedSeedStats:
-    """Compute exact ddof=1 SDs, raw-float ratios, k/n wins, 2^n sign-flip p, and 10k bootstrap CI."""
+    """Compute exact ddof=1 SDs, raw-float ratios, k/n wins, sign-flip p, and 10k bootstrap CI."""
     a = [float(x) for x in vals_a]
     b = [float(x) for x in vals_b]
     if len(a) != len(b) or len(a) == 0:
         raise ValueError(f"Expected non-empty equal-length sequences, got {len(a)} vs {len(b)}.")
     n = len(a)
+    has_non_finite = any((not math.isfinite(x)) or (not math.isfinite(y)) for x, y in zip(a, b))
+    if has_non_finite:
+        nan = float("nan")
+        return PairedSeedStats(
+            n=n,
+            a_mean=nan,
+            a_sd=nan,
+            b_mean=nan,
+            b_sd=nan,
+            diff_mean=nan,
+            diff_sd=nan,
+            ratio_a_over_b=nan,
+            ratio_b_over_a=nan,
+            a_wins=0,
+            ties=0,
+            p_two_sided=nan,
+            p_one_sided=nan,
+            ci95_diff_lo=nan,
+            ci95_diff_hi=nan,
+        )
+
     diffs = [x - y for x, y in zip(a, b)]
     a_mean, a_sd = _sample_mean_sd(a)
     b_mean, b_sd = _sample_mean_sd(b)
@@ -1018,32 +1046,48 @@ def paired_seed_stats(
         a_wins = sum(1 for d in diffs if d < -eps)
         ties = sum(1 for d in diffs if abs(d) <= eps)
 
-    # Exact 2^n sign-flip permutation test
+    # Exact 2^n sign-flip permutation test for n <= max_exact_n; deterministic Monte Carlo fallback
     obs_abs = abs(d_mean)
     obs_dir = d_mean if higher_is_better else -d_mean
-    total_perms = 1 << n
-    ge_two = 0
-    ge_one = 0
-    for signs in itertools.product((-1.0, 1.0), repeat=n):
-        perm_mean = sum(s * d for s, d in zip(signs, diffs)) / n
-        if abs(perm_mean) >= obs_abs - 1e-15:
-            ge_two += 1
-        perm_dir = perm_mean if higher_is_better else -perm_mean
-        if perm_dir >= obs_dir - 1e-15:
-            ge_one += 1
-    p_two = float(ge_two / total_perms)
-    p_one = float(ge_one / total_perms)
+    d_t = torch.tensor(diffs, dtype=torch.float64)
+    if n <= int(max_exact_n):
+        total_perms = 1 << n
+        ge_two = 0
+        ge_one = 0
+        for signs in itertools.product((-1.0, 1.0), repeat=n):
+            perm_mean = sum(s * d for s, d in zip(signs, diffs)) / n
+            if abs(perm_mean) >= obs_abs - 1e-15:
+                ge_two += 1
+            perm_dir = perm_mean if higher_is_better else -perm_mean
+            if perm_dir >= obs_dir - 1e-15:
+                ge_one += 1
+        p_two = float(ge_two / total_perms)
+        p_one = float(ge_one / total_perms)
+    else:
+        gen_mc = torch.Generator(device="cpu").manual_seed(int(seed) + 17)
+        mc_n = max(1, int(n_mc_perms))
+        signs_mc = torch.randint(0, 2, (mc_n, n), generator=gen_mc).double() * 2.0 - 1.0
+        perm_means = (signs_mc * d_t.unsqueeze(0)).mean(dim=1)
+        perm_dirs = perm_means if higher_is_better else -perm_means
+        p_two = float(((perm_means.abs() >= obs_abs - 1e-15).sum().item() + 1) / (mc_n + 1))
+        p_one = float(((perm_dirs >= obs_dir - 1e-15).sum().item() + 1) / (mc_n + 1))
 
     # 10,000-resample paired bootstrap 95% CI on (a - b)
-    d_t = torch.tensor(diffs, dtype=torch.float64)
     gen = torch.Generator(device="cpu").manual_seed(seed)
     idx = torch.randint(0, n, (int(n_bootstrap), n), generator=gen)
     boot_means = d_t[idx].mean(dim=1)
     ci_lo = float(torch.quantile(boot_means, 0.025).item())
     ci_hi = float(torch.quantile(boot_means, 0.975).item())
 
-    ratio_ab = float(a_mean / b_mean) if abs(b_mean) > 1e-15 else float("inf")
-    ratio_ba = float(b_mean / a_mean) if abs(a_mean) > 1e-15 else float("inf")
+    def _safe_ratio(num: float, den: float) -> float:
+        if abs(den) <= 1e-15:
+            if abs(num) <= 1e-15:
+                return 1.0
+            return float("inf") if num > 0.0 else float("-inf")
+        return float(num / den)
+
+    ratio_ab = _safe_ratio(a_mean, b_mean)
+    ratio_ba = _safe_ratio(b_mean, a_mean)
 
     return PairedSeedStats(
         n=n,

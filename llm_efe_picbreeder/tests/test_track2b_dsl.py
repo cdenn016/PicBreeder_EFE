@@ -334,10 +334,12 @@ def test_localized_edit_and_rebase() -> None:
     ast = create_initial_program_ast(t_inner, rng)
     const_nodes = [nid for nid, n in ast.nodes.items() if n.op == ProgramOp.CONST]
     assert const_nodes
-    edited = edit_ast_module(ast, const_nodes[0], new_const_val=2.25, tracker=t_inner)
+    orig_val = float(ast.nodes[const_nodes[0]].const_val)
+    new_val = 2.25 if abs(orig_val - 2.25) > 1e-6 else 1.75
+    edited = edit_ast_module(ast, const_nodes[0], new_const_val=new_val, tracker=t_inner)
     validate_program_ast(edited)
-    assert edited.nodes[const_nodes[0]].const_val == 2.25
-    assert ast.nodes[const_nodes[0]].const_val != 2.25 or True
+    assert edited.nodes[const_nodes[0]].const_val == new_val
+    assert ast.nodes[const_nodes[0]].const_val == orig_val
 
     rebased = rebase_ast_to_tracker(edited, t_outer)
     validate_program_ast(rebased)

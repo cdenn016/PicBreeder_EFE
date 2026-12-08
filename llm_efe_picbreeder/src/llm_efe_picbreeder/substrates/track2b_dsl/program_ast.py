@@ -554,7 +554,7 @@ class ProgramAST:
         return cloned
 
     def structural_hash(self) -> str:
-        """Deterministic structural hash over the active subgraph (independent of genome_id)."""
+        """Deterministic O(|V|+|E|) structural hash over the active subgraph (DAG-aware via REF)."""
         active = self.active_node_ids()
         in_adj: dict[int, list[ProgramEdge]] = {}
         for e in self.edges.values():
@@ -563,19 +563,19 @@ class ProgramAST:
         for lst in in_adj.values():
             lst.sort(key=edge_sort_key)
 
-        memo: dict[int, Any] = {}
+        local_map: dict[int, int] = {}
 
         def _sig(nid: int) -> Any:
-            if nid in memo:
-                return memo[nid]
+            if nid in local_map:
+                return ("REF", local_map[nid])
+            lid = len(local_map)
+            local_map[nid] = lid
             node = self.nodes[nid]
             c_q = _qfloat(node.const_val, 3) if node.op in (ProgramOp.CONST, ProgramOp.SHIFT_STEP) else 0.0
             children = tuple(
                 (e.role, _qfloat(e.weight, 3), _sig(e.in_id)) for e in in_adj.get(nid, ())
             )
-            res = (node.op.value, c_q, node.macro_id, children)
-            memo[nid] = res
-            return res
+            return (node.op.value, c_q, node.macro_id, children)
 
         raw = repr(_sig(self.output_id)).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:16]
@@ -689,6 +689,52 @@ def validate_program_ast(
             raise AssertionError(
                 f"ProgramAST {ast.genome_id} enabled depth {d_en} > max_depth={max_depth}."
             )
+
+    # Enforce operator arity caps and single-occupancy role uniqueness over enabled edges
+    enabled_in_by_node: dict[int, list[ProgramEdge]] = {nid: [] for nid in ast.nodes}
+    for edge in ast.edges.values():
+        if edge.enabled:
+            enabled_in_by_node[edge.out_id].append(edge)
+
+    for nid, en_inc in enabled_in_by_node.items():
+        op = ast.nodes[nid].op
+        if op == ProgramOp.OUTPUT:
+            if len(en_inc) > 2:
+                raise AssertionError(
+                    f"ProgramAST {ast.genome_id} OUTPUT node {nid} has {len(en_inc)} enabled edges > arity 2."
+                )
+            continue
+        if op != ProgramOp.MACRO_CALL:
+            max_ar = OP_ARITY[op]
+            if len(en_inc) > max_ar:
+                raise AssertionError(
+                    f"ProgramAST {ast.genome_id} node {nid} ({op.value}) has {len(en_inc)} enabled edges > arity {max_ar}."
+                )
+        roles = [e.role for e in en_inc]
+        if len(roles) != len(set(roles)):
+            raise AssertionError(
+                f"ProgramAST {ast.genome_id} node {nid} ({op.value}) has duplicate enabled roles: {roles}."
+            )
+
+
+def _can_enable_edge_ast(ast: ProgramAST, edge: ProgramEdge) -> bool:
+    """Return True iff enabling ``edge`` preserves operator arity and role uniqueness on ``edge.out_id``."""
+    out_node = ast.nodes.get(edge.out_id)
+    if out_node is None or out_node.op in LEAF_OPS:
+        return False
+    inc = [
+        e
+        for e in ast.incoming_edges(edge.out_id, enabled_only=True)
+        if e.innovation != edge.innovation
+    ]
+    if out_node.op == ProgramOp.OUTPUT:
+        return len(inc) < 2
+    used_roles = {e.role for e in inc}
+    if edge.role in used_roles:
+        return False
+    if out_node.op == ProgramOp.MACRO_CALL:
+        return True
+    return len(inc) < OP_ARITY[out_node.op]
 
 
 # ---------------------------------------------------------------------------
@@ -1182,16 +1228,20 @@ def mutate_toggle_or_prune(
 
     for edge in all_edges:
         if not edge.enabled:
-            edge.enabled = True
-            return True
+            if _can_enable_edge_ast(ast, edge):
+                edge.enabled = True
+                return True
+            continue
+        out_op = ast.nodes[edge.out_id].op
+        # Never disable required argument slots of MACRO_CALL, IF_GT, SUB, or MOD_SAFE
+        if out_op in (ProgramOp.MACRO_CALL, ProgramOp.IF_GT, ProgramOp.SUB, ProgramOp.MOD_SAFE):
+            continue
         siblings = [
             e
             for e in ast.incoming_edges(edge.out_id, enabled_only=True)
             if e.innovation != edge.innovation
         ]
         if not siblings:
-            continue
-        if ast.nodes[edge.out_id].op == ProgramOp.IF_GT and len(siblings) < 2:
             continue
         edge.enabled = False
         new_active = ast.active_node_ids()
@@ -1347,6 +1397,38 @@ class ASTMacroLibrary:
             else:
                 total += 1
         return total
+
+    def expanded_internal_edge_count(self, macro_id: str, *, _depth: int = 0) -> int:
+        """Return net additional internal edges when expanding ``macro_id`` recursively.
+
+        Outer AST ``arg_i`` edges already account for ``len(m.arg_slots)`` boundary
+        edges, so expanding ``m`` adds ``len(m.template_edges) - len(m.arg_slots)``
+        internal edges at this level plus recursive internal edges for nested macros.
+        """
+        if _depth > 6:
+            return 0
+        m = self.macros.get(macro_id)
+        if m is None:
+            return 0
+        total = max(0, len(m.template_edges) - len(m.arg_slots))
+        for node in m.template_nodes.values():
+            if node.op == ProgramOp.MACRO_CALL and node.macro_id:
+                total += self.expanded_internal_edge_count(node.macro_id, _depth=_depth + 1)
+        return total
+
+    def collect_transitive_macro_ids(
+        self, macro_id: str, *, _seen: set[str] | None = None
+    ) -> set[str]:
+        """Collect ``macro_id`` and all transitively called nested macro IDs."""
+        seen = _seen if _seen is not None else set()
+        if macro_id in seen or macro_id not in self.macros:
+            return seen
+        seen.add(macro_id)
+        m = self.macros[macro_id]
+        for node in m.template_nodes.values():
+            if node.op == ProgramOp.MACRO_CALL and node.macro_id:
+                self.collect_transitive_macro_ids(node.macro_id, _seen=seen)
+        return seen
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1900,10 +1982,9 @@ def compute_ast_mdl_stats(
             comp_nodes += 1
             if nd.op == ProgramOp.MACRO_CALL and nd.macro_id and nd.macro_id in macro_library:
                 total_macro_calls += 1
-                used_macros.add(nd.macro_id)
+                used_macros.update(macro_library.collect_transitive_macro_ids(nd.macro_id))
                 raw_nodes += macro_library.expanded_node_count(nd.macro_id)
-                m_obj = macro_library.get(nd.macro_id)
-                raw_edges += len(m_obj.template_edges) if m_obj is not None else 1
+                raw_edges += macro_library.expanded_internal_edge_count(nd.macro_id)
             else:
                 raw_nodes += 1
         en_e = sum(1 for e in ast.edges.values() if e.enabled and e.in_id in active and e.out_id in active)
@@ -2067,6 +2148,11 @@ def crossover_program_ast(
         is_burst_refined=False,
     )
 
+    # Precompute occupied (out_id, role) slots among enabled edges in p1/p2 so disabled
+    # historical split edges are never randomly re-enabled on top of active split branches.
+    p1_occupied = {(e.out_id, e.role) for e in p1.edges.values() if e.enabled}
+    p2_occupied = {(e.out_id, e.role) for e in p2.edges.values() if e.enabled}
+
     all_innovs = sorted(set(p1.edges.keys()) | set(p2.edges.keys()))
     for innov in all_innovs:
         e1 = p1.edges.get(innov)
@@ -2082,7 +2168,11 @@ def crossover_program_ast(
                 chosen = e2.clone()
                 pref = p2
             if not e1.enabled or not e2.enabled:
-                chosen.enabled = rng.random() >= 0.75
+                slot = (chosen.out_id, chosen.role)
+                if slot in p1_occupied or slot in p2_occupied:
+                    chosen.enabled = False
+                else:
+                    chosen.enabled = rng.random() >= 0.75
         elif e1 is not None:
             chosen = e1.clone()
             pref = p1
@@ -2097,9 +2187,11 @@ def crossover_program_ast(
         v_nd = pref.nodes.get(chosen.out_id) or p1.nodes.get(chosen.out_id) or p2.nodes.get(chosen.out_id)
         if u_nd is None or v_nd is None:
             continue
-        if u_nd.op == ProgramOp.OUTPUT or v_nd.op in LEAF_OPS:
+        eff_u = child.nodes.get(chosen.in_id, u_nd)
+        eff_v = child.nodes.get(chosen.out_id, v_nd)
+        if eff_u.op == ProgramOp.OUTPUT or eff_v.op in LEAF_OPS:
             continue
-        if v_nd.op == ProgramOp.OUTPUT and chosen.out_id != oid:
+        if eff_v.op == ProgramOp.OUTPUT and chosen.out_id != oid:
             continue
         if child.has_edge(chosen.in_id, chosen.out_id):
             continue
@@ -2120,6 +2212,8 @@ def crossover_program_ast(
             child.nodes[chosen.in_id] = u_nd.clone()
         if chosen.out_id not in child.nodes:
             child.nodes[chosen.out_id] = v_nd.clone()
+        if chosen.enabled and not _can_enable_edge_ast(child, chosen):
+            chosen.enabled = False
         child.edges[innov] = chosen
 
     if not child.incoming_edges(oid, enabled_only=True):

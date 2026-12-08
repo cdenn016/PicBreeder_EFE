@@ -497,7 +497,10 @@ class SAESpanResidualGraft(nn.Module):
             else:
                 max_abs = f_out.detach().abs().amax(dim=-1)
                 is_dormant = (~cm) | (max_abs <= self.tau_gate)
-                active_frac = float(((max_abs > self.tau_gate) & cm).float().mean().item())
+                active_frac = float(
+                    ((max_abs > self.tau_gate) & cm).float().sum().item()
+                    / max(1.0, float(cm.float().sum().item()))
+                )
         else:
             if f_out.ndim == 3:
                 is_dormant = f_out.detach().abs().amax(dim=(1, 2)) <= self.tau_gate

@@ -143,7 +143,9 @@ class LLMTeacherSAEEncoder:
             if self.tokenizer.eos_token_id is not None:
                 self.tokenizer.pad_token = self.tokenizer.eos_token
             else:
-                self.tokenizer.add_special_tokens({"pad_token": "<|pad|>"})
+                added = self.tokenizer.add_special_tokens({"pad_token": "<|pad|>"})
+                if added > 0 and hasattr(self.model, "resize_token_embeddings"):
+                    self.model.resize_token_embeddings(len(self.tokenizer))
         self.tokenizer.padding_side = "right"
 
         self.prepend_bos = bool(prepend_bos)
@@ -153,21 +155,30 @@ class LLMTeacherSAEEncoder:
             else self.tokenizer.eos_token_id
         )
 
-        # Detect architecture family cleanly (GPT-2 vs. Gemma2 / Gemma3 / Llama / Qwen)
+        # Detect architecture family cleanly (GPT-2 vs. Gemma2/Gemma3/Llama/Qwen vs. GPT-NeoX/Pythia)
         if hasattr(self.model, "transformer") and hasattr(self.model.transformer, "h"):
             self._arch = "gpt2"
             self._backbone = self.model.transformer
             self._layers = self.model.transformer.h
             self._final_norm = self.model.transformer.ln_f
+            self._lm_head = self.model.lm_head
         elif hasattr(self.model, "model") and hasattr(self.model.model, "layers"):
             self._arch = "llama_gemma"
             self._backbone = self.model.model
             self._layers = self.model.model.layers
             self._final_norm = self.model.model.norm
+            self._lm_head = self.model.lm_head
+        elif hasattr(self.model, "gpt_neox") and hasattr(self.model.gpt_neox, "layers"):
+            self._arch = "gpt_neox"
+            self._backbone = self.model.gpt_neox
+            self._layers = self.model.gpt_neox.layers
+            self._final_norm = self.model.gpt_neox.final_layer_norm
+            self._lm_head = self.model.embed_out
         else:
             raise ValueError(
                 f"Unsupported CausalLM architecture {type(self.model).__name__}; "
-                "expected .transformer.h (GPT-2) or .model.layers (Gemma/Llama/Qwen)."
+                "expected .transformer.h (GPT-2), .model.layers (Gemma/Llama/Qwen), "
+                "or .gpt_neox.layers (GPT-NeoX/Pythia)."
             )
 
         self.num_layers = len(self._layers)
@@ -188,8 +199,14 @@ class LLMTeacherSAEEncoder:
             else:
                 hook_layer = int(round(0.65 * self.num_layers))
         if hook_site is None:
-            if sae is not None and sae.metadata is not None and sae.metadata.hook_site in ("resid_pre", "resid_post"):
-                hook_site = sae.metadata.hook_site  # type: ignore[assignment]
+            if sae is not None and sae.metadata is not None:
+                if sae.metadata.hook_site in ("resid_pre", "resid_post"):
+                    hook_site = sae.metadata.hook_site  # type: ignore[assignment]
+                else:
+                    raise ValueError(
+                        f"LLMTeacherSAEEncoder does not support SAE hook_site={sae.metadata.hook_site!r}; "
+                        "expected 'resid_pre' or 'resid_post'."
+                    )
             else:
                 hook_site = "resid_post"
 
@@ -289,25 +306,33 @@ class LLMTeacherSAEEncoder:
                 c_ids = [int(t) for t in self.tokenizer.encode(formatted, add_special_tokens=False)]
                 c_ids = c_ids[:max_length]
                 if not c_ids:
-                    c_ids = [pad_id]
-                seq_ids.append(c_ids)
-                seq_content_masks.append([True] * len(c_ids))
-                lengths.append(len(c_ids))
+                    seq_ids.append([pad_id])
+                    seq_content_masks.append([False])
+                    lengths.append(0)
+                else:
+                    seq_ids.append(c_ids)
+                    seq_content_masks.append([True] * len(c_ids))
+                    lengths.append(len(c_ids))
             else:
                 c_ids = [int(t) for t in self.tokenizer.encode(text_str, add_special_tokens=False)]
                 budget = max(1, max_length - (1 if (self.prepend_bos and self.bos_token_id is not None) else 0))
                 c_ids = c_ids[:budget]
-                if not c_ids:
-                    c_ids = [pad_id]
-                if self.prepend_bos and self.bos_token_id is not None:
-                    ids_full = [int(self.bos_token_id)] + c_ids
-                    mask_full = [False] + [True] * len(c_ids)
+                is_empty = len(c_ids) == 0
+                if is_empty:
+                    c_ids_eff = [pad_id]
+                    cm_eff = [False]
                 else:
-                    ids_full = c_ids
-                    mask_full = [True] * len(c_ids)
+                    c_ids_eff = c_ids
+                    cm_eff = [True] * len(c_ids)
+                if self.prepend_bos and self.bos_token_id is not None:
+                    ids_full = [int(self.bos_token_id)] + c_ids_eff
+                    mask_full = [False] + cm_eff
+                else:
+                    ids_full = c_ids_eff
+                    mask_full = cm_eff
                 seq_ids.append(ids_full)
                 seq_content_masks.append(mask_full)
-                lengths.append(len(c_ids))
+                lengths.append(0 if is_empty else len(c_ids))
 
         max_s = max(len(s) for s in seq_ids)
         b_size = len(seq_ids)
@@ -381,6 +406,27 @@ class LLMTeacherSAEEncoder:
                 "causal_mask": causal_mask,
             }
 
+        if self._arch == "gpt_neox":
+            causal_mask = create_causal_mask(
+                config=self.model.config,
+                input_embeds=hidden_states,
+                attention_mask=attention_mask_2d,
+                cache_position=cache_position,
+                past_key_values=past_key_values,
+                position_ids=position_ids,
+            )
+            pos_emb = (
+                self._backbone.rotary_emb(hidden_states, position_ids)
+                if hasattr(self._backbone, "rotary_emb")
+                else None
+            )
+            return {
+                "cache_position": cache_position,
+                "position_ids": position_ids,
+                "causal_mask": causal_mask,
+                "position_embeddings_global": pos_emb,
+            }
+
         # Llama / Gemma2 / Gemma3 family
         mask_kwargs = {
             "config": self.model.config,
@@ -433,6 +479,10 @@ class LLMTeacherSAEEncoder:
             pos_embeds = self._backbone.wpe(pos_ids)
             return self._backbone.drop(inputs_embeds + pos_embeds)
 
+        if self._arch == "gpt_neox":
+            embeds = self._backbone.embed_in(input_ids)
+            return self._backbone.emb_dropout(embeds)
+
         # Gemma2/3 scale embeddings inside embed_tokens (Gemma3TextScaledWordEmbedding)
         # or via hidden_size**0.5 inside Gemma2Model.forward; handle both faithfully.
         embeds = self._backbone.embed_tokens(input_ids)
@@ -477,6 +527,23 @@ class LLMTeacherSAEEncoder:
                 h = out[0] if isinstance(out, tuple) else out
             return h
 
+        if self._arch == "gpt_neox":
+            h = hidden_states
+            pos_emb = ctx["position_embeddings_global"]
+            for idx in range(start_layer, end_layer):
+                layer = self._layers[idx]
+                out = layer(
+                    h,
+                    attention_mask=ctx["causal_mask"],
+                    position_ids=ctx["position_ids"],
+                    layer_past=past_key_values,
+                    use_cache=use_cache,
+                    cache_position=ctx["cache_position"],
+                    position_embeddings=pos_emb,
+                )
+                h = out[0] if isinstance(out, tuple) else out
+            return h
+
         # Gemma3 / Gemma2 / Llama family
         h = hidden_states
         pos_global = ctx["position_embeddings_global"]
@@ -514,7 +581,7 @@ class LLMTeacherSAEEncoder:
 
     def _project_logits(self, final_hidden: torch.Tensor) -> torch.Tensor:
         normed = self._final_norm(final_hidden)
-        logits = self.model.lm_head(normed)
+        logits = self._lm_head(normed)
         softcap = getattr(self.model.config, "final_logit_softcapping", None)
         if softcap is not None and float(softcap) > 0.0:
             logits = logits / float(softcap)
@@ -578,16 +645,52 @@ class LLMTeacherSAEEncoder:
         sae_pooled: torch.Tensor | None = None
         dark_matter: torch.Tensor | None = None
         if self.sae is not None:
-            if concept_idx is not None:
-                per_tok_acts = self.sae.encode_concepts(hidden_at_hook, concept_idx)
+            b_sz, s_len = int(content_mask.shape[0]), int(content_mask.shape[1])
+            valid_mask = content_mask.to(device=hidden_at_hook.device, dtype=torch.bool)
+            has_valid = bool(valid_mask.any().item())
+            if has_valid:
+                # Mask out padding/BOS tokens BEFORE SAE encode/decode to eliminate wasted compute!
+                h_valid = hidden_at_hook[valid_mask]  # (N_valid, d_model)
+                if concept_idx is not None:
+                    acts_valid = self.sae.encode_concepts(h_valid, concept_idx)
+                else:
+                    acts_valid = self.sae.encode(h_valid, concept_idx=None)
+                m_dim = int(acts_valid.shape[-1])
+                per_tok_acts = torch.zeros(
+                    (b_sz, s_len, m_dim),
+                    device=acts_valid.device,
+                    dtype=acts_valid.dtype,
+                )
+                per_tok_acts[valid_mask] = acts_valid
             else:
-                per_tok_acts = self.sae.encode(hidden_at_hook, concept_idx=None)
+                m_dim = int(len(concept_idx)) if concept_idx is not None else self.sae.d_sae
+                per_tok_acts = torch.zeros(
+                    (b_sz, s_len, m_dim),
+                    device=hidden_at_hook.device,
+                    dtype=torch.float32,
+                )
             sae_pooled = trimmed_top_q_pool(per_tok_acts, content_mask, q=top_q)
 
             if return_dark_matter:
-                dm_per_tok = self.sae.dark_matter_ratio(hidden_at_hook)  # (B, S)
-                dm_mask = content_mask.float()
-                dark_matter = (dm_per_tok * dm_mask).sum(dim=1) / dm_mask.sum(dim=1).clamp_min(1.0)
+                dark_matter = torch.zeros(
+                    (b_sz,), device=hidden_at_hook.device, dtype=torch.float32
+                )
+                if has_valid:
+                    if concept_idx is None and self.sae.W_dec is not None:
+                        # Reuse already-computed full-dictionary acts_valid instead of double-encoding
+                        h_proc_valid = self.sae.preprocess_input(h_valid)
+                        h_hat_valid = self.sae.decode(acts_valid)
+                        err_norm = torch.linalg.vector_norm((h_proc_valid - h_hat_valid).float(), dim=-1)
+                        ref_norm = torch.linalg.vector_norm(h_proc_valid.float(), dim=-1).clamp_min(1e-8)
+                        dm_valid = err_norm / ref_norm
+                    else:
+                        dm_valid = self.sae.dark_matter_ratio(h_valid)
+                    row_ids = torch.nonzero(valid_mask, as_tuple=False)[:, 0].to(dm_valid.device)
+                    dm_sum = torch.zeros((b_sz,), device=dm_valid.device, dtype=torch.float32)
+                    dm_cnt = torch.zeros((b_sz,), device=dm_valid.device, dtype=torch.float32)
+                    dm_sum.index_add_(0, row_ids, dm_valid.float())
+                    dm_cnt.index_add_(0, row_ids, torch.ones_like(dm_valid, dtype=torch.float32))
+                    dark_matter = dm_sum / dm_cnt.clamp_min(1.0)
 
         return TeacherEncodedBatch(
             texts=text_list,
@@ -620,11 +723,15 @@ class LLMTeacherSAEEncoder:
             )
 
         if indices is not None:
-            idx = torch.as_tensor(list(indices) if not isinstance(indices, torch.Tensor) else indices, dtype=torch.long)
-            h_hook = encoded.hidden_at_hook.index_select(0, idx.to(encoded.hidden_at_hook.device))
-            suf_ids = encoded.suffix_input_ids.index_select(0, idx).to(self.device)
-            suf_attn = encoded.suffix_attention_mask.index_select(0, idx).to(self.device)
-            c_mask = encoded.content_mask.index_select(0, idx).to(self.device)
+            idx_cpu = (
+                indices.detach().to(device="cpu", dtype=torch.long)
+                if isinstance(indices, torch.Tensor)
+                else torch.as_tensor(list(indices), dtype=torch.long, device="cpu")
+            )
+            h_hook = encoded.hidden_at_hook.index_select(0, idx_cpu.to(encoded.hidden_at_hook.device))
+            suf_ids = encoded.suffix_input_ids.index_select(0, idx_cpu).to(self.device)
+            suf_attn = encoded.suffix_attention_mask.index_select(0, idx_cpu).to(self.device)
+            c_mask = encoded.content_mask.index_select(0, idx_cpu).to(self.device)
         else:
             h_hook = encoded.hidden_at_hook
             suf_ids = encoded.suffix_input_ids.to(self.device)

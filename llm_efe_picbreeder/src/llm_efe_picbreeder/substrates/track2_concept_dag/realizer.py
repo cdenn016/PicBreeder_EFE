@@ -96,7 +96,7 @@ def add_indefinite_article(bare_np: str) -> str:
     if not s:
         return ""
     low = s.lower()
-    if low.startswith(("a ", "an ", "the ", "it", "this ", "that ")):
+    if low == "it" or low.startswith(("a ", "an ", "the ", "it ", "this ", "that ")):
         return s
     return f"{indefinite_article(s)} {s}"
 

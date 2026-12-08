@@ -40,12 +40,24 @@ from transformers.masking_utils import (
 HookSite = Literal["resid_pre", "resid_post"]
 
 
+_NON_BATCH_TAIL_CTX_KEYS: frozenset[str] = frozenset(
+    {
+        "cache_position",
+        "position_ids",
+        "position_embeddings_global",
+        "position_embeddings_local",
+    }
+)
+
+
 def _slice_nested_batch(obj: Any, idx: torch.Tensor, batch_size: int) -> Any:
-    """Slice tensors whose leading dim equals ``batch_size`` along dim 0."""
+    """Slice batch-axis tensors along dim 0 while explicitly exempting 1D/sequence-axis keys."""
     if obj is None:
         return None
     if isinstance(obj, torch.Tensor):
-        if obj.ndim >= 1 and int(obj.shape[0]) == batch_size:
+        # Only slice tensors with ndim >= 2 whose leading dimension is the batch axis
+        # (1D tensors such as cache_position [S] are sequence-indexed and must NEVER be batch-sliced!).
+        if obj.ndim >= 2 and int(obj.shape[0]) == batch_size:
             return obj.index_select(0, idx.to(obj.device))
         return obj
     if isinstance(obj, tuple):
@@ -53,7 +65,10 @@ def _slice_nested_batch(obj: Any, idx: torch.Tensor, batch_size: int) -> Any:
     if isinstance(obj, list):
         return [_slice_nested_batch(x, idx, batch_size) for x in obj]
     if isinstance(obj, dict):
-        return {k: _slice_nested_batch(v, idx, batch_size) for k, v in obj.items()}
+        return {
+            k: (v if k in _NON_BATCH_TAIL_CTX_KEYS else _slice_nested_batch(v, idx, batch_size))
+            for k, v in obj.items()
+        }
     return obj
 
 
@@ -70,13 +85,27 @@ class CachedPrefixBatch:
     tail_ctx: dict[str, Any] = field(default_factory=dict)
     base_logits: torch.Tensor | None = None  # (B, K_or_S, V) float32
     base_log_probs: torch.Tensor | None = None  # (B, K_or_S, V) float32
-    base_probs: torch.Tensor | None = None  # (B, K_or_S, V) float32
+    _base_probs: torch.Tensor | None = field(default=None, repr=False)
     base_deeper_hidden: torch.Tensor | None = None  # (B, S, d_model) model dtype
     base_last_k: int | None = None
     base_gather_valid_last_k: bool = False
     valid_last_k_indices: torch.Tensor | None = None  # (B, k) int64
     valid_last_k_mask: torch.Tensor | None = None  # (B, k) bool
     texts: list[str] | None = None
+
+    @property
+    def base_probs(self) -> torch.Tensor | None:
+        """Return stored ``base_probs`` if cached, else compute lazily from ``base_log_probs`` (LG-19)."""
+        if self._base_probs is not None:
+            return self._base_probs
+        if self.base_log_probs is not None:
+            with torch.no_grad():
+                return self.base_log_probs.detach().exp()
+        return None
+
+    @base_probs.setter
+    def base_probs(self, value: torch.Tensor | None) -> None:
+        self._base_probs = value
 
     @property
     def batch_size(self) -> int:
@@ -114,7 +143,7 @@ class CachedPrefixBatch:
             base_log_probs=(
                 self.base_log_probs.index_select(0, idx_dev) if self.base_log_probs is not None else None
             ),
-            base_probs=self.base_probs.index_select(0, idx_dev) if self.base_probs is not None else None,
+            _base_probs=self._base_probs.index_select(0, idx_dev) if self._base_probs is not None else None,
             base_deeper_hidden=(
                 self.base_deeper_hidden.index_select(0, idx_dev)
                 if self.base_deeper_hidden is not None
@@ -619,6 +648,8 @@ class CachedTailRunner:
         last_k: int | None = None,
         gather_valid_last_k: bool = False,
         return_deeper_layer_idx: int | None = None,
+        store_base_logits: bool = True,
+        store_base_probs: bool = False,
         texts: Sequence[str] | None = None,
     ) -> CachedPrefixBatch:
         """Cache layer-``l`` hidden states ``H^(l)``, masks, and optional base logits under ``no_grad()``.
@@ -679,9 +710,9 @@ class CachedTailRunner:
             )
             logits_f32 = tail_out.logits.detach().float().clone()
             log_p = F.log_softmax(logits_f32, dim=-1)
-            batch.base_logits = logits_f32
             batch.base_log_probs = log_p
-            batch.base_probs = log_p.exp()
+            batch.base_logits = logits_f32 if store_base_logits else None
+            batch._base_probs = log_p.exp() if store_base_probs else None
             batch.base_deeper_hidden = (
                 tail_out.deeper_hidden.detach().clone() if tail_out.deeper_hidden is not None else None
             )
@@ -702,6 +733,8 @@ class CachedTailRunner:
         last_k: int | None = None,
         gather_valid_last_k: bool = False,
         return_deeper_layer_idx: int | None = None,
+        store_base_logits: bool = True,
+        store_base_probs: bool = False,
     ) -> CachedPrefixBatch:
         """Tokenize ``texts`` and cache prefix activations + optional base tail outputs."""
         ids, attn, cmask = self.tokenize_prompts(texts, max_length=max_length, padding_side="right")
@@ -713,6 +746,8 @@ class CachedTailRunner:
             last_k=last_k,
             gather_valid_last_k=gather_valid_last_k,
             return_deeper_layer_idx=return_deeper_layer_idx,
+            store_base_logits=store_base_logits,
+            store_base_probs=store_base_probs,
             texts=texts,
         )
 
@@ -879,15 +914,22 @@ class CachedTailRunner:
         if graft_fn is not None:
             target_layer = self._layers[self.hook_layer]
 
+            prefill_done = False
+
             def _apply(h_tensor: torch.Tensor) -> torch.Tensor:
+                nonlocal prefill_done
                 cur_s = int(h_tensor.shape[1])
-                if cur_s == prompt_len:
+                is_prefill = (not prefill_done) and (cur_s == prompt_len)
+                if is_prefill:
+                    prefill_done = True
                     cm = prefill_cmask.to(device=h_tensor.device)
                 elif cur_s == 1:
-                    # Single-token KV-cache decode step: strictly non-BOS generated token!
+                    # Single-token KV-cache decode step: strictly non-BOS generated token (even when prompt_len == 1!)
+                    prefill_done = True
                     cm = torch.ones((int(h_tensor.shape[0]), 1), dtype=torch.bool, device=h_tensor.device)
                 elif cur_s > prompt_len:
                     # Non-cached full-sequence decode step (for parity test vs use_cache=True!)
+                    prefill_done = True
                     extra = torch.ones(
                         (int(h_tensor.shape[0]), cur_s - prompt_len),
                         dtype=torch.bool,
@@ -1021,11 +1063,21 @@ class CachedTailRunner:
     ) -> dict[str, torch.Tensor]:
         """Extract BOS-excluded pooled residuals at ``hook_layer`` & ``deeper_layer`` under ``no_grad()``."""
         d_idx = self.deeper_layer if deeper_layer is None else int(deeper_layer)
+        if not (self.hook_layer <= d_idx < self.num_layers):
+            raise ValueError(
+                f"deeper_layer={d_idx} must lie in [{self.hook_layer}, {self.num_layers - 1}]."
+            )
         h_hook_pooled: list[torch.Tensor] = []
         h_deeper_pooled: list[torch.Tensor] = []
         h_hook_norms: list[torch.Tensor] = []
 
         text_list = [str(t) for t in texts]
+        if not text_list:
+            return {
+                "hook_pooled": torch.empty((0, self.d_model), dtype=torch.float32),
+                "deeper_pooled": torch.empty((0, self.d_model), dtype=torch.float32),
+                "content_token_norms": torch.empty((0,), dtype=torch.float32),
+            }
         for start in range(0, len(text_list), int(batch_size)):
             chunk = text_list[start : start + int(batch_size)]
             cache = self.cache_prefix_texts(

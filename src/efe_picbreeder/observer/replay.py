@@ -77,6 +77,18 @@ class StratifiedReplayBuffer:
             else None
         )
 
+        # VC-05: Filter out non-finite rows so NaN/Inf embeddings never poison the archive
+        valid_mask = torch.isfinite(emb_cpu).all(dim=-1)
+        if views_cpu is not None:
+            valid_mask = valid_mask & torch.isfinite(views_cpu).reshape(batch_n, -1).all(dim=-1)
+        if not bool(valid_mask.all().item()):
+            emb_cpu = emb_cpu[valid_mask]
+            if views_cpu is not None:
+                views_cpu = views_cpu[valid_mask]
+            batch_n = int(emb_cpu.shape[0])
+            if batch_n == 0:
+                return
+
         if self._embeddings is None:
             view_shape = (
                 (int(views_cpu.shape[1]), int(views_cpu.shape[2]))
@@ -87,7 +99,7 @@ class StratifiedReplayBuffer:
         elif views_cpu is not None and self._view_embeddings is None:
             # Lazily allocate view buffer if views appear later
             num_views, view_dim = int(views_cpu.shape[1]), int(views_cpu.shape[2])
-            self._view_embeddings = self._embeddings.unsqueeze(1).repeat(1, num_views, 1).clone()
+            self._view_embeddings = self._embeddings.unsqueeze(1).repeat(1, num_views, 1)
 
         assert self._embeddings is not None and self._generations is not None
 
@@ -145,6 +157,8 @@ class StratifiedReplayBuffer:
             ``(batch_embeddings, batch_view_embeddings)`` where ``batch_view_embeddings``
             is ``None`` if neither new winners nor archive contain views.
         """
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
         target_device = device if device is not None else new_embeddings.device
         new_cpu = new_embeddings.detach().to(device="cpu")
         n_new_avail = new_cpu.shape[0]
@@ -186,6 +200,11 @@ class StratifiedReplayBuffer:
             num_views = new_views_cpu.shape[1]
             v_new = new_views_cpu.index_select(0, idx_new)
             v_old = emb_old.unsqueeze(1).expand(-1, num_views, -1)
+            views_out = torch.cat([v_new, v_old], dim=0).to(target_device)
+        elif self._view_embeddings is not None:
+            num_views = self._view_embeddings.shape[1]
+            v_new = emb_new.unsqueeze(1).expand(-1, num_views, -1)
+            v_old = self._view_embeddings.index_select(0, idx_old)
             views_out = torch.cat([v_new, v_old], dim=0).to(target_device)
 
         return emb_out, views_out

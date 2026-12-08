@@ -192,6 +192,7 @@ class Track2CascadingConfig:
             "burst_inject_exact": bool(self.burst_inject_exact),
             "burst_inject_children": int(self.burst_inject_children),
             "burst_inject_crossovers": int(self.burst_inject_crossovers),
+            "reset_niche_branch_count_on_burst": bool(self.reset_niche_branch_count_on_burst),
             "slots_per_niche": int(self.slots_per_niche),
             "margin_threshold": float(self.margin_threshold),
             "max_frontier_size": int(self.max_frontier_size),
@@ -259,6 +260,7 @@ class FrozenTeacherEoTAdapter:
         top_q: float = 0.20,
         max_length: int = 128,
         naturalness_config: NaturalnessConfig | None = None,
+        return_dark_matter: bool = False,
     ) -> None:
         if not whitening.is_frozen:
             raise RuntimeError("FrozenWhiteningProjection must be frozen.")
@@ -269,6 +271,7 @@ class FrozenTeacherEoTAdapter:
         self.top_q = float(top_q)
         self.max_length = int(max_length)
         self.naturalness_config = naturalness_config or eot.naturalness_config
+        self.return_dark_matter = bool(return_dark_matter)
 
         m_total = concept_bank.total_pos_concepts
         if concept_labels is not None:
@@ -310,7 +313,7 @@ class FrozenTeacherEoTAdapter:
             top_q=self.top_q,
             max_length=self.max_length,
             return_hidden_at_hook_v0=True,
-            return_dark_matter=True,
+            return_dark_matter=self.return_dark_matter,
         )
         assert eot_batch.sae_pooled is not None
         z_white = self.whitening.transform(eot_batch.pooled_residuals, dtype=torch.float32)  # (B, V, d')
@@ -913,21 +916,24 @@ def _observer_select_batch_parents(
     beta: float,
     stochastic: bool,
     seed: int,
+    precomputed_scores: Any | None = None,
 ) -> Any:
-    kw = _filter_supported_kwargs(
-        observer.select_batch_parents,
-        {
-            "texts": texts,
-            "r_nat": r_nat,
-            "alpha_nat": alpha_nat,
-            "pragmatic_scores": pragmatic_scores,
-            "lambda_epi": lambda_epi,
-            "lambda_prag": lambda_prag,
-            "beta": beta,
-            "stochastic": stochastic,
-            "seed": seed,
-        },
-    )
+    cand_kwargs: dict[str, Any] = {
+        "texts": texts,
+        "r_nat": r_nat,
+        "alpha_nat": alpha_nat,
+        "pragmatic_scores": pragmatic_scores,
+        "lambda_epi": lambda_epi,
+        "lambda_prag": lambda_prag,
+        "beta": beta,
+        "stochastic": stochastic,
+        "seed": seed,
+    }
+    if precomputed_scores is not None:
+        sig = inspect.signature(observer.select_batch_parents)
+        if "precomputed_scores" in sig.parameters:
+            cand_kwargs["precomputed_scores"] = precomputed_scores
+    kw = _filter_supported_kwargs(observer.select_batch_parents, cand_kwargs)
     return observer.select_batch_parents(raw_residuals, m_parents, **kw)
 
 
@@ -1031,6 +1037,7 @@ class Track2CascadingRunner:
         lambda_epi: float,
         lambda_prag: float,
         target_concept_idx: int | None = None,
+        best_detail_so_far: float | None = None,
     ) -> dict[str, Any]:
         """Compute ddof=0 linear-SD EoT utilities + apply Tail-Continuation Top-K NLL gate."""
         b_size = len(batch_eval.texts)
@@ -1041,8 +1048,11 @@ class Track2CascadingRunner:
         # Select per-candidate detail view trajectories: target_concept_idx in burst, best_c in outer
         if target_concept_idx is not None:
             det_views_sel = batch_eval.u_detail_views[:, :, int(target_concept_idx)]  # (B, V)
+            max_neg_views = batch_eval.s_neg.max(dim=-1).values  # (B, V)
+            target_margin_views = batch_eval.s_pos[:, :, int(target_concept_idx)] - max_neg_views
         else:
             det_views_sel = batch_eval.u_detail_views[row_arange, :, best_c]  # (B, V)
+            target_margin_views = batch_eval.margin_views
 
         u_eot_pre = compute_u_eot_sd(
             batch_eval.u_broad_views, kappa_amb=self.cfg.kappa_amb, r_nat=r_nat_pre
@@ -1079,8 +1089,9 @@ class Track2CascadingRunner:
             k_cand = min(max(1, int(self.cfg.tail_nll_top_k)), b_size)
             top_idx = torch.argsort(prelim_rank, descending=True)[:k_cand].tolist()
             cand_set = list(dict.fromkeys(int(i) for i in top_idx))
-            # Also verify any additional archive-eligible candidates so zero unverified high-PPL
-            # texts can slip into the archive!
+            # Verify ALL archive-eligible and burst-elite-eligible candidates regardless of
+            # whether we are in outer evolution or an inner burst so ZERO unverified texts can
+            # ever win best_genome, enter the archive, or be mined into Stitch macros!
             if target_concept_idx is None:
                 for i in range(b_size):
                     if (
@@ -1088,6 +1099,22 @@ class Track2CascadingRunner:
                         and float(margin_pre[i].item()) > self.cfg.margin_threshold
                         and float(r_nat_pre[i].item()) >= self.cfg.min_r_nat
                     ):
+                        cand_set.append(i)
+            else:
+                top_det_k = min(max(int(self.cfg.burst_elitism), 6), b_size)
+                det_top_idx = set(torch.argsort(detail_pre, descending=True)[:top_det_k].tolist())
+                for i in range(b_size):
+                    if i in cand_set or float(r_nat_pre[i].item()) < self.cfg.min_r_nat:
+                        continue
+                    is_archive_or_elite_eligible = (
+                        (i in det_top_idx)
+                        or (float(margin_pre[i].item()) > self.cfg.margin_threshold)
+                        or (
+                            best_detail_so_far is not None
+                            and float(detail_pre[i].item()) > float(best_detail_so_far)
+                        )
+                    )
+                    if is_archive_or_elite_eligible:
                         cand_set.append(i)
 
             tail_nll = batch_eval.tail_nll_fn(cand_set).detach().cpu().float().reshape(-1)
@@ -1126,20 +1153,32 @@ class Track2CascadingRunner:
             detail_target_final = compute_u_eot_sd(
                 det_views_sel, kappa_amb=self.cfg.kappa_amb, r_nat=r_nat_final
             )["u_eot"].float()
+            target_margin_final = compute_u_eot_sd(
+                target_margin_views, kappa_amb=self.cfg.kappa_amb, r_nat=r_nat_final
+            )["u_eot"].float()
         else:
             detail_target_final = detail_best_final
+            target_margin_final = margin_final
 
-        obs_final = _observer_score(
-            observer,
-            batch_eval.raw_residuals,
-            texts=batch_eval.texts,
-            r_nat=r_nat_final,
-            alpha_nat=self.cfg.alpha_nat,
-        )
+        # Cache observer scores whenever r_nat did not change, alpha_nat == 0, or observer.score
+        # does not depend on r_nat (e.g., LlmAsJudgeObserver / WhitenedAsalKnnObserver).
+        obs_sig = inspect.signature(observer.score)
+        obs_uses_r_nat = ("r_nat" in obs_sig.parameters) and (float(self.cfg.alpha_nat) > 0.0)
+        if obs_uses_r_nat and not torch.equal(r_nat_final, r_nat_pre):
+            obs_final = _observer_score(
+                observer,
+                batch_eval.raw_residuals,
+                texts=batch_eval.texts,
+                r_nat=r_nat_final,
+                alpha_nat=self.cfg.alpha_nat,
+            )
+        else:
+            obs_final = obs_pre
 
         return {
             "u_eot_sd": u_eot_final,
             "margin_eot": margin_final,
+            "target_margin_eot": target_margin_final,
             "u_detail_best": detail_best_final,
             "u_detail_target": detail_target_final,
             "best_concept_idx": best_c,
@@ -1149,6 +1188,7 @@ class Track2CascadingRunner:
             "nll_blocked_mask": nll_blocked_mask,
             "bald": obs_final.score.detach().cpu().float(),
             "aleatoric": obs_final.aleatoric.detach().cpu().float(),
+            "obs_scores": obs_final,
         }
 
     def _select_parents_with_nll_gate(
@@ -1172,6 +1212,7 @@ class Track2CascadingRunner:
         if bool(blocked_mask.any().item()):
             prag_adj[blocked_mask] = prag_adj[blocked_mask] - float(self.cfg.nll_gate_block_penalty)
 
+        obs_scores = scored.get("obs_scores")
         # When strict_nll_parent_mask is active and enough non-blocked candidates exist,
         # filter blocked candidates OUT before Boltzmann/Woodbury selection so high-PPL
         # texts cannot win parent slots even via Gumbel noise!
@@ -1186,6 +1227,11 @@ class Track2CascadingRunner:
             sub_texts = [batch_eval.texts[i] for i in sub_idx_list]
             sub_r_nat = scored["r_nat"].index_select(0, non_blocked)
             sub_prag = prag_adj.index_select(0, non_blocked)
+            sub_precomp = None
+            if obs_scores is not None and hasattr(obs_scores, "score"):
+                sub_precomp = obs_scores.score.index_select(
+                    0, non_blocked.to(obs_scores.score.device)
+                )
             sel_res = _observer_select_batch_parents(
                 observer,
                 sub_res,
@@ -1199,6 +1245,7 @@ class Track2CascadingRunner:
                 beta=beta,
                 stochastic=stochastic,
                 seed=sel_seed,
+                precomputed_scores=sub_precomp,
             )
             mapped = [sub_idx_list[local_i] for local_i in sel_res.selected_indices]
             return mapped, sel_res
@@ -1216,6 +1263,7 @@ class Track2CascadingRunner:
             beta=beta,
             stochastic=stochastic,
             seed=sel_seed,
+            precomputed_scores=obs_scores,
         )
         return [int(i) for i in sel_res.selected_indices], sel_res
 
@@ -1282,6 +1330,7 @@ class Track2CascadingRunner:
             "concept_label": target_concept,
             "u_detail_eot": float(source_entry.u_detail_eot),
             "margin_eot": float(source_entry.margin_eot),
+            "target_margin_eot": float(source_entry.margin_eot),
             "u_eot_sd": float(source_entry.u_eot_sd),
             "r_nat": float(source_entry.r_nat),
             "text": str(source_entry.text),
@@ -1315,15 +1364,23 @@ class Track2CascadingRunner:
                 lambda_epi=self.cfg.burst_lambda_epi,
                 lambda_prag=self.cfg.burst_lambda_prag,
                 target_concept_idx=target_idx,
+                best_detail_so_far=best_detail,
             )
 
             det_t = scored["u_detail_target"]
             r_nat_t = scored["r_nat"]
+            nll_eval_mask = scored["nll_evaluated_mask"]
+            nll_blocked_mask = scored["nll_blocked_mask"]
+            nll_gate_active = bool(self.cfg.tail_nll_gate_enabled and b_eval.tail_nll_fn is not None)
             z_mean_b = _mean_unit_z(b_eval.z_white)
 
-            # Track best valid burst elite strictly by target u_detail_eot
+            # Track best valid burst elite strictly by target u_detail_eot (Tail-NLL verified!)
             for i in range(n_b):
                 if float(r_nat_t[i].item()) < self.cfg.min_r_nat:
+                    continue
+                if bool(nll_blocked_mask[i].item()):
+                    continue
+                if nll_gate_active and not bool(nll_eval_mask[i].item()):
                     continue
                 d_i = float(det_t[i].item())
                 if d_i > best_detail:
@@ -1337,6 +1394,7 @@ class Track2CascadingRunner:
                         "u_detail_eot": float(scored["u_detail_best"][i].item()),
                         "target_u_detail_eot": d_i,
                         "margin_eot": float(scored["margin_eot"][i].item()),
+                        "target_margin_eot": float(scored["target_margin_eot"][i].item()),
                         "u_eot_sd": float(scored["u_eot_sd"][i].item()),
                         "r_nat": float(r_nat_t[i].item()),
                         "text": str(b_eval.texts[i]),
@@ -1367,20 +1425,29 @@ class Track2CascadingRunner:
                 generation=b_gen,
             )
 
-            # Collect top elites from final burst generation for Stitch macro extraction
+            # Mask out NLL-blocked / low-R_nat / unverified candidates BEFORE burst elitism & Stitch macros!
+            invalid_elite_mask = nll_blocked_mask | (r_nat_t < self.cfg.min_r_nat)
+            if nll_gate_active:
+                invalid_elite_mask = invalid_elite_mask | (~nll_eval_mask)
+            det_for_elitism = det_t.masked_fill(invalid_elite_mask, float("-inf"))
+            valid_elite_order = [
+                idx
+                for idx in torch.argsort(det_for_elitism, descending=True).tolist()
+                if not bool(invalid_elite_mask[idx].item())
+            ]
+
+            # Collect top verified elites from final burst generation for Stitch macro extraction
             if b_gen == self.cfg.burst_gens - 1:
-                order = torch.argsort(det_t, descending=True).tolist()
                 final_clade_elites = [
-                    clone_genome(clade_pop[idx]) for idx in order[: min(6, n_b)]
+                    clone_genome(clade_pop[idx]) for idx in valid_elite_order[: min(6, n_b)]
                 ]
             else:
                 parents = [clade_pop[idx] for idx in sel_indices]
                 parent_scores = [float(det_t[idx].item()) for idx in sel_indices]
-                # Strict top-elitism on raw target u_detail_eot
-                elite_order = torch.argsort(det_t, descending=True).tolist()
+                # Strict top-elitism over NLL-verified, non-blocked candidates only
                 elites = [
                     clone_genome(clade_pop[idx])
-                    for idx in elite_order[: min(self.cfg.burst_elitism, n_b)]
+                    for idx in valid_elite_order[: min(self.cfg.burst_elitism, n_b)]
                 ]
                 clade_pop = reproduce_fn(
                     parents,
@@ -1407,21 +1474,25 @@ class Track2CascadingRunner:
         else:
             rebased_elite = clone_genome(best_genome)
 
-        # Register burst elite in lineage tracker (is_burst_refined = True!)
+        # Register burst elite in lineage tracker (avoid self-parent loop if unchanged ID)
         src_tags = sorted(self.lineage.get_burst_tags(source_entry.genome_id))
-        self.lineage.register_burst_elite(
-            rebased_elite,
-            source_genome_id=source_entry.genome_id,
-            target_concept=target_concept,
-            burst_id=burst_id,
-            generation=outer_gen,
-        )
+        if get_genome_id(rebased_elite) != int(source_entry.genome_id):
+            self.lineage.register_burst_elite(
+                rebased_elite,
+                source_genome_id=source_entry.genome_id,
+                target_concept=target_concept,
+                burst_id=burst_id,
+                generation=outer_gen,
+            )
 
         # Insert rebased burst elite symmetrically into the EXACT SAME SymmetricConceptArchive!
         best_c_label = str(best_eval_snapshot["concept_label"])
         best_c_idx = int(best_eval_snapshot["concept_idx"])
         in_burst_shifted = best_c_label != target_concept
         after_det = float(best_eval_snapshot.get("target_u_detail_eot", best_detail))
+        target_margin_val = float(
+            best_eval_snapshot.get("target_margin_eot", best_eval_snapshot["margin_eot"])
+        )
 
         # Insert into target concept niche (and best concept niche if shifted) symmetrically
         ins_res = self.archive.insert(
@@ -1447,14 +1518,14 @@ class Track2CascadingRunner:
                 margin_eot=float(best_eval_snapshot["margin_eot"]),
                 generation=outer_gen,
             )
-        if in_burst_shifted and float(best_eval_snapshot["margin_eot"]) > self.cfg.margin_threshold:
-            # Also evaluate & symmetrically consider for target_concept using exact target_u_detail_eot
+        if in_burst_shifted and target_margin_val > self.cfg.margin_threshold:
+            # Also evaluate & symmetrically consider for target_concept using exact target margin & detail
             self.archive.insert(
                 rebased_elite,
                 concept_idx=target_idx,
                 concept_label=target_concept,
                 u_detail_eot=after_det,
-                margin_eot=float(best_eval_snapshot["margin_eot"]),
+                margin_eot=target_margin_val,
                 u_eot_sd=float(best_eval_snapshot["u_eot_sd"]),
                 bald_score=0.0,
                 generation=outer_gen,
@@ -1466,7 +1537,8 @@ class Track2CascadingRunner:
             )
 
         if self.cfg.reset_niche_branch_count_on_burst:
-            self.archive.branch_counts[target_concept] = 0
+            min_branch_cnt = min(self.archive.branch_counts.values(), default=0)
+            self.archive.branch_counts[target_concept] = int(min_branch_cnt)
 
         b_nodes, b_edges = get_genome_complexity(source_entry.genome)
         a_nodes, a_edges = get_genome_complexity(rebased_elite)
