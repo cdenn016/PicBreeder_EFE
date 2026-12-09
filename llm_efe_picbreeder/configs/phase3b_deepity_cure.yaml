@@ -143,7 +143,6 @@ audit:
   blind_audit_seed: 42
   blind_audit_top_k: 16
   h2_max_deepity_rate_pct: 15.0
-  bootstrap_resamples: 10000
   revisit_lag: 10
   revisit_cos_threshold: 0.95
   semantic_cos_threshold: 0.80

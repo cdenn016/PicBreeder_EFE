@@ -2986,6 +2986,15 @@ def main() -> None:
 
     seeds = [int(s) for s in (args.seeds if args.seeds else exp_cfg["seeds"])]
     regimes = [str(r) for r in (args.regimes if args.regimes else cfg_yaml["regimes"])]
+    if "fixed_single_concept" in regimes:
+        # Each seed's fixed target concept comes from the YAML map; fail now rather than mid-sweep.
+        tmap_keys = {str(k) for k in cfg_yaml["fixed_single_concept_targets"]}
+        missing = [s for s in seeds if str(s) not in tmap_keys]
+        if missing:
+            raise ValueError(
+                f"fixed_single_concept_targets has no target for seeds {missing}; "
+                f"add them to the YAML or drop the regime with --regimes."
+            )
     outer_gens = int(args.outer_gens) if args.outer_gens is not None else int(cfg_yaml["evolution"]["outer_gens"])
 
     # Load frozen Phase-0 whitening & concept bank (read-only!)
