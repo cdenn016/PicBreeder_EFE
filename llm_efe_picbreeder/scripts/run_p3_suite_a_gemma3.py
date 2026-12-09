@@ -69,6 +69,8 @@ from efe_picbreeder.config import NEATConfig
 from efe_picbreeder.cppn.genome import ConnGene, Genome, InnovationTracker, NodeGene, NodeKind
 from efe_picbreeder.cppn.neat import Speciator
 from efe_picbreeder.observer.semantic_efe import zscore_1d
+from efe_picbreeder.provenance import git_commit as _shared_git_commit
+from efe_picbreeder.provenance import json_sha256
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     CrossFamilyTransferAuditor,
@@ -247,27 +249,15 @@ def configure_runtime(cfg: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _git_commit_short() -> str:
-    try:
-        import subprocess
-
-        r = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=10, check=False
-        )
-        out = (r.stdout or "").strip()
-        return out if (r.returncode == 0 and len(out) >= 7) else "unknown"
-    except Exception:
-        return "unknown"
+    return _shared_git_commit(REPO_ROOT)
 
 
 def compute_run_fingerprint(hyperparams: dict[str, Any], git_commit: str | None = None, *, include_commit: bool = True) -> dict[str, Any]:
     """G2: SHA-256 over (config + key hyperparameters [+ git commit]) stored in every per-seed payload."""
-    import hashlib
-
     commit = git_commit if git_commit is not None else _git_commit_short()
     body = {"hyperparams": hyperparams, "git_commit": commit if include_commit else None}
-    blob = json.dumps(body, sort_keys=True, default=str).encode("utf-8")
     return {
-        "sha256": hashlib.sha256(blob).hexdigest(),
+        "sha256": json_sha256(body, default=str),
         "git_commit": commit,
         "commit_in_hash": bool(include_commit),
         "hyperparams": hyperparams,

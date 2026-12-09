@@ -46,6 +46,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
+from efe_picbreeder.provenance import json_sha256
 from llm_efe_picbreeder.grafting.atom_curator import CuratedAtomBank
 from llm_efe_picbreeder.grafting.benchmark_suites import (
     SKILL_NAMES,
@@ -284,7 +285,7 @@ def p4_config_seed_fingerprint(cfg: dict[str, Any], seed: int, *, suite: str = "
         cfg_eff["experiment"] = {
             k: v for k, v in cfg_eff["experiment"].items() if k not in _VOLATILE_EXPERIMENT_KEYS
         }
-    blob = json.dumps(
+    return json_sha256(
         {
             "schema": P4_FINGERPRINT_SCHEMA,
             "suite": str(suite),
@@ -292,10 +293,8 @@ def p4_config_seed_fingerprint(cfg: dict[str, Any], seed: int, *, suite: str = "
             "upstream": str(upstream),
             "config": cfg_eff,
         },
-        sort_keys=True,
         default=str,
     )
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 def attach_fingerprint(payload: dict[str, Any], fp: str, *, seed: int | None = None) -> dict[str, Any]:

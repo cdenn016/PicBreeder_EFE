@@ -80,6 +80,8 @@ from efe_picbreeder.config import NEATConfig
 from efe_picbreeder.cppn.genome import Genome, InnovationTracker
 from efe_picbreeder.cppn.neat import Speciator
 from efe_picbreeder.observer.semantic_efe import zscore_1d
+from efe_picbreeder.provenance import git_commit as _shared_git_commit
+from efe_picbreeder.provenance import json_sha256
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     CrossFamilyTransferAuditor,
@@ -3570,16 +3572,7 @@ SCRIPT_VERSION = "p3_suite_a_gemma2/2026-12-09-audit-G"  # bump on any change th
 
 def _git_head_commit() -> str:
     """HEAD commit via subprocess; ``'unknown'`` if git is unavailable."""
-    try:
-        import subprocess
-
-        out = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20, check=False
-        )
-        txt = (out.stdout or "").strip()
-        return txt if (out.returncode == 0 and txt) else "unknown"
-    except Exception:  # noqa: BLE001
-        return "unknown"
+    return _shared_git_commit(REPO_ROOT)
 
 
 def compute_run_fingerprint(
@@ -3592,7 +3585,7 @@ def compute_run_fingerprint(
         "hparams": hparams,
         "script_version": script_version,
     }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+    return json_sha256(payload, default=str)
 
 
 def _resolve_opt(cli_value: Any, yaml_value: Any, fallback: Any, cast: Callable[[Any], Any]) -> tuple[Any, str]:

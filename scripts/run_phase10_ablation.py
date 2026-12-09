@@ -77,7 +77,6 @@ import argparse
 import copy
 import csv
 import dataclasses
-import hashlib
 import json
 import math
 import time
@@ -96,6 +95,8 @@ from efe_picbreeder.config import CPPNConfig, ExperimentConfig, load_config, res
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import effective_rank
 from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+from efe_picbreeder.provenance import json_sha256
+from efe_picbreeder.stats import sign_flip_pvalues
 from efe_picbreeder.diagnostics.semantic_emergence import (
     audit_genome_kumar_ufr,
 )
@@ -301,8 +302,7 @@ def _compute_run_config_fingerprint(
             "gamma_amb": float(regime.gamma_amb),
         },
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return json_sha256(payload, compact=True)
 
 
 def _is_run_complete(
@@ -1165,15 +1165,7 @@ def _exact_paired_sign_flip_pvalue(deltas: np.ndarray) -> float:
     obs = abs(float(d.sum()))
     tol = 1e-12 * max(1.0, obs)
     if n <= 20:
-        total = 1 << n
-        extreme = 0
-        for mask in range(total):
-            s = 0.0
-            for i in range(n):
-                s += d[i] if (mask & (1 << i)) else -d[i]
-            if abs(s) >= obs - tol:
-                extreme += 1
-        return float(extreme) / float(total)
+        return sign_flip_pvalues(d)[0]
     rng = np.random.default_rng(202605)
     signs = rng.choice([-1.0, 1.0], size=(100_000, n))
     sums = np.abs((signs * d[None, :]).sum(axis=1))

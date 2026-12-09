@@ -42,7 +42,6 @@ os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 import csv  # noqa: E402
 import dataclasses  # noqa: E402
-import itertools  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
 import subprocess  # noqa: E402
@@ -63,6 +62,8 @@ except RuntimeError:
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from efe_picbreeder.stats import sign_flip_pvalues  # noqa: E402
 
 OUT_DIR = REPO_ROOT / "outputs" / "wave_c_p1_reverify"
 SEEDS5 = [42, 137, 256, 512, 1024]
@@ -120,9 +121,7 @@ def _exact_sign_flip_p(a: list[float], b: list[float]) -> dict[str, Any]:
     if np.all(np.abs(diffs) <= 1e-15):
         p_two = 1.0
     else:
-        signs = np.array(list(itertools.product((-1.0, 1.0), repeat=n)), dtype=np.float64)
-        perm_means = (signs * diffs[None, :]).mean(axis=1)
-        p_two = float(np.sum(np.abs(perm_means) >= abs(t_obs) - 1e-15) / perm_means.size)
+        p_two = sign_flip_pvalues(diffs)[0]
     return {
         "mean_diff": t_obs,
         "std_diff": float(np.std(diffs, ddof=1)) if n > 1 else 0.0,

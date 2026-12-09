@@ -58,6 +58,7 @@ from efe_picbreeder.diagnostics.weight_space import (
 )
 from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder, PixelEncoder
 from efe_picbreeder.engine import EvolutionRunner
+from efe_picbreeder.provenance import build_provenance, run_is_reusable, write_provenance
 
 ALL_REGIMES: list[tuple[str, str, str]] = [
     ("baseline_a_pixel_surprisal", "configs/baseline_a_pixel_surprisal.yaml", "Baseline A: Pixel Surprisal"),
@@ -371,12 +372,17 @@ def main(argv: list[str] | None = None) -> int:
             metrics_path = run_dir / "metrics.jsonl"
             ckpt_path = run_dir / "checkpoints" / f"gen_{args.generations - 1:04d}.pt"
 
-            already_done = (
-                args.resume
-                and metrics_path.exists()
+            # A completed run is reused only if it was produced by this config and commit.
+            run_prov = build_provenance({"cfg": cfg, "regime": r_name}, repo_root=REPO_ROOT)
+            prov_ok, prov_reason = run_is_reusable(run_dir, run_prov)
+            files_done = (
+                metrics_path.exists()
                 and ckpt_path.exists()
                 and len(_load_jsonl(metrics_path)) >= args.generations
             )
+            already_done = args.resume and files_done and prov_ok
+            if args.resume and files_done and not prov_ok:
+                print(f"\n[resume] {r_name} seed={seed}: not reusing cached run ({prov_reason})", flush=True)
 
             t_run0 = time.perf_counter()
             if already_done:
@@ -385,6 +391,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 if metrics_path.exists():
                     metrics_path.unlink()
+                write_provenance(run_dir, run_prov)
                 print(
                     f"\n[{completed_runs + 1}/{total_runs}] Running {r_name} seed={seed} "
                     f"(gens={args.generations}, res={args.render_size}, cpu_bf16={args.cpu_bf16}) ...",

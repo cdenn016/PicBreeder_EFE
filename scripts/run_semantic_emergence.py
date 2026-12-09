@@ -59,8 +59,6 @@ if _EARLY_THREADS is not None:
 import argparse
 import csv
 import dataclasses
-import hashlib
-import itertools
 import json
 import math
 import time
@@ -94,6 +92,8 @@ from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.diagnostics.gallery import load_run_genomes
 from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+from efe_picbreeder.provenance import json_sha256
+from efe_picbreeder.stats import sign_flip_pvalues
 from efe_picbreeder.diagnostics.metrics import (
     effective_rank,
     koleo_entropy,
@@ -1323,18 +1323,17 @@ def compute_paired_stats(
     # Exact paired sign-flip permutation p-value across all 2^n flips
     obs_abs = abs(mean_diff)
     if n <= 16:
-        flips = np.array(list(itertools.product((-1.0, 1.0), repeat=n)), dtype=np.float64)
-        perm_means = (flips @ d) / float(n)
+        perm_p_two_sided, _p_gt, _p_lt = sign_flip_pvalues(d)
+        perm_p_one_sided = _p_gt if mean_diff >= 0.0 else _p_lt
     else:
         rng_p = np.random.default_rng(boot_seed + 1)
         flips = rng_p.choice([-1.0, 1.0], size=(65536, n))
         perm_means = (flips @ d) / float(n)
-
-    perm_p_two_sided = float(np.mean(np.abs(perm_means) >= obs_abs - 1e-15))
-    if mean_diff >= 0.0:
-        perm_p_one_sided = float(np.mean(perm_means >= mean_diff - 1e-15))
-    else:
-        perm_p_one_sided = float(np.mean(perm_means <= mean_diff + 1e-15))
+        perm_p_two_sided = float(np.mean(np.abs(perm_means) >= obs_abs - 1e-15))
+        if mean_diff >= 0.0:
+            perm_p_one_sided = float(np.mean(perm_means >= mean_diff - 1e-15))
+        else:
+            perm_p_one_sided = float(np.mean(perm_means <= mean_diff + 1e-15))
 
     # 10,000-resample paired bootstrap 95% CI on mean difference
     rng = np.random.default_rng(boot_seed)
@@ -2310,8 +2309,7 @@ def _compute_run_fingerprint(args: argparse.Namespace, seed: int, regime_key: st
         "top_k_ufr": int(args.top_k_ufr),
         "ufr_sweeps": int(args.ufr_sweeps),
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return json_sha256(payload, compact=True)
 
 
 def _deserialize_saved_genomes(raw: dict[str, Any]) -> dict[str, Any]:

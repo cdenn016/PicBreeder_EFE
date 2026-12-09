@@ -79,6 +79,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
+from efe_picbreeder.provenance import file_sha256 as _shared_file_sha256
+from efe_picbreeder.provenance import json_sha256
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     CrossFamilyTransferAuditor,
@@ -181,11 +183,7 @@ PRE_FIX_P3_LABEL = "pre-fix, unverified, not used for claims"
 
 
 def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return _shared_file_sha256(path)
 
 
 # Resume fingerprints (AUDIT F7): same scheme as p4_runner_core, sha256 over config + seed + version.
@@ -193,8 +191,7 @@ DIAG_FINGERPRINT_VERSION = "p4_plasticity_diag_v2_fp"
 
 
 def compute_run_fingerprint(config: dict[str, Any], seed: int, version: str = DIAG_FINGERPRINT_VERSION) -> str:
-    payload = json.dumps({"config": config, "seed": seed, "version": version}, sort_keys=True, default=str)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return json_sha256({"config": config, "seed": seed, "version": version}, default=str)
 
 
 def fingerprint_matches(record: Any, expected: str) -> bool:
