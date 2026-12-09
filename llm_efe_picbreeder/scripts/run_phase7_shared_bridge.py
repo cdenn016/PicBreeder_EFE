@@ -1186,6 +1186,12 @@ def main() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
     seeds = [int(s) for s in (args.seeds if args.seeds else exp_cfg["seeds"])]
+    # The shared bridge corpus is built from the Phase 3b runs of the YAML seeds; a --seeds override
+    # may select a subset of them but cannot add a seed with no evolved texts or no 3b run file.
+    yaml_seeds = {int(s) for s in exp_cfg["seeds"]}
+    extra = [s for s in seeds if s not in yaml_seeds]
+    if extra:
+        raise ValueError(f"--seeds {extra} are not in experiment.seeds {sorted(yaml_seeds)} of the YAML")
     phase0_pt = REPO_ROOT / str(t_cfg["phase0_pt"])
     phase3b_runs_dir = REPO_ROOT / str(t_cfg["phase3b_runs_dir"])
     cache_path = cache_dir / "track3_gemma3_1b_bridge_cache.pt"

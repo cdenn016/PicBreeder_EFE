@@ -1977,8 +1977,13 @@ def evaluate_cross_family_models(
     arm_elites: dict[str, list[tuple[str, str]]],
     null_ref_texts: Sequence[str],
     cross_family_models: Sequence[dict[str, Any]],
+    *,
+    dtype: torch.dtype = torch.bfloat16,
 ) -> dict[str, Any]:
-    """Run CrossFamilyTransferAuditor on unseen Pythia-160M and GPT-2 once across all arms."""
+    """Run CrossFamilyTransferAuditor on unseen Pythia-160M and GPT-2 once across all arms.
+
+    ``dtype`` is the scorer models' dtype; the caller passes the one ``experiment.cpu_bf16`` selects.
+    """
     model_results: dict[str, Any] = {}
     null_list = list(null_ref_texts)
 
@@ -1993,7 +1998,7 @@ def evaluate_cross_family_models(
             ext_tok.pad_token = ext_tok.eos_token
         ext_tok.padding_side = "right"
         ext_model = AutoModelForCausalLM.from_pretrained(
-            m_id, dtype=torch.bfloat16, local_files_only=True
+            m_id, dtype=dtype, local_files_only=True
         ).eval()
 
         def _enc_fn(txts: Sequence[str], _m=ext_model, _t=ext_tok, _hl=h_layer) -> torch.Tensor:
@@ -3638,7 +3643,11 @@ def main() -> None:
             pos_text_set = {t for ts in cf_concept_refs.values() for t in ts}
             null_ref = [t for t in ref_texts if t not in pos_text_set][:512]
         cross_family_audits = evaluate_cross_family_models(
-            cf_concept_refs, cf_arm_elites, null_ref, cfg["audit"]["cross_family_models"]
+            cf_concept_refs,
+            cf_arm_elites,
+            null_ref,
+            cfg["audit"]["cross_family_models"],
+            dtype=torch.bfloat16 if bool(cfg["experiment"].get("cpu_bf16", True)) else torch.float32,
         )
         cross_family_audits["config_fingerprint"] = cf_fp
         atomic_write_json(cf_ckpt, cross_family_audits)

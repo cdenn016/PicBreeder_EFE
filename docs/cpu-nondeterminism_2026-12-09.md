@@ -40,3 +40,18 @@ The candidates this does not separate are unstable hardware (memory errors, or C
 ## Consequences for the experiments
 
 Every result produced on this machine is exposed, training included, since training passes through the same arithmetic and has no guard. The outcome-conditional guards in the Paper 3 and Paper 4 runners catch only corruptions large enough to cross their thresholds. Until the fault is removed, a single evaluation pass cannot be trusted at the 1e-2 level, which is above the size of the forgetting-KL and WikiText-KL values the manuscripts report for the span-confined arms. Re-running the experiments before this is resolved would reproduce the exposure.
+
+## Second machine: Google Colab, 2026-12-09
+
+The same stack (`notebooks/CPU_Determinism_Check_Colab.ipynb`) on a Colab CPU runtime: AMD EPYC 7B12, 8 logical CPUs, AVX2 without AVX-512, Linux, PyTorch `2.14.1+cpu`.
+
+| dtype | Threads | Repeat passes | Passes differing from the first | Max difference |
+|---|---|---|---|---|
+| FP32 | 1 | 76 | 0 | 0.0 |
+| FP32 | 8 | 119 | 0 | 0.0 |
+| BF16 | 1 | 11 | 0 | 0.0 |
+| BF16 | 8 | 42 | 0 | 0.0 |
+
+None of the 248 repeat passes differed from the first, bit for bit. On the workstation the same check gave 1 to 8 differing passes per 120 in both dtypes. If the workstation's true rate were the lowest observed there (about 3 in 119), the chance of seeing 0 in 248 passes is about $(1 - 3/119)^{248} \approx 0.002$.
+
+This shows the nondeterminism is not a property of PyTorch or of the computation. It is specific to the workstation or to the code path its CPU selects. It does not separate the two remaining explanations, because Colab's EPYC has no AVX-512, so the AVX-512 and AVX-512 BF16 kernels the workstation's Ryzen 9 9900X uses were never exercised there. The checks that would separate them are a memory test from outside the operating system, a run with memory and CPU boost profiles at stock, and a run on the workstation with AVX-512 disabled (for example `ATEN_CPU_CAPABILITY=avx2` and `ONEDNN_MAX_CPU_ISA=AVX2`, which timed out without output in the one earlier attempt and should be retried with more time). Until one of them resolves it, experiments should not be re-run on the workstation.
