@@ -148,6 +148,26 @@ def compute_r_exec(
     return r_exec
 
 
+def select_worst_exec(
+    exec_results: Sequence[ExecutionResult],
+    *,
+    config: ExecValidityConfig | None = None,
+) -> ExecutionResult:
+    """Return the view with the minimum per-view execution penalty ``R_exec``.
+
+    Only the execution-dependent terms of :func:`compute_r_exec` vary across views of
+    one program (length, dark-matter and NLL terms are per-candidate), so the ranking
+    uses ``compute_r_exec(exec_results, config=config)`` without those terms. Ties
+    resolve to the earliest view.
+    """
+    if not exec_results:
+        raise ValueError("select_worst_exec requires at least one ExecutionResult.")
+    per_view = compute_r_exec(list(exec_results), config=config)
+    vals = [float(v) for v in per_view.tolist()]
+    worst_i = min(range(len(vals)), key=lambda i: (vals[i], i))
+    return exec_results[worst_i]
+
+
 def sample_alpha_renaming(
     ast: ProgramAST,
     rng: random.Random,
@@ -600,7 +620,9 @@ class Track2BAlphaEoTEvaluator:
                         )
                 degen_views = [ex for ex in checked_execs if ex.is_degenerate]
                 any_degen_flags.append(bool(degen_views))
-                worst_execs.append(degen_views[0] if degen_views else vw.canonical_exec)
+                worst_execs.append(
+                    select_worst_exec(degen_views, config=self.exec_cfg) if degen_views else vw.canonical_exec
+                )
 
             r_exec_u = compute_r_exec(
                 worst_execs,

@@ -28,7 +28,7 @@ using the verified Phase-0 artifact ``outputs/p3_phase0_sanity/gemma3_1b_artifac
   - Real 48-token KV-cached grafted generation audit across 8 headline arms + Base,
     scored by unseen cross-family Pythia-160M & GPT-2 DiffMean classifiers and external ME-PPL.
   - Complete 5-seed statistics (ddof=1 SD, exact raw-float ratios, k/5 paired wins,
-    exact 2^5 sign-flip p-values, 10k paired bootstrap 95% CIs).
+    exact 2^5 sign-flip p-values, paired t 95% CIs).
   - Resumable per-seed JSON runs + Wave-2 warm-start ``.pt`` checkpoints under
     ``llm_efe_picbreeder/outputs/p3_suite_a_gemma3_1b/`` with zero path/privacy leaks.
 """
@@ -71,6 +71,7 @@ from efe_picbreeder.cppn.neat import Speciator
 from efe_picbreeder.observer.semantic_efe import zscore_1d
 from efe_picbreeder.provenance import git_commit as _shared_git_commit
 from efe_picbreeder.provenance import json_sha256
+from efe_picbreeder.stats import paired_t_interval
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     CrossFamilyTransferAuditor,
@@ -79,7 +80,6 @@ from llm_efe_picbreeder.diagnostics.compositional_ufr import (
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     exact_sign_flip_pvalue,
     lag_revisit_rate,
-    paired_bootstrap_ci,
     summarize_seeds,
 )
 from llm_efe_picbreeder.diagnostics.layerize_dag import DifferentiableDAG, LayerizedDAG
@@ -2453,15 +2453,21 @@ def run_cross_family_generation_audit(
 # ---------------------------------------------------------------------------
 
 
+def paired_t_ci95(diffs: Sequence[float]) -> tuple[float, float]:
+    r"""95% paired t interval $\bar d \pm t_{n-1,0.975}\, s_d/\sqrt{n}$; ``(nan, nan)`` if a difference is non-finite or ``n < 2``."""
+    d = [float(x) for x in diffs]
+    if len(d) < 2 or not all(math.isfinite(x) for x in d):
+        return (math.nan, math.nan)
+    return paired_t_interval(d, confidence=0.95)
+
+
 def paired_comparison(
     vals_a: Sequence[float],
     vals_b: Sequence[float],
     *,
     higher_is_better: bool = True,
-    n_bootstrap: int = 10_000,
-    seed: int = 42,
 ) -> dict[str, Any]:
-    """Complete matched-seed comparison: mean/SD (ddof=1), raw-float ratio, k/5 wins, 2^5 sign-flip p, 10k CI."""
+    """Complete matched-seed comparison: mean/SD (ddof=1), raw-float ratio, k/5 wins, 2^5 sign-flip p, paired t 95% CI."""
     a = [float(x) for x in vals_a]
     b = [float(x) for x in vals_b]
     diffs = [x - y for x, y in zip(a, b)]
@@ -2477,7 +2483,7 @@ def paired_comparison(
         ties = sum(1 for x, y in zip(a, b) if abs(x - y) <= 1e-12)
         ratio = sum_b["mean"] / sum_a["mean"] if abs(sum_a["mean"]) > 1e-12 else float("inf")
     p_two, p_one = exact_sign_flip_pvalue(diffs, higher_is_better=higher_is_better)
-    ci_lo, ci_hi = paired_bootstrap_ci(diffs, n_bootstrap=n_bootstrap, alpha=0.05, seed=seed)
+    ci_lo, ci_hi = paired_t_ci95(diffs)
     return {
         "n": len(a),
         "a_mean": sum_a["mean"],
@@ -2491,8 +2497,9 @@ def paired_comparison(
         "ties": int(ties),
         "p_two_sided": float(p_two),
         "p_one_sided": float(p_one),
-        "boot_ci95_lo": float(ci_lo),
-        "boot_ci95_hi": float(ci_hi),
+        "ci95_diff_lo": float(ci_lo),
+        "ci95_diff_hi": float(ci_hi),
+        "ci_method": "paired_t",
     }
 
 
@@ -3086,7 +3093,7 @@ def write_markdown_report(
         "",
         "## Executive Hypothesis Verdicts (`P3-H1` – `P3-H3`)",
         "",
-        f"| Hypothesis | Verdict | Key Quantitative Evidence (`n = {n_seeds}`, exact `2^{n_seeds}` sign-flip `p` & `10k` boot CI) |",
+        f"| Hypothesis | Verdict | Key Quantitative Evidence (`n = {n_seeds}`, exact `2^{n_seeds}` sign-flip `p` & paired t 95% CI) |",
         "| :---: | :---: | :--- |",
         f"| **`P3-H1`** (On-Manifold SAE-Span Safety) | **`{hyps['P3-H1']['verdict']}`** | Fluency-cond. lift vs Soft-Prompt: ratio `{hyps['P3-H1']['ufr_vs_soft_prompt_fluency_cond_lift']['raw_float_ratio']:.2f}×` (`{hyps['P3-H1']['ufr_vs_soft_prompt_fluency_cond_lift']['wins']}/{n_seeds}`, `p_two={hyps['P3-H1']['ufr_vs_soft_prompt_fluency_cond_lift']['p_two_sided']:.4f}`); WikiText-2 KL reduction vs Soft-Prompt `{hyps['P3-H1']['ufr_vs_soft_prompt_off_kl']['raw_float_ratio']:.1f}×`; `P_nat={arm_agg['ufr_efe_graft']['a_test_p_nat']['mean']:.4f}`; Pythia-160M `p_one={hyps['P3-H1']['pythia_p_one_z_gt0']:.4f}`, GPT-2 `p_one={hyps['P3-H1']['gpt2_p_one_z_gt0']:.4f}`, collapse `0.0%`. |",
         f"| **`P3-H2`** (Off-Topic Zero-Collateral) | **`{hyps['P3-H2']['verdict']}`** | WikiText-2 KL `{arm_agg['ufr_efe_graft']['a_off_wiki_kl']['mean']:.6f}` nats (`|ΔPPL_off|={arm_agg['ufr_efe_graft']['a_off_wiki_abs_delta_ppl_pct']['mean']:.3f}%`) — **`{hyps['P3-H2']['ufr_vs_static_sae_off_kl']['raw_float_ratio']:.1f}×`** lower than `static_sae_clamp` (`{hyps['P3-H2']['ufr_vs_static_sae_off_kl']['wins']}/{n_seeds}`) & **`{hyps['P3-H2']['ufr_vs_static_caa_off_kl']['raw_float_ratio']:.1f}×`** lower than `static_caa` (`{hyps['P3-H2']['ufr_vs_static_caa_off_kl']['wins']}/{n_seeds}`); CAST Pareto wins `{hyps['P3-H2']['cast_pareto_wins']}/{n_seeds}`. |",
@@ -3131,9 +3138,9 @@ def write_markdown_report(
     lines.extend(
         [
             "",
-            "## Table 3 — Paired 5-Seed Statistical Comparisons (`ddof=1`, `2^5` Sign-Flip `p`, `10k` Bootstrap 95% CI)",
+            "## Table 3 — Paired 5-Seed Statistical Comparisons (`ddof=1`, `2^5` Sign-Flip `p`, Paired t 95% CI)",
             "",
-            "| Comparison (`A vs B`, metric) | `A` Mean ± SD | `B` Mean ± SD | Raw Ratio | Paired Wins | `p_two` | `p_one` | 95% Paired Boot CI (Diff) |",
+            "| Comparison (`A vs B`, metric) | `A` Mean ± SD | `B` Mean ± SD | Raw Ratio | Paired Wins | `p_two` | `p_one` | 95% Paired t CI (Diff) |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
@@ -3162,7 +3169,7 @@ def write_markdown_report(
         lines.append(
             f"| {label} | `{st['a_mean']:.5f} ± {st['a_sd_ddof1']:.5f}` | `{st['b_mean']:.5f} ± {st['b_sd_ddof1']:.5f}` | "
             f"`{st['raw_float_ratio']:.2f}×` | `{st['wins']}/{st['n']}` | `{st['p_two_sided']:.4f}` | "
-            f"`{st['p_one_sided']:.4f}` | `[{st['boot_ci95_lo']:+.5f}, {st['boot_ci95_hi']:+.5f}]` |"
+            f"`{st['p_one_sided']:.4f}` | `[{st['ci95_diff_lo']:+.5f}, {st['ci95_diff_hi']:+.5f}]` |"
         )
 
     lines.extend(

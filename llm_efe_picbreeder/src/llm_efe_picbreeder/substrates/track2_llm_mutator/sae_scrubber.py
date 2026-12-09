@@ -175,13 +175,28 @@ is_whole_semantic_word = _is_whole_semantic_word
 
 
 def _approx_lemma(word: str) -> str:
-    """Lightweight morphological normalizer strictly for counting distinct concept lemmas."""
+    """Lightweight morphological normalizer strictly for counting distinct concept lemmas.
+
+    Removes at most one suffix, then strips one trailing ``e`` from stems of length
+    >= 4, so e-final stems collapse (``bridge``/``bridges`` -> ``bridg``;
+    ``move``/``moved``/``moving``/``moves`` -> ``mov``). The verbal suffixes
+    ``ed``/``ing``/``ings`` need a 3-character stem (4 for ``-eed`` words, so
+    ``speed`` is not cut); all other suffixes need a 4-character stem. Over-merging
+    only lowers the distinct-lemma count, which is the conservative direction for
+    the single-lemma guard.
+    """
     w = word.lower().strip()
     for suf in ("ations", "ation", "ities", "ments", "ness", "ings", "ing", "ies", "es", "ed", "ly", "s"):
-        if len(w) >= len(suf) + 4 and w.endswith(suf):
+        min_stem = 3 if suf in ("ings", "ing", "ed") else 4
+        if suf == "ed" and w.endswith("eed"):
+            min_stem = 4
+        if len(w) >= len(suf) + min_stem and w.endswith(suf):
             if suf == "ies":
                 return w[:-3] + "y"
-            return w[: -len(suf)]
+            w = w[: -len(suf)]
+            break
+    if len(w) >= 4 and w.endswith("e"):
+        w = w[:-1]
     return w
 
 

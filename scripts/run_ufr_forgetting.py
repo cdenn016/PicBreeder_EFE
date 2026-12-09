@@ -129,7 +129,11 @@ def load_winner_from_run(
                     break
 
     if winner is None:
-        winner = population[0]
+        raise RuntimeError(
+            f"Could not identify the lineage winner for {ckpt_path}: lineage.json is missing or empty, "
+            f"or its top genome_id is not in the checkpoint population. Refusing to substitute "
+            f"population[0]."
+        )
 
     meta = {
         "run_dir": str(run_dir.relative_to(ROOT)),

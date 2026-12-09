@@ -58,6 +58,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = PKG_ROOT / "outputs" / "phase0_sanity"
 
+
+def to_repo_rel_posix(path: Path) -> str:
+    """Return the repo-relative POSIX path when ``path`` lies under the repo, else the absolute POSIX path."""
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(REPO_ROOT.resolve()).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
 # ---------------------------------------------------------------------------
 # Gate 2 Benchmarks: 8 Structured Semantic Concepts vs. 4 Degeneracy Traps
 # ---------------------------------------------------------------------------
@@ -1333,7 +1343,7 @@ def main() -> None:
             )
             tiers_results.append(tier1)
             if art_path is not None and art_path.exists():
-                artifacts_rel_path = art_path.relative_to(REPO_ROOT).as_posix()
+                artifacts_rel_path = to_repo_rel_posix(art_path)
 
     # Always benchmark the ungated Tier-1 Gemma Scope 2 L17 16k SAE weights directly
     standalone_gs2: dict[str, Any] | None = None
@@ -1350,8 +1360,8 @@ def main() -> None:
     summary_path = out_dir / "summary.json"
     report_path = out_dir / "PHASE0_SANITY_REPORT.md"
     output_files: dict[str, str] = {
-        "summary_json": summary_path.relative_to(REPO_ROOT).as_posix(),
-        "report_md": report_path.relative_to(REPO_ROOT).as_posix(),
+        "summary_json": to_repo_rel_posix(summary_path),
+        "report_md": to_repo_rel_posix(report_path),
     }
     if artifacts_rel_path is not None:
         output_files["whitening_and_concepts_pt"] = artifacts_rel_path

@@ -736,7 +736,8 @@ def _train_dense_dag_fullbatch(
         "psnr": float(best_psnr),
         "r2": float(best_r2),
         "mse": float(best_mse),
-        "parity_reached": bool(best_r2 >= 0.99 or best_psnr >= 38.0),
+        # Both criteria must hold, matching the AND used by the restart/polish stop tests.
+        "parity_reached": bool(best_r2 >= 0.99 and best_psnr >= 38.0),
         "steps_run": int(best_steps_run),
         "restarts_used": int(restarts_used),
         "num_parameters": sum(int(p.numel()) for p in best_model.parameters()),

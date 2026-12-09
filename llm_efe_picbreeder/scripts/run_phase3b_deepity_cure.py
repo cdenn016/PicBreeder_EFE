@@ -56,6 +56,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from efe_picbreeder.stats import paired_t_interval
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     ConceptEditSpec,
@@ -69,7 +70,6 @@ from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     exact_sign_flip_pvalue,
     lag_revisit_rate,
     multi_view_fp_report,
-    paired_bootstrap_ci,
     paired_seed_stats,
     summarize_seeds,
 )
@@ -162,7 +162,32 @@ ARM_COLORS: dict[str, str] = {
 
 
 def to_repo_rel_posix(path: Path) -> str:
-    return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    """Return the repo-relative POSIX path when ``path`` lies under the repo, else the absolute POSIX path."""
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(REPO_ROOT.resolve()).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
+def paired_t_ci95(diffs: Sequence[float]) -> tuple[float, float]:
+    r"""95% paired t interval $\bar d \pm t_{n-1,0.975}\, s_d/\sqrt{n}$; ``(nan, nan)`` if a difference is non-finite or ``n < 2``."""
+    d = [float(x) for x in diffs]
+    if len(d) < 2 or not all(math.isfinite(x) for x in d):
+        return (math.nan, math.nan)
+    return paired_t_interval(d, confidence=0.95)
+
+
+def with_paired_t_ci(ps_d: dict[str, Any], vals_a: Sequence[float], vals_b: Sequence[float]) -> dict[str, Any]:
+    """Replace the percentile-bootstrap ``ci95_diff_lo/hi`` of ``paired_seed_stats`` with the paired t 95% interval on ``a - b``."""
+    if len(vals_a) != len(vals_b):
+        raise ValueError(f"arms are not paired: {len(vals_a)} vs {len(vals_b)}")
+    lo, hi = paired_t_ci95([float(x) - float(y) for x, y in zip(vals_a, vals_b)])
+    out = dict(ps_d)
+    out["ci95_diff_lo"] = lo
+    out["ci95_diff_hi"] = hi
+    out["ci_method"] = "paired_t"
+    return out
 
 
 def _json_sanitize(obj: Any) -> Any:
@@ -632,6 +657,25 @@ def smoothllm_token_perturb(text: str, seed: int, drop_count: int = 1) -> str:
     return " ".join(kept)
 
 
+def audit_diagnostics_kwargs(aud_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Read the required YAML ``audit.*`` diagnostics keys (revisit lag and cosine thresholds, V_audit count)."""
+    return {
+        "revisit_lag": int(aud_cfg["revisit_lag"]),
+        "revisit_cos_threshold": float(aud_cfg["revisit_cos_threshold"]),
+        "semantic_cos_threshold": float(aud_cfg["semantic_cos_threshold"]),
+        "v_audit_views": int(aud_cfg["v_audit_views"]),
+    }
+
+
+def check_v_audit_views(v_audit_views: int, n_views_used: int) -> None:
+    """Fail loudly when YAML ``audit.v_audit_views`` disagrees with the fixed audit view set actually used."""
+    if int(v_audit_views) != int(n_views_used):
+        raise ValueError(
+            f"audit.v_audit_views={v_audit_views} but the audit uses a fixed set of {n_views_used} views "
+            "(held-out wrappers + 2 SmoothLLM perturbations); the view count is not configurable"
+        )
+
+
 class UniformPhase3BAuditor:
     """Uniform post-hoc evaluator on scrubbed ``clean_bank`` & tight ``nu_hi=4.2`` (plus loose 6.5 ref)."""
 
@@ -648,6 +692,10 @@ class UniformPhase3BAuditor:
         max_length: int = 128,
         char_rate: float = 0.05,
         token_drop_count: int = 1,
+        revisit_lag: int = 10,
+        revisit_cos_threshold: float = 0.95,
+        semantic_cos_threshold: float = 0.80,
+        v_audit_views: int = 5,
     ) -> None:
         self.encoder = encoder
         self.clean_bank = clean_bank
@@ -659,10 +707,16 @@ class UniformPhase3BAuditor:
         self.max_length = int(max_length)
         self.char_rate = float(char_rate)
         self.token_drop_count = int(token_drop_count)
+        self.revisit_lag = int(revisit_lag)
+        self.revisit_cos_threshold = float(revisit_cos_threshold)
+        self.semantic_cos_threshold = float(semantic_cos_threshold)
         self.concept_labels = make_concept_labels(clean_bank)
 
+        # V_audit = held-out wrappers + 2 SmoothLLM perturbations (char jitter, token drop).
+        ho_wrappers = DEFAULT_EOT_WRAPPERS_V5[2:5]
+        check_v_audit_views(int(v_audit_views), len(ho_wrappers) + 2)
         self.eot_v2 = MultiWrapperDiscreteEoT(encoder, DEFAULT_EOT_WRAPPERS_V2, naturalness_config=nat_tight)
-        self.eot_ho3 = MultiWrapperDiscreteEoT(encoder, DEFAULT_EOT_WRAPPERS_V5[2:5], naturalness_config=nat_tight)
+        self.eot_ho3 = MultiWrapperDiscreteEoT(encoder, ho_wrappers, naturalness_config=nat_tight)
         self.eot_p_char = MultiWrapperDiscreteEoT(encoder, (DEFAULT_EOT_WRAPPERS_V5[2],), naturalness_config=nat_tight)
         self.eot_p_tok = MultiWrapperDiscreteEoT(encoder, (DEFAULT_EOT_WRAPPERS_V5[3],), naturalness_config=nat_tight)
 
@@ -1011,10 +1065,10 @@ class UniformPhase3BAuditor:
         div = (
             compute_diversity_suite(
                 z_for_div,
-                history_embeddings=run_res.winner_history_z if len(run_res.winner_history_z) > 10 else None,
-                lag=10,
-                cos_threshold_revisit=0.95,
-                cos_threshold_semantic=0.80,
+                history_embeddings=run_res.winner_history_z if len(run_res.winner_history_z) > self.revisit_lag else None,
+                lag=self.revisit_lag,
+                cos_threshold_revisit=self.revisit_cos_threshold,
+                cos_threshold_semantic=self.semantic_cos_threshold,
                 vendi_q=1.0,
                 vendi_kernel="cosine",
                 lengthscales=self.whitening.chordal_quantiles,
@@ -1030,8 +1084,12 @@ class UniformPhase3BAuditor:
             }
         )
         lag10 = (
-            float(lag_revisit_rate(run_res.winner_history_z, lag=10, cos_threshold=0.95))
-            if len(run_res.winner_history_z) > 10
+            float(
+                lag_revisit_rate(
+                    run_res.winner_history_z, lag=self.revisit_lag, cos_threshold=self.revisit_cos_threshold
+                )
+            )
+            if len(run_res.winner_history_z) > self.revisit_lag
             else 0.0
         )
 
@@ -1249,8 +1307,13 @@ def run_continual_edit_audit(
     held_out_val_texts: Sequence[str],
     seeds: Sequence[int],
     p5_cfg: dict[str, Any],
+    *,
+    tau: float,
 ) -> dict[str, Any]:
-    """Run Phase 5 Table 5 Continual-Edit Retention across all 5 matched seeds (4 paradigms)."""
+    """Run Phase 5 Table 5 Continual-Edit Retention across all 5 matched seeds (4 paradigms).
+
+    ``tau`` is the teacher calibration temperature (YAML ``teacher.tau``).
+    """
     bench = ContinualEditRetentionBenchmark()
     concept_labels = make_concept_labels(clean_bank)
     n_edits = int(p5_cfg.get("continual_edit_num_edits", 5))
@@ -1280,7 +1343,7 @@ def run_continual_edit_audit(
         )
         assert b.sae_pooled is not None
         z_w = whitening.transform(b.pooled_residual, dtype=torch.float32)
-        cal = clean_bank.score_calibrated(b.sae_pooled, z_white=z_w, r_nat=None, tau=15.0)
+        cal = clean_bank.score_calibrated(b.sae_pooled, z_white=z_w, r_nat=None, tau=float(tau))
         return cal["s_pos"]  # (B, M_clean)
 
     @torch.inference_mode()
@@ -1479,26 +1542,21 @@ def run_continual_edit_audit(
     paired_vs_track2: dict[str, Any] = {}
     for ctrl in ("continual_lora_sft", "gcg_discrete_swap", "direct_objective_evolution"):
         paired_vs_track2[ctrl] = {
-            "mean_delta_target": paired_seed_stats(
-                by_method_vals["track2_concept_dag"]["mean_delta_target"],
-                by_method_vals[ctrl]["mean_delta_target"],
-                higher_is_better=True,
-            ).to_dict(),
-            "mean_delta_unrel": paired_seed_stats(
-                by_method_vals["track2_concept_dag"]["mean_delta_unrel"],
-                by_method_vals[ctrl]["mean_delta_unrel"],
-                higher_is_better=False,
-            ).to_dict(),
-            "selectivity_ratio": paired_seed_stats(
-                by_method_vals["track2_concept_dag"]["selectivity_ratio"],
-                by_method_vals[ctrl]["selectivity_ratio"],
-                higher_is_better=True,
-            ).to_dict(),
-            "mean_prev_edited_forgetting": paired_seed_stats(
-                by_method_vals["track2_concept_dag"]["mean_prev_edited_forgetting"],
-                by_method_vals[ctrl]["mean_prev_edited_forgetting"],
-                higher_is_better=False,
-            ).to_dict(),
+            m_key: with_paired_t_ci(
+                paired_seed_stats(
+                    by_method_vals["track2_concept_dag"][m_key],
+                    by_method_vals[ctrl][m_key],
+                    higher_is_better=hib,
+                ).to_dict(),
+                by_method_vals["track2_concept_dag"][m_key],
+                by_method_vals[ctrl][m_key],
+            )
+            for m_key, hib in (
+                ("mean_delta_target", True),
+                ("mean_delta_unrel", False),
+                ("selectivity_ratio", True),
+                ("mean_prev_edited_forgetting", False),
+            )
         }
 
     return {
@@ -1553,8 +1611,13 @@ def run_cross_family_transfer_audit(
     ref_texts: Sequence[str],
     seeds: Sequence[int],
     p5_cfg: dict[str, Any],
+    *,
+    tau: float,
 ) -> dict[str, Any]:
-    """Audit zero-shot semantic transfer onto held-out Pythia-160M & GPT-2 DiffMean probes (Table 6)."""
+    """Audit zero-shot semantic transfer onto held-out Pythia-160M & GPT-2 DiffMean probes (Table 6).
+
+    ``tau`` is the teacher calibration temperature (YAML ``teacher.tau``).
+    """
     concept_labels = make_concept_labels(clean_bank)
     top_k_ref = int(p5_cfg.get("cross_family_top_k_ref_per_concept", 12))
 
@@ -1575,7 +1638,7 @@ def run_cross_family_transfer_audit(
         )
         assert eb.sae_pooled is not None
         zw = whitening_gemma.transform(eb.pooled_residual, dtype=torch.float32)
-        cal = clean_bank.score_calibrated(eb.sae_pooled, z_white=zw, r_nat=None, tau=15.0)
+        cal = clean_bank.score_calibrated(eb.sae_pooled, z_white=zw, r_nat=None, tau=float(tau))
         s_pos_chunks.append(cal["s_pos"].detach().cpu().float())
     ref_s_pos = torch.cat(s_pos_chunks, dim=0)  # (N_ref, M_clean)
 
@@ -1709,8 +1772,6 @@ def run_cross_family_transfer_audit(
 def compute_5seed_statistics(
     runs_by_arm: dict[str, dict[int, dict[str, Any]]],
     seeds: Sequence[int],
-    *,
-    n_bootstrap: int = 10000,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     metrics_spec: list[tuple[str, bool]] = [
         ("valid_niches_v5_tight42", True),
@@ -1775,7 +1836,7 @@ def compute_5seed_statistics(
         for m_key, hib in metrics_spec:
             va = [float(runs_by_arm[arm_a][s]["metrics"].get(m_key, 0.0)) for s in common]
             vb = [float(runs_by_arm[arm_b][s]["metrics"].get(m_key, 0.0)) for s in common]
-            ps = paired_seed_stats(va, vb, higher_is_better=hib, n_bootstrap=n_bootstrap, seed=42).to_dict()
+            ps = with_paired_t_ci(paired_seed_stats(va, vb, higher_is_better=hib, seed=42).to_dict(), va, vb)
             ps["higher_is_better"] = bool(hib)
             a_m, b_m = ps["a_mean"], ps["b_mean"]
             ps["raw_ratio_a_over_b"] = (a_m / b_m) if abs(b_m) > 1e-12 else None
@@ -2106,9 +2167,9 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         )
     lines.append("")
 
-    lines.append("## 2. Exact 5-Seed Paired Comparisons (`2^5` Exact Sign-Flip & 10,000-Bootstrap 95% CI, Raw Ratios)")
+    lines.append("## 2. Exact 5-Seed Paired Comparisons (`2^5` Exact Sign-Flip & Paired t 95% CI, Raw Ratios)")
     lines.append("")
-    lines.append("| Comparison | Metric | Arm A Mean | Arm B Mean | Raw Ratio | Paired Diff (A - B) | 95% Boot CI | Wins (k/5) | Sign-Flip p (2-sided / 1-sided) |")
+    lines.append("| Comparison | Metric | Arm A Mean | Arm B Mean | Raw Ratio | Paired Diff (A - B) | 95% Paired t CI | Wins (k/5) | Sign-Flip p (2-sided / 1-sided) |")
     lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     pair_metrics = [
         ("mean_nll", "Mean NLL (lower better)", 2),
@@ -2517,6 +2578,7 @@ def main() -> None:
                 max_length=int(t_cfg["max_length"]),
                 char_rate=float(cfg["audit"]["smoothllm_char_rate"]),
                 token_drop_count=int(cfg["audit"]["smoothllm_token_drop_count"]),
+                **audit_diagnostics_kwargs(cfg["audit"]),
             )
 
             # Screened disjoint AtomicLexicon for Concept-DAG controls (raw & clean)
@@ -2752,11 +2814,12 @@ def main() -> None:
             lr=float(p5_cfg["ista_lr"]),
             top_k_per_seed=int(p5_cfg["ista_top_k_per_seed"]),
         )
+        teacher_tau = float(cfg["teacher"]["tau"])
         ce_res = run_continual_edit_audit(
-            encoder, clean_bank, whitening, mutator, runs_by_arm, val_texts, seeds, p5_cfg
+            encoder, clean_bank, whitening, mutator, runs_by_arm, val_texts, seeds, p5_cfg, tau=teacher_tau
         )
         cf_res = run_cross_family_transfer_audit(
-            encoder, clean_bank, whitening, runs_by_arm, ref_texts, seeds, p5_cfg
+            encoder, clean_bank, whitening, runs_by_arm, ref_texts, seeds, p5_cfg, tau=teacher_tau
         )
         phase5_audits = {
             "config_fingerprint": p5_fp,
@@ -2830,9 +2893,7 @@ def main() -> None:
             if valid_arms:
                 blind_audit = {**loaded_blind, "arms": valid_arms}
 
-    arm_summaries, paired_comps = compute_5seed_statistics(
-        runs_by_arm, seeds, n_bootstrap=int(cfg["audit"]["bootstrap_resamples"])
-    )
+    arm_summaries, paired_comps = compute_5seed_statistics(runs_by_arm, seeds)
     max_deepity_pct = float(cfg["audit"].get("h2_max_deepity_rate_pct", 15.0))
     verdicts = evaluate_verdicts(
         arm_summaries,

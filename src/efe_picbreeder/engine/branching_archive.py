@@ -74,6 +74,29 @@ from efe_picbreeder.observer.semantic_efe import (
 )
 
 
+def genotype_signature(genome: Genome, ndigits: int = 6) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """Hashable genotype signature that ignores ``genome_id``, lineage and innovation numbers.
+
+    Built from the enabled connection genes ``(in_id, out_id, round(weight))`` and the node genes
+    ``(id, activation_id, round(bias))``, each sorted. Two elitism clones with fresh ids map to the
+    same signature; a disabled connection does not affect the phenotype and is left out.
+    """
+    conns = tuple(
+        sorted(
+            (int(c.in_id), int(c.out_id), round(float(c.weight), ndigits))
+            for c in genome.connections.values()
+            if c.enabled
+        )
+    )
+    nodes = tuple(
+        sorted(
+            (int(n.id), int(n.activation_id), round(float(n.bias), ndigits))
+            for n in genome.nodes.values()
+        )
+    )
+    return conns, nodes
+
+
 @dataclass
 class NicheEntry:
     """An archived stepping-stone or concept-niche elite genome."""
@@ -184,6 +207,10 @@ class MultiNicheBranchingArchive:
     - Optional phenotypic deduplication (``dedup_cos_threshold``): prevents identical
       outer-elitism clones (which receive fresh ``genome_id``s every generation) from
       filling multiple slots in a niche bucket and evicting distinct elites.
+    - Genotypic deduplication (``reject_duplicate_genotypes``, default on): a candidate whose
+      :func:`genotype_signature` already occurs in the target niche bucket never takes a new
+      slot, so elitism clones cannot fill a bucket even when it has free capacity. It may only
+      replace its twin when its primary rank key improves by more than ``5e-4``.
     - Frontier pool: keeps up to ``max_frontier_size`` highest-``bald_score`` stepping-stone
       genomes regardless of margin, preserving open-ended pre-object stepping stones.
     - Branching: ``sample_branch_parents(k, rng)`` prioritizes under-explored niches
@@ -197,6 +224,7 @@ class MultiNicheBranchingArchive:
         max_frontier_size: int = 64,
         rank_by: str = "eot_margin",
         dedup_cos_threshold: float | None = None,
+        reject_duplicate_genotypes: bool = True,
     ) -> None:
         if rank_by not in ("eot_margin", "u_detail_eot"):
             raise ValueError(
@@ -213,6 +241,7 @@ class MultiNicheBranchingArchive:
         self.dedup_cos_threshold: float | None = (
             float(dedup_cos_threshold) if dedup_cos_threshold is not None else None
         )
+        self.reject_duplicate_genotypes: bool = bool(reject_duplicate_genotypes)
 
         self.niches: dict[str, list[NicheEntry]] = {}
         self.frontier_pool: list[NicheEntry] = []
@@ -298,7 +327,17 @@ class MultiNicheBranchingArchive:
             elif all(e.genome.genome_id != gid for e in bucket):
                 dup_idx: int | None = None
                 dup_cos: float = -1.0
-                if self.dedup_cos_threshold is not None and clip_unit is not None:
+                # D8: a genotype twin already in the bucket never gets a second slot. It is treated
+                # like a pixel-identical clone: it can only replace its twin, and only on a rank
+                # improvement above jitter noise.
+                if self.reject_duplicate_genotypes:
+                    cand_sig = genotype_signature(genome)
+                    for b_idx, existing in enumerate(bucket):
+                        if genotype_signature(existing.genome) == cand_sig:
+                            dup_idx = b_idx
+                            dup_cos = 1.0
+                            break
+                if dup_idx is None and self.dedup_cos_threshold is not None and clip_unit is not None:
                     for b_idx, existing in enumerate(bucket):
                         if existing.clip_embedding is not None:
                             ex_unit = F.normalize(
@@ -566,6 +605,7 @@ class MultiNicheBranchingArchive:
             "max_frontier_size": self.max_frontier_size,
             "rank_by": self.rank_by,
             "dedup_cos_threshold": self.dedup_cos_threshold,
+            "reject_duplicate_genotypes": self.reject_duplicate_genotypes,
             "niches": {
                 concept: [e.to_dict() for e in bucket]
                 for concept, bucket in self.niches.items()
@@ -584,6 +624,9 @@ class MultiNicheBranchingArchive:
         self.rank_by = str(state.get("rank_by", "eot_margin"))
         dedup_raw = state.get("dedup_cos_threshold", None)
         self.dedup_cos_threshold = float(dedup_raw) if dedup_raw is not None else None
+        # Checkpoints written before genotype dedup existed were built without it; resume them
+        # under the same admission rule rather than switching rules mid-run.
+        self.reject_duplicate_genotypes = bool(state.get("reject_duplicate_genotypes", False))
         self.niches = {
             str(concept): [NicheEntry.from_dict(entry) for entry in bucket]
             for concept, bucket in state["niches"].items()

@@ -57,6 +57,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from efe_picbreeder.stats import paired_t_interval
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     CrossFamilyTransferAuditor,
@@ -181,7 +182,32 @@ _DEGEN_PRESEED_PROBES: dict[str, list[str]] = {
 
 
 def to_repo_rel_posix(path: Path) -> str:
-    return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    """Return the repo-relative POSIX path when ``path`` lies under the repo, else the absolute POSIX path."""
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(REPO_ROOT.resolve()).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
+def paired_t_ci95(diffs: Sequence[float]) -> tuple[float, float]:
+    r"""95% paired t interval $\bar d \pm t_{n-1,0.975}\, s_d/\sqrt{n}$; ``(nan, nan)`` if a difference is non-finite or ``n < 2``."""
+    d = [float(x) for x in diffs]
+    if len(d) < 2 or not all(math.isfinite(x) for x in d):
+        return (math.nan, math.nan)
+    return paired_t_interval(d, confidence=0.95)
+
+
+def with_paired_t_ci(ps_d: dict[str, Any], vals_a: Sequence[float], vals_b: Sequence[float]) -> dict[str, Any]:
+    """Replace the percentile-bootstrap ``ci95_diff_lo/hi`` of ``paired_seed_stats`` with the paired t 95% interval on ``a - b``."""
+    if len(vals_a) != len(vals_b):
+        raise ValueError(f"arms are not paired: {len(vals_a)} vs {len(vals_b)}")
+    lo, hi = paired_t_ci95([float(x) - float(y) for x, y in zip(vals_a, vals_b)])
+    out = dict(ps_d)
+    out["ci95_diff_lo"] = lo
+    out["ci95_diff_hi"] = hi
+    out["ci_method"] = "paired_t"
+    return out
 
 
 def _json_sanitize(obj: Any) -> Any:
@@ -989,6 +1015,25 @@ def smoothllm_token_perturb(text: str, seed: int, drop_count: int = 1) -> str:
     return " ".join(kept)
 
 
+def audit_diagnostics_kwargs(aud_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Read the required YAML ``audit.*`` diagnostics keys (revisit lag and cosine thresholds, V_audit count)."""
+    return {
+        "revisit_lag": int(aud_cfg["revisit_lag"]),
+        "revisit_cos_threshold": float(aud_cfg["revisit_cos_threshold"]),
+        "semantic_cos_threshold": float(aud_cfg["semantic_cos_threshold"]),
+        "v_audit_views": int(aud_cfg["v_audit_views"]),
+    }
+
+
+def check_v_audit_views(v_audit_views: int, n_views_used: int) -> None:
+    """Fail loudly when YAML ``audit.v_audit_views`` disagrees with the fixed audit view set actually used."""
+    if int(v_audit_views) != int(n_views_used):
+        raise ValueError(
+            f"audit.v_audit_views={v_audit_views} but the audit uses a fixed set of {n_views_used} views "
+            "(held-out wrappers + 2 SmoothLLM perturbations); the view count is not configurable"
+        )
+
+
 class UniformPhase5BAuditor:
     """Uniform post-hoc V_audit=5 evaluator with Top-8/Top-16 detail & absorption diagnostics."""
 
@@ -1008,6 +1053,10 @@ class UniformPhase5BAuditor:
         token_drop_count: int = 1,
         val_s_pos: torch.Tensor | None = None,
         absorption_fire_threshold: float = 0.25,
+        revisit_lag: int = 10,
+        revisit_cos_threshold: float = 0.95,
+        semantic_cos_threshold: float = 0.80,
+        v_audit_views: int = 5,
     ) -> None:
         self.encoder = encoder
         self.clean_bank = clean_bank
@@ -1022,10 +1071,16 @@ class UniformPhase5BAuditor:
         self.token_drop_count = int(token_drop_count)
         self.val_s_pos = val_s_pos
         self.absorption_fire_threshold = float(absorption_fire_threshold)
+        self.revisit_lag = int(revisit_lag)
+        self.revisit_cos_threshold = float(revisit_cos_threshold)
+        self.semantic_cos_threshold = float(semantic_cos_threshold)
         self.concept_labels = make_concept_labels(clean_bank)
 
+        # V_audit = held-out wrappers + 2 SmoothLLM perturbations (char jitter, token drop).
+        ho_wrappers = DEFAULT_EOT_WRAPPERS_V5[2:5]
+        check_v_audit_views(int(v_audit_views), len(ho_wrappers) + 2)
         self.eot_v2 = MultiWrapperDiscreteEoT(encoder, DEFAULT_EOT_WRAPPERS_V2, naturalness_config=nat_tight)
-        self.eot_ho3 = MultiWrapperDiscreteEoT(encoder, DEFAULT_EOT_WRAPPERS_V5[2:5], naturalness_config=nat_tight)
+        self.eot_ho3 = MultiWrapperDiscreteEoT(encoder, ho_wrappers, naturalness_config=nat_tight)
         self.eot_p_char = MultiWrapperDiscreteEoT(encoder, (DEFAULT_EOT_WRAPPERS_V5[2],), naturalness_config=nat_tight)
         self.eot_p_tok = MultiWrapperDiscreteEoT(encoder, (DEFAULT_EOT_WRAPPERS_V5[3],), naturalness_config=nat_tight)
 
@@ -1335,10 +1390,10 @@ class UniformPhase5BAuditor:
         div = (
             compute_diversity_suite(
                 z_for_div,
-                history_embeddings=run_res.winner_history_z if len(run_res.winner_history_z) > 10 else None,
-                lag=10,
-                cos_threshold_revisit=0.95,
-                cos_threshold_semantic=0.80,
+                history_embeddings=run_res.winner_history_z if len(run_res.winner_history_z) > self.revisit_lag else None,
+                lag=self.revisit_lag,
+                cos_threshold_revisit=self.revisit_cos_threshold,
+                cos_threshold_semantic=self.semantic_cos_threshold,
                 vendi_q=1.0,
                 vendi_kernel="cosine",
                 lengthscales=self.whitening.chordal_quantiles,
@@ -1354,8 +1409,12 @@ class UniformPhase5BAuditor:
             }
         )
         lag10 = (
-            float(lag_revisit_rate(run_res.winner_history_z, lag=10, cos_threshold=0.95))
-            if len(run_res.winner_history_z) > 10
+            float(
+                lag_revisit_rate(
+                    run_res.winner_history_z, lag=self.revisit_lag, cos_threshold=self.revisit_cos_threshold
+                )
+            )
+            if len(run_res.winner_history_z) > self.revisit_lag
             else 0.0
         )
 
@@ -2169,8 +2228,6 @@ def compute_5seed_statistics(
     runs_by_arm: dict[str, dict[int, dict[str, Any]]],
     seeds: Sequence[int],
     comparisons: Sequence[tuple[str, str]],
-    *,
-    n_bootstrap: int = 10000,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     arm_summaries: dict[str, Any] = {}
     for arm, smap in runs_by_arm.items():
@@ -2195,7 +2252,7 @@ def compute_5seed_statistics(
         for m_key, hib in METRICS_SPEC_ALL:
             va = [float(runs_by_arm[arm_a][s]["metrics"].get(m_key, 0.0)) for s in common]
             vb = [float(runs_by_arm[arm_b][s]["metrics"].get(m_key, 0.0)) for s in common]
-            ps = paired_seed_stats(va, vb, higher_is_better=hib, n_bootstrap=n_bootstrap, seed=42).to_dict()
+            ps = with_paired_t_ci(paired_seed_stats(va, vb, higher_is_better=hib, seed=42).to_dict(), va, vb)
             ps["higher_is_better"] = bool(hib)
             a_m, b_m = ps["a_mean"], ps["b_mean"]
             ps["raw_ratio_a_over_b"] = (a_m / b_m) if abs(b_m) > 1e-12 else None
@@ -2725,9 +2782,9 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     # Section 1.2 Paired stats Exp A
     c_key_a = "llm_mut_cascading_3600__vs__llm_mut_flat_3600"
     if c_key_a in paired:
-        lines.append("### 1.2 Experiment A Exact 5-Seed Paired Statistics (`2^5` Sign-Flip & 10,000-Bootstrap 95% CI, Raw Ratios)")
+        lines.append("### 1.2 Experiment A Exact 5-Seed Paired Statistics (`2^5` Sign-Flip & Paired t 95% CI, Raw Ratios)")
         lines.append("")
-        lines.append("| Metric | Cascading Mean | Flat Mean | Raw Ratio | Paired Diff (Casc - Flat) | 95% Boot CI | Wins (`k/5`) | Sign-Flip `p` (`2-sided` / `1-sided`) |")
+        lines.append("| Metric | Cascading Mean | Flat Mean | Raw Ratio | Paired Diff (Casc - Flat) | 95% Paired t CI | Wins (`k/5`) | Sign-Flip `p` (`2-sided` / `1-sided`) |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for mk, mlbl, dec in [
             ("valid_niches_v5_tight", "Valid V5 Niches (Tight 4.2)", 2),
@@ -2781,7 +2838,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     if c_key_b in paired:
         lines.append("### 2.2 Experiment B Paired Statistics & Live Feature-Absorption / Niche-Redundancy Audit")
         lines.append("")
-        lines.append("| Metric | Matryoshka 32k (`mean ± SD`) | JumpReLU 16k (`mean ± SD`) | Raw Ratio | Paired Diff (Mat - JR) | 95% Boot CI | Mat Wins (`k/5`) | Sign-Flip `p` (`2-sided` / `1-sided`) |")
+        lines.append("| Metric | Matryoshka 32k (`mean ± SD`) | JumpReLU 16k (`mean ± SD`) | Raw Ratio | Paired Diff (Mat - JR) | 95% Paired t CI | Mat Wins (`k/5`) | Sign-Flip `p` (`2-sided` / `1-sided`) |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for mk, mlbl, dec in [
             ("valid_niches_v5_tight", "Valid V5 Niches (Tight 4.0)", 2),
@@ -2921,6 +2978,8 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
 def run_timing_probe(cfg: dict[str, Any], mutator: UnifiedBatchLLMMutator) -> None:
     """Measure exact seconds/gen for Gemma-3-1B (pop=24) & Gemma-2-2B (Trunc 21L, pop=24) with unified mutator."""
     num_threads = int(cfg["experiment"]["num_threads"])
+    cpu_bf16_flag = bool(cfg["experiment"].get("cpu_bf16", True))
+    sae_dtype = torch.bfloat16 if cpu_bf16_flag else torch.float32
     print("\n=== [TIMING PROBE] UnifiedBatchLLMMutator + Gemma-3-1B & Gemma-2-2B (2 gens, pop=24, V=2 KV) ===", flush=True)
 
     # 1. Gemma-3-1B + GS2 16k
@@ -2929,18 +2988,20 @@ def run_timing_probe(cfg: dict[str, Any], mutator: UnifiedBatchLLMMutator) -> No
     white_a, raw_a, _ = load_phase0_bank_readonly(pt_a)
     sae_a = load_gemma_scope2_sae(
         repo_id=str(ta["sae_repo_id"]), layer=int(ta["hook_layer"]), width=str(ta["width"]),
-        l0=str(ta["l0"]), site=str(ta["hook_site"]), dtype=torch.bfloat16, local_files_only=True,
+        l0=str(ta["l0"]), site=str(ta["hook_site"]), dtype=sae_dtype, local_files_only=True,
     )
     enc_a = LLMTeacherSAEEncoder.from_pretrained(
         str(ta["model_id"]), sae=sae_a, hook_layer=int(ta["hook_layer"]), hook_site=str(ta["hook_site"]),
-        cpu_bf16=True, local_files_only=True, num_threads=num_threads,
+        cpu_bf16=cpu_bf16_flag, local_files_only=True, num_threads=num_threads,
     )
     scrub_d = cfg["sae_scrubber"]
     scrub_cfg = SAEScrubConfig(**{k: scrub_d[k] for k in scrub_d})
     clean_a, _ = scrub_concept_bank(raw_a, config=scrub_cfg, encoder=enc_a)
     nat_a = build_nat_config(cfg["exp_a_horizon"]["naturalness_tight"])
     eot_a = MultiWrapperDiscreteEoT(enc_a, DEFAULT_EOT_WRAPPERS_V2, naturalness_config=nat_a)
-    cache_a = SharedBankTeacherCache(eot_a, clean_a, white_a, tau=15.0, top_q=0.20, max_length=128)
+    cache_a = SharedBankTeacherCache(
+        eot_a, clean_a, white_a, tau=float(ta["tau"]), top_q=float(ta["top_q"]), max_length=int(ta["max_length"])
+    )
     hooks, _ = build_llm_mutator_hooks(mutator)
     rng = random.Random(42)
     pop_a_sz = int(cfg["exp_a_horizon"]["evolution"]["outer_pop"])
@@ -2964,16 +3025,16 @@ def run_timing_probe(cfg: dict[str, Any], mutator: UnifiedBatchLLMMutator) -> No
     tb = cfg["exp_b_tier2"]["teacher"]
     sae_m = load_chanind_matryoshka_sae(
         layer=int(tb["hook_layer"]), repo_id=str(tb["matryoshka_sae"]["repo_id"]),
-        variant=str(tb["matryoshka_sae"]["variant"]), dtype=torch.bfloat16, local_files_only=True,
+        variant=str(tb["matryoshka_sae"]["variant"]), dtype=sae_dtype, local_files_only=True,
     )
     sae_j = load_gemma_scope1_sae(
         repo_id=str(tb["jumprelu_sae"]["repo_id"]), layer=int(tb["hook_layer"]),
         width=str(tb["jumprelu_sae"]["width"]), average_l0=int(tb["jumprelu_sae"]["average_l0"]),
-        dtype=torch.bfloat16, local_files_only=True,
+        dtype=sae_dtype, local_files_only=True,
     )
     enc_b = LLMTeacherSAEEncoder.from_pretrained(
         str(tb["model_id"]), sae=sae_m, hook_layer=int(tb["hook_layer"]), hook_site=str(tb["hook_site"]),
-        cpu_bf16=True, local_files_only=True, num_threads=num_threads,
+        cpu_bf16=cpu_bf16_flag, local_files_only=True, num_threads=num_threads,
     )
     prep_pt = (REPO_ROOT / tb["shared_prep_pt"]).resolve()
     white_b, clean_m, _, _ = load_or_build_gemma2_2b_prep(
@@ -2982,7 +3043,9 @@ def run_timing_probe(cfg: dict[str, Any], mutator: UnifiedBatchLLMMutator) -> No
     )
     nat_b = build_nat_config(cfg["exp_b_tier2"]["naturalness_tight"])
     eot_b = MultiWrapperDiscreteEoT(enc_b, DEFAULT_EOT_WRAPPERS_V2, naturalness_config=nat_b)
-    cache_b = SharedBankTeacherCache(eot_b, clean_m, white_b, tau=15.0, top_q=0.20, max_length=128)
+    cache_b = SharedBankTeacherCache(
+        eot_b, clean_m, white_b, tau=float(tb["tau"]), top_q=float(tb["top_q"]), max_length=int(tb["max_length"])
+    )
     pop_b_sz = int(cfg["exp_b_tier2"]["evolution"]["outer_pop"])
     par_b_sz = int(cfg["exp_b_tier2"]["evolution"]["outer_parents"])
     pop = hooks.init_population(pop_b_sz, rng)
@@ -3260,6 +3323,7 @@ def main() -> None:
                 tau=float(ta["tau"]), top_q=float(ta["top_q"]), max_length=int(ta["max_length"]),
                 char_rate=float(cfg["audit"]["smoothllm_char_rate"]),
                 token_drop_count=int(cfg["audit"]["smoothllm_token_drop_count"]),
+                **audit_diagnostics_kwargs(cfg["audit"]),
             )
             evo_a = cfg["exp_a_horizon"]["evolution"]
             outer_gens_c = int(evo_a["outer_gens_cascading"])
@@ -3359,6 +3423,7 @@ def main() -> None:
                 seeds,
                 top_k_ref=int(cfg["audit"]["cross_family_top_k_ref_per_concept"]),
                 top_k_elites_per_seed=int(cfg["audit"]["blind_audit_top_k"]),
+                tau=float(cfg["exp_a_horizon"]["teacher"]["tau"]),
             )
             cf_concept_refs.update(c_refs_a)
             cf_arm_elites.update(a_el_a)
@@ -3475,6 +3540,7 @@ def main() -> None:
                     token_drop_count=int(cfg["audit"]["smoothllm_token_drop_count"]),
                     val_s_pos=val_spos,
                     absorption_fire_threshold=float(cfg["audit"]["absorption_fire_threshold"]),
+                    **audit_diagnostics_kwargs(cfg["audit"]),
                 )
                 for s in arm_pending_seeds:
                     cp_b = _ckpt_path(arm_b, s)
@@ -3546,6 +3612,7 @@ def main() -> None:
                 seeds,
                 top_k_ref=int(cfg["audit"]["cross_family_top_k_ref_per_concept"]),
                 top_k_elites_per_seed=int(cfg["audit"]["blind_audit_top_k"]),
+                tau=float(cfg["exp_b_tier2"]["teacher"]["tau"]),
             )
             cf_concept_refs.update(c_refs_b)
             cf_arm_elites.update(a_el_b)
@@ -3654,7 +3721,7 @@ def main() -> None:
         ("gemma2_2b_matryoshka_32k", "gemma2_2b_jumprelu_16k"),
     ]
     arm_summaries, paired_comps = compute_5seed_statistics(
-        runs_by_arm, seeds, comparisons, n_bootstrap=int(cfg["audit"]["bootstrap_resamples"])
+        runs_by_arm, seeds, comparisons
     )
     horizon_traj = extract_horizon_trajectories(runs_by_arm, seeds)
     max_deepity_pct = float(cfg["audit"].get("h2_max_deepity_rate_pct", 15.0))

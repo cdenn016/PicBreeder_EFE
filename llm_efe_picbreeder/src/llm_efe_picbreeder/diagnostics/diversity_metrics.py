@@ -16,8 +16,10 @@ Implements all Phase 2–4 quantitative diversity & anti-hacking metrics from
 6. ``multi_view_fp_rate(single_view_margins, multi_view_margins)`` — Out-of-sample
    multi-view false-positive rate for discrete EoT anti-hacking audits.
 7. Paired 5-seed statistical helpers (``ddof=1`` SD, ``k/5`` win/tie counts, exact
-   ``2^5 = 32`` two-sided sign-flip p-value, ``10,000``-resample paired bootstrap
-   95% CI), sharing exact definitions with Track 1's ``paired_seed_stats``.
+   ``2^5 = 32`` two-sided sign-flip p-value), sharing exact definitions with Track 1's
+   ``paired_seed_stats``, whose reported interval is the paired Student-t 95% CI. The
+   ``paired_bootstrap_ci`` percentile helper is kept for compatibility only; it
+   undercovers at ``n = 5`` and is not the reported interval.
 """
 
 from __future__ import annotations
@@ -493,7 +495,11 @@ def paired_bootstrap_ci(
     alpha: float = 0.05,
     seed: int = 42,
 ) -> tuple[float, float]:
-    """Compute ``(1 - alpha)`` paired bootstrap percentile confidence interval on ``mean(diffs)``."""
+    """Compute ``(1 - alpha)`` paired bootstrap percentile confidence interval on ``mean(diffs)``.
+
+    Retained for compatibility. At ``n = 5`` the percentile bootstrap excludes zero in
+    about 16% of null samples; use ``efe_picbreeder.stats.paired_t_interval`` for inference.
+    """
     ds = [float(d) for d in diffs]
     n = len(ds)
     if n == 0:

@@ -22,8 +22,10 @@ Consolidates all Paper 4 evaluation, auditing, and statistical guarantees into o
        - ``summarize_seeds`` (``ddof=1`` sample SD),
        - ``paired_sign_flip_test`` (exact ``2^n`` enumeration, ``2^5 = 32`` for 5 seeds),
        - ``exact_wilcoxon_signed_rank`` (exact enumeration for ``m <= 14``),
-       - ``paired_bootstrap_ci`` (10,000-resample paired 95% percentile CI),
-       - ``full_paired_comparison`` (combined JSON-safe summary).
+       - ``paired_bootstrap_ci`` (10,000-resample paired 95% percentile CI; undercovers
+         at n = 5, kept for compatibility, not the reported interval),
+       - ``full_paired_comparison`` (combined JSON-safe summary; its reported interval is
+         the paired Student-t 95% CI under ``ci95_paired_t``).
 
   4. **48-Token KV-Cached Generation with Decay & Blind Cross-Family Evaluator:**
        - ``generate_grafted_with_decay``: single-layer OR multi-layer KV-cached generation
@@ -50,7 +52,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from efe_picbreeder.stats import sign_flip_pvalues
+from efe_picbreeder.stats import paired_t_interval, sign_flip_pvalues
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import CrossFamilyTransferAuditor
 from llm_efe_picbreeder.grafting.benchmark_suites import (
@@ -952,7 +954,10 @@ def paired_bootstrap_ci(
     alpha: float = 0.05,
     seed: int = 42,
 ) -> dict[str, float]:
-    """Deterministic paired bootstrap percentile CI over ``n_resamples`` (default 10,000)."""
+    """Deterministic paired bootstrap percentile CI over ``n_resamples`` (default 10,000).
+
+    Retained for compatibility; undercovers at ``n = 5``. Use ``paired_t_interval`` for inference.
+    """
     a = np.asarray([float(v) for v in values_a], dtype=np.float64)
     b = np.asarray([float(v) for v in values_b], dtype=np.float64)
     if a.shape != b.shape or a.ndim != 1 or int(a.size) == 0:
@@ -989,12 +994,38 @@ def full_paired_comparison(
     n_resamples: int = 10000,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Combined Paper 4 statistical report for paired multi-seed comparison ``A - B``."""
+    r"""Combined Paper 4 statistical report for paired multi-seed comparison ``A - B``.
+
+    The reported interval is ``ci95_paired_t``: the paired Student-t 95% interval
+    $\bar d \pm t_{n-1, 0.975} s_d / \sqrt{n}$ (``efe_picbreeder.stats.paired_t_interval``),
+    NaN for $n < 2$ or non-finite inputs. ``bootstrap_95ci`` is retained only for
+    compatibility with existing consumers and tests; the percentile bootstrap undercovers
+    at $n = 5$ (it excludes zero in about 16% of null samples) and is not to be used for
+    inference.
+    """
+    a = np.asarray([float(v) for v in values_a], dtype=np.float64)
+    b = np.asarray([float(v) for v in values_b], dtype=np.float64)
+    if a.shape != b.shape or a.ndim != 1 or int(a.size) == 0:
+        raise ValueError(f"Expected matching non-empty 1D sequences, got {a.shape} vs {b.shape}.")
+    d = a - b
+    if bool(np.all(np.isfinite(d))):
+        t_lo, t_hi = paired_t_interval(d, confidence=0.95)
+        d_mean = float(np.mean(d))
+    else:
+        t_lo = t_hi = d_mean = float("nan")
     return {
         "summary_a": summarize_seeds(values_a),
         "summary_b": summarize_seeds(values_b),
         "sign_flip": paired_sign_flip_test(values_a, values_b),
         "wilcoxon": exact_wilcoxon_signed_rank(values_a, values_b),
+        "ci95_paired_t": {
+            "mean_diff": d_mean,
+            "ci_low": float(t_lo),
+            "ci_high": float(t_hi),
+            "confidence": 0.95,
+            "n": float(int(d.size)),
+        },
+        # Retained for compatibility only; percentile bootstrap, not for inference (see docstring).
         "bootstrap_95ci": paired_bootstrap_ci(values_a, values_b, n_resamples=n_resamples, seed=seed),
     }
 

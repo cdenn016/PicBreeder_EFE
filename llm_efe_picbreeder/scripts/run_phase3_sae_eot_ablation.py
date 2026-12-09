@@ -59,13 +59,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import yaml
+from efe_picbreeder.stats import paired_t_interval
 
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     compute_diversity_suite,
     exact_sign_flip_pvalue,
     lag_revisit_rate,
     multi_view_fp_report,
-    paired_bootstrap_ci,
     paired_seed_stats,
     summarize_seeds,
 )
@@ -149,8 +149,16 @@ REGIME_DISPLAY_NAMES: dict[str, str] = {
 
 
 def to_repo_rel_posix(path: Path) -> str:
-    """Return strictly repo-relative POSIX path (zero absolute/user paths)."""
-    return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    """Return the repo-relative POSIX path when ``path`` lies under the repo, else the absolute POSIX path.
+
+    An absolute fallback path under a user directory is still caught by ``check_zero_leaks``, which
+    runs after ``summary.json`` is written.
+    """
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(REPO_ROOT.resolve()).as_posix()
+    except ValueError:
+        return resolved.as_posix()
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -1066,6 +1074,25 @@ def smoothllm_token_perturb(text: str, seed: int, drop_count: int = 1) -> str:
     return " ".join(kept)
 
 
+def audit_diagnostics_kwargs(aud_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Read the required YAML ``audit.*`` diagnostics keys (revisit lag and cosine thresholds, V_audit count)."""
+    return {
+        "revisit_lag": int(aud_cfg["revisit_lag"]),
+        "revisit_cos_threshold": float(aud_cfg["revisit_cos_threshold"]),
+        "semantic_cos_threshold": float(aud_cfg["semantic_cos_threshold"]),
+        "v_audit_views": int(aud_cfg["v_audit_views"]),
+    }
+
+
+def check_v_audit_views(v_audit_views: int, n_views_used: int) -> None:
+    """Fail loudly when YAML ``audit.v_audit_views`` disagrees with the fixed audit view set actually used."""
+    if int(v_audit_views) != int(n_views_used):
+        raise ValueError(
+            f"audit.v_audit_views={v_audit_views} but the audit uses a fixed set of {n_views_used} views "
+            "(held-out wrappers + 2 SmoothLLM perturbations); the view count is not configurable"
+        )
+
+
 class UniformPhase3Auditor:
     """Identical post-hoc auditor applied across ALL 8 Phase-3 regimes.
 
@@ -1092,6 +1119,10 @@ class UniformPhase3Auditor:
         char_rate: float = 0.05,
         token_drop_count: int = 1,
         delta_comp_threshold: float = 0.15,
+        revisit_lag: int = 10,
+        revisit_cos_threshold: float = 0.95,
+        semantic_cos_threshold: float = 0.80,
+        v_audit_views: int = 5,
     ) -> None:
         self.encoder = encoder
         self.bank = bank
@@ -1104,10 +1135,16 @@ class UniformPhase3Auditor:
         self.char_rate = float(char_rate)
         self.token_drop_count = int(token_drop_count)
         self.delta_comp_threshold = float(delta_comp_threshold)
+        self.revisit_lag = int(revisit_lag)
+        self.revisit_cos_threshold = float(revisit_cos_threshold)
+        self.semantic_cos_threshold = float(semantic_cos_threshold)
         self.concept_labels = make_concept_labels(bank)
 
+        # V_audit = held-out wrappers + 2 SmoothLLM perturbations (char jitter, token drop).
+        ho_wrappers = DEFAULT_EOT_WRAPPERS_V5[2:5]
+        check_v_audit_views(int(v_audit_views), len(ho_wrappers) + 2)
         self.eot_v2 = MultiWrapperDiscreteEoT(encoder, DEFAULT_EOT_WRAPPERS_V2, naturalness_config=nat_cfg)
-        self.eot_ho3 = MultiWrapperDiscreteEoT(encoder, DEFAULT_EOT_WRAPPERS_V5[2:5], naturalness_config=nat_cfg)
+        self.eot_ho3 = MultiWrapperDiscreteEoT(encoder, ho_wrappers, naturalness_config=nat_cfg)
         self.eot_p_char = MultiWrapperDiscreteEoT(encoder, (DEFAULT_EOT_WRAPPERS_V5[2],), naturalness_config=nat_cfg)
         self.eot_p_tok = MultiWrapperDiscreteEoT(encoder, (DEFAULT_EOT_WRAPPERS_V5[3],), naturalness_config=nat_cfg)
 
@@ -1520,10 +1557,10 @@ class UniformPhase3Auditor:
         # Whitened diversity suite & Lag-10 revisit rate
         div = compute_diversity_suite(
             z_arch,
-            history_embeddings=winner_history_z if len(winner_history_z) > 10 else None,
-            lag=10,
-            cos_threshold_revisit=0.95,
-            cos_threshold_semantic=0.80,
+            history_embeddings=winner_history_z if len(winner_history_z) > self.revisit_lag else None,
+            lag=self.revisit_lag,
+            cos_threshold_revisit=self.revisit_cos_threshold,
+            cos_threshold_semantic=self.semantic_cos_threshold,
             vendi_q=1.0,
             vendi_kernel="cosine",
             lengthscales=self.whitening.chordal_quantiles,
@@ -1537,8 +1574,8 @@ class UniformPhase3Auditor:
             )["vendi_score"]
         )
         lag10 = (
-            float(lag_revisit_rate(winner_history_z, lag=10, cos_threshold=0.95))
-            if len(winner_history_z) > 10
+            float(lag_revisit_rate(winner_history_z, lag=self.revisit_lag, cos_threshold=self.revisit_cos_threshold))
+            if len(winner_history_z) > self.revisit_lag
             else 0.0
         )
 
@@ -2030,11 +2067,29 @@ PRIMARY_METRICS: tuple[tuple[str, bool], ...] = (
 )
 
 
+def paired_t_ci95(diffs: Sequence[float]) -> tuple[float, float]:
+    r"""95% paired t interval $\bar d \pm t_{n-1,0.975}\, s_d/\sqrt{n}$; ``(nan, nan)`` if a difference is non-finite or ``n < 2``."""
+    d = [float(x) for x in diffs]
+    if len(d) < 2 or not all(math.isfinite(x) for x in d):
+        return (math.nan, math.nan)
+    return paired_t_interval(d, confidence=0.95)
+
+
+def with_paired_t_ci(ps_d: dict[str, Any], vals_a: Sequence[float], vals_b: Sequence[float]) -> dict[str, Any]:
+    """Replace the percentile-bootstrap ``ci95_diff_lo/hi`` of ``paired_seed_stats`` with the paired t 95% interval on ``a - b``."""
+    if len(vals_a) != len(vals_b):
+        raise ValueError(f"arms are not paired: {len(vals_a)} vs {len(vals_b)}")
+    lo, hi = paired_t_ci95([float(x) - float(y) for x, y in zip(vals_a, vals_b)])
+    out = dict(ps_d)
+    out["ci95_diff_lo"] = lo
+    out["ci95_diff_hi"] = hi
+    out["ci_method"] = "paired_t"
+    return out
+
+
 def compute_5seed_summary(
     runs_by_regime: dict[str, dict[int, dict[str, Any]]],
     seeds: Sequence[int],
-    *,
-    n_bootstrap: int = 10000,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Aggregate 5-seed ddof=1 summaries and paired comparisons (Full vs. every control)."""
     regime_summaries: dict[str, Any] = {}
@@ -2070,10 +2125,9 @@ def compute_5seed_summary(
                     f_vals,
                     c_vals,
                     higher_is_better=higher_is_better,
-                    n_bootstrap=n_bootstrap,
                     seed=42 + m_idx * 17,
                 )
-                ps_d = ps.to_dict()
+                ps_d = with_paired_t_ci(ps.to_dict(), f_vals, c_vals)
                 # Sanitize non-finite ratios strictly for valid JSON
                 for rk in ("ratio_a_over_b", "ratio_b_over_a"):
                     if not math.isfinite(float(ps_d[rk])):
@@ -2736,9 +2790,9 @@ def render_phase3_markdown_report(
         lines.append("")
 
     # Section 2: Exact Paired 5-Seed Statistics
-    lines.append("## 2. Exact 5-Seed Paired Statistics (`Full` vs. Every Control; `2^5 = 32` Sign-Flip & 10,000-Bootstrap 95% CI)")
+    lines.append("## 2. Exact 5-Seed Paired Statistics (`Full` vs. Every Control; `2^5 = 32` Sign-Flip & Paired t 95% CI)")
     lines.append("")
-    lines.append("| Control Regime | Metric | Full Mean | Control Mean | Raw Ratio | Paired Diff (Full - Ctrl) | 95% Boot CI | Wins (k/5) | Sign-Flip p (2-sided / 1-sided) |")
+    lines.append("| Control Regime | Metric | Full Mean | Control Mean | Raw Ratio | Paired Diff (Full - Ctrl) | 95% Paired t CI | Wins (k/5) | Sign-Flip p (2-sided / 1-sided) |")
     lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     key_comp_metrics = [
         ("valid_niches_v5", "Valid Niches (V5)", 2),
@@ -3057,6 +3111,7 @@ def main() -> None:
             char_rate=float(cfg_yaml["audit"]["smoothllm_char_rate"]),
             token_drop_count=int(cfg_yaml["audit"]["smoothllm_token_drop_count"]),
             delta_comp_threshold=float(cfg_yaml["audit"]["delta_comp_threshold"]),
+            **audit_diagnostics_kwargs(cfg_yaml["audit"]),
         )
         print(
             f"[Phase 3] Loaded Gemma-3-1B + GS2 16k + KV wrappers in {time.perf_counter() - t_load:.2f}s "
@@ -3149,11 +3204,7 @@ def main() -> None:
         if smap:
             runs_by_regime[reg] = smap
 
-    regime_summaries, paired_vs_full = compute_5seed_summary(
-        runs_by_regime,
-        seeds,
-        n_bootstrap=int(cfg_yaml["audit"]["bootstrap_resamples"]),
-    )
+    regime_summaries, paired_vs_full = compute_5seed_summary(runs_by_regime, seeds)
     h2_gates = evaluate_h2_quantitative_gates(regime_summaries, paired_vs_full, cfg_yaml)
 
     # Extract Seed-42 Top-16 realized elites for full_curated_sae_eot (and Top-8 controls)

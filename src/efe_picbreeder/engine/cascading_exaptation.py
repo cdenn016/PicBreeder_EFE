@@ -1334,7 +1334,9 @@ class CascadingExaptationRunner:
             return next_pop
 
         injected: list[Genome] = []
-        self.tracker.reset_generation()
+        # D6: no tracker.reset_generation() here. Reproduction already reset the per-generation
+        # innovation cache, so an injected child and a core child that make the same structural
+        # mutation in this generation share one innovation id.
 
         # 1. Exact burst-refined elite (keeps its exact refined genome_id & is_burst_refined=True)
         if self.casc_cfg.burst_inject_exact and len(injected) < max_replaceable:

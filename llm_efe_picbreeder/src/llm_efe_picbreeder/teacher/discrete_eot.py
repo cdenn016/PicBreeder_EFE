@@ -71,8 +71,13 @@ class NaturalnessConfig:
 def compute_ngram_repetition(text: str, ns: Sequence[int] = (2, 3)) -> float:
     """Compute self-repetition ``max_{n in ns} (1 - |unique n-grams| / |total n-grams|)``.
 
-    Also guards against single-word spam (e.g. ``"ocean ocean ocean"``) via
-    bigram/trigram overlap (and unigram repeat when fewer than 2 words exist).
+    When the text is too short to form some requested n-gram order (``n_words < n``
+    for some ``n`` in ``ns``), the unigram repetition ratio
+    ``1 - |unique words| / |words|`` is also included in the max, so short
+    single-word spam such as ``"ocean ocean"`` (one bigram, no trigram) scores
+    ``0.5`` instead of ``0``. The unigram ratio is not applied to longer texts,
+    because function-word repeats in ordinary prose would otherwise exceed the
+    ``r_0`` naturalness threshold; longer spam is caught by the bigram term.
     Returns a value in ``[0.0, 1.0]`` where fluent non-repetitive prose is ``~0.0``.
     """
     words = _WORD_RE.findall(text.lower())
@@ -81,9 +86,11 @@ def compute_ngram_repetition(text: str, ns: Sequence[int] = (2, 3)) -> float:
         return 0.0
 
     max_rep = 0.0
-    any_computed = False
     for n in ns:
         n_int = int(n)
+        if n_int > 1 and n_words < n_int:
+            # Order n is not formable: fall back to the unigram repeat ratio.
+            max_rep = max(max_rep, 1.0 - (float(len(set(words))) / float(n_words)))
         if n_int <= 0 or n_words < n_int:
             continue
         grams = [tuple(words[i : i + n_int]) for i in range(n_words - n_int + 1)]
@@ -92,11 +99,6 @@ def compute_ngram_repetition(text: str, ns: Sequence[int] = (2, 3)) -> float:
         rep = 1.0 - (float(unique) / float(max(1, total)))
         if rep > max_rep:
             max_rep = rep
-        any_computed = True
-
-    if not any_computed:
-        rep_1 = 1.0 - (float(len(set(words))) / float(n_words))
-        max_rep = rep_1
     return float(max(0.0, min(1.0, max_rep)))
 
 

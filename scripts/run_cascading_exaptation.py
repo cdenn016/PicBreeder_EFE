@@ -25,7 +25,7 @@ pop_size=48, M=12, pinned CPU threads=3):
        Top-3 elites per seed (15 elites per arm).
      - Computes exact paired 5-seed statistics from raw floats: mean +/- std,
        paired seed win counts, exact two-sided sign-flip permutation p-values
-       (2^5 = 32), and 10,000-resample paired bootstrap 95% CIs.
+       (2^5 = 32), and paired Student-t 95% intervals on the mean difference.
      - Renders:
        * ``outputs/phase12_cascading_5seed/cascading_vs_flat_512.png``
        * ``outputs/phase12_cascading_5seed/cascading_lineage_graph.png``
@@ -94,7 +94,7 @@ from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import effective_rank, koleo_entropy
 from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
 from efe_picbreeder.provenance import json_sha256
-from efe_picbreeder.stats import sign_flip_pvalues
+from efe_picbreeder.stats import paired_t_interval, sign_flip_pvalues
 from efe_picbreeder.diagnostics.semantic_emergence import (
     audit_genome_kumar_ufr,
     summarize_ufr_audits,
@@ -876,35 +876,13 @@ def _exact_sign_flip_p_value(diffs: np.ndarray) -> float:
     return sign_flip_pvalues(d)[0]
 
 
-def _paired_bootstrap_ci(
-    diffs: np.ndarray,
-    n_resamples: int = 10_000,
-    seed: int = 20261204,
-) -> dict[str, float]:
-    """Deterministic paired bootstrap 95% percentile CI on mean(casc - flat)."""
+def _paired_t_ci95(diffs: np.ndarray) -> list[float]:
+    """Paired Student-t 95% interval on mean(casc - flat); ``[nan, nan]`` if any diff is non-finite."""
     d = np.asarray(diffs, dtype=np.float64).reshape(-1)
-    n = int(d.size)
-    if n == 0:
-        return {
-            "ci95_low": 0.0,
-            "ci95_high": 0.0,
-            "boot_mean": 0.0,
-            "boot_std": 0.0,
-            "prob_gt_zero": 0.0,
-            "prob_lt_zero": 0.0,
-        }
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n, size=(int(n_resamples), n))
-    boot_means = d[idx].mean(axis=1)
-    lo, hi = np.percentile(boot_means, [2.5, 97.5])
-    return {
-        "ci95_low": float(lo),
-        "ci95_high": float(hi),
-        "boot_mean": float(boot_means.mean()),
-        "boot_std": float(boot_means.std(ddof=0)),
-        "prob_gt_zero": float((boot_means > 0.0).mean()),
-        "prob_lt_zero": float((boot_means < 0.0).mean()),
-    }
+    if d.size == 0 or not np.all(np.isfinite(d)):
+        return [float("nan"), float("nan")]
+    lo, hi = paired_t_interval(d, confidence=0.95)
+    return [float(lo), float(hi)]
 
 
 def _summarize_array(vals: Sequence[float], seeds: Sequence[int]) -> dict[str, Any]:
@@ -931,7 +909,6 @@ def _paired_metric_stats(
     flat_vals: Sequence[float],
     seeds: Sequence[int],
     higher_is_better: bool | None = True,
-    boot_seed: int = 20261204,
 ) -> dict[str, Any]:
     """Compute exact raw-float paired statistics comparing cascading_efe vs. flat_branching."""
     c_arr = np.asarray(casc_vals, dtype=np.float64)
@@ -961,7 +938,7 @@ def _paired_metric_stats(
         dir_casc_wins, dir_flat_wins = casc_gt, flat_gt
 
     p_val = _exact_sign_flip_p_value(diffs)
-    boot = _paired_bootstrap_ci(diffs, n_resamples=10_000, seed=boot_seed)
+    ci95 = _paired_t_ci95(diffs)
 
     return {
         "higher_is_better": higher_is_better,
@@ -983,8 +960,8 @@ def _paired_metric_stats(
         "total_seeds": int(len(seeds)),
         "win_str": f"{dir_casc_wins}/{len(seeds)}",
         "sign_flip_p_value": p_val,
-        "bootstrap_95_ci": [boot["ci95_low"], boot["ci95_high"]],
-        "bootstrap": boot,
+        "ci95_diff": ci95,
+        "ci_method": "paired_t",
     }
 
 
@@ -2335,8 +2312,8 @@ def _write_summary_csv(
         "casc_wins",
         "total_seeds",
         "sign_flip_p_value",
-        "boot_ci95_low",
-        "boot_ci95_high",
+        "ci95_diff_low",
+        "ci95_diff_high",
         *seed_cols_flat,
         *seed_cols_casc,
     ]
@@ -2367,8 +2344,8 @@ def _write_summary_csv(
                 "casc_wins": st["directional_casc_wins"],
                 "total_seeds": st["total_seeds"],
                 "sign_flip_p_value": st["sign_flip_p_value"],
-                "boot_ci95_low": st["bootstrap_95_ci"][0],
-                "boot_ci95_high": st["bootstrap_95_ci"][1],
+                "ci95_diff_low": st["ci95_diff"][0],
+                "ci95_diff_high": st["ci95_diff"][1],
             }
             for s in seeds:
                 row[f"flat_s{s}"] = f_s["per_seed"][str(s)]
@@ -2400,8 +2377,8 @@ def _write_summary_csv(
             "casc_wins": "",
             "total_seeds": len(seeds),
             "sign_flip_p_value": "",
-            "boot_ci95_low": "",
-            "boot_ci95_high": "",
+            "ci95_diff_low": "",
+            "ci95_diff_high": "",
         }
         for s in seeds:
             row[f"flat_s{s}"] = 0.0
@@ -2420,7 +2397,7 @@ def aggregate_5seed_results(
 ) -> dict[str, Any]:
     """Compute exact 5-seed paired statistics, 15-elite pooled UFR stats, and cascade accounting."""
     paired_stats: dict[str, dict[str, Any]] = {}
-    for idx_m, (mkey, hib) in enumerate(HEAD_METRICS_DIRECTION.items()):
+    for mkey, hib in HEAD_METRICS_DIRECTION.items():
         c_vals = [float(seed_summaries[s]["head_to_head"]["cascading_efe"][mkey]) for s in seeds]
         f_vals = [float(seed_summaries[s]["head_to_head"]["flat_branching"][mkey]) for s in seeds]
         paired_stats[mkey] = _paired_metric_stats(
@@ -2428,12 +2405,11 @@ def aggregate_5seed_results(
             flat_vals=f_vals,
             seeds=seeds,
             higher_is_better=hib,
-            boot_seed=20261204 + idx_m,
         )
 
     # Seed-level paired UFR stats (5 paired observations, each = mean of Top-3 elites)
     ufr_paired_stats: dict[str, dict[str, Any]] = {}
-    for idx_u, (ukey, hib) in enumerate(UFR_METRICS_DIRECTION.items()):
+    for ukey, hib in UFR_METRICS_DIRECTION.items():
         c_vals = [
             float(seed_summaries[s]["ufr_top3_audit"]["cascading_efe"]["seed_means"][ukey])
             for s in seeds
@@ -2447,7 +2423,6 @@ def aggregate_5seed_results(
             flat_vals=f_vals,
             seeds=seeds,
             higher_is_better=hib,
-            boot_seed=20270000 + idx_u,
         )
 
     # Pooled 15-elite UFR stats (3 elites/seed x 5 seeds = 15 elites per arm)

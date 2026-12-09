@@ -25,7 +25,7 @@ Implements all 4 quantitative weight-space criteria from ``00_MASTER_RESEARCH_PL
    off-support weight awakening!
 5. **Exact 5-Seed Statistical Protocol (``paired_seed_stats``):**
    Sample SD (``ddof=1``), raw-float ratios, paired ``k/n`` win counts, exact
-   ``2^n`` sign-flip permutation p-values, and 10,000-resample paired bootstrap 95% CIs.
+   ``2^n`` sign-flip permutation p-values, and paired Student-t 95% CIs on ``a - b``.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from efe_picbreeder.cppn.genome import Genome
-from efe_picbreeder.stats import sign_flip_pvalues
+from efe_picbreeder.stats import paired_t_interval, sign_flip_pvalues
 
 from llm_efe_picbreeder.diagnostics.layerize_dag import (
     DifferentiableDAG,
@@ -626,11 +626,26 @@ class ForgettingConditionResult:
     held_out_psnr: float
     teacher_cosine_drift: float
     unrelated_sae_drift: float
-    # Proposition 6 off-support awakening diagnostics (populated on dense_ufr_x)
+    # Proposition 6 off-support awakening diagnostics (populated on dense_ufr_x).
+    #
+    # Despite the ``wL`` / ``wprev`` in their names, ``step1_wL_awaken_frac``,
+    # ``step1_wL_median_jump`` and ``step2_wprev_awaken_frac`` are computed over the
+    # off-support weights of ALL dense layers pooled (not only W^(L) or W^(L-1)).
+    # The keys are kept for downstream report compatibility.
+    #
+    # ``*_awaken_frac`` uses the threshold |w_t - w_0| > 0.5 * lr, which is
+    # optimizer-dependent: Adam's first step is lr * g / (|g| + eps), about lr for any
+    # nonzero g, so under Adam the fraction is about the nonzero-gradient fraction by
+    # construction; under SGD the same threshold tests |g_clipped| > 0.5. Do not compare
+    # it across optimizers. ``*_grad_support_frac`` is the optimizer-independent
+    # companion: the fraction of the same pooled off-support weights with
+    # |dL/dw| > 1e-12 (after clipping, which rescales but does not zero) at that step.
     step1_wL_awaken_frac: float = 0.0
     step1_wL_median_jump: float = 0.0
     step2_wprev_awaken_frac: float = 0.0
     held_out_mse_vs_evolved: float = 0.0
+    step1_wL_grad_support_frac: float = 0.0
+    step2_wprev_grad_support_frac: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -649,7 +664,34 @@ class ForgettingConditionResult:
             "step1_wL_awaken_frac": self.step1_wL_awaken_frac,
             "step1_wL_median_jump": self.step1_wL_median_jump,
             "step2_wprev_awaken_frac": self.step2_wprev_awaken_frac,
+            "step1_wL_grad_support_frac": self.step1_wL_grad_support_frac,
+            "step2_wprev_grad_support_frac": self.step2_wprev_grad_support_frac,
         }
+
+
+def _off_support_grad_support_frac(
+    layers: Sequence[nn.Module],
+    off_masks: Sequence[torch.Tensor],
+    *,
+    tol: float = 1e-12,
+) -> float:
+    r"""Optimizer-independent off-support gradient support fraction.
+
+    Returns $\frac{1}{|\mathcal{O}|}\sum_{(l,i,j) \in \mathcal{O}} \mathbf{1}[|\partial L / \partial W^{(l)}_{ij}| > \mathrm{tol}]$,
+    where $\mathcal{O}$ pools the off-support entries of every layer whose mask is
+    nonempty. Layers with no ``.weight.grad`` contribute zeros. Returns 0.0 when
+    $\mathcal{O}$ is empty.
+    """
+    parts: list[torch.Tensor] = []
+    for lyr, off_m in zip(layers, off_masks):
+        if not bool(off_m.any().item()):
+            continue
+        w = lyr.weight
+        g = w.grad if w.grad is not None else torch.zeros_like(w)
+        parts.append((g.detach().abs()[off_m] > float(tol)).float())
+    if not parts:
+        return 0.0
+    return float(torch.cat(parts, dim=0).mean().item())
 
 
 @dataclass
@@ -792,6 +834,8 @@ def _finetune_single_condition(
     step1_awaken = 0.0
     step1_med_jump = 0.0
     step2_awaken = 0.0
+    step1_grad_support = 0.0
+    step2_grad_support = 0.0
     if track_prop6:
         assert isinstance(model, LayerizedDAG)
         w_init_all = [lyr.weight.detach().clone() for lyr in model.layers]
@@ -806,6 +850,14 @@ def _finetune_single_condition(
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
         opt.step()
 
+        if track_prop6 and step in (0, 1):
+            # .grad is still populated after opt.step(); same pooled off-support set.
+            with torch.no_grad():
+                gs = _off_support_grad_support_frac(model.layers, off_masks_all)
+            if step == 0:
+                step1_grad_support = gs
+            else:
+                step2_grad_support = gs
         if track_prop6 and step == 0:
             with torch.no_grad():
                 dws = [
@@ -873,6 +925,8 @@ def _finetune_single_condition(
         step1_wL_median_jump=step1_med_jump,
         step2_wprev_awaken_frac=step2_awaken,
         held_out_mse_vs_evolved=held_out_mse_vs_evolved,
+        step1_wL_grad_support_frac=step1_grad_support,
+        step2_wprev_grad_support_frac=step2_grad_support,
     )
 
 
@@ -940,7 +994,7 @@ def run_ufr_x_forgetting_suite(
 
 
 # ---------------------------------------------------------------------------
-# 4. Exact 5-Seed Statistical Protocol (ddof=1, 2^5 Sign-Flip, 10k Bootstrap)
+# 4. Exact 5-Seed Statistical Protocol (ddof=1, 2^5 Sign-Flip, Paired t CI)
 # ---------------------------------------------------------------------------
 
 
@@ -961,7 +1015,7 @@ class PairedSeedStats:
     ties: int
     p_two_sided: float  # exact 2^n sign-flip permutation p-value
     p_one_sided: float
-    ci95_diff_lo: float  # 10,000-resample paired bootstrap 95% CI on (a - b)
+    ci95_diff_lo: float  # paired Student-t 95% CI on mean(a - b); NaN for n < 2
     ci95_diff_hi: float
 
     def to_dict(self) -> dict[str, Any]:
@@ -1005,7 +1059,14 @@ def paired_seed_stats(
     n_mc_perms: int = 10_000,
     seed: int = 42,
 ) -> PairedSeedStats:
-    """Compute exact ddof=1 SDs, raw-float ratios, k/n wins, sign-flip p, and 10k bootstrap CI."""
+    r"""Compute exact ddof=1 SDs, raw-float ratios, k/n wins, sign-flip p, and a paired t CI.
+
+    ``ci95_diff_lo``/``ci95_diff_hi`` are the paired Student-t interval
+    $\bar d \pm t_{n-1, 0.975} s_d / \sqrt{n}$ on $d = a - b$
+    (``efe_picbreeder.stats.paired_t_interval``), NaN for $n < 2$. ``n_bootstrap`` is
+    accepted for backward compatibility and ignored; ``seed`` only seeds the Monte Carlo
+    sign-flip fallback for $n >$ ``max_exact_n``.
+    """
     a = [float(x) for x in vals_a]
     b = [float(x) for x in vals_b]
     if len(a) != len(b) or len(a) == 0:
@@ -1062,12 +1123,9 @@ def paired_seed_stats(
         p_two = float(((perm_means.abs() >= obs_abs - 1e-15).sum().item() + 1) / (mc_n + 1))
         p_one = float(((perm_dirs >= obs_dir - 1e-15).sum().item() + 1) / (mc_n + 1))
 
-    # 10,000-resample paired bootstrap 95% CI on (a - b)
-    gen = torch.Generator(device="cpu").manual_seed(seed)
-    idx = torch.randint(0, n, (int(n_bootstrap), n), generator=gen)
-    boot_means = d_t[idx].mean(dim=1)
-    ci_lo = float(torch.quantile(boot_means, 0.025).item())
-    ci_hi = float(torch.quantile(boot_means, 0.975).item())
+    # Paired Student-t 95% CI on mean(a - b); (nan, nan) for n < 2. The percentile bootstrap
+    # previously used here undercovers at n = 5 (excludes zero in ~16% of null samples).
+    ci_lo, ci_hi = paired_t_interval(diffs, confidence=0.95)
 
     def _safe_ratio(num: float, den: float) -> float:
         if abs(den) <= 1e-15:

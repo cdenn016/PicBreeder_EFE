@@ -27,7 +27,7 @@ All 3 regimes are evaluated uniformly at completion using:
 Outputs saved into --output-dir (default outputs/phase10_ablation_5seed/):
   - <regime>/seed_<seed>/ (checkpoints, metrics.jsonl, summary.json, uniform_eval.json)
   - summary.json & summary.csv (per-run + N-seed mean +/- std + paired win counts,
-    exact two-sided sign-flip permutation p-values, and 10,000-resample bootstrap 95% CIs)
+    exact two-sided sign-flip permutation p-values, and paired Student-t 95% intervals)
   - phase10_ablation_curves.png (4-panel publication figure with N-seed mean +/- 1 SD)
   - phase10_ablation_showcases_seed42.png (3-row x 8-col 256x256 elite comparison)
 
@@ -96,7 +96,7 @@ from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import effective_rank
 from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
 from efe_picbreeder.provenance import json_sha256
-from efe_picbreeder.stats import sign_flip_pvalues
+from efe_picbreeder.stats import paired_t_interval, sign_flip_pvalues
 from efe_picbreeder.diagnostics.semantic_emergence import (
     audit_genome_kumar_ufr,
 )
@@ -1172,24 +1172,12 @@ def _exact_paired_sign_flip_pvalue(deltas: np.ndarray) -> float:
     return float((sums >= obs - tol).mean())
 
 
-def _paired_bootstrap_ci(
-    deltas: np.ndarray,
-    n_resamples: int = 10_000,
-    alpha: float = 0.05,
-    seed: int = 202605,
-) -> list[float]:
-    """10,000-resample paired bootstrap percentile 95% CI on mean difference."""
+def _paired_t_ci95(deltas: np.ndarray) -> list[float]:
+    """Paired Student-t 95% interval on the mean difference; ``[nan, nan]`` if any delta is non-finite."""
     d = np.asarray(deltas, dtype=np.float64).reshape(-1)
-    n = int(d.size)
-    if n == 0:
-        return [0.0, 0.0]
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n, size=(int(n_resamples), n))
-    boot_means = d[idx].mean(axis=1)
-    lo, hi = np.percentile(
-        boot_means,
-        [100.0 * (alpha / 2.0), 100.0 * (1.0 - alpha / 2.0)],
-    )
+    if d.size == 0 or not np.all(np.isfinite(d)):
+        return [float("nan"), float("nan")]
+    lo, hi = paired_t_interval(d, confidence=0.95)
     return [float(lo), float(hi)]
 
 
@@ -1301,16 +1289,16 @@ def aggregate_results(
             "ufr_elites": all_ufr_elites,
         }
 
-    # Paired seed comparisons: win counts, exact 2^n sign-flip permutation p, 10k bootstrap 95% CI
+    # Paired seed comparisons: win counts, exact 2^n sign-flip permutation p, paired-t 95% interval
     paired: dict[str, dict[str, Any]] = {}
     comparisons = (
         ("full_vs_control_a", "full_eot_efe", "control_a_no_bald"),
         ("full_vs_control_b", "full_eot_efe", "control_b_no_eot"),
         ("control_b_vs_control_a", "control_b_no_eot", "control_a_no_bald"),
     )
-    for comp_idx, (comp_name, lhs_key, rhs_key) in enumerate(comparisons):
+    for comp_name, lhs_key, rhs_key in comparisons:
         comp_dict: dict[str, Any] = {}
-        for m_idx, (k, higher_better) in enumerate(METRIC_HIGHER_IS_BETTER.items()):
+        for k, higher_better in METRIC_HIGHER_IS_BETTER.items():
             if k not in sample_metrics:
                 continue
             wins = 0
@@ -1344,12 +1332,7 @@ def aggregate_results(
                 else None
             )
             perm_p = _exact_paired_sign_flip_pvalue(d_arr)
-            boot_ci = _paired_bootstrap_ci(
-                d_arr,
-                n_resamples=10_000,
-                alpha=0.05,
-                seed=202605 + comp_idx * 1000 + m_idx,
-            )
+            ci95 = _paired_t_ci95(d_arr)
             comp_dict[k] = {
                 "wins": int(wins),
                 "losses": int(losses),
@@ -1367,8 +1350,8 @@ def aggregate_results(
                 "pct_delta": pct_delta,
                 "perm_p_two_sided": perm_p,
                 "perm_num_flips": (1 << n_seeds) if n_seeds <= 20 else 100_000,
-                "bootstrap_95ci": boot_ci,
-                "bootstrap_resamples": 10_000,
+                "ci95_diff": ci95,
+                "ci_method": "paired_t",
                 "per_seed_delta": {str(s): float(d) for s, d in zip(seeds, deltas)},
                 "deltas": [float(d) for d in deltas],
             }
@@ -1430,7 +1413,7 @@ def aggregate_results(
             "jitter_views": int(base_cfg.encoder.jitter_views) if base_cfg is not None else 1,
             "jitter_max_shift_px": float(base_cfg.encoder.jitter_max_shift_px) if base_cfg is not None else 1.0,
             "std_ddof_primary": 1,
-            "bootstrap_resamples": 10_000,
+            "ci_method": "paired_t",
             "perm_test": f"exact_two_sided_sign_flip_2^{n_seeds}",
         },
         "artifacts": {

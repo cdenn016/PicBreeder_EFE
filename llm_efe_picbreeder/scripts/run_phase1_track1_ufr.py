@@ -1426,8 +1426,12 @@ def _load_or_extract_teacher(
         print(f"[{teacher_key}] Cache fingerprint mismatch for {_repo_rel_posix(cache_path)}; rebuilding.")
 
     corpus_cfg = cfg["corpus"]
+    # I15: the templated synthetic corpus is used only when the config asks for it explicitly;
+    # otherwise a missing or short WikiText-2 cache raises instead of silently changing the data.
     texts, corpus_src = load_multidomain_corpus(
-        n_docs=int(corpus_cfg["n_docs"]), seed=int(corpus_cfg["seed"])
+        n_docs=int(corpus_cfg["n_docs"]),
+        seed=int(corpus_cfg["seed"]),
+        allow_synthetic_fallback=bool(corpus_cfg.get("allow_synthetic_fallback", False)),
     )
     dtype = torch.bfloat16 if cpu_bf16 else torch.float32
     torch.set_num_threads(int(num_threads))

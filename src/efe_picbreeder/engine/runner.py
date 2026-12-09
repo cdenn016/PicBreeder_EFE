@@ -269,6 +269,9 @@ class EvolutionRunner:
         self.device = resolve_device(cfg.evolution.device)
 
         self.rng = random.Random(cfg.evolution.seed)
+        # D4: diagnostic grid sampling draws from its own stream so that the grid cadence
+        # (``diagnostics.grid_interval``) cannot change the evolutionary trajectory.
+        self.diag_rng = random.Random(cfg.evolution.seed + 7919)
         self.torch_gen = torch.Generator(device="cpu").manual_seed(cfg.evolution.seed + 101)
 
         self.renderer = CPPNRenderer(cfg.cppn, device=self.device)
@@ -448,7 +451,7 @@ class EvolutionRunner:
                 ]
                 non_winners = [i for i in range(len(self.population)) if i not in set(winner_idx)]
                 sample_k = min(len(winner_idx), len(non_winners))
-                sample_idx = self.rng.sample(non_winners, sample_k) if sample_k > 0 else []
+                sample_idx = self.diag_rng.sample(non_winners, sample_k) if sample_k > 0 else []
                 sample_imgs = images[sample_idx] if sample_idx else None
                 save_generation_grid(
                     winner_images=winner_imgs,
