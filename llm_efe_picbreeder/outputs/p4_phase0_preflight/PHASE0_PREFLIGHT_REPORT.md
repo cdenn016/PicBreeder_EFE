@@ -1,8 +1,8 @@
 # Paper 4 Phase 0 Pre-Flight Verification Report
 
-**Timestamp (UTC):** `2026-12-08T21:18:15Z`  
+**Timestamp (UTC):** `2026-12-09T05:34:52Z`  
 **Overall Verdict:** **`GO`**  
-**Total Wall Time:** `21.8 s` (`0` uncached downloads, `local_files_only=True`)
+**Total Wall Time:** `19.9 s` (`0` uncached downloads, `local_files_only=True`)
 
 ## 1. Go / No-Go Pre-Flight Gate Table (Both Frozen LLMs)
 

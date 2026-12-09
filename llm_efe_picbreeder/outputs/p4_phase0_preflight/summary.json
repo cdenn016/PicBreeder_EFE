@@ -1,5 +1,5 @@
 {
-  "timestamp_utc": "2026-12-08T21:18:15Z",
+  "timestamp_utc": "2026-12-09T05:34:52Z",
   "overall_verdict": "GO",
   "wikitext_source": "Salesforce/wikitext:wikitext-2-raw-v1 (strict train vs val+test)",
   "zero_leakage": {
@@ -74,7 +74,7 @@
       "fp32_lm_head_fallbacks": 0,
       "events": []
     },
-    "wall_time_s": 4.8444442999989406
+    "wall_time_s": 5.01145670000551
   },
   "gemma2_2b": {
     "model_id": "google/gemma-2-2b",
@@ -223,7 +223,7 @@
       "fp32_lm_head_fallbacks": 0,
       "events": []
     },
-    "wall_time_s": 13.862721800000145
+    "wall_time_s": 11.429725200003304
   },
-  "total_wall_time_s": 21.809519599999476
+  "total_wall_time_s": 19.853410600000643
 }

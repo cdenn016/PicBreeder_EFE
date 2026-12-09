@@ -1144,3 +1144,67 @@ def test_p4_c1_c3_zero_stale_p3_json_and_fresh_cumulative_olora(tmp_path: Path) 
     csv_out = tmp_path / "summary.csv"
     core._write_summary_csv(mock_agg, mock_agg_c2, mock_agg, csv_out)
     assert "dyn_sae_m256" in csv_out.read_text(encoding="utf-8")
+
+
+def test_p4_none_lift_normalized_edit_norm_is_non_win_and_json_safe(tmp_path: Path) -> None:
+    """Negative-lift arms store lift_normalized_edit_norm=None; scorer/JSON/report/figures must not crash."""
+    import json
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from llm_efe_picbreeder.plasticity import p4_runner_core as core
+
+    seeds5 = [42, 137, 256, 512, 1024]
+
+    # (a) ALL 5 seeds None for both arms -> 0 wins, JSON-safe N/A summary, no crash.
+    c1_r, c2_r, c3_r, c1_b, c2_b = _make_mock_p4_runs(seeds5)
+    for r in c1_r:
+        r["dark_matter_audits"]["dyn_sae_m256"]["lift_normalized_edit_norm"] = None
+        r["dark_matter_audits"]["kv_free_r4_l20"]["lift_normalized_edit_norm"] = None
+    sc = score_pre_registered_hypotheses(seeds5, c1_r, c2_r, c3_r, c1_b, c2_b, n_boot=100)
+    m = sc["P4-H2"]["metrics"]
+    assert m["norm_save_20pct_wins"] == "0/5"
+    assert m["lift_norm_saving_frac"]["n_valid"] == 0
+    assert m["lift_norm_saving_frac"]["mean"] is None and m["lift_norm_saving_frac"]["sd_ddof1"] is None
+    assert sc["P4-H2"]["criteria"]["c1_dark_matter_efficiency"] is False
+
+    # (b) JSON serializer with allow_nan=False (strict) succeeds.
+    json.dumps(sc, allow_nan=False)
+    out_json = tmp_path / "summary.json"
+    core.atomic_write_json(out_json, {"hypotheses": sc})
+    assert "NaN" not in out_json.read_text(encoding="utf-8")
+
+    # (c) Report writer prints N/A cleanly.
+    summary = {
+        "model_id": "tiny",
+        "timestamp_utc": "2026-01-01T00:00:00Z",
+        "seeds": seeds5,
+        "zero_leakage": {"total_overlap": 0},
+        "hypotheses": sc,
+    }
+    md = tmp_path / "REPORT.md"
+    core._write_markdown_report(summary, md)
+    assert "N/A (negative test lift)" in md.read_text(encoding="utf-8")
+
+    # (d) CSV + figure builder tolerate None / missing means.
+    agg_ok = {"armA": {"final_avg_top1_t1_t6": {"mean": 0.8, "sd_ddof1": 0.01}}}
+    agg_none = {
+        "armA": {"final_avg_top1_t1_t6": {"mean": 0.8, "sd_ddof1": 0.01}},
+        "armB": {"final_avg_top1_t1_t6": {"mean": None, "sd_ddof1": None, "n_valid": 0}},
+    }
+    core._write_summary_csv(agg_none, agg_ok, agg_ok, tmp_path / "s.csv")
+    figs = core._make_summary_figures("tiny", agg_none, {"armA": {"final_avg_top1_t1_t12": {"mean": 0.7}}}, agg_ok, tmp_path / "figs")
+    assert set(figs) == {"c1", "c2", "c3"}
+
+    # (e) Mixed: seed 0 valid win (0.06 vs 0.10 -> 40% saving), others None / non-finite / <=0 -> non-wins.
+    c1_r, c2_r, c3_r, c1_b, c2_b = _make_mock_p4_runs(seeds5)
+    bad = [None, None, float("nan"), 0.0, -1.0]
+    for r, b in zip(c1_r[1:], bad[:4]):
+        r["dark_matter_audits"]["kv_free_r4_l20"]["lift_normalized_edit_norm"] = b
+    c1_r[4]["dark_matter_audits"]["dyn_sae_m256"]["lift_normalized_edit_norm"] = None
+    sc2 = score_pre_registered_hypotheses(seeds5, c1_r, c2_r, c3_r, c1_b, c2_b, n_boot=100)
+    m2 = sc2["P4-H2"]["metrics"]
+    assert m2["norm_save_20pct_wins"] == "1/5"
+    assert m2["lift_norm_saving_frac"]["n_valid"] == 1
+    assert math.isclose(m2["lift_norm_saving_frac"]["mean"], 0.4, rel_tol=1e-9)
+    json.dumps(sc2, allow_nan=False)

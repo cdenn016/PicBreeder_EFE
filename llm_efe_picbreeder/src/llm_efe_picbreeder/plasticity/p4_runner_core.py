@@ -195,6 +195,60 @@ def _sanitize_json(obj: Any) -> Any:
     return obj
 
 
+def _safe_pos_finite(x: Any) -> float | None:
+    """Return float(x) if x is a finite strictly-positive real, else None (None/NaN/Inf/<=0 -> None)."""
+    if x is None or isinstance(x, bool):
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if (math.isfinite(v) and v > 0.0) else None
+
+
+def _safe_finite(x: Any) -> float | None:
+    """Return float(x) if finite real else None."""
+    if x is None or isinstance(x, bool):
+        return None
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _summarize_valid_seeds(vals: Sequence[float], *, n_total: int) -> dict[str, Any]:
+    """JSON-safe seed summary over VALID entries only; zero valid -> mean/sd None with n_valid=0."""
+    if len(vals) == 0:
+        return {
+            "n": 0.0,
+            "n_valid": 0,
+            "n_total": int(n_total),
+            "mean": None,
+            "sd_ddof1": None,
+            "median": None,
+            "min": None,
+            "max": None,
+            "note": "N/A (negative test lift)",
+        }
+    out: dict[str, Any] = dict(summarize_seeds(vals))
+    out["n_valid"] = len(vals)
+    out["n_total"] = int(n_total)
+    return out
+
+
+def _fmt_summary_mean(mv: Any, *, pct: bool = False) -> str:
+    """Format a summarize_seeds dict mean for Markdown; None/non-finite -> 'N/A (negative test lift)'."""
+    if not isinstance(mv, dict) or mv.get("mean") is None:
+        return "N/A (negative test lift)"
+    m = float(mv["mean"])
+    if not math.isfinite(m):
+        return "N/A (negative test lift)"
+    sd = mv.get("sd_ddof1")
+    sd_s = f" +/- {float(sd):.3f}" if sd is not None and math.isfinite(float(sd)) else ""
+    return f"{m:.3f}{sd_s} (n_valid={mv.get('n_valid', mv.get('n', '?'))})"
+
+
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     """Atomically write strict RFC 8259 JSON with flush + fsync + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -3750,10 +3804,15 @@ def score_pre_registered_hypotheses(
     kv_sin256 = [float(r["dark_matter_audits"][kv_r4_arm]["by_m"]["256"]["sin_psi"]) for r in c1_runs]
     kv_sin2_256 = [float(r["dark_matter_audits"][kv_r4_arm]["by_m"]["256"]["sin2_psi"]) for r in c1_runs]
     kv_dm_fac = [float(r["dark_matter_audits"][kv_r4_arm]["engels_dm_ratio_factor"]) for r in c1_runs]
-    kv_lnorm = [float(r["dark_matter_audits"][kv_r4_arm]["lift_normalized_edit_norm"]) for r in c1_runs]
-    sae_lnorm = [float(r["dark_matter_audits"]["dyn_sae_m256"]["lift_normalized_edit_norm"]) for r in c1_runs]
-    norm_saving_fracs = [1.0 - (k / max(1e-9, s)) for k, s in zip(kv_lnorm, sae_lnorm)]
-    norm_save_wins = sum(1 for x in norm_saving_fracs if x >= 0.20)
+    # lift_normalized_edit_norm is None whenever an arm's mean test lift <= 0 (negative-lift arm).
+    # Such seeds are NON-wins and are excluded from the saving-fraction summary (never float(None)!).
+    kv_lnorm = [_safe_pos_finite(r["dark_matter_audits"][kv_r4_arm].get("lift_normalized_edit_norm")) for r in c1_runs]
+    sae_lnorm = [_safe_pos_finite(r["dark_matter_audits"]["dyn_sae_m256"].get("lift_normalized_edit_norm")) for r in c1_runs]
+    norm_saving_per_seed: list[float | None] = [
+        (1.0 - (k / s)) if (k is not None and s is not None) else None for k, s in zip(kv_lnorm, sae_lnorm)
+    ]
+    norm_saving_fracs = [x for x in norm_saving_per_seed if x is not None and math.isfinite(x)]
+    norm_save_wins = sum(1 for x in norm_saving_per_seed if x is not None and math.isfinite(x) and x >= 0.20)
     engels_wins = sum(1 for x in kv_dm_fac if x >= 1.8)
 
     h2_c1 = (
@@ -3955,7 +4014,7 @@ def score_pre_registered_hypotheses(
                 "kv_sin_psi_256": summarize_seeds(kv_sin256),
                 "kv_sin2_psi_256": summarize_seeds(kv_sin2_256),
                 "kv_engels_dm_factor": summarize_seeds(kv_dm_fac),
-                "lift_norm_saving_frac": summarize_seeds(norm_saving_fracs),
+                "lift_norm_saving_frac": _summarize_valid_seeds(norm_saving_fracs, n_total=len(norm_saving_per_seed)),
                 "norm_save_20pct_wins": f"{norm_save_wins}/{n_s}",
                 "engels_18x_wins": f"{engels_wins}/{n_s}",
                 "sae_beats_kv_fluency_wins": f"{sae_beats_kv_flu_wins}/{n_s}",
@@ -4100,9 +4159,16 @@ def _make_summary_figures(
         ("c2", c2_agg, "final_avg_top1_t1_t12", f"Suite C2 Final T1-T12 Top-1 ({model_tag})"),
         ("c3", c3_agg, "final_avg_top1_t1_t6", f"Suite C3 Shared-Bank Top-1 ({model_tag})"),
     ):
-        names = [a for a, d in agg.items() if metric in d]
+        # Skip arms whose summary is missing / None / non-finite instead of crashing on float(None).
+        names = [
+            a
+            for a, d in agg.items()
+            if metric in d and isinstance(d[metric], dict) and _safe_finite(d[metric].get("mean")) is not None
+        ]
         means = [float(agg[a][metric]["mean"]) * 100.0 for a in names]
-        sds = [float(agg[a][metric].get("sd_ddof1", agg[a][metric].get("sd", 0.0))) * 100.0 for a in names]
+        sds = [
+            (_safe_finite(agg[a][metric].get("sd_ddof1", agg[a][metric].get("sd", 0.0))) or 0.0) * 100.0 for a in names
+        ]
         fig, ax = plt.subplots(figsize=(8.0, 4.2))
         y = np.arange(len(names))
         ax.barh(y, means, xerr=sds, color="#2E6F95", alpha=0.88, capsize=3)
@@ -4163,6 +4229,17 @@ def _write_markdown_report(summary: dict[str, Any], out_path: Path) -> None:
     for hk, hv in summary["hypotheses"].items():
         lines.append(f"| {hk} | {hv['verdict']} | {hv['criteria']['kill_triggered']} |")
     lines.append("")
+    h2m = (summary["hypotheses"].get("P4-H2") or {}).get("metrics") or {}
+    if "lift_norm_saving_frac" in h2m:
+        lines.extend(
+            [
+                "## P4-H2 Lift-Normalized Edit-Norm Saving (KV-Free vs SAE)",
+                "",
+                f"- **Saving fraction (mean over valid seeds):** {_fmt_summary_mean(h2m['lift_norm_saving_frac'])}",
+                f"- **>=20% saving wins:** {h2m.get('norm_save_20pct_wins', 'N/A')}",
+                "",
+            ]
+        )
     md_text = "\n".join(lines) + "\n"
     assert_clean_report_text(md_text)
     out_path.parent.mkdir(parents=True, exist_ok=True)

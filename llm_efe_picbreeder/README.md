@@ -6,6 +6,8 @@ Evolves modular, interpretable **Unified Factored Representations (UFR)** — bo
 
 > **Paper 3 Extension (`feat/ufr-adapter-grafting`):** See [`GRAFTING_README.md`](GRAFTING_README.md) for the complete 7-module architecture, reproduction commands, and 5-seed empirical results for **Evolutionary UFR Adapter Grafting into Frozen LLMs** (`Gemma-3-1B L17` and `Gemma-2-2B L20`).
 
+> **Paper 4 Extension (`feat/p4-plasticity-frontier`):** See [`PLASTICITY_README.md`](PLASTICITY_README.md) for the `plasticity/` architecture, reproduction commands, and 5-seed results on `Gemma-3-1B` and `Gemma-2-2B` (dynamic SAE grafts versus GRACE, WISE, O-LoRA, LoReFT, and LoRA), including the pre-registered `P4-H1..H5` verdicts, most of which are refuted or partial.
+
 ---
 
 ## 1. Overview & Motivation

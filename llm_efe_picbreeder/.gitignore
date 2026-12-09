@@ -25,3 +25,6 @@ outputs/**/checkpoints/
 !outputs/*/*.md
 !outputs/*/figures/
 !outputs/*/figures/*.png
+!outputs/*/c1_blind_audit.json
+!outputs/*/c2_blind_audit.json
+!outputs/*/P4_*_REPORT.md
