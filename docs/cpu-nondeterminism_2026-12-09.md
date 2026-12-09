@@ -1,6 +1,6 @@
 # Pass-to-pass nondeterminism on the CPU workstation, 2026-12-09
 
-The audit and the Paper 3 and Paper 4 referee reports recorded evaluation passes on identical inputs that disagreed by up to thousands of logits, and attributed the guard events to BF16. This note reports a reproduction. The mismatches are not caused by BF16 precision: they occur in FP32, in plain PyTorch without `transformers`, under two PyTorch builds, and with one thread. The cause was not identified. FP32 evaluation and an FP32 `lm_head` do not remove the problem.
+The audit and the Paper 3 and Paper 4 referee reports recorded evaluation passes on identical inputs that disagreed by up to thousands of logits, and attributed the guard events to BF16. This note reports a reproduction and the cause. The mismatches are not caused by BF16 precision: they occur in FP32, in plain PyTorch without `transformers`, under two PyTorch builds, and with one thread. The cause was the memory running at its DDR5-6000 overclock profile, which failed Memtest86+; at the memory's default speed the check is bit-exact on both instruction-set paths (last two sections).
 
 ## Gemma-3-1B through the repository's own runner
 
@@ -55,3 +55,34 @@ The same stack (`notebooks/CPU_Determinism_Check_Colab.ipynb`) on a Colab CPU ru
 None of the 248 repeat passes differed from the first, bit for bit. On the workstation the same check gave 1 to 8 differing passes per 120 in both dtypes. If the workstation's true rate were the lowest observed there (about 3 in 119), the chance of seeing 0 in 248 passes is about $(1 - 3/119)^{248} \approx 0.002$.
 
 This shows the nondeterminism is not a property of PyTorch or of the computation. It is specific to the workstation or to the code path its CPU selects. It does not separate the two remaining explanations, because Colab's EPYC has no AVX-512, so the AVX-512 and AVX-512 BF16 kernels the workstation's Ryzen 9 9900X uses were never exercised there. The checks that would separate them are a memory test from outside the operating system, a run with memory and CPU boost profiles at stock, and a run on the workstation with AVX-512 disabled (for example `ATEN_CPU_CAPABILITY=avx2` and `ONEDNN_MAX_CPU_ISA=AVX2`, which timed out without output in the one earlier attempt and should be retried with more time). Until one of them resolves it, experiments should not be re-run on the workstation.
+
+## Workstation with the AVX-512 path capped, 2026-12-09
+
+Run by the author on the workstation with `ATEN_CPU_CAPABILITY=avx2` and `ONEDNN_MAX_CPU_ISA=AVX2`, PyTorch `2.11.0+cpu`, 8 threads, 120 passes.
+
+| dtype | Passes differing from the first (any) | Differing > 1e-3 | Max difference | Seconds per pass |
+|---|---|---|---|---|
+| FP32 | 12 | 4 | 0.323 | 0.337 |
+| BF16 | 119 | 119 | 0.360 | 1.988 |
+
+The cap took effect for BF16: a pass took 1.99 s against 0.24 s uncapped, which is what losing the native AVX-512 BF16 kernels costs. With those kernels gone the BF16 output still varied, on every pass, so the AVX-512 BF16 path is not the cause. That 119 of 119 passes differ from the first suggests the first pass itself was the corrupted one, though one run cannot show that. The FP32 timing did not change (0.337 s against 0.347 s), which indicates FP32 matrix products still went through MKL's AVX-512 kernels, since `MKL_ENABLE_INSTRUCTIONS` was not set; the FP32 row therefore does not test the AVX-512 path.
+
+Together with the clean Colab run, this points at the workstation's hardware or its firmware settings (memory timings and voltage, memory overclock profiles, CPU boost and curve settings) rather than a software path. It is not proof: a memory test from outside the operating system, or a clean run with memory and CPU profiles at stock, would settle it.
+
+## Memory test: the cause is memory errors, 2026-12-09
+
+Memtest86+ v9.10, run from outside the operating system on the workstation (Ryzen 9 9900X, 2 x 32 GB DDR5 Corsair CMK64GX5M2B6000C40, memory controller at DDR5-6000 CL40-40-40-77, which is the kit's overclock profile; BIOS 0825 of 2024-11-29), failed in one 24-minute pass with 9 errors: 2 in the own-address test, 1 in bus stress, 3 in random moving inversions, 3 in modulo-20. The bit-fade and block-move tests were clean.
+
+Memory that returns wrong bits under load explains every observation above: corruptions that are rare, unrepeatable and independent of dtype, thread count, PyTorch build and instruction set, occasionally hitting a high-order bit (the 1,000 to 2,600 logit jumps), absent on another machine. The pass-to-pass mismatches are a hardware fault, not a numerical property of the code.
+
+Consequences:
+
+- Every number computed on this machine since the memory profile was set may contain silent errors, training included. Most evaluation corruptions are small, but the measured rate (several per hundred passes of a 12-layer stack) is high enough that no reported result from this machine can be treated as exact. Results that the guards flagged were the large corruptions; the small ones passed.
+- Files written from memory on this machine (checkpoints, cached activations, result JSONs) may contain corrupted bytes. `git fsck --full` on the repository reported no corrupt objects after the test.
+- The fix is a hardware one: run the memory at its JEDEC default speed (disable EXPO), and update the BIOS, whose memory-training code predates later AGESA releases for this platform. Then repeat Memtest86+ for at least four passes, then `scripts/check_cpu_determinism.py 8 120`, which should report zero differing passes. If errors remain at JEDEC speed, test each module alone to find a faulty one.
+
+## After setting the memory to its default speed, 2026-12-09
+
+With EXPO disabled (memory at its JEDEC default) the author reran the AVX2-capped check (`ATEN_CPU_CAPABILITY=avx2`, `ONEDNN_MAX_CPU_ISA=AVX2`, PyTorch `2.11.0+cpu`, 8 threads, 120 passes): 0 of 119 repeat passes differed in FP32 and 0 of 119 in BF16, bit for bit. The same configuration at the overclock profile had given 12 and 119. FP32 passes took 0.446 s against 0.337 s before, consistent with slower memory.
+
+The uncapped default path (AVX-512 and the native BF16 kernels, which the experiments use) was then run at default memory speed with the same settings: 0 of 119 repeat passes differed in FP32 and 0 of 119 in BF16, bit for bit, at 0.368 s and 0.253 s per pass. Both instruction-set paths are now deterministic on this machine, so the memory overclock profile was the cause. A Memtest86+ run of at least four passes at the default setting has not yet been recorded here and remains the remaining confirmation.
