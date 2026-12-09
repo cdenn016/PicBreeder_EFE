@@ -154,6 +154,42 @@ def revisit_rate(
 
 
 @torch.no_grad()
+def late_revisit_rate_single_space(
+    embeddings: torch.Tensor,
+    gens: Sequence[int] | torch.Tensor,
+    *,
+    start_gen: int = 20,
+    min_gen_gap: int = 20,
+    cos_threshold: float = 0.95,
+) -> float:
+    """Mean per-generation revisit rate of a winner archive measured in ONE embedding space.
+
+    For every generation ``g >= start_gen`` that has winners, this is the fraction of that
+    generation's winners whose cosine similarity to some winner from generation ``<= g - min_gen_gap``
+    exceeds ``cos_threshold`` (see :func:`revisit_rate`); the result is the mean over those generations.
+    Regimes whose observers use different encoders must be compared with this function on embeddings
+    from a common encoder, not with each runner's native revisit rate.
+
+    Args:
+        embeddings: ``(N, d)`` winner embeddings from the common encoder, in archive order.
+        gens: length-``N`` generation index of each winner.
+    """
+    gens_t = gens if isinstance(gens, torch.Tensor) else torch.tensor(list(gens), dtype=torch.long)
+    gens_t = gens_t.to(dtype=torch.long, device=embeddings.device)
+    if int(embeddings.shape[0]) != int(gens_t.shape[0]):
+        raise ValueError(f"embeddings and gens disagree: {int(embeddings.shape[0])} vs {int(gens_t.shape[0])}")
+    if int(gens_t.numel()) == 0:
+        return 0.0
+    rates: list[float] = []
+    for g in sorted({int(v) for v in gens_t.tolist() if int(v) >= int(start_gen)}):
+        cur = embeddings[gens_t == g]  # (M_g, d)
+        rates.append(
+            revisit_rate(cur, embeddings, gens_t, current_gen=g, min_gen_gap=min_gen_gap, cos_threshold=cos_threshold)
+        )
+    return float(sum(rates) / len(rates)) if rates else 0.0
+
+
+@torch.no_grad()
 def effective_parent_count(probs: torch.Tensor, eps: float = 1e-12) -> float:
     """Compute effective parent count ``N_eff = exp(-sum_i p_i log p_i)``."""
     p = probs.float().clamp(min=0.0)

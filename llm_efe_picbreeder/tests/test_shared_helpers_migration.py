@@ -92,3 +92,19 @@ def test_p4_fingerprint_keeps_its_stored_value() -> None:
     assert p4_config_seed_fingerprint(changed, 7, suite="C1", upstream="u") != expected
     stats_only = {**cfg, "stats": {"alpha": 0.1}}
     assert p4_config_seed_fingerprint(stats_only, 7, suite="C1", upstream="u") == expected
+
+
+def test_count_distinct_text_clusters_merges_near_duplicates_only() -> None:
+    from llm_efe_picbreeder.diagnostics.diversity_metrics import count_distinct_text_clusters
+
+    birds = [
+        "River birds migrate south each autumn carrying seeds across the plains.",
+        "River birds migrate south each autumn, carrying seeds across the wide plains.",
+        "river birds migrate south each autumn carrying small seeds across the plains",
+    ]
+    other = ["Congress passed a bill regulating internet providers last spring."]
+    assert count_distinct_text_clusters(birds) == 1
+    assert count_distinct_text_clusters(birds + other) == 2
+    assert count_distinct_text_clusters(birds + other, jaccard_threshold=1.0) == 4
+    assert count_distinct_text_clusters([]) == 0
+    assert count_distinct_text_clusters(["", ""]) == 1
