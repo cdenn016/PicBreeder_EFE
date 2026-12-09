@@ -71,7 +71,6 @@ import json
 import math
 import random
 import re
-import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -96,6 +95,9 @@ except RuntimeError:
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from efe_picbreeder.cppn.genome import Genome
+from efe_picbreeder.provenance import file_sha256 as _shared_file_sha256
+from efe_picbreeder.provenance import git_commit as _shared_git_commit
+from efe_picbreeder.provenance import git_is_dirty as _shared_git_is_dirty
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import CrossFamilyTransferAuditor
 from llm_efe_picbreeder.diagnostics.layerize_dag import (
@@ -347,34 +349,14 @@ def _agg_list(vals: Sequence[float | None]) -> dict[str, Any]:
 
 
 def _git_commit_info() -> dict[str, Any]:
-    info: dict[str, Any] = {"commit": "unknown", "dirty": None}
-    try:
-        cwd = str(Path(__file__).resolve().parent)
-        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=20)
-        if r.returncode == 0 and r.stdout.strip():
-            info["commit"] = r.stdout.strip()
-            d = subprocess.run(
-                ["git", "status", "--porcelain", "--untracked-files=no"],
-                cwd=cwd,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if d.returncode == 0:
-                info["dirty"] = bool(d.stdout.strip())
-    except Exception:
-        pass
-    return info
+    commit = _shared_git_commit(REPO_ROOT)
+    return {"commit": commit, "dirty": _shared_git_is_dirty(REPO_ROOT) if commit != "unknown" else None}
 
 
 def _file_sha256(path: Path) -> str:
     if not path.exists():
         return "missing"
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return _shared_file_sha256(path)
 
 
 _FP_ARG_KEYS: tuple[str, ...] = (

@@ -64,6 +64,8 @@ from efe_picbreeder.engine.exaptation import (
     ExaptationBurstRunner,
 )
 
+from efe_picbreeder.provenance import build_provenance, run_is_reusable, write_provenance
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ACTIVATION_ID_TO_NAME = {v: k for k, v in ACTIVATION_NAME_TO_ID.items()}
 
@@ -998,7 +1000,19 @@ def main() -> None:
     # Stage 1: 300-Gen Picbreeder-Exact Branching Evolution
     # ------------------------------------------------------------------
     branching_summary: dict[str, Any] | None = None
-    if not args.eval_only and (args.no_resume or not pb_ckpt_path.exists()):
+    # Stage 1 is reused or resumed only if the stored provenance matches this config and commit.
+    pb_prov = build_provenance({"cfg": cfg, "generations": int(args.generations)}, repo_root=REPO_ROOT)
+    pb_prov_ok, pb_prov_reason = run_is_reusable(out_dir, pb_prov)
+    stage1_resume = (not args.no_resume) and pb_prov_ok
+    if not pb_prov_ok and not args.no_resume:
+        print(f"[Phase 12B] Stage 1 on disk is not reusable ({pb_prov_reason})", flush=True)
+        if args.eval_only:
+            print(
+                "[Phase 12B] WARNING: --eval-only evaluates it anyway; results are not from this config/commit.",
+                flush=True,
+            )
+    if not args.eval_only and (not stage1_resume or not pb_ckpt_path.exists()):
+        write_provenance(out_dir, pb_prov)
         print(
             f"[Phase 12B] Stage 1: Running {args.generations}-gen Picbreeder-Exact BranchingEvolutionRunner...",
             flush=True,
@@ -1016,7 +1030,7 @@ def main() -> None:
             branch_inject_count=cfg.branching.branch_inject_count,
             branch_children_per_parent=cfg.branching.branch_children_per_parent,
             encoder=encoder,
-            resume=not args.no_resume,
+            resume=stage1_resume,
         )
         branching_summary = runner.run(
             verbose=True,
@@ -1127,8 +1141,23 @@ def main() -> None:
     for b_idx, (concept, entry) in enumerate(selected_pair, start=1):
         safe_name = concept.replace(" ", "_")
         burst_pt = bursts_dir / f"burst_{b_idx}_{safe_name}.pt"
+        burst_prov = build_provenance(
+            {
+                "concept": concept,
+                "burst_index": int(b_idx),
+                "pop_size": int(args.burst_pop_size),
+                "num_parents": int(args.burst_num_parents),
+                "generations": int(args.burst_generations),
+                "render_size": int(args.render_size),
+            },
+            repo_root=REPO_ROOT,
+            upstream={"stage1": pb_prov["sha256"]},
+        )
+        burst_prov_ok, burst_prov_reason = run_is_reusable(burst_pt, burst_prov)
+        if burst_pt.exists() and not burst_prov_ok:
+            print(f"  [Burst {b_idx}/2] Cached burst is not reusable ({burst_prov_reason})", flush=True)
 
-        if burst_pt.exists() and (args.eval_only or not args.no_resume):
+        if burst_pt.exists() and (args.eval_only or (not args.no_resume and burst_prov_ok)):
             print(f"  [Burst {b_idx}/2] Loading cached burst: {burst_pt}", flush=True)
             burst_res: ExaptationBurstResult = torch.load(burst_pt, map_location="cpu", weights_only=False)
         else:
@@ -1214,6 +1243,7 @@ def main() -> None:
                 f"80-gen exaptation burst ({concept})",
             )
             torch.save(burst_res, burst_pt)
+            write_provenance(burst_pt, burst_prov)
 
         # Save individual 512x512 Before & After PNGs
         refined_dir = out_dir / "refined_512"

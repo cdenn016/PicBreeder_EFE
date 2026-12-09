@@ -30,7 +30,6 @@ import argparse
 import copy
 import csv
 import importlib.util
-import itertools
 import json
 import math
 import sys
@@ -58,6 +57,8 @@ if str(PKG_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PKG_ROOT / "src"))
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.append(str(REPO_ROOT / "src"))
+
+from efe_picbreeder.stats import sign_flip_pvalues  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -101,17 +102,10 @@ def sign_flip_p(diffs: Sequence[float]) -> tuple[float, float]:
     n = len(d)
     if n == 0:
         return float("nan"), float("nan")
-    obs = sum(d) / n
-    ge2 = 0
-    le1 = 0
-    for signs in itertools.product((-1.0, 1.0), repeat=n):
-        pm = sum(s * x for s, x in zip(signs, d)) / n
-        if abs(pm) >= abs(obs) - 1e-15:
-            ge2 += 1
-        if pm <= obs + 1e-15:
-            le1 += 1
-    tot = 2 ** n
-    return ge2 / tot, le1 / tot
+    if any(not math.isfinite(x) for x in d):
+        return float("nan"), float("nan")
+    p_two, _p_gt, p_lt = sign_flip_pvalues(d)
+    return p_two, p_lt
 
 
 def wilcoxon_exact_p(diffs: Sequence[float]) -> float:

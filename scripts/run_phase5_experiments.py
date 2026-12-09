@@ -43,6 +43,7 @@ from efe_picbreeder.diagnostics import (
 )
 from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder, MultiBackboneEncoder
 from efe_picbreeder.engine import EvolutionRunner
+from efe_picbreeder.provenance import build_provenance, run_is_reusable, write_provenance
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -321,13 +322,18 @@ def run_phase5(
         ckpt_path = run_dir / "checkpoints" / f"gen_{generations - 1:04d}.pt"
         lineage_fig_path = figures_dir / f"lineage_{regime_name}_seed{seed}.png"
 
-        already_done = (
-            resume
-            and metrics_path.exists()
+        # A completed run is reused only if it was produced by this config and commit.
+        run_prov = build_provenance({"cfg": cfg, "regime": regime_name}, repo_root=REPO_ROOT)
+        prov_ok, prov_reason = run_is_reusable(run_dir, run_prov)
+        files_done = (
+            metrics_path.exists()
             and ckpt_path.exists()
             and lineage_fig_path.exists()
             and len(_load_jsonl(metrics_path)) >= generations
         )
+        already_done = resume and files_done and prov_ok
+        if resume and files_done and not prov_ok:
+            print(f"\n[resume] {regime_name} seed={seed}: not reusing cached run ({prov_reason})", flush=True)
 
         if already_done:
             print(f"\n=== Resuming completed run: {regime_name} (seed={seed}) ===", flush=True)
@@ -335,6 +341,7 @@ def run_phase5(
         else:
             if metrics_path.exists():
                 metrics_path.unlink()
+            write_provenance(run_dir, run_prov)
             print(
                 f"\n=== Running {regime_name} (seed={seed}, backend={cfg.encoder.backend}, "
                 f"color={cfg.cppn.color_mode}, alpha_jit={cfg.encoder.alpha_jit}) ===",

@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import itertools
 import json
 import os
 import sys
@@ -92,6 +91,7 @@ from efe_picbreeder.diagnostics import (
 from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
 from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder, PixelEncoder
 from efe_picbreeder.engine import EvolutionRunner
+from efe_picbreeder.stats import sign_flip_pvalues
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -247,13 +247,8 @@ def _exact_paired_sign_flip_pvalues(diffs: np.ndarray) -> dict[str, float]:
             "n_valid": n_valid,
         }
 
-    signs = np.array(list(itertools.product((-1.0, 1.0), repeat=n)), dtype=np.float64)
-    perm_means = (signs * d[None, :]).mean(axis=1)
-    num_flips = int(perm_means.size)
-    tol = 1e-15
-    p_two = float(np.sum(np.abs(perm_means) >= abs(t_obs) - tol) / num_flips)
-    p_gt = float(np.sum(perm_means >= t_obs - tol) / num_flips)
-    p_lt = float(np.sum(perm_means <= t_obs + tol) / num_flips)
+    num_flips = int(1 << n)
+    p_two, p_gt, p_lt = sign_flip_pvalues(d)
     return {
         "two_sided": p_two,
         "one_sided_a_gt_b": p_gt,

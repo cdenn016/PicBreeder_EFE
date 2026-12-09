@@ -50,6 +50,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from efe_picbreeder.stats import sign_flip_pvalues
+
 from llm_efe_picbreeder.diagnostics.compositional_ufr import CrossFamilyTransferAuditor
 from llm_efe_picbreeder.grafting.benchmark_suites import (
     SKILL_NAMES,
@@ -831,21 +833,7 @@ def paired_sign_flip_test(
     sd = float(np.std(d, ddof=1)) if n > 1 else 0.0
 
     if n <= 16:
-        total = 1 << n
-        ge_two = 0
-        ge_pos = 0
-        le_neg = 0
-        for signs in itertools.product((-1.0, 1.0), repeat=n):
-            m = float(np.dot(d, signs) / float(n))
-            if abs(m) >= obs_abs - 1e-12:
-                ge_two += 1
-            if m >= obs - 1e-12:
-                ge_pos += 1
-            if m <= obs + 1e-12:
-                le_neg += 1
-        p_two = float(ge_two / total)
-        p_gt = float(ge_pos / total)
-        p_lt = float(le_neg / total)
+        p_two, p_gt, p_lt = sign_flip_pvalues(d)
     else:
         rng = np.random.default_rng(42)
         flips = rng.choice((-1.0, 1.0), size=(10000, n))

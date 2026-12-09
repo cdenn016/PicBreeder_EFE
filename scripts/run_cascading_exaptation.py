@@ -64,8 +64,6 @@ for _env_var in (
 
 import csv
 import gc
-import hashlib
-import itertools
 import json
 import math
 import time
@@ -95,6 +93,8 @@ from efe_picbreeder.config import (
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import effective_rank, koleo_entropy
 from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+from efe_picbreeder.provenance import json_sha256
+from efe_picbreeder.stats import sign_flip_pvalues
 from efe_picbreeder.diagnostics.semantic_emergence import (
     audit_genome_kumar_ufr,
     summarize_ufr_audits,
@@ -873,16 +873,7 @@ def _exact_sign_flip_p_value(diffs: np.ndarray) -> float:
         return float("nan")
     if np.all(np.abs(d) <= 1e-12):
         return 1.0
-    obs = abs(float(d.sum()))
-    tol = 1e-12 * max(1.0, obs)
-    extreme = 0
-    total = 1 << n
-    for signs in itertools.product((-1.0, 1.0), repeat=n):
-        s_vec = np.asarray(signs, dtype=np.float64)
-        stat = abs(float(np.dot(s_vec, d)))
-        if stat >= obs - tol:
-            extreme += 1
-    return float(extreme / total)
+    return sign_flip_pvalues(d)[0]
 
 
 def _paired_bootstrap_ci(
@@ -1719,8 +1710,7 @@ def _compute_seed_fingerprint(args: argparse.Namespace, seed: int) -> str:
         "archive_rank_by": str(args.archive_rank_by),
         "archive_dedup_cos": float(args.archive_dedup_cos),
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return json_sha256(payload, compact=True)
 
 
 def _stamp_summary_fingerprint(summary_path: Path, config_fingerprint: str) -> None:

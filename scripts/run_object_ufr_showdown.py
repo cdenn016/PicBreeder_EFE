@@ -64,6 +64,7 @@ from efe_picbreeder.diagnostics.layerize import (
 from efe_picbreeder.diagnostics.ufr_tests import run_masked_finetuning_forgetting
 from efe_picbreeder.diagnostics.weight_space import compute_psnr
 from efe_picbreeder.encoder.dinov2 import DINOv2Encoder
+from efe_picbreeder.provenance import build_provenance, file_sha256, run_is_reusable, write_provenance
 
 OBJECTS: tuple[str, ...] = ("eye", "apple", "mushroom")
 OBJECT_SEEDS: dict[str, int] = {"eye": 1201, "apple": 1202, "mushroom": 1203}
@@ -240,9 +241,25 @@ def _train_worker(args: tuple[str, str, str, bool, int, str]) -> tuple[str, str,
         torch.set_num_threads(worker_threads)
     cache_path = Path(cache_path_str)
 
+    # A cached twin is reused only if it was trained for this genome, these settings and this commit.
+    twin_prov = build_provenance(
+        {
+            "object": obj_name,
+            "kind": kind,
+            "train_steps": TRAIN_STEPS,
+            "train_lr": TRAIN_LR,
+            "render_size": RENDER_SIZE,
+            "seed": OBJECT_SEEDS[obj_name],
+        },
+        repo_root=ROOT,
+        upstream={"phase11_burst": file_sha256(BURSTS_DIR / f"{obj_name}.pt")},
+    )
     if reuse_models and cache_path.exists():
-        payload = torch.load(cache_path, map_location="cpu", weights_only=False)
-        return obj_name, kind, payload["info"]
+        prov_ok, prov_reason = run_is_reusable(cache_path, twin_prov)
+        if prov_ok:
+            payload = torch.load(cache_path, map_location="cpu", weights_only=False)
+            return obj_name, kind, payload["info"]
+        print(f"[reuse-models] {obj_name}/{kind}: retraining, cached twin is not reusable ({prov_reason})", flush=True)
 
     genome, renderer, _meta = load_phase11_object(obj_name, dev)
     oracle = LayerizedCPPN(genome, renderer)
@@ -345,6 +362,7 @@ def _train_worker(args: tuple[str, str, str, bool, int, str]) -> tuple[str, str,
         },
         cache_path,
     )
+    write_provenance(cache_path, twin_prov)
     return obj_name, kind, info
 
 

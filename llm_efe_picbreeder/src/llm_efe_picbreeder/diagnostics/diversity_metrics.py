@@ -22,12 +22,13 @@ Implements all Phase 2–4 quantitative diversity & anti-hacking metrics from
 
 from __future__ import annotations
 
-import itertools
 import math
 from typing import Any, Literal, Sequence
 
 import torch
 import torch.nn.functional as F
+
+from efe_picbreeder.stats import sign_flip_pvalues
 
 from llm_efe_picbreeder.diagnostics.ufr_suite import PairedSeedStats, paired_seed_stats
 from llm_efe_picbreeder.teacher.whitening import compute_rbf_gram_erank
@@ -451,17 +452,8 @@ def exact_sign_flip_pvalue(
     obs_abs = abs(d_mean)
     obs_dir = d_mean if higher_is_better else -d_mean
     if n <= int(max_exact_n):
-        total = 1 << n
-        ge_two = 0
-        ge_one = 0
-        for signs in itertools.product((-1.0, 1.0), repeat=n):
-            pm = sum(s * d for s, d in zip(signs, ds)) / n
-            if abs(pm) >= obs_abs - 1e-15:
-                ge_two += 1
-            p_dir = pm if higher_is_better else -pm
-            if p_dir >= obs_dir - 1e-15:
-                ge_one += 1
-        return float(ge_two / total), float(ge_one / total)
+        p_two_x, p_gt_x, p_lt_x = sign_flip_pvalues(ds)
+        return p_two_x, (p_gt_x if higher_is_better else p_lt_x)
     d_t = torch.tensor(ds, dtype=torch.float64)
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     mc_n = max(1, int(n_mc_perms))

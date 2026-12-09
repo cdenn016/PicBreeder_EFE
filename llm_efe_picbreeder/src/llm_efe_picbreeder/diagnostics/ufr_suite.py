@@ -30,7 +30,6 @@ Implements all 4 quantitative weight-space criteria from ``00_MASTER_RESEARCH_PL
 
 from __future__ import annotations
 
-import itertools
 import math
 from dataclasses import dataclass, field
 from typing import Any, Literal, Sequence
@@ -40,6 +39,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from efe_picbreeder.cppn.genome import Genome
+from efe_picbreeder.stats import sign_flip_pvalues
 
 from llm_efe_picbreeder.diagnostics.layerize_dag import (
     DifferentiableDAG,
@@ -1051,18 +1051,8 @@ def paired_seed_stats(
     obs_dir = d_mean if higher_is_better else -d_mean
     d_t = torch.tensor(diffs, dtype=torch.float64)
     if n <= int(max_exact_n):
-        total_perms = 1 << n
-        ge_two = 0
-        ge_one = 0
-        for signs in itertools.product((-1.0, 1.0), repeat=n):
-            perm_mean = sum(s * d for s, d in zip(signs, diffs)) / n
-            if abs(perm_mean) >= obs_abs - 1e-15:
-                ge_two += 1
-            perm_dir = perm_mean if higher_is_better else -perm_mean
-            if perm_dir >= obs_dir - 1e-15:
-                ge_one += 1
-        p_two = float(ge_two / total_perms)
-        p_one = float(ge_one / total_perms)
+        p_two, _p_gt, _p_lt = sign_flip_pvalues(diffs)
+        p_one = _p_gt if higher_is_better else _p_lt
     else:
         gen_mc = torch.Generator(device="cpu").manual_seed(int(seed) + 17)
         mc_n = max(1, int(n_mc_perms))
