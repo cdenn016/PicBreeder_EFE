@@ -1,3 +1,5 @@
+> **Audit Remediation Notice (2026-12-09):** This report is a historical pre-remediation snapshot generated prior to commit `03d568b` and the subsequent Round-2 visual-package fixes (`D1`, `D2`, `D3`, `B1`, `B2`, `B4`, `B6`, `C4`, `C5`, `H1`-`H5`). In particular, seed 42 checkpoint horizon alignment (`gen_0149.pt` vs. `gen_0199.pt`), sample SD (`ddof=1`), and active-node symmetry guards were updated afterward; see `outputs/wave_c_p1_reverify/` and the updated Paper 1 manuscript for post-remediation results.
+
 # Phase 7A Report: Basis-Agnostic UFR & Catastrophic Forgetting Across 3 Seeds
 
 > **Research Question:** Extending Phase 6 ([WEIGHT_SPACE_REPORT.md](WEIGHT_SPACE_REPORT.md)), we test the remaining gold-standard **Unified Factored Representation (UFR)** probes from **Kumar, Clune, Lehman & Stanley (2025)** (*arXiv:2505.11581v2*) and **Lehman & Stanley (2026)** (*arXiv:2611.11020v1*) across **3 matched evolutionary seeds (`42, 137, 256`)** comparing automated EFE-RFF-BLR HSV evolution against exact-topology SGD Twins:

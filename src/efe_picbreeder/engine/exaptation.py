@@ -621,6 +621,16 @@ class ExaptationBurstConfig:
     max_nodes: int = 64
     max_conns: int = 256
 
+    def __post_init__(self) -> None:
+        if self.pop_size < 1:
+            raise ValueError(f"pop_size must be >= 1, got {self.pop_size}")
+        if self.num_parents < 1:
+            raise ValueError(f"num_parents must be >= 1, got {self.num_parents}")
+        if self.elitism < 0:
+            raise ValueError(f"elitism must be >= 0, got {self.elitism}")
+        if self.generations < 1:
+            raise ValueError(f"generations must be >= 1, got {self.generations}")
+
     def to_cppn_config(self) -> CPPNConfig:
         return CPPNConfig(
             render_size=self.render_size,
@@ -833,7 +843,10 @@ def load_niche_stepping_stone(
     rank: int = 0,
 ) -> tuple[Genome, dict[str, Any]]:
     """Load an archived stepping-stone ``Genome`` and metadata from a Phase 10 checkpoint."""
-    ckpt = torch.load(Path(checkpoint_path), map_location="cpu", weights_only=False)
+    from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+    from efe_picbreeder.engine.branching_archive import NicheEntry
+
+    ckpt = safe_load_checkpoint(Path(checkpoint_path))
     archive_state = ckpt.get("archive", {})
     niches = archive_state.get("niches", {})
     if concept_label not in niches or not niches[concept_label]:
@@ -845,8 +858,8 @@ def load_niche_stepping_stone(
     bucket = niches[concept_label]
     if rank < 0 or rank >= len(bucket):
         raise IndexError(f"Rank {rank} out of range for concept '{concept_label}' (count={len(bucket)})")
-    entry = bucket[rank]
-    meta = entry.to_meta_dict() if hasattr(entry, "to_meta_dict") else {"concept_label": concept_label}
+    entry = NicheEntry.from_dict(bucket[rank])
+    meta = entry.to_meta_dict()
     return entry.genome.clone(), meta
 
 
@@ -882,6 +895,20 @@ class ExaptationBurstRunner:
 
         if encoder is not None:
             self.encoder = encoder
+            # VE-04: Validate dual-backbone dimensions and CLIP backbone identity
+            if not (hasattr(self.encoder, "dino_dim") and hasattr(self.encoder, "clip_dim")):
+                raise ValueError(
+                    "Provided encoder must expose both 'dino_dim' and 'clip_dim' attributes "
+                    "(e.g., MultiBackboneEncoder)."
+                )
+            enc_clip_name = getattr(self.encoder, "clip_model_name", None)
+            if enc_clip_name is not None and str(enc_clip_name) != str(config.clip_model_name):
+                raise ValueError(
+                    f"CLIP backbone mismatch between shared encoder ({enc_clip_name!r}) and "
+                    f"ExaptationBurstConfig.clip_model_name ({config.clip_model_name!r}). "
+                    "Both must use the exact same CLIP model so image and text embeddings live "
+                    "in a compatible representation space."
+                )
         else:
             self.encoder = MultiBackboneEncoder(
                 dinov2_model_name=config.dinov2_model_name,
@@ -894,6 +921,10 @@ class ExaptationBurstRunner:
 
         self.dino_dim = int(getattr(self.encoder, "dino_dim"))
         self.clip_dim = int(getattr(self.encoder, "clip_dim"))
+        if self.dino_dim <= 0 or self.clip_dim <= 0:
+            raise ValueError(
+                f"Encoder dino_dim ({self.dino_dim}) and clip_dim ({self.clip_dim}) must be positive."
+            )
 
         if critic is not None:
             self.critic = critic
@@ -907,6 +938,12 @@ class ExaptationBurstRunner:
                 brightness_reg_weight=config.brightness_reg_weight,
                 min_brightness=config.min_brightness,
                 min_contrast=config.min_contrast,
+            )
+        critic_dim = int(self.critic.pos_text_embeds.shape[-1])
+        if critic_dim != self.clip_dim:
+            raise ValueError(
+                f"Critic CLIP text embedding dim ({critic_dim}) does not match "
+                f"encoder clip_dim ({self.clip_dim})."
             )
 
     def _make_snapshot(
@@ -1023,6 +1060,8 @@ class ExaptationBurstRunner:
                     combined_scores[i2],
                     tracker,
                     rng,
+                    max_nodes=self.burst_neat_cfg.max_nodes,
+                    max_conns=self.burst_neat_cfg.max_conns,
                 )
             else:
                 child = p1.clone(

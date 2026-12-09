@@ -975,7 +975,11 @@
     $("#btn-clear-prefs").addEventListener("click", async () => {
       if (hybridBusy) return;
       try {
-        const state = await apiJson("/api/hybrid/clear_prefs", { method: "POST" });
+        const state = await apiJson("/api/hybrid/clear_prefs", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
         renderHybridState(state);
         showToast("Cleared pragmatic preference bank C");
       } catch (e) {

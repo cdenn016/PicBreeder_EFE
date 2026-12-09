@@ -490,7 +490,33 @@ def main() -> None:
 
     for idx, spec in enumerate(BURST_SPECS, start=1):
         save_pt = bursts_dir / f"{spec.run_name}.pt"
-        if save_pt.exists() and (args.eval_only or not args.no_resume):
+        fp_path = bursts_dir / f"{spec.run_name}.fp.json"
+        import hashlib as _hashlib
+
+        burst_fp = _hashlib.sha256(
+            json.dumps(
+                {
+                    "run_name": spec.run_name,
+                    "source_concept": spec.source_concept,
+                    "target_concept": spec.target_concept,
+                    "seed": int(spec.seed),
+                    "pop_size": int(args.pop_size),
+                    "num_parents": int(args.num_parents),
+                    "elitism": int(args.elitism),
+                    "generations": int(args.generations),
+                    "render_size": int(args.render_size),
+                    "checkpoint": str(args.checkpoint),
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
+        fp_ok = False
+        if fp_path.exists():
+            try:
+                fp_ok = json.loads(fp_path.read_text(encoding="utf-8")).get("config_fingerprint") == burst_fp
+            except Exception:
+                fp_ok = False
+        if save_pt.exists() and (args.eval_only or (not args.no_resume and fp_ok)):
             print(f"[{idx}/{len(BURST_SPECS)}] Loading cached burst: {spec.run_name} ({save_pt})", flush=True)
             res: ExaptationBurstResult = torch.load(save_pt, map_location="cpu", weights_only=False)
             results.append((spec, res))
@@ -562,6 +588,7 @@ def main() -> None:
 
         res = runner.run(stepping_stone=stone, run_name=spec.run_name, progress_callback=_log_cb)
         torch.save(res, save_pt)
+        fp_path.write_text(json.dumps({"config_fingerprint": burst_fp}, indent=2), encoding="utf-8")
         print(
             f"  -> Completed {spec.run_name} in {res.wall_time_s:.1f}s | "
             f"u_detail_eot: {res.before_snapshot.u_detail_eot:+.4f} -> {res.final_snapshot.u_detail_eot:+.4f} "

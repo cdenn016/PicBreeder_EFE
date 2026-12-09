@@ -64,6 +64,7 @@ for _env_var in (
 
 import csv
 import gc
+import hashlib
 import itertools
 import json
 import math
@@ -93,6 +94,7 @@ from efe_picbreeder.config import (
 )
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import effective_rank, koleo_entropy
+from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
 from efe_picbreeder.diagnostics.semantic_emergence import (
     audit_genome_kumar_ufr,
     summarize_ufr_audits,
@@ -244,7 +246,6 @@ def _build_experiment_config(
             dinov2_pool="cls",
             use_amp_bf16=True,
             cpu_bf16=True,
-            sigma0_sq=0.05,
             alpha_jit=2.0,
             jitter_views=1,
             jitter_max_shift_px=1.0,
@@ -860,10 +861,17 @@ def _audit_top3_ufr(
 
 
 def _exact_sign_flip_p_value(diffs: np.ndarray) -> float:
-    """Exact two-sided paired sign-flip permutation p-value over all 2^n sign assignments."""
+    """Exact two-sided paired sign-flip permutation p-value over all 2^n sign assignments.
+
+    C5: Returns ``float('nan')`` if any input is non-finite (never silently p=0.0).
+    """
     d = np.asarray(diffs, dtype=np.float64).reshape(-1)
     n = int(d.size)
-    if n == 0 or np.all(np.abs(d) <= 1e-12):
+    if n == 0:
+        return 1.0
+    if not np.all(np.isfinite(d)):
+        return float("nan")
+    if np.all(np.abs(d) <= 1e-12):
         return 1.0
     obs = abs(float(d.sum()))
     tol = 1e-12 * max(1.0, obs)
@@ -909,14 +917,19 @@ def _paired_bootstrap_ci(
 
 
 def _summarize_array(vals: Sequence[float], seeds: Sequence[int]) -> dict[str, Any]:
-    arr = np.asarray(vals, dtype=np.float64)
+    raw_arr = np.asarray(vals, dtype=np.float64)
+    arr = raw_arr[np.isfinite(raw_arr)]
+    sample_sd = float(arr.std(ddof=1)) if arr.size > 1 else 0.0
     return {
-        "mean": float(arr.mean()) if arr.size else 0.0,
-        "std": float(arr.std(ddof=0)) if arr.size else 0.0,
-        "std_sample": float(arr.std(ddof=1)) if arr.size > 1 else 0.0,
-        "median": float(np.median(arr)) if arr.size else 0.0,
-        "min": float(arr.min()) if arr.size else 0.0,
-        "max": float(arr.max()) if arr.size else 0.0,
+        "mean": float(arr.mean()) if arr.size else float("nan"),
+        "std": sample_sd,
+        "std_sample": sample_sd,
+        "std_ddof0": float(arr.std(ddof=0)) if arr.size else 0.0,
+        "median": float(np.median(arr)) if arr.size else float("nan"),
+        "min": float(arr.min()) if arr.size else float("nan"),
+        "max": float(arr.max()) if arr.size else float("nan"),
+        "n_valid": int(arr.size),
+        "n_total": int(raw_arr.size),
         "per_seed": {str(int(s)): float(v) for s, v in zip(seeds, vals)},
         "values": [float(v) for v in vals],
     }
@@ -964,8 +977,9 @@ def _paired_metric_stats(
         "flat_branching": _summarize_array(flat_vals, seeds),
         "cascading_efe": _summarize_array(casc_vals, seeds),
         "mean_diff": mean_diff,
-        "std_diff": float(diffs.std(ddof=0)),
+        "std_diff": float(diffs.std(ddof=1)) if diffs.size > 1 else 0.0,
         "std_diff_sample": float(diffs.std(ddof=1)) if diffs.size > 1 else 0.0,
+        "std_diff_ddof0": float(diffs.std(ddof=0)) if diffs.size else 0.0,
         "diffs_per_seed": {str(int(s)): float(v) for s, v in zip(seeds, diffs)},
         "pct_delta": pct_delta,
         "ratio": ratio,
@@ -1687,8 +1701,42 @@ def render_cascading_lineage_graph_5seed(
 # ---------------------------------------------------------------------------
 
 
+def _compute_seed_fingerprint(args: argparse.Namespace, seed: int) -> str:
+    """Canonical SHA-256 fingerprint of Phase 12C hyperparameters for cache validation."""
+    payload = {
+        "schema_version": SEED_SUMMARY_SCHEMA_VERSION,
+        "seed": int(seed),
+        "outer_gens": int(args.outer_gens),
+        "pop_size": int(args.pop_size),
+        "num_parents": int(args.num_parents),
+        "max_bursts": int(args.max_bursts),
+        "burst_gens": int(args.burst_gens),
+        "burst_pop": int(args.burst_pop),
+        "burst_parents": int(args.burst_parents),
+        "burst_threshold": float(args.burst_threshold),
+        "min_burst_gen": int(args.min_burst_gen),
+        "burst_cooldown": int(args.burst_cooldown),
+        "archive_rank_by": str(args.archive_rank_by),
+        "archive_dedup_cos": float(args.archive_dedup_cos),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _stamp_summary_fingerprint(summary_path: Path, config_fingerprint: str) -> None:
+    if not summary_path.exists():
+        return
+    try:
+        data = json.loads(summary_path.read_text(encoding="utf-8"))
+        if data.get("config_fingerprint") != config_fingerprint:
+            data["config_fingerprint"] = config_fingerprint
+            summary_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def _load_archive_from_ckpt(ckpt_path: Path) -> tuple[MultiNicheBranchingArchive, torch.Tensor, torch.Tensor]:
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
     archive = MultiNicheBranchingArchive()
     archive.load_state_dict(ckpt["archive"])
     dino = ckpt["archive_dino_embeddings"].detach().float().cpu()
@@ -1714,21 +1762,32 @@ def run_single_seed(
     casc_dir = seed_dir / "cascading_efe"
     flat_dir = seed_dir / "flat_branching"
     seed_summary_path = seed_dir / "seed_summary.json"
+    expected_fp = _compute_seed_fingerprint(args, seed)
+    allow_resume = bool(getattr(args, "resume", False))
 
     if (
-        not args.force
+        allow_resume
+        and not args.force
         and not args.eval_only
         and seed_summary_path.exists()
     ):
         try:
             cached = json.loads(seed_summary_path.read_text(encoding="utf-8"))
-            if int(cached.get("schema_version", 0)) == SEED_SUMMARY_SCHEMA_VERSION:
+            if (
+                int(cached.get("schema_version", 0)) == SEED_SUMMARY_SCHEMA_VERSION
+                and cached.get("config_fingerprint") == expected_fp
+            ):
                 print(f"[Phase 12C] Reusing completed seed_{seed} from {_to_repo_rel_posix(seed_summary_path)}", flush=True)
                 trajs = {
                     "cascading_efe": _load_jsonl(casc_dir / "metrics.jsonl"),
                     "flat_branching": _load_jsonl(flat_dir / "metrics.jsonl"),
                 }
                 return cached, trajs
+            print(
+                f"[Phase 12C] Stale seed_{seed} cache fingerprint mismatch "
+                f"(cached={cached.get('config_fingerprint')!r} != expected={expected_fp!r}); recomputing.",
+                flush=True,
+            )
         except Exception:
             pass
 
@@ -1744,7 +1803,16 @@ def run_single_seed(
     # 1. Treatment: Cascading Exaptation
     casc_summary_path = casc_dir / "summary.json"
     casc_ckpt_path = casc_dir / "checkpoints" / f"gen_{args.outer_gens - 1:04d}.pt"
-    can_load_casc = (not args.force) and casc_summary_path.exists() and casc_ckpt_path.exists()
+    can_load_casc = False
+    if (allow_resume or args.eval_only) and (not args.force) and casc_summary_path.exists() and casc_ckpt_path.exists():
+        if args.eval_only:
+            can_load_casc = True
+        else:
+            try:
+                _cs = json.loads(casc_summary_path.read_text(encoding="utf-8"))
+                can_load_casc = _cs.get("config_fingerprint") == expected_fp
+            except Exception:
+                can_load_casc = False
 
     if can_load_casc:
         print(f"[Seed {seed}] Loading completed cascading_efe from {_to_repo_rel_posix(casc_dir)}", flush=True)
@@ -1812,6 +1880,7 @@ def run_single_seed(
         casc_full_dino, casc_full_clip = _get_runner_archive_tensors(casc_runner)
         casc_metrics = casc_runner.logger.load_metrics()
         _sanitize_sub_run_files(casc_dir)
+        _stamp_summary_fingerprint(casc_summary_path, expected_fp)
         casc_summary = json.loads(casc_summary_path.read_text(encoding="utf-8"))
 
     casc_total_evals = int(casc_summary["eval_budget"]["total_evals"])
@@ -1831,7 +1900,16 @@ def run_single_seed(
     # 2. Matched-Budget Control: Flat Branching
     flat_summary_path = flat_dir / "summary.json"
     flat_ckpt_path = flat_dir / "checkpoints" / f"gen_{matched_flat_gens - 1:04d}.pt"
-    can_load_flat = (not args.force) and flat_summary_path.exists() and flat_ckpt_path.exists()
+    can_load_flat = False
+    if (allow_resume or args.eval_only) and (not args.force) and flat_summary_path.exists() and flat_ckpt_path.exists():
+        if args.eval_only:
+            can_load_flat = True
+        else:
+            try:
+                _fs = json.loads(flat_summary_path.read_text(encoding="utf-8"))
+                can_load_flat = _fs.get("config_fingerprint") == expected_fp
+            except Exception:
+                can_load_flat = False
 
     if can_load_flat:
         print(f"[Seed {seed}] Loading completed flat_branching from {_to_repo_rel_posix(flat_dir)}", flush=True)
@@ -1865,6 +1943,17 @@ def run_single_seed(
             if args.archive_dedup_cos is not None and float(args.archive_dedup_cos) > 0.0
             else None
         )
+        # C4: Refuse to resume from stale checkpoints on config_fingerprint mismatch
+        flat_fp_mismatch = False
+        if flat_summary_path.exists():
+            try:
+                _old_flat_fp = json.loads(flat_summary_path.read_text(encoding="utf-8")).get(
+                    "config_fingerprint"
+                )
+                if _old_flat_fp != expected_fp:
+                    flat_fp_mismatch = True
+            except Exception:
+                flat_fp_mismatch = True
         flat_runner = BranchingEvolutionRunner(
             cfg=flat_exp_cfg,
             output_dir=flat_dir,
@@ -1873,13 +1962,15 @@ def run_single_seed(
             detail_scorer=detail_scorer,
             archive_rank_by=args.archive_rank_by,
             archive_dedup_cos_threshold=dedup_cos,
-            resume=not args.force,
+            resume=bool(allow_resume and not args.force and not flat_fp_mismatch),
+            config_fingerprint=expected_fp,
         )
         flat_summary = flat_runner.run(verbose=True, render_showcase=True, showcase_tile_size=256)
         flat_archive = flat_runner.archive
         flat_full_dino, flat_full_clip = _get_runner_archive_tensors(flat_runner)
         flat_metrics = flat_runner.logger.load_metrics()
         _sanitize_sub_run_files(flat_dir)
+        _stamp_summary_fingerprint(flat_summary_path, expected_fp)
         flat_summary = json.loads(flat_summary_path.read_text(encoding="utf-8"))
 
     # 3. Uniform Evaluation of BOTH Final Archives
@@ -2073,6 +2164,7 @@ def run_single_seed(
 
     seed_result: dict[str, Any] = {
         "schema_version": SEED_SUMMARY_SCHEMA_VERSION,
+        "config_fingerprint": expected_fp,
         "seed": int(seed),
         "seed_wall_time_s": seed_wall_s,
         "matched_eval_budget": {
@@ -2376,13 +2468,16 @@ def aggregate_5seed_results(
             elites.extend(seed_summaries[s]["ufr_top3_audit"][arm]["per_elite"])
         arm_summary: dict[str, Any] = {"num_elites": len(elites), "metrics": {}}
         for ukey in UFR_METRICS_DIRECTION.keys():
-            vals = np.asarray([float(e[ukey]) for e in elites], dtype=np.float64)
+            raw_vals = np.asarray([float(e[ukey]) for e in elites], dtype=np.float64)
+            vals = raw_vals[np.isfinite(raw_vals)]
+            u_sd = float(vals.std(ddof=1)) if vals.size > 1 else 0.0
             arm_summary["metrics"][ukey] = {
-                "mean": float(vals.mean()) if vals.size else 0.0,
-                "std": float(vals.std(ddof=0)) if vals.size else 0.0,
-                "std_sample": float(vals.std(ddof=1)) if vals.size > 1 else 0.0,
-                "min": float(vals.min()) if vals.size else 0.0,
-                "max": float(vals.max()) if vals.size else 0.0,
+                "mean": float(vals.mean()) if vals.size else float("nan"),
+                "std": u_sd,
+                "std_sample": u_sd,
+                "std_ddof0": float(vals.std(ddof=0)) if vals.size else 0.0,
+                "min": float(vals.min()) if vals.size else float("nan"),
+                "max": float(vals.max()) if vals.size else float("nan"),
             }
         arm_summary["worst_layerize_max_abs_diff"] = max(
             (float(e["layerize_max_abs_diff"]) for e in elites), default=0.0
@@ -2490,8 +2585,8 @@ def aggregate_5seed_results(
                 float(np.mean(casc_burst_concept_deltas)) if casc_burst_concept_deltas else 0.0
             ),
             "std_delta_u_detail_eot": (
-                float(np.std(casc_burst_concept_deltas, ddof=0))
-                if casc_burst_concept_deltas
+                float(np.std(casc_burst_concept_deltas, ddof=1))
+                if len(casc_burst_concept_deltas) > 1
                 else 0.0
             ),
         },
@@ -2582,19 +2677,23 @@ def main() -> None:
     seed_summaries: dict[int, dict[str, Any]] = {}
     trajectories: dict[int, dict[str, list[dict[str, Any]]]] = {}
 
+    def _is_seed_cache_valid(seed_val: int) -> bool:
+        p = out_dir / f"seed_{seed_val}" / "seed_summary.json"
+        if not p.exists():
+            return False
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return (
+                int(data.get("schema_version", 0)) == SEED_SUMMARY_SCHEMA_VERSION
+                and data.get("config_fingerprint") == _compute_seed_fingerprint(args, seed_val)
+            )
+        except Exception:
+            return False
+
     all_cached_ready = (
         not args.force
         and not args.eval_only
-        and all(
-            (out_dir / f"seed_{s}" / "seed_summary.json").exists()
-            and int(
-                json.loads((out_dir / f"seed_{s}" / "seed_summary.json").read_text(encoding="utf-8")).get(
-                    "schema_version", 0
-                )
-            )
-            == SEED_SUMMARY_SCHEMA_VERSION
-            for s in seeds
-        )
+        and all(_is_seed_cache_valid(s) for s in seeds)
     )
 
     if args.replot_only or (args.resume and all_cached_ready):

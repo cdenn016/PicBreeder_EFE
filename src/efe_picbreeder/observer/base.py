@@ -86,10 +86,18 @@ class BaseObserver(ABC):
         selected_indices: Sequence[int] | torch.Tensor | int | None,
         generation: int,
     ) -> tuple[EncodedBatch, int]:
-        """Support both ``update(batch, selected_indices, generation=t)`` and
-        ``update(selected_batch, generation=t)`` calling conventions."""
+        """Support ``update(batch, selected_indices, generation=t)`` and
+        ``update(selected_batch, generation=t)`` calling conventions.
+
+        H4: A scalar ``int`` passed as ``selected_indices`` is treated as a single
+        candidate index ``[selected_indices]`` (never silently misinterpreted as
+        ``generation`` over the whole batch). Pass ``generation=t`` by keyword when
+        updating on an already-sliced batch.
+        """
+        if isinstance(selected_indices, bool):
+            raise TypeError("selected_indices cannot be a bool.")
         if isinstance(selected_indices, int):
-            return batch, selected_indices
+            return slice_encoded_batch(batch, [selected_indices]), generation
         return slice_encoded_batch(batch, selected_indices), generation
 
     @abstractmethod

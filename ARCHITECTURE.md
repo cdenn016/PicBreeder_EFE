@@ -202,8 +202,8 @@ class BaseObserver(ABC):
     def load_state_dict(self, state: dict) -> None: ...
 ```
 
-### 4.1 Primary Observer: Multi-Scale RFF-BLR / Exact Online GP (`rff_blr.py`)
-Implements the exact conditional-predictive BALD observer from `RESEARCH_NOTES.md`:
+### 4.1 Primary Observer: Multi-Scale RFF-BLR (`rff_blr.py`)
+Implements exact Bayesian linear regression in the $p$-dimensional RFF space from `RESEARCH_NOTES.md`:
 - **Multi-Scale Random Fourier Feature Map $\psi: \mathbb{S}^{d-1} \to \mathbb{R}^p$:**
   - $p = 1024$ features split across $|\mathcal{L}| = 3$ spherical RBF lengthscales $\mathcal{L} = \{0.4, 0.8, 1.4\}$ ($p_\ell \in \{341, 341, 342\}$):
     $$\psi_\ell(z) = \sqrt{\frac{2}{p_\ell}} \cos(\Omega_\ell z + b_\ell), \qquad (\Omega_\ell)_{r,\cdot} \sim \mathcal{N}(0, \ell^{-2} I_d), \quad b_{\ell,r} \sim \mathcal{U}(0, 2\pi)$$
@@ -219,7 +219,7 @@ Implements the exact conditional-predictive BALD observer from `RESEARCH_NOTES.m
     $$\Lambda_{t+1} = \Lambda_t + \Psi_{S_t}^\top R_{S_t}^{-1} \Psi_{S_t}, \qquad \Sigma_{t+1} = \Sigma_t - \Sigma_t \Psi_{S_t}^\top \!\left(R_{S_t} + \Psi_{S_t} \Sigma_t \Psi_{S_t}^\top\right)^{-1}\! \Psi_{S_t} \Sigma_t$$
   - **Numerical Stability:** Every `cholesky_refresh_interval = 50` generations, recompute $\Sigma_t = \text{cholesky\_inverse}(\Lambda_t)$ to eliminate floating-point drift.
   - **Optional Prior Seeding (`preseed_trivial: bool = True`):** Pre-update $\Lambda_0$ with ~16 trivial stimuli (solid black/white/gray/RGB, linear gradients, IID Gaussian white noise) so the observer starts already knowing blank/noise clusters.
-  - **Monotonicity Guarantee:** $\Lambda_{t+1} \succeq \Lambda_t \implies \Sigma_{t+1} \preceq \Sigma_t$ universally; acts as an exact sufficient statistic of all historical winners (infinite exact memory, provably free of catastrophic forgetting and limit cycles).
+  - **Monotonicity Guarantee & Finite-Rank Regime:** $\Lambda_{t+1} \succeq \Lambda_t \implies \Sigma_{t+1} \preceq \Sigma_t$ universally; acts as an exact sufficient statistic of all historical winners in the $p$-dimensional RFF space (exact Bayesian linear regression without replay drift, subject to finite-rank variance saturation when total observations $N \gtrsim p$).
 
 ### 4.2 Neural Ablation Observer: Anchored Heteroscedastic RND Ensemble (`rnd_ensemble.py`)
 - **Architecture:**

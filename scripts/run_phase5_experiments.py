@@ -406,7 +406,9 @@ def run_phase5(
         per_regime_curves[regime_name] = metrics_hist
 
         # Uniform independent semantic evaluation on final population (48 phenotypes)
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+        ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
         final_pop: list[Genome] = ckpt["population"]
         renderer = CPPNRenderer(cfg.cppn, device=device)
         final_imgs = renderer.render_batch(final_pop)

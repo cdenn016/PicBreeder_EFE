@@ -1,0 +1,105 @@
+{
+  "corpus_source": "Salesforce/wikitext:wikitext-2-raw-v1 (cached)",
+  "num_reference_docs": 320,
+  "num_concepts_probed": 14,
+  "models": {
+    "EleutherAI/pythia-160m": {
+      "status": "ok",
+      "hook_layer": 8,
+      "hook_site": "resid_post",
+      "num_probes_fitted": 14,
+      "wall_time_s": 8.51,
+      "by_arm": {
+        "cascading_ast_stitch": {
+          "num_elites": 48,
+          "num_concepts_tested": 12,
+          "mean_target_zscore": 0.14625951989243427,
+          "sd_target_zscore": 1.3770355445212155,
+          "positive_z_fraction": 0.5208333333333334,
+          "mean_auroc": 0.5256319565488315,
+          "p_value_two_sided": 0.46765323467653236,
+          "p_value_one_sided_gt0": 0.23077692230776922
+        },
+        "flat_ast_branching": {
+          "num_elites": 47,
+          "num_concepts_tested": 13,
+          "mean_target_zscore": 0.03080270899103043,
+          "sd_target_zscore": 1.3207630035840616,
+          "positive_z_fraction": 0.5106382978723404,
+          "mean_auroc": 0.4294686849158617,
+          "p_value_two_sided": 0.875012498750125,
+          "p_value_one_sided_gt0": 0.43485651434856515
+        },
+        "direct_goal_ast": {
+          "num_elites": 5,
+          "num_concepts_tested": 3,
+          "mean_target_zscore": 0.6408169344067574,
+          "sd_target_zscore": 0.9498811340559455,
+          "positive_z_fraction": 0.6,
+          "mean_auroc": 0.7425849482093033,
+          "p_value_two_sided": 0.25,
+          "p_value_one_sided_gt0": 0.125
+        },
+        "random_ast_null": {
+          "num_elites": 23,
+          "num_concepts_tested": 7,
+          "mean_target_zscore": 0.3438361662885417,
+          "sd_target_zscore": 1.3703648861288351,
+          "positive_z_fraction": 0.5652173913043478,
+          "mean_auroc": 0.6139946479258198,
+          "p_value_two_sided": 0.23607639236076391,
+          "p_value_one_sided_gt0": 0.11658834116588342
+        }
+      }
+    },
+    "openai-community/gpt2": {
+      "status": "ok",
+      "hook_layer": 8,
+      "hook_site": "resid_pre",
+      "num_probes_fitted": 14,
+      "wall_time_s": 9.28,
+      "by_arm": {
+        "cascading_ast_stitch": {
+          "num_elites": 48,
+          "num_concepts_tested": 12,
+          "mean_target_zscore": 0.5149446583042542,
+          "sd_target_zscore": 1.4628246798043107,
+          "positive_z_fraction": 0.5416666666666666,
+          "mean_auroc": 0.6237345441404362,
+          "p_value_two_sided": 0.017798220177982202,
+          "p_value_one_sided_gt0": 0.0086991300869913
+        },
+        "flat_ast_branching": {
+          "num_elites": 47,
+          "num_concepts_tested": 13,
+          "mean_target_zscore": 0.5094675114180179,
+          "sd_target_zscore": 1.49445549554889,
+          "positive_z_fraction": 0.5531914893617021,
+          "mean_auroc": 0.5592049755220978,
+          "p_value_two_sided": 0.026497350264973504,
+          "p_value_one_sided_gt0": 0.012398760123987601
+        },
+        "direct_goal_ast": {
+          "num_elites": 5,
+          "num_concepts_tested": 3,
+          "mean_target_zscore": 0.8251610398292542,
+          "sd_target_zscore": 1.7710069399335178,
+          "positive_z_fraction": 0.6,
+          "mean_auroc": 0.6929951967791665,
+          "p_value_two_sided": 0.375,
+          "p_value_one_sided_gt0": 0.1875
+        },
+        "random_ast_null": {
+          "num_elites": 23,
+          "num_concepts_tested": 7,
+          "mean_target_zscore": 0.6444118929945905,
+          "sd_target_zscore": 1.617280933151577,
+          "positive_z_fraction": 0.5652173913043478,
+          "mean_auroc": 0.6371190235753438,
+          "p_value_two_sided": 0.06579342065793421,
+          "p_value_one_sided_gt0": 0.029797020297970205
+        }
+      }
+    }
+  }
+}

@@ -21,7 +21,6 @@ encoder:
   model_name: facebook/dinov2-small
   dinov2_pool: cls
   use_amp_bf16: true
-  sigma0_sq: 0.05
   alpha_jit: 0.0
   jitter_views: 1
   jitter_max_shift_px: 0.0

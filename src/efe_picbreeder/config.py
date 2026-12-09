@@ -93,15 +93,15 @@ class SelectionConfig:
 class EncoderConfig:
     """Configuration for the frozen perceptual encoder phi(o)."""
 
-    backend: str = "dinov2"  # "dinov2", "clip", "pixel"
+    backend: str = "dinov2"  # "dinov2", "clip", "dinov2_clip", "pixel"
     model_name: str = "facebook/dinov2-small"
     dinov2_pool: str = "cls"  # "cls" or "cls_mean"
     pixel_downsample_size: int = 32
+    pixel_normalize: bool = False  # False preserves distinct solid grayscales (VC-01)
     use_amp_bf16: bool = True
     cpu_bf16: bool = True
-    # Spatial-jitter empirical aleatoric variance:
-    # sigma^2_alea(o) = sigma0_sq + alpha_jit * (1/V) * sum_v ||z(T_v(o)) - z_bar(o)||_2^2
-    sigma0_sq: float = 0.05
+    # Spatial-jitter empirical aleatoric variance coefficient:
+    # sigma^2_alea(o) = observer.sigma0_sq + alpha_jit * (1/V) * sum_v ||z(T_v(o)) - z_bar(o)||_2^2
     alpha_jit: float = 2.0
     jitter_views: int = 2
     jitter_max_shift_px: float = 1.0
@@ -137,12 +137,18 @@ class ObserverConfig:
     max_archive_size: int = 10_000  # B_max (reservoir sampled)
     replay_new_fraction: float = 0.5
 
-    # Baseline B/C: k-NN novelty & Pixel surprisal
+    # Baseline A/B: Pixel surprisal & k-NN novelty
     knn_k: int = 15
     knn_metric: str = "cosine"  # "cosine" or "l2"
+    pixel_surprisal_static: bool = False
+    pixel_surprisal_bottleneck_dim: int = 32
+    pixel_surprisal_lr: float = 1e-3
+    pixel_surprisal_update_steps: int = 5
 
     # Phase 10: EoT-Hardened Semantic EFE pragmatic prior parameters
+    lambda_epi: float = 1.0
     lambda_prag: float = 1.0
+    use_eot: bool = True
     tau: float = 20.0
     gamma_amb: float = 50.0
 
@@ -204,13 +210,34 @@ def _merge_dataclass(cls: type, data: dict[str, Any] | None) -> Any:
     """Recursively instantiate a dataclass from a partial dict."""
     if data is None:
         return cls()
+    # VC-09: Reconcile deprecated top-level encoder.sigma0_sq into observer.sigma0_sq
+    if cls is ExperimentConfig:
+        data = dict(data)
+        enc_raw = data.get("encoder")
+        if isinstance(enc_raw, dict) and "sigma0_sq" in enc_raw:
+            enc_copy = dict(enc_raw)
+            legacy_sigma0 = float(enc_copy.pop("sigma0_sq"))
+            data["encoder"] = enc_copy
+            obs_raw = data.get("observer")
+            obs_copy = dict(obs_raw) if isinstance(obs_raw, dict) else {}
+            if "sigma0_sq" in obs_copy:
+                obs_sigma0 = float(obs_copy["sigma0_sq"])
+                if abs(obs_sigma0 - legacy_sigma0) > 1e-12:
+                    raise ValueError(
+                        f"Conflicting sigma0_sq values: encoder.sigma0_sq={legacy_sigma0} "
+                        f"!= observer.sigma0_sq={obs_sigma0}. Specify only observer.sigma0_sq."
+                    )
+            else:
+                obs_copy["sigma0_sq"] = legacy_sigma0
+            data["observer"] = obs_copy
+
     valid_fields = {f.name: f for f in dataclasses.fields(cls)}
     kwargs: dict[str, Any] = {}
     for key, val in data.items():
         if key not in valid_fields:
             raise ValueError(f"Unknown config key '{key}' for {cls.__name__}")
-        # Handle nested dataclasses (including empty YAML sections parsed as None)
-        sub_cls = _SUBCONFIG_MAP.get(key)
+        # Handle nested dataclasses strictly on ExperimentConfig (VC-25)
+        sub_cls = _SUBCONFIG_MAP.get(key) if cls is ExperimentConfig else None
         if sub_cls is not None:
             if val is None:
                 kwargs[key] = sub_cls()

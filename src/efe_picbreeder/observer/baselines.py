@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from efe_picbreeder.observer.base import BaseObserver, ObserverScores
 from efe_picbreeder.observer.replay import StratifiedReplayBuffer
@@ -79,12 +80,19 @@ class KnnNoveltyObserver(BaseObserver):
         dtype = z.dtype
         b_size = z.shape[0]
 
-        z_f = z.to(dtype=torch.float32)
+        z_raw = z.to(dtype=torch.float32)
+        valid_z = torch.isfinite(z_raw).all(dim=-1)
+        z_f = torch.where(valid_z.unsqueeze(-1), z_raw, torch.zeros_like(z_raw))
+
         if len(self.archive) > 0:
             arch = self.archive.all_embeddings(device=device).to(dtype=torch.float32)
-            pool = torch.cat([z_f, arch], dim=0)  # (B + N_arch, d)
+            valid_arch = torch.isfinite(arch).all(dim=-1)
+            arch_clean = torch.where(valid_arch.unsqueeze(-1), arch, torch.zeros_like(arch))
+            pool = torch.cat([z_f, arch_clean], dim=0)  # (B + N_arch, d)
+            valid_pool = torch.cat([valid_z, valid_arch], dim=0)
         else:
             pool = z_f
+            valid_pool = valid_z
 
         if self.metric == "cosine":
             z_norm = z_f / z_f.norm(dim=-1, keepdim=True).clamp_min(1e-8)
@@ -93,20 +101,34 @@ class KnnNoveltyObserver(BaseObserver):
         else:
             dists = torch.cdist(z_f, pool, p=2)
 
-        # Mask exact self-distance along the first B columns
+        # Mask exact self-distance along the first B columns and any non-finite pool columns
         diag_idx = torch.arange(b_size, device=device)
         dists[diag_idx, diag_idx] = float("inf")
+        if not bool(valid_pool.all().item()):
+            dists[:, ~valid_pool] = float("inf")
 
-        n_neighbors = min(self.k, pool.shape[0] - 1)
+        n_valid_pool = int(valid_pool.sum().item())
+        n_neighbors = min(self.k, max(0, n_valid_pool - 1))
         if n_neighbors <= 0:
             novelty = torch.zeros((b_size,), device=device, dtype=torch.float32)
         else:
             knn_dists, _ = torch.topk(dists, k=n_neighbors, dim=-1, largest=False)
+            knn_dists = torch.where(torch.isfinite(knn_dists), knn_dists, torch.zeros_like(knn_dists))
             novelty = knn_dists.mean(dim=-1)
 
+        if not bool(valid_z.all().item()):
+            score_f = torch.where(valid_z, novelty, torch.full_like(novelty, float("-inf")))
+            epi_f = torch.where(valid_z, novelty, torch.zeros_like(novelty))
+        else:
+            score_f = novelty
+            epi_f = novelty.clone()
+
         zeros = torch.zeros((b_size,), device=device, dtype=dtype)
-        novelty_out = novelty.to(dtype=dtype)
-        return ObserverScores(score=novelty_out, epistemic=novelty_out.clone(), aleatoric=zeros)
+        return ObserverScores(
+            score=score_f.to(dtype=dtype),
+            epistemic=epi_f.to(dtype=dtype),
+            aleatoric=zeros,
+        )
 
     def update(
         self,
@@ -131,40 +153,95 @@ class KnnNoveltyObserver(BaseObserver):
         self.archive.load_state_dict(state["archive"])
 
 
-class PixelSurprisalObserver(BaseObserver):
-    """Baseline: Reconstruction-error surprisal via a bottleneck autoencoder.
+def _infer_spatial_side(embed_dim: int) -> int | None:
+    """Return spatial side ``S`` if ``embed_dim == 3 * S * S`` with ``S >= 4``, else ``None``."""
+    if embed_dim <= 0 or embed_dim % 3 != 0:
+        return None
+    pixels = embed_dim // 3
+    side = math.isqrt(pixels)
+    if side >= 4 and 3 * side * side == embed_dim:
+        return side
+    return None
 
-    Scores candidates by raw MSE reconstruction error ``||x - dec(enc(x))||^2``
-    without epistemic vs. aleatoric decomposition. When ``static=True`` (default),
-    acts as a fixed static pixel surprisal critic; when ``static=False``, updates
-    online via SGD on selected winners.
+
+def _spatial_multiscale_prediction(x: torch.Tensor, side: int) -> torch.Tensor:
+    """Compute multi-scale low-pass patch prediction for flattened ``(B, 3 * S * S)`` pixels.
+
+    Reconstructs constant/solid images with exact zero error, smooth gradients with
+    minimal residual, and incompressible high-frequency/IID white noise with high MSE.
+    """
+    img = x.reshape(x.shape[0], 3, side, side)
+    low2 = F.interpolate(
+        F.avg_pool2d(img, kernel_size=2, stride=2),
+        size=(side, side),
+        mode="bilinear",
+        align_corners=False,
+    )
+    if side >= 8:
+        low4 = F.interpolate(
+            F.avg_pool2d(img, kernel_size=4, stride=4),
+            size=(side, side),
+            mode="bilinear",
+            align_corners=False,
+        )
+        pred = 0.5 * (low2 + low4)
+    else:
+        pred = low2
+    return pred.reshape(x.shape[0], -1)
+
+
+class PixelSurprisalObserver(BaseObserver):
+    """Baseline: Pixel-space reconstruction-error surprisal without epistemic/aleatoric split.
+
+    For RGB pixel inputs (``embed_dim == 3 * S * S`` with ``S >= 4``), decomposes each
+    image around a multi-scale spatial patch prediction ``x_low`` so uniform solid
+    images (black, gray, white) have exact zero residual while incompressible IID noise
+    retains high surprisal:
+      - When ``static=True``, scores pure multi-scale spatial patch prediction residual
+        ``||x - x_low||^2``.
+      - When ``static=False`` (default), trains an online bottleneck autoencoder on the
+        spatial residual ``x_res = x - x_low`` so repeated patterns become predictable
+        while novel high-frequency structure and IID noise remain high-surprisal.
+    For non-spatial 1D vectors (e.g. unit-test embeddings), applies the bottleneck
+    autoencoder directly to ``x``.
     """
 
     def __init__(
         self,
         embed_dim: int = 3072,
         bottleneck_dim: int = 32,
-        static: bool = True,
+        static: bool = False,
         lr: float = 1e-3,
         update_steps: int = 5,
         seed: int = 0,
         device: str | torch.device = "cpu",
     ) -> None:
+        if embed_dim <= 0:
+            raise ValueError(f"embed_dim must be positive, got {embed_dim}")
+        if bottleneck_dim <= 0:
+            raise ValueError(f"bottleneck_dim must be positive, got {bottleneck_dim}")
         self.embed_dim = int(embed_dim)
         self.bottleneck_dim = int(bottleneck_dim)
         self.static = bool(static)
         self.lr = float(lr)
         self.update_steps = int(update_steps)
         self.device = torch.device(device)
+        self._spatial_side = _infer_spatial_side(self.embed_dim)
 
         gen = torch.Generator().manual_seed(seed)
-        enc = nn.Linear(self.embed_dim, self.bottleneck_dim)
-        dec = nn.Linear(self.bottleneck_dim, self.embed_dim)
+        use_bias = self._spatial_side is None
+        enc = nn.Linear(self.embed_dim, self.bottleneck_dim, bias=use_bias)
+        dec = nn.Linear(self.bottleneck_dim, self.embed_dim, bias=use_bias)
         with torch.no_grad():
             nn.init.orthogonal_(enc.weight, gain=math.sqrt(2.0), generator=gen)
-            nn.init.zeros_(enc.bias)
-            nn.init.orthogonal_(dec.weight, gain=1.0, generator=gen)
-            nn.init.zeros_(dec.bias)
+            if enc.bias is not None:
+                nn.init.zeros_(enc.bias)
+            # Small initial decoder gain on spatial residuals keeps step-0 MSE aligned
+            # with true multi-scale spatial surprisal while preserving non-zero gradients
+            dec_gain = 0.1 if self._spatial_side is not None else 1.0
+            nn.init.orthogonal_(dec.weight, gain=dec_gain, generator=gen)
+            if dec.bias is not None:
+                nn.init.zeros_(dec.bias)
 
         self.autoencoder = nn.Sequential(enc, nn.GELU(), dec).to(self.device)
         if self.static:
@@ -174,20 +251,37 @@ class PixelSurprisalObserver(BaseObserver):
         else:
             self.optimizer = torch.optim.Adam(self.autoencoder.parameters(), lr=self.lr)
 
+    def _reconstruct(self, x: torch.Tensor) -> torch.Tensor:
+        if self._spatial_side is not None:
+            base_pred = _spatial_multiscale_prediction(x, self._spatial_side)
+            if self.static:
+                return base_pred
+            return base_pred + self.autoencoder(x - base_pred)
+        return self.autoencoder(x)
+
     @torch.no_grad()
     def score(self, batch: EncodedBatch) -> ObserverScores:
         out_device = batch.embeddings.device
         out_dtype = batch.embeddings.dtype
-        x = batch.embeddings.to(device=self.device, dtype=torch.float32)
+        x_raw = batch.embeddings.to(device=self.device, dtype=torch.float32)
+        valid_mask = torch.isfinite(x_raw).all(dim=-1)
+        x = torch.where(valid_mask.unsqueeze(-1), x_raw, torch.zeros_like(x_raw))
 
         self.autoencoder.eval()
-        recon = self.autoencoder(x)
+        recon = self._reconstruct(x)
         mse = ((x - recon) ** 2).mean(dim=-1)
+
+        if not bool(valid_mask.all().item()):
+            score_out = torch.where(valid_mask, mse, torch.full_like(mse, float("-inf")))
+            epi_out = torch.where(valid_mask, mse, torch.zeros_like(mse))
+        else:
+            score_out = mse
+            epi_out = mse.clone()
 
         zeros = torch.zeros_like(mse)
         return ObserverScores(
-            score=mse.to(device=out_device, dtype=out_dtype),
-            epistemic=mse.to(device=out_device, dtype=out_dtype),
+            score=score_out.to(device=out_device, dtype=out_dtype),
+            epistemic=epi_out.to(device=out_device, dtype=out_dtype),
             aleatoric=zeros.to(device=out_device, dtype=out_dtype),
         )
 
@@ -204,26 +298,44 @@ class PixelSurprisalObserver(BaseObserver):
         if selected.embeddings.shape[0] == 0:
             return {"surprisal_loss": 0.0}
 
-        x = selected.embeddings.detach().to(device=self.device, dtype=torch.float32)
+        x_raw = selected.embeddings.detach().to(device=self.device, dtype=torch.float32)
+        valid_mask = torch.isfinite(x_raw).all(dim=-1)
+        x = x_raw[valid_mask]
+        if x.shape[0] == 0:
+            return {"surprisal_loss": 0.0}
+
         self.autoencoder.train()
+        base_pred = (
+            _spatial_multiscale_prediction(x, self._spatial_side)
+            if self._spatial_side is not None
+            else None
+        )
+        x_target = (x - base_pred) if base_pred is not None else x
+
         total_loss = 0.0
+        steps_applied = 0
         for _ in range(self.update_steps):
             self.optimizer.zero_grad(set_to_none=True)
-            recon = self.autoencoder(x)
-            loss = ((x - recon) ** 2).mean()
+            recon_part = self.autoencoder(x_target)
+            loss = ((x_target - recon_part) ** 2).mean()
+            if not bool(torch.isfinite(loss).item()):
+                continue
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(self.autoencoder.parameters(), max_norm=10.0)
             self.optimizer.step()
             total_loss += float(loss.item())
+            steps_applied += 1
 
-        return {"surprisal_loss": total_loss / max(1, self.update_steps)}
+        return {"surprisal_loss": total_loss / max(1, steps_applied)}
 
     def state_dict(self) -> dict[str, Any]:
         return {
             "autoencoder": self.autoencoder.state_dict(),
             "optimizer": self.optimizer.state_dict() if self.optimizer is not None else None,
+            "static": self.static,
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.autoencoder.load_state_dict(state["autoencoder"])
-        if self.optimizer is not None and state["optimizer"] is not None:
+        if self.optimizer is not None and state.get("optimizer") is not None:
             self.optimizer.load_state_dict(state["optimizer"])

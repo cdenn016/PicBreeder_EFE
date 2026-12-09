@@ -17,6 +17,7 @@ import math
 import mimetypes
 import re
 import socket
+import sys
 import threading
 import zipfile
 from collections import OrderedDict
@@ -32,17 +33,23 @@ from efe_picbreeder.app.hybrid_efe import HybridEfeSession, tensor_to_png_bytes
 from efe_picbreeder.config import CPPNConfig, resolve_device
 from efe_picbreeder.cppn import CPPNRenderer, Genome, NodeKind
 from efe_picbreeder.cppn.activations import ACTIVATION_NAMES
+from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
 from efe_picbreeder.diagnostics.weight_space import get_sorted_enabled_connections
 from efe_picbreeder.encoder.base import BaseEncoder
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_JSON_BODY_BYTES = 1 * 1024 * 1024  # 1 MB cap on JSON request payloads
+MAX_CKPT_HEADER_SCAN_BYTES = 2 * 1024 * 1024  # 2 MB bounded header scan (VA-08)
 MAX_CKPT_CACHE_SIZE = 32
 MAX_WEIGHT_INFO_CACHE_SIZE = 32
 
 
 class PayloadTooLargeError(Exception):
     """Raised when an HTTP request body exceeds ``MAX_JSON_BODY_BYTES``."""
+
+
+class UnsupportedMediaTypeError(Exception):
+    """Raised when a POST request omits or sends a non-JSON ``Content-Type`` (VA-02)."""
 
 _INPUT_LABELS = {0: "x", 1: "y", 2: "d", 3: "bias"}
 _OUTPUT_LABELS_RGB = {4: "R", 5: "G", 6: "B"}
@@ -147,27 +154,47 @@ def _parse_gen_number(stem: str) -> int:
     return int(m.group(1)) if m else -1
 
 
-def _is_valid_population_checkpoint(pt_path: Path) -> bool:
-    """Fast check that ``pt_path`` is a loadable population checkpoint without unpickling."""
-    if not pt_path.is_file() or pt_path.name == "winner_archive.pt":
+def _is_valid_population_checkpoint(
+    pt_path: Path,
+    outputs_dir: Path | None = None,
+) -> bool:
+    """Fast bounded check that ``pt_path`` is a loadable population checkpoint without unpickling.
+
+    Inspects only path components relative to ``outputs_dir`` (VA-08) and uses bounded
+    stream reads so large non-zip ``.pt`` files are never loaded wholesale into RAM.
+    Accepts both safe plain-dict checkpoints (``genome_id``) and legacy pickled ``Genome`` files.
+    """
+    if not pt_path.is_file() or pt_path.suffix.lower() != ".pt" or pt_path.name == "winner_archive.pt":
         return False
     if pt_path.parent.name != "checkpoints":
         return False
-    parts_lower = {part.lower() for part in pt_path.parts}
+
+    if outputs_dir is not None:
+        try:
+            rel_parts = pt_path.resolve().relative_to(outputs_dir.resolve()).parts
+        except ValueError:
+            return False
+    else:
+        rel_parts = pt_path.parts[-3:]
+
+    parts_lower = {part.lower() for part in rel_parts}
     if "models" in parts_lower or "bursts" in parts_lower:
         return False
+
     try:
         if zipfile.is_zipfile(pt_path):
             with zipfile.ZipFile(pt_path, "r") as zf:
                 pkl_names = [n for n in zf.namelist() if n.endswith("data.pkl")]
                 if not pkl_names:
                     return False
-                raw = zf.read(pkl_names[0])
+                with zf.open(pkl_names[0], "r") as pf:
+                    raw = pf.read(MAX_CKPT_HEADER_SCAN_BYTES)
         else:
-            raw = pt_path.read_bytes()
+            with pt_path.open("rb") as f:
+                raw = f.read(MAX_CKPT_HEADER_SCAN_BYTES)
     except (OSError, zipfile.BadZipFile):
         return False
-    return (b"population" in raw) and (b"Genome" in raw)
+    return (b"population" in raw) and ((b"Genome" in raw) or (b"genome_id" in raw))
 
 
 def _format_node_label(genome: Genome, node_id: int, color_mode: str) -> str:
@@ -214,6 +241,7 @@ class ExplorerState:
         )
 
         self._lock = threading.Lock()
+        self._ckpt_lock = threading.Lock()
         self._ckpt_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._weight_info_cache: OrderedDict[tuple[str, int, int], dict[str, Any]] = OrderedDict()
         self._hybrid_image_version: int = 0
@@ -221,8 +249,7 @@ class ExplorerState:
         self._hybrid_b64_cache: dict[int, str] = {}
 
     def is_hybrid_initialized(self) -> bool:
-        with self._lock:
-            return bool(self.session.initialized)
+        return bool(self.session.initialized)
 
     # ------------------------------------------------------------------
     # Tab 1: Checkpoints & Live Weight-Space Articulator
@@ -234,7 +261,7 @@ class ExplorerState:
 
         found: list[tuple[int, int, str, str]] = []
         for pt_path in self.outputs_dir.rglob("*.pt"):
-            if not _is_valid_population_checkpoint(pt_path):
+            if not _is_valid_population_checkpoint(pt_path, self.outputs_dir):
                 continue
             try:
                 rel = pt_path.relative_to(self.outputs_dir).as_posix()
@@ -295,6 +322,9 @@ class ExplorerState:
             raise PermissionError("Invalid checkpoint path outside outputs directory.") from exc
         if not candidate.is_file() or candidate.suffix.lower() != ".pt":
             raise FileNotFoundError(f"Checkpoint not found: {ckpt_id}")
+        # VA-01: Enforce population checkpoint validation before any torch.load call
+        if not _is_valid_population_checkpoint(candidate, self.outputs_dir):
+            raise PermissionError(f"Refusing to load non-population checkpoint: {ckpt_id}")
         return candidate
 
     def _load_checkpoint(self, ckpt_id: str) -> dict[str, Any]:
@@ -304,7 +334,8 @@ class ExplorerState:
 
         path = self._resolve_checkpoint_path(ckpt_id)
         try:
-            payload = torch.load(path, map_location="cpu", weights_only=False)
+            # VA-01: Load safely with weights_only=True (+ strict allowlist for legacy checkpoints)
+            payload = safe_load_checkpoint(path, allow_legacy_safe_globals=True)
         except Exception as exc:
             raise ValueError(f"Checkpoint {ckpt_id} could not be loaded: {exc}") from exc
         if not isinstance(payload, dict):
@@ -349,7 +380,7 @@ class ExplorerState:
     ) -> dict[str, Any]:
         """Return genome metadata and top-k most sensitive enabled weights for sliders."""
         k = max(1, min(64, int(top_k)))
-        with self._lock:
+        with self._ckpt_lock:
             entry = self._load_checkpoint(ckpt_id)
             population: list[Genome] = entry["population"]
             idx = entry["default_genome_idx"] if genome_idx is None else int(genome_idx)
@@ -435,7 +466,7 @@ class ExplorerState:
             for c_idx, delta in deltas.items():
                 validated_deltas[int(c_idx)] = _validate_finite_float(delta, f"deltas[{c_idx}]")
 
-        with self._lock:
+        with self._ckpt_lock:
             entry = self._load_checkpoint(ckpt_id)
             population: list[Genome] = entry["population"]
             idx = entry["default_genome_idx"] if genome_idx is None else int(genome_idx)
@@ -612,18 +643,46 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
                 self.wfile.write(payload)
                 self.wfile.flush()
                 if close_conn:
-                    # RFC 7230 §6.6: half-close write side so client receives the 413 response
-                    # cleanly even when unread oversized request bytes remain on the socket.
+                    # RFC 7230 §6.6 lingering close: half-close write side and briefly drain
+                    # unread request bytes so Windows Winsock never sends TCP RST before the
+                    # client finishes reading a 403/413/415 error response.
                     try:
                         self.connection.shutdown(socket.SHUT_WR)
+                        self.connection.settimeout(0.25)
+                        drained = 0
+                        while drained < 2 * 1024 * 1024:
+                            chunk = self.connection.recv(65536)
+                            if not chunk:
+                                break
+                            drained += len(chunk)
                     except OSError:
                         pass
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
 
         def _send_json(self, obj: Any, status: int = HTTPStatus.OK, close_conn: bool = False) -> None:
-            data = json.dumps(obj).encode("utf-8")
+            data = json.dumps(obj, allow_nan=False).encode("utf-8")
             self._send_bytes(data, "application/json; charset=utf-8", status=status, close_conn=close_conn)
+
+        def _validate_post_security(self) -> None:
+            """Enforce JSON Content-Type and same-origin checks on state-mutating POSTs (VA-02)."""
+            raw_ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if raw_ct != "application/json":
+                raise UnsupportedMediaTypeError(
+                    "POST endpoints require 'Content-Type: application/json'."
+                )
+            host = (self.headers.get("Host") or "").strip().lower()
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                origin_netloc = urlparse(origin).netloc.lower()
+                if not origin_netloc or (host and origin_netloc != host):
+                    raise PermissionError("Cross-origin POST request rejected.")
+            else:
+                referer = (self.headers.get("Referer") or "").strip()
+                if referer:
+                    ref_netloc = urlparse(referer).netloc.lower()
+                    if not ref_netloc or (host and ref_netloc != host):
+                        raise PermissionError("Cross-origin Referer on POST request rejected.")
 
         def _read_json_body(self) -> dict[str, Any]:
             raw_len = self.headers.get("Content-Length", "0") or "0"
@@ -653,8 +712,18 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
                     status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                     close_conn=True,
                 )
+            elif isinstance(exc, UnsupportedMediaTypeError):
+                self._send_json(
+                    {"error": str(exc)},
+                    status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    close_conn=True,
+                )
             elif isinstance(exc, PermissionError):
-                self._send_json({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+                self._send_json(
+                    {"error": str(exc)},
+                    status=HTTPStatus.FORBIDDEN,
+                    close_conn=True,
+                )
             elif isinstance(exc, FileNotFoundError):
                 self._send_json({"error": str(exc)}, status=HTTPStatus.NOT_FOUND)
             elif isinstance(exc, (ValueError, TypeError, IndexError, KeyError, json.JSONDecodeError)):
@@ -743,13 +812,19 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
             path = parsed.path
 
             try:
+                self._validate_post_security()
                 body = self._read_json_body()
 
                 if path == "/api/render_weight":
                     ckpt_id = str(body.get("id", ""))
                     g_raw = body.get("genome_idx", None)
+                    if isinstance(g_raw, bool):
+                        raise ValueError("'genome_idx' must be an integer, not bool.")
                     genome_idx = int(g_raw) if g_raw is not None else None
-                    size = int(body.get("size", 256))
+                    size_raw = body.get("size", 256)
+                    if isinstance(size_raw, bool):
+                        raise ValueError("'size' must be an integer, not bool.")
+                    size = int(size_raw)
                     raw_deltas = body.get("deltas", {})
                     if raw_deltas is None:
                         raw_deltas = {}
@@ -824,7 +899,8 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
 class ExplorerHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that attaches its ``ExplorerState`` for clean inspection."""
 
-    allow_reuse_address = True
+    # B10: On Windows SO_REUSEADDR allows a second server to bind the same port.
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
 
     def __init__(

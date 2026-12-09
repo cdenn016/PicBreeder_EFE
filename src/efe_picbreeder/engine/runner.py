@@ -138,9 +138,17 @@ def build_encoder(cfg: ExperimentConfig, device: torch.device) -> BaseEncoder:
             cpu_bf16=cfg.encoder.cpu_bf16,
         )
     if backend == "pixel":
+        # H2: RFF-BLR assumes unit-sphere embeddings; keep normalize=False strictly for
+        # PixelSurprisalObserver (VC-01) and non-RFF pixel observers.
+        pixel_norm = (
+            True
+            if cfg.observer.kind.lower() == "rff_blr"
+            else cfg.encoder.pixel_normalize
+        )
         return PixelEncoder(
             target_size=cfg.encoder.pixel_downsample_size,
             device=device,
+            normalize=pixel_norm,
         )
     raise ValueError(f"Unknown encoder backend: {cfg.encoder.backend!r}")
 
@@ -205,7 +213,9 @@ def build_observer(
                 abstract_prompts=ABSTRACT_CONTROL_PROMPTS_10,
                 abstract_labels=ABSTRACT_CONTROL_LABELS_10,
                 dino_dim=int(getattr(encoder, "dino_dim")),
+                lambda_epi=cfg.observer.lambda_epi,
                 lambda_prag=cfg.observer.lambda_prag,
+                use_eot=cfg.observer.use_eot,
                 tau=cfg.observer.tau,
                 gamma_amb=cfg.observer.gamma_amb,
                 num_features=cfg.observer.rff_dim,
@@ -232,6 +242,10 @@ def build_observer(
     if kind == "pixel_surprisal":
         return PixelSurprisalObserver(
             embed_dim=embed_dim,
+            bottleneck_dim=cfg.observer.pixel_surprisal_bottleneck_dim,
+            static=cfg.observer.pixel_surprisal_static,
+            lr=cfg.observer.pixel_surprisal_lr,
+            update_steps=cfg.observer.pixel_surprisal_update_steps,
             seed=cfg.evolution.seed,
             device=device,
         )
@@ -369,6 +383,9 @@ class EvolutionRunner:
             bald_t = scores.score.detach().float().cpu()
             epi_t = scores.epistemic.detach().float().cpu()
             alea_t = scores.aleatoric.detach().float().cpu()
+            bald_fin = bald_t[torch.isfinite(bald_t)]
+            epi_fin = epi_t[torch.isfinite(epi_t)]
+            alea_fin = alea_t[torch.isfinite(alea_t)]
 
             cov_erank = self._archive_stats.effective_rank()
             cov_koleo = self._archive_stats.koleo_entropy()
@@ -382,11 +399,11 @@ class EvolutionRunner:
                 "render_ms": render_ms,
                 "encode_ms": encode_ms,
                 "observer_ms": observer_ms,
-                "bald_mean": float(bald_t.mean().item()),
-                "bald_max": float(bald_t.max().item()),
-                "bald_std": float(bald_t.std(unbiased=False).item()),
-                "epistemic_mean": float(epi_t.mean().item()),
-                "aleatoric_mean": float(alea_t.mean().item()),
+                "bald_mean": float(bald_fin.mean().item()) if bald_fin.numel() else 0.0,
+                "bald_max": float(bald_fin.max().item()) if bald_fin.numel() else 0.0,
+                "bald_std": float(bald_fin.std(unbiased=False).item()) if bald_fin.numel() else 0.0,
+                "epistemic_mean": float(epi_fin.mean().item()) if epi_fin.numel() else 0.0,
+                "aleatoric_mean": float(alea_fin.mean().item()) if alea_fin.numel() else 0.0,
                 "n_eff": float(sel.n_eff),
                 "beta_used": float(sel.beta_used),
                 "active_species": len(species),

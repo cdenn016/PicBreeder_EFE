@@ -24,7 +24,6 @@ encoder:
   dinov2_pool: cls
   use_amp_bf16: true
   cpu_bf16: true
-  sigma0_sq: 0.05
   alpha_jit: 2.0
   jitter_views: 1
   jitter_max_shift_px: 1.0

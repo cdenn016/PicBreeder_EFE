@@ -52,9 +52,16 @@ class EncodedBatch:
         return int(self.embeddings.shape[0])
 
     def select(self, indices: list[int] | torch.Tensor) -> "EncodedBatch":
-        """Slice the batch along the batch dimension by ``indices``."""
+        """Slice the batch along the batch dimension by ``indices`` (int list/tensor or bool mask)."""
         if isinstance(indices, list):
             idx = torch.tensor(indices, dtype=torch.long, device=self.embeddings.device)
+        elif isinstance(indices, torch.Tensor) and indices.dtype == torch.bool:
+            # H5: Convert 1D boolean masks via nonzero instead of casting bool->long (0/1 indices).
+            if indices.ndim != 1 or int(indices.shape[0]) != len(self):
+                raise ValueError(
+                    f"Boolean mask must have shape ({len(self)},), got {tuple(indices.shape)}."
+                )
+            idx = torch.nonzero(indices, as_tuple=False).reshape(-1).to(device=self.embeddings.device)
         else:
             idx = indices.to(dtype=torch.long, device=self.embeddings.device)
         return EncodedBatch(

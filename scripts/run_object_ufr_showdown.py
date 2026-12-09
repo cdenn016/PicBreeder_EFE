@@ -94,11 +94,15 @@ EDIT_TYPE = "warm_shift"
 
 
 def mean_std(values: list[float]) -> dict[str, float]:
-    n = len(values)
+    """Compute finite mean and unbiased sample standard deviation (ddof=1 when n > 1)."""
+    finite = [float(v) for v in values if math.isfinite(float(v))]
+    n = len(finite)
     if n == 0:
-        return {"mean": 0.0, "std": 0.0}
-    m = sum(values) / n
-    var = sum((v - m) ** 2 for v in values) / n
+        return {"mean": float("nan"), "std": 0.0}
+    m = sum(finite) / n
+    if n == 1:
+        return {"mean": float(m), "std": 0.0}
+    var = sum((v - m) ** 2 for v in finite) / (n - 1)
     return {"mean": float(m), "std": float(math.sqrt(max(var, 0.0)))}
 
 

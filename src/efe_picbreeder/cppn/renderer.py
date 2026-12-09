@@ -33,22 +33,15 @@ def make_coordinate_grid(
 
 
 def hsv_to_rgb(hsv: torch.Tensor) -> torch.Tensor:
-    """Vectorized HSV -> RGB conversion for tensor of shape (B, 3, H, W) in [0, 1]."""
+    """Branchless vectorized HSV -> RGB conversion for tensor of shape (B, 3, H, W) in [0, 1]."""
     h = hsv[:, 0:1, :, :] % 1.0
     s = hsv[:, 1:2, :, :].clamp(0.0, 1.0)
     v = hsv[:, 2:3, :, :].clamp(0.0, 1.0)
 
-    h6 = h * 6.0
-    i = torch.floor(h6).to(torch.int64) % 6
-    f = h6 - torch.floor(h6)
-    p = v * (1.0 - s)
-    q = v * (1.0 - s * f)
-    t = v * (1.0 - s * (1.0 - f))
-
-    r = torch.where(i == 0, v, torch.where(i == 1, q, torch.where(i == 2, p, torch.where(i == 3, p, torch.where(i == 4, t, v)))))
-    g = torch.where(i == 0, t, torch.where(i == 1, v, torch.where(i == 2, v, torch.where(i == 3, q, torch.where(i == 4, p, p)))))
-    b = torch.where(i == 0, p, torch.where(i == 1, p, torch.where(i == 2, t, torch.where(i == 3, v, torch.where(i == 4, v, q)))))
-    return torch.cat([r, g, b], dim=1).clamp(0.0, 1.0)
+    offsets = torch.tensor([0.0, 4.0, 2.0], device=hsv.device, dtype=hsv.dtype).view(1, 3, 1, 1)
+    k = (h * 6.0 + offsets) % 6.0
+    c = (k - 3.0).abs().sub(1.0).clamp(0.0, 1.0)
+    return (v * (1.0 - s * (1.0 - c))).clamp(0.0, 1.0)
 
 
 class CPPNRenderer:

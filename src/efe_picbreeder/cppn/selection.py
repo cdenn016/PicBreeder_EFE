@@ -22,8 +22,10 @@ class SelectionResult:
 
 
 def _effective_count(probs: torch.Tensor, eps: float = 1e-12) -> float:
-    """Compute effective sample size N_eff = exp(H(p)) = exp(-sum_i p_i log p_i)."""
-    p = probs.clamp(min=eps)
+    """Compute effective sample size N_eff = exp(H(p)) = exp(-sum_{p_i > 0} p_i log p_i)."""
+    p = probs[probs > eps]
+    if p.numel() == 0:
+        return 1.0
     entropy = -(p * torch.log(p)).sum().item()
     return math.exp(entropy)
 
@@ -92,26 +94,37 @@ def boltzmann_select(
         beta_used = 0.0
     elif cfg.mode == "boltzmann":
         finite_mask = torch.isfinite(scores_1d)
-        if not finite_mask.any():
+        n_finite = int(finite_mask.sum().item())
+        if n_finite == 0:
             z_scores = torch.zeros(n, dtype=torch.float64)
-        elif finite_mask.all():
+            beta_used = 0.0
+            logits = torch.zeros(n, dtype=torch.float64)
+        elif n_finite == n:
             mean = scores_1d.mean()
             std = scores_1d.std(unbiased=False)
             z_scores = (scores_1d - mean) / (std + cfg.eps)
+            if cfg.adaptive_beta:
+                beta_used = _solve_adaptive_beta(z_scores, target_n_eff=float(m))
+            else:
+                beta_used = float(cfg.beta)
+            logits = beta_used * z_scores
         else:
+            # VC-06 / VC-12 / D3: Compute z-scores & adaptive beta strictly over finite scores,
+            # map non-finite entries to exact -inf logits (zero selection probability), and
+            # cap m = min(num_parents, n_finite) so topk NEVER returns non-finite candidates.
+            m = min(cfg.num_parents, n_finite)
             finite_vals = scores_1d[finite_mask]
             mean = finite_vals.mean()
             std = finite_vals.std(unbiased=False)
             z_finite = (finite_vals - mean) / (std + cfg.eps)
-            z_scores = torch.empty(n, dtype=torch.float64)
+            z_scores = torch.full((n,), float("-inf"), dtype=torch.float64)
             z_scores[finite_mask] = z_finite
-            z_scores[~finite_mask] = z_finite.min() - 10.0
-
-        if cfg.adaptive_beta:
-            beta_used = _solve_adaptive_beta(z_scores, target_n_eff=float(m))
-        else:
-            beta_used = float(cfg.beta)
-        logits = beta_used * z_scores
+            if cfg.adaptive_beta:
+                beta_used = _solve_adaptive_beta(z_finite, target_n_eff=float(m))
+            else:
+                beta_used = float(cfg.beta)
+            logits = torch.full((n,), float("-inf"), dtype=torch.float64)
+            logits[finite_mask] = beta_used * z_finite
     else:
         raise ValueError(f"Unknown selection mode '{cfg.mode}'. Expected 'boltzmann' or 'uniform'.")
 

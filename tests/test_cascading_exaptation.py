@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import random
+import zlib
 from pathlib import Path
 
 import pytest
@@ -100,7 +101,7 @@ def _make_mock_observer(dino_dim: int = 24, clip_dim: int = 16, seed: int = 7) -
 
 def _make_mock_critic_factory(clip_dim: int = 16) -> callable:
     def _factory(concept: str) -> DetailAwareEoTCritic:
-        seed = abs(hash(concept)) % 10000
+        seed = zlib.crc32(concept.encode("utf-8")) % 10000
         gen = torch.Generator().manual_seed(seed)
         base = F.normalize(torch.randn(1, clip_dim, generator=gen), p=2, dim=-1)
         pos = F.normalize(base.repeat(4, 1) + 0.05 * torch.randn(4, clip_dim, generator=gen), p=2, dim=-1)

@@ -1,0 +1,90 @@
+# Paper 3 Phase 0 Pre-Flight Sanity & Causal Atom Curation Configuration
+# Verifies FP32 bit-exact parity, Arad-2025 causal output-score K=8 atom banks
+# (mu(D) < 0.25), two-layer frozen whitening (r=16, d'=64), bitwise 0.0 off-topic
+# KL dormancy, Null-Anchor BALD suppression, and live Step-1/Step-2 Adam vs SGD
+# awakening on BOTH Gemma-3-1B (L17) and Gemma-2-2B (L20).
+
+experiment:
+  name: p3_phase0_sanity
+  seed: 42
+  output_dir: llm_efe_picbreeder/outputs/p3_phase0_sanity
+  num_threads: 6
+  num_interop_threads: 1
+  cpu_bf16: true
+  local_files_only: true
+  use_wikitext: true
+
+models:
+  gemma3_1b:
+    model_id: google/gemma-3-1b-pt
+    hook_layer: 17
+    hook_site: resid_post
+    deeper_layer: 22
+    sae_loader: gemma_scope2
+    sae_repo_id: google/gemma-scope-2-1b-pt
+    sae_width: "16k"
+    sae_l0: medium
+    apply_b_dec_to_input: false
+    center_input_mean: false
+    artifacts_file: llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma3_1b_artifacts.pt
+
+  gemma2_2b:
+    model_id: google/gemma-2-2b
+    hook_layer: 20
+    hook_site: resid_post
+    deeper_layer: 24
+    sae_loader: chanind_matryoshka
+    sae_repo_id: chanind/gemma-2-2b-batch-topk-matryoshka-saes-w-32k-l0-40
+    sae_variant: standard
+    apply_b_dec_to_input: true
+    center_input_mean: false
+    final_logit_softcapping: 30.0
+    artifacts_file: llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma2_2b_artifacts.pt
+
+whitening:
+  n_ref_texts: 256
+  r_graft: 16
+  d_deeper: 64
+  r_rogue: 3
+  eta_shrinkage: 0.10
+  batch_size: 32
+  max_length: 48
+
+curation:
+  num_skills: 8
+  rho_cal: 0.065
+  auto_scale_rho_by_isotropy: true
+  semantic_rho_fraction: 0.25
+  max_mutual_coherence: 0.25
+  max_off_fire_rate: 0.08
+  pre_screen_per_skill: 128
+  candidates_per_skill: 16
+  logit_lens_top_k: 10
+  min_semantic_word_hits: 3
+  max_length: 48
+  max_target_tokens: 4
+  max_off_ppl_ratio: 1.20
+  max_on_ppl_ratio: 1.20
+
+graft:
+  tau_gate: 0.15
+  delta_dz: 0.05
+  rho: 0.15
+  gamma_tilde: 0.15
+  tau_margin: 0.10
+  leaky_ste_eps: 0.05
+  cap_mode: smooth
+
+parity_gates:
+  fp32_max_logit_err: 1.0e-4
+  fp32_max_grad_err: 1.0e-4
+  kv_gen_new_tokens: 12
+  layerize_atol: 1.0e-5
+
+live_awakening:
+  lr_adam: 0.01
+  lr_sgd: 0.01
+  lambda_dorm: 1.0
+  batch_size: 8
+  max_length: 36
+  last_k: 4

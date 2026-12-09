@@ -1,7 +1,8 @@
-"""Multi-Scale Random Fourier Feature Bayesian Linear / Online GP Observer.
+"""Multi-Scale Random Fourier Feature Bayesian Linear Regression Observer.
 
 Implements the primary exact BALD / Expected Free Energy observer from
-RESEARCH_NOTES.md & ARCHITECTURE.md:
+RESEARCH_NOTES.md & ARCHITECTURE.md using exact Bayesian linear regression
+in the p-dimensional RFF space:
 
 1. Multi-scale RFF map psi: S^{d-1} -> R^p (default p=1024, L={0.4, 0.8, 1.4}):
        psi_l(z) = sqrt(2 / p_l) * cos(Omega_l z + b_l)
@@ -18,7 +19,9 @@ RESEARCH_NOTES.md & ARCHITECTURE.md:
        Lambda_{t+1} = Lambda_t + Psi_S^T R_S^{-1} Psi_S
        Sigma_{t+1}  = Sigma_t - Sigma_t Psi_S^T (R_S + Psi_S Sigma_t Psi_S^T)^{-1} Psi_S Sigma_t
    Since Lambda_{t+1} >= Lambda_t in the Loewner order, Sigma_{t+1} <= Sigma_t
-   monotonically, providing exact infinite memory with zero catastrophic forgetting.
+   monotonically, providing exact sufficient-statistic memory in the p-dimensional
+   RFF feature space (note: as a finite-rank approximation of rank p, epistemic
+   variance undergoes finite-rank saturation once cumulative observations N >= p).
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ if TYPE_CHECKING:
 
 
 class RffBlrObserver(BaseObserver):
-    """Exact online Multi-Scale RFF Bayesian Linear Regression / GP observer."""
+    """Exact Bayesian linear regression observer in the p-dimensional Multi-Scale RFF space."""
 
     def __init__(
         self,
@@ -126,11 +129,12 @@ class RffBlrObserver(BaseObserver):
             device=self.device,
         )
         if self.alpha_jit > 0.0 and batch.jitter_var is not None:
+            # Map NaN/Inf jitter variance to high penalty (1.0) rather than 0.0 (VC-04)
             jv = torch.nan_to_num(
                 batch.jitter_var.to(device=self.device, dtype=torch.float64),
-                nan=0.0,
+                nan=1.0,
                 posinf=1.0,
-                neginf=0.0,
+                neginf=1.0,
             ).clamp_min(0.0)
             alea = alea + self.alpha_jit * jv
         return alea.clamp_min(1e-8)
@@ -141,11 +145,20 @@ class RffBlrObserver(BaseObserver):
         out_device = batch.embeddings.device
         out_dtype = batch.embeddings.dtype
 
+        # VC-04: Detect non-finite embeddings or jitter_var so corrupted candidates never win BALD
+        valid_mask = torch.isfinite(batch.embeddings.to(device=self.device)).all(dim=-1)
+        if batch.jitter_var is not None:
+            valid_mask = valid_mask & torch.isfinite(batch.jitter_var.to(device=self.device))
+
         psi = self.features(batch.embeddings)  # (B, p), float64
         # sigma^2_epi(z_i) = psi_i^T Sigma_t psi_i
         epi = ((psi @ self.covariance) * psi).sum(dim=-1).clamp_min(0.0)
         alea = self.compute_aleatoric(batch)
         bald = 0.5 * torch.log1p(epi / alea)
+
+        if not bool(valid_mask.all().item()):
+            epi = torch.where(valid_mask, epi, torch.zeros_like(epi))
+            bald = torch.where(valid_mask, bald, torch.full_like(bald, float("-inf")))
 
         return ObserverScores(
             score=bald.to(device=out_device, dtype=out_dtype),
@@ -215,18 +228,21 @@ class RffBlrObserver(BaseObserver):
         self.precision = self.precision + psi.T @ weighted_psi
         self.precision = 0.5 * (self.precision + self.precision.T)
 
-        # Exact rank-M Woodbury covariance update via SPD Cholesky with refresh fallback:
-        # Sigma_{t+1} = Sigma_t - A (R + Psi A)^{-1} A^T, where A = Sigma_t Psi^T
+        # Exact rank-M Woodbury covariance update via single triangular Cholesky downdate (VC-20):
+        # Sigma_{t+1} = Sigma_t - V^T V, where L V = A^T and L L^T = R + Psi A
         a_mat = self.covariance @ psi.T                # (p, M)
         cap = torch.diag(r_vec) + psi @ a_mat          # (M, M)
         cap = 0.5 * (cap + cap.T)
         cap_chol, cap_info = torch.linalg.cholesky_ex(cap)
         refreshed = False
         if int(cap_info.item()) == 0:
-            sol = torch.cholesky_solve(a_mat.T, cap_chol)  # (M, p)
-            cov_next = self.covariance - a_mat @ sol
+            v_mat = torch.linalg.solve_triangular(cap_chol, a_mat.T, upper=False)  # (M, p)
+            cov_next = self.covariance - v_mat.T @ v_mat
             cov_next = 0.5 * (cov_next + cov_next.T)
-            if bool(torch.isfinite(cov_next).all().item()):
+            cov_ok = bool(
+                (torch.isfinite(cov_next).all() & (cov_next.diagonal() >= 0.0).all()).item()
+            )
+            if cov_ok:
                 self.covariance = cov_next
             else:
                 self.refresh_covariance()

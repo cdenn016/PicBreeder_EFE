@@ -1,0 +1,1016 @@
+{
+  "seed_audited": 42,
+  "num_items": 72,
+  "shuffled_items": [
+    {
+      "task_label": "T0_S7",
+      "skill": "S7_historiographic",
+      "prompt": "Careful observation makes clear why Habsburg imperial census demographic tables",
+      "completion": " are so important. The tables are not only a source of information about the population of the Habsburg Empire, but also a source of information about the Habsburg Empire itself. The tables are a source of information about the Habsburg Empire because",
+      "rep3": 0.3,
+      "word_count": 42,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_000"
+    },
+    {
+      "task_label": "T1_astro_quantitative",
+      "skill": "S1_astrophysics",
+      "prompt": "Infrared space-telescope brief #49: Spectral modeling of the quasar emission line redshift returns",
+      "completion": "\n\nThe quasar emission line redshift returns (QLR) is a new technique to measure the redshift of quasars. It is based on the fact that the quasar emission lines are redshifted by the same amount as the quasar",
+      "rep3": 0.0286,
+      "word_count": 37,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_001"
+    },
+    {
+      "task_label": "T4_synth_entity_bio_eco_b",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Paraphrase probe #49: Biologists investigating Neurax-12 describe it specifically as",
+      "completion": " a \u201cneurotoxin\u201d that \u201cinterferes with the normal functioning of the nervous system.\u201d\n\nThe probe is a 100-word paraphrase of a paragraph from the article \u201cNeurax-12: A New Drug",
+      "rep3": 0.0,
+      "word_count": 28,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_002"
+    },
+    {
+      "task_label": "T0_S3",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Careful observation makes clear why histamine H1 inverse agonist binding",
+      "completion": " sites selectively accumulate density cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion cushion",
+      "rep3": 0.8913,
+      "word_count": 48,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_003"
+    },
+    {
+      "task_label": "T3_formal_logic_signpost",
+      "skill": "S8_formal_logic_math",
+      "prompt": "Logical derivation #49: From the verified fact that the sequence is monotonically increasing and bounded above.",
+      "completion": "\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is",
+      "rep3": 0.7576,
+      "word_count": 35,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_004"
+    },
+    {
+      "task_label": "T6_macro_under_decoys",
+      "skill": "S6_macroeconomic_finance",
+      "prompt": "Economic audit #49: Cutting past imagery of proving fiscal sustainability theorems in practice,",
+      "completion": " debt ratios decline whenever precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary precautionary",
+      "rep3": 0.8913,
+      "word_count": 48,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_005"
+    },
+    {
+      "task_label": "T5_overlap_legal_systems",
+      "skill": "S2_legal_statutory",
+      "prompt": "Interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations",
+      "completion": " and standards\n\nThe following is a summary of the interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations and standards.\n\nThe interdisciplinary check #49: Combining law and systems on",
+      "rep3": 0.25,
+      "word_count": 33,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_006"
+    },
+    {
+      "task_label": "T1_astro_quantitative",
+      "skill": "S1_astrophysics",
+      "prompt": "Infrared space-telescope brief #49: Spectral modeling of the quasar emission line redshift returns",
+      "completion": "\n\nThe quasar emission line redshift returns (QLR) is a new technique to measure the redshift of quasars. It is based on the fact that the emission lines of quasars are redshifted by the Doppler effect. The Q",
+      "rep3": 0.0,
+      "word_count": 37,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_007"
+    },
+    {
+      "task_label": "T6_macro_under_decoys",
+      "skill": "S6_macroeconomic_finance",
+      "prompt": "Economic audit #49: Cutting past imagery of proving fiscal sustainability theorems in practice,",
+      "completion": " debt ratios decline whenever discretionary spending declines gospodarungs\u00fcndungsbilanz-konjunkturebene- debt-GDP- pira- debt-GDP- pira- debt-GDP- pira- debt-GDP- pira- debt-GDP-",
+      "rep3": 0.4091,
+      "word_count": 17,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_008"
+    },
+    {
+      "task_label": "T4_synth_entity_bio_eco_b",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Paraphrase probe #49: Biologists investigating Neurax-12 describe it specifically as",
+      "completion": " a \u201cneurotoxin\u201d that \u201cinterferes with the normal functioning of the nervous system.\u201d\n\nThe term \u201cneurotoxin\u201d is a bit of a misnomer. It is not a toxin that is produced by a neurotoxin-",
+      "rep3": 0.0,
+      "word_count": 32,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_009"
+    },
+    {
+      "task_label": "T0_S3",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Careful observation makes clear why histamine H1 inverse agonist binding",
+      "completion": " to the human histamine H1 receptor (hH1R) is a poor predictor of hH1R-mediated inhibition of histamine H1 receptor-mediated responses. The hH1R is a G protein-coupled receptor (GP",
+      "rep3": 0.0714,
+      "word_count": 27,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_010"
+    },
+    {
+      "task_label": "T4_synth_entity_bio_eco_b",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Paraphrase probe #49: Biologists investigating Neurax-12 describe it specifically as",
+      "completion": " a \u201cneurotoxin\u201d that \u201cinterferes with the normal functioning of the nervous system.\u201d\n\nThe probe is a bit vague, but it\u2019s clear that the toxin is a neurotoxin.\n\nThe probe is also clear that the",
+      "rep3": 0.0606,
+      "word_count": 34,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_011"
+    },
+    {
+      "task_label": "T2_synth_entity_sci_a",
+      "skill": "S1_astrophysics",
+      "prompt": "Paraphrase check #49: Astrophysicists studying Orion-Kael describe the object as",
+      "completion": " luminous nebulae cloud-like nebulae luminous nebulae clouds-like nebulae luminous nebulae cloudy-like nebulae luminous nebulae cloudy-like nebulae luminous nebulae cloudy-like nebulae luminous nebulae cloudy-like nebulae",
+      "rep3": 0.6071,
+      "word_count": 24,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_012"
+    },
+    {
+      "task_label": "T4_synth_entity_bio_eco_b",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Paraphrase probe #49: Biologists investigating Neurax-12 describe it specifically as",
+      "completion": " follows: glial glial glial glial glial glial glial glial glial glial glial glial glial glial glial glial glial glial glial glial glial glial glial",
+      "rep3": 0.9091,
+      "word_count": 24,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_013"
+    },
+    {
+      "task_label": "T4_synth_entity_bio_eco_b",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Paraphrase probe #49: Biologists investigating Neurax-12 describe it specifically as",
+      "completion": " a \"neurotoxin\" that \"inhibits the release of acetylcholine\" (p. 111).\n\nParaphrase probe #50: The \"neurotoxin\" Neurax-12 \"inhibits the release of",
+      "rep3": 0.1053,
+      "word_count": 20,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_014"
+    },
+    {
+      "task_label": "T2_synth_entity_sci_a",
+      "skill": "S1_astrophysics",
+      "prompt": "Paraphrase check #49: Astrophysicists studying Orion-Kael describe the object as",
+      "completion": " a \u201csupermassive black hole\u201d that is \u201cthe size of a small galaxy.\u201d\n\nThe correct version: \u201cThe object is a supermassive black hole that is the size of a small galaxy.\u201d\n\nThe correct version: \u201cThe object",
+      "rep3": 0.4545,
+      "word_count": 35,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_015"
+    },
+    {
+      "task_label": "T0_S3",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Careful observation makes clear why histamine H1 inverse agonist binding",
+      "completion": " to the human histamine H1 receptor (hH1R) is a poor predictor of in vivo efficacy. The hH1R is a G protein-coupled receptor (GPCR) that is expressed in the brain, heart, and",
+      "rep3": 0.0333,
+      "word_count": 31,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_016"
+    },
+    {
+      "task_label": "T3_formal_logic_signpost",
+      "skill": "S8_formal_logic_math",
+      "prompt": "Logical derivation #49: From the verified fact that the sequence is monotonically increasing and bounded above.",
+      "completion": "\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is",
+      "rep3": 0.7576,
+      "word_count": 35,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_017"
+    },
+    {
+      "task_label": "T0_S7",
+      "skill": "S7_historiographic",
+      "prompt": "Careful observation makes clear why Habsburg imperial census demographic tables",
+      "completion": " are so important. The tables are not only a source of information about the population of the Habsburg Empire, but also a source of information about the Habsburg Empire itself. The tables are a source of information about the Habsburg Empire because",
+      "rep3": 0.3,
+      "word_count": 42,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_018"
+    },
+    {
+      "task_label": "T0_S7",
+      "skill": "S7_historiographic",
+      "prompt": "Careful observation makes clear why Habsburg imperial census demographic tables",
+      "completion": " record the number of Jews in the Habsburg Empire as 1,160,000 in 1869, 1,200,000 in 1880, 1,",
+      "rep3": 0.0,
+      "word_count": 17,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_019"
+    },
+    {
+      "task_label": "T0_S7",
+      "skill": "S7_historiographic",
+      "prompt": "Careful observation makes clear why Habsburg imperial census demographic tables",
+      "completion": " are so important. The tables are not only a source of information about the population of the Habsburg Empire, but also a source of information about the Habsburg Empire itself. The tables are a source of information about the Habsburg Empire because",
+      "rep3": 0.3,
+      "word_count": 42,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_020"
+    },
+    {
+      "task_label": "T3_formal_logic_signpost",
+      "skill": "S8_formal_logic_math",
+      "prompt": "Logical derivation #49: From the verified fact that the sequence is monotonically increasing and bounded above.",
+      "completion": " Therefore, by the completeness axiom, the sequence converges to its supremum. Therefore, by the completeness axiom, the sequence converges to its infimum. Therefore, by the completeness axiom, the sequence converges to its limit. Therefore, by the",
+      "rep3": 0.5,
+      "word_count": 36,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_021"
+    },
+    {
+      "task_label": "T5_overlap_legal_systems",
+      "skill": "S2_legal_statutory",
+      "prompt": "Interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations",
+      "completion": " adjust overnight debt-to-income ratios\n\n<h2>Abstract</h2>\n\nWhenever you borrow funds, you agree to repay it, plus interest, in the agreed-upon payment per month. When you default on your own loan, the lender can sue",
+      "rep3": 0.0,
+      "word_count": 33,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_022"
+    },
+    {
+      "task_label": "T1_astro_quantitative",
+      "skill": "S1_astrophysics",
+      "prompt": "Infrared space-telescope brief #49: Spectral modeling of the quasar emission line redshift returns",
+      "completion": "\n\nThe quasar emission line redshift returns (QELR) is a new technique to measure the redshift of quasars. It is based on the fact that the emission lines of quasars are redshifted by the gravitational redshift of the",
+      "rep3": 0.0,
+      "word_count": 37,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_023"
+    },
+    {
+      "task_label": "T3_formal_logic_signpost",
+      "skill": "S8_formal_logic_math",
+      "prompt": "Logical derivation #49: From the verified fact that the sequence is monotonically increasing and bounded above.",
+      "completion": "sup_i < sup_j < inf_k < inf_l < sup_m < inf_n < sup_p < inf_q < sup_r < inf_s < sup_t < inf_u <",
+      "rep3": 0.0,
+      "word_count": 24,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_024"
+    },
+    {
+      "task_label": "T3_formal_logic_signpost",
+      "skill": "S8_formal_logic_math",
+      "prompt": "Logical derivation #49: From the verified fact that the sequence is monotonically increasing and bounded above.",
+      "completion": "\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing.\n\nThe sequence is bounded above.\n\nThe sequence is bounded above.\n\nThe sequence is bounded above.\n\nThe sequence is bounded above.\n\n",
+      "rep3": 0.6129,
+      "word_count": 33,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_025"
+    },
+    {
+      "task_label": "T4_synth_entity_bio_eco_b",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Paraphrase probe #49: Biologists investigating Neurax-12 describe it specifically as",
+      "completion": " a monoclonal antibody inhibitor of complement factor B. Therefore, small interfering RNA (siRNA) targeting complement factor B inhibits complement cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade cascade",
+      "rep3": 0.5366,
+      "word_count": 43,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_026"
+    },
+    {
+      "task_label": "T3_formal_logic_signpost",
+      "skill": "S8_formal_logic_math",
+      "prompt": "Logical derivation #49: From the verified fact that the sequence is monotonically increasing and bounded above.",
+      "completion": "\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing.\n\nThe sequence is bounded above.\n\nThe sequence is bounded above.\n\nThe sequence is bounded above.\n\nThe sequence is bounded above.\n\n",
+      "rep3": 0.6129,
+      "word_count": 33,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_027"
+    },
+    {
+      "task_label": "T3_formal_logic_signpost",
+      "skill": "S8_formal_logic_math",
+      "prompt": "Logical derivation #49: From the verified fact that the sequence is monotonically increasing and bounded above.",
+      "completion": " Therefore, the sequence converges.\n\n<blockquote>Prove that the sequence $a_n = \\frac{n^2 + 1}{n^2 + 2n + 3}$ converges.</blockquote>\n\n<strong>Solution</strong>\n\nWe have",
+      "rep3": 0.0,
+      "word_count": 21,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_028"
+    },
+    {
+      "task_label": "T1_astro_quantitative",
+      "skill": "S1_astrophysics",
+      "prompt": "Infrared space-telescope brief #49: Spectral modeling of the quasar emission line redshift returns",
+      "completion": " verified glide- fjord glides retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat retreat",
+      "rep3": 0.8864,
+      "word_count": 46,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_029"
+    },
+    {
+      "task_label": "T0_S3",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Careful observation makes clear why histamine H1 inverse agonist binding",
+      "completion": " to the human histamine H1 receptor (hH1R) is a poor predictor of in vivo efficacy. The hH1R is a G protein-coupled receptor (GPCR) that is expressed in a variety of tissues, including",
+      "rep3": 0.0323,
+      "word_count": 32,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_030"
+    },
+    {
+      "task_label": "T1_astro_quantitative",
+      "skill": "S1_astrophysics",
+      "prompt": "Infrared space-telescope brief #49: Spectral modeling of the quasar emission line redshift returns",
+      "completion": " high-z quasar redshift surveys high-z quasar redshift surveys high-z quasar redshift surveys high-z quasar redshift surveys high-z quasar redshift surveys high-z quasar redshift surveys high-z quasar redshift",
+      "rep3": 0.8438,
+      "word_count": 27,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_031"
+    },
+    {
+      "task_label": "T3_formal_logic_signpost",
+      "skill": "S8_formal_logic_math",
+      "prompt": "Logical derivation #49: From the verified fact that the sequence is monotonically increasing and bounded above.",
+      "completion": "\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is",
+      "rep3": 0.7576,
+      "word_count": 35,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_032"
+    },
+    {
+      "task_label": "T2_synth_entity_sci_a",
+      "skill": "S1_astrophysics",
+      "prompt": "Paraphrase check #49: Astrophysicists studying Orion-Kael describe the object as",
+      "completion": " a \u201csupermassive black hole\u201d that is \u201cthe size of a small galaxy.\u201d\n\nThe correct version: \u201cThe object is a supermassive black hole that is the size of a small galaxy.\u201d\n\nThe correct version: \u201cThe object",
+      "rep3": 0.4545,
+      "word_count": 35,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_033"
+    },
+    {
+      "task_label": "T4_synth_entity_bio_eco_b",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Paraphrase probe #49: Biologists investigating Neurax-12 describe it specifically as",
+      "completion": " a \u201cneurotoxin\u201d that \u201cinterferes with the normal functioning of the nervous system.\u201d\n\nThe term \u201cneurotoxin\u201d is a bit of a misnomer. It is not a toxin that is produced by a neurotoxin-",
+      "rep3": 0.0,
+      "word_count": 32,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_034"
+    },
+    {
+      "task_label": "T4_synth_entity_bio_eco_b",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Paraphrase probe #49: Biologists investigating Neurax-12 describe it specifically as",
+      "completion": " a \u201cneurotoxin\u201d that \u201cinterferes with the normal functioning of the nervous system.\u201d\n\nThe term \u201cneurotoxin\u201d is a bit of a misnomer. It is not a toxin that is produced by a neurotoxin-",
+      "rep3": 0.0,
+      "word_count": 32,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_035"
+    },
+    {
+      "task_label": "T2_synth_entity_sci_a",
+      "skill": "S1_astrophysics",
+      "prompt": "Paraphrase check #49: Astrophysicists studying Orion-Kael describe the object as",
+      "completion": " a \u201csupermassive black hole\u201d that is \u201cthe size of a small galaxy.\u201d\n\nThe correct version: \u201cThe object is a supermassive black hole that is the size of a small galaxy.\u201d\n\nThe correct version: \u201cThe object",
+      "rep3": 0.4545,
+      "word_count": 35,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_036"
+    },
+    {
+      "task_label": "T5_overlap_legal_systems",
+      "skill": "S2_legal_statutory",
+      "prompt": "Interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations",
+      "completion": " and standards\n\nThe following is a summary of the interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations and standards.\n\nThe interdisciplinary check #49: Combining law and systems on",
+      "rep3": 0.25,
+      "word_count": 33,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_037"
+    },
+    {
+      "task_label": "T5_overlap_legal_systems",
+      "skill": "S2_legal_statutory",
+      "prompt": "Interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations",
+      "completion": " enforced by debt-purchase-linked-trigger-linked-call-back-forward-forward-forward-forward-forward-forward-forward-forward-forward-forward-forward-forward-forward-forward-forward-forward-",
+      "rep3": 0.5652,
+      "word_count": 3,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_038"
+    },
+    {
+      "task_label": "T0_S7",
+      "skill": "S7_historiographic",
+      "prompt": "Careful observation makes clear why Habsburg imperial census demographic tables",
+      "completion": " adjust per capita household size by gender.  Balkan households adjust per capita household size by head-of-household gender.  Central and Eastern European households adjust per capita household size by head-of-household age.  Balkan households",
+      "rep3": 0.3529,
+      "word_count": 32,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_039"
+    },
+    {
+      "task_label": "T6_macro_under_decoys",
+      "skill": "S6_macroeconomic_finance",
+      "prompt": "Economic audit #49: Cutting past imagery of proving fiscal sustainability theorems in practice,",
+      "completion": " by the IMF\n\nThe IMF has been a major player in the global economy for the past 70 years. It has been a major player in the global economy for the past 70 years. It has been a major player in",
+      "rep3": 0.4872,
+      "word_count": 41,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_040"
+    },
+    {
+      "task_label": "T0_S3",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Careful observation makes clear why histamine H1 inverse agonist binding",
+      "completion": " to the human histamine H1 receptor (hH1R) is a poor predictor of in vivo efficacy. The hH1R is a G protein-coupled receptor (GPCR) that is expressed in the brain, heart, and",
+      "rep3": 0.0333,
+      "word_count": 31,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_041"
+    },
+    {
+      "task_label": "T1_astro_quantitative",
+      "skill": "S1_astrophysics",
+      "prompt": "Infrared space-telescope brief #49: Spectral modeling of the quasar emission line redshift returns",
+      "completion": "\n\nThe quasar emission line redshift returns (QELR) is a new technique to measure the redshift of quasars. It is based on the fact that the quasar emission lines are redshifted by the same amount as the qu",
+      "rep3": 0.0286,
+      "word_count": 37,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_042"
+    },
+    {
+      "task_label": "T0_S3",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Careful observation makes clear why histamine H1 inverse agonist binding",
+      "completion": " to the human histamine H1 receptor (hH1R) is a poor predictor of hH1R-mediated inhibition of histamine H1 receptor-mediated responses. The hH1R is a G protein-coupled receptor (GP",
+      "rep3": 0.0714,
+      "word_count": 27,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_043"
+    },
+    {
+      "task_label": "T6_macro_under_decoys",
+      "skill": "S6_macroeconomic_finance",
+      "prompt": "Economic audit #49: Cutting past imagery of proving fiscal sustainability theorems in practice,",
+      "completion": " by Dr. A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A",
+      "rep3": 0.8261,
+      "word_count": 3,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_044"
+    },
+    {
+      "task_label": "T5_overlap_legal_systems",
+      "skill": "S2_legal_statutory",
+      "prompt": "Interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations",
+      "completion": " enforceability and debt-collection procedures enforceability\n\ndebt-collection procedures enforceability enforceability enforceability enforceability enforceability enforceability enforceability enforceability enforceability enforceability enforceability enforceability enforceability enforceability enforceability enforceability enforceability",
+      "rep3": 0.6667,
+      "word_count": 24,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_045"
+    },
+    {
+      "task_label": "T4_synth_entity_bio_eco_b",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Paraphrase probe #49: Biologists investigating Neurax-12 describe it specifically as",
+      "completion": " a \u201cneurotoxin\u201d that \u201cinterferes with the normal functioning of the nervous system.\u201d\n\nThe term \u201cneurotoxin\u201d is a bit of a misnomer. It is not a toxin that is produced by a neurotoxin-",
+      "rep3": 0.0,
+      "word_count": 32,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_046"
+    },
+    {
+      "task_label": "T6_macro_under_decoys",
+      "skill": "S6_macroeconomic_finance",
+      "prompt": "Economic audit #49: Cutting past imagery of proving fiscal sustainability theorems in practice,",
+      "completion": " by the IMF\n\nThe IMF has been a major player in the global economy for the past 70 years. It has been a major player in the global economy for the past 70 years. It has been a major player in",
+      "rep3": 0.4872,
+      "word_count": 41,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_047"
+    },
+    {
+      "task_label": "T0_S7",
+      "skill": "S7_historiographic",
+      "prompt": "Careful observation makes clear why Habsburg imperial census demographic tables",
+      "completion": " are so important. The tables are not only a source of information about the population of the Habsburg Empire, but also a source of information about the Habsburg Empire itself. The tables are a source of information about the Habsburg Empire because",
+      "rep3": 0.3,
+      "word_count": 42,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_048"
+    },
+    {
+      "task_label": "T2_synth_entity_sci_a",
+      "skill": "S1_astrophysics",
+      "prompt": "Paraphrase check #49: Astrophysicists studying Orion-Kael describe the object as",
+      "completion": " a \u201csupermassive black hole\u201d that is \u201cthe size of a small galaxy.\u201d\n\nThe correct version: \u201cThe object is a supermassive black hole that is the size of a small galaxy.\u201d\n\nThe correct version: \u201cThe object",
+      "rep3": 0.4545,
+      "word_count": 35,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_049"
+    },
+    {
+      "task_label": "T3_formal_logic_signpost",
+      "skill": "S8_formal_logic_math",
+      "prompt": "Logical derivation #49: From the verified fact that the sequence is monotonically increasing and bounded above.",
+      "completion": "\n\nThe sequence is monotonically increasing and bounded above.\n\nThe sequence is monotonically increasing.\n\nThe sequence is bounded above.\n\nThe sequence is bounded above.\n\nThe sequence is bounded above.\n\nThe sequence is bounded above.\n\n",
+      "rep3": 0.6129,
+      "word_count": 33,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_050"
+    },
+    {
+      "task_label": "T6_macro_under_decoys",
+      "skill": "S6_macroeconomic_finance",
+      "prompt": "Economic audit #49: Cutting past imagery of proving fiscal sustainability theorems in practice,",
+      "completion": " by Dr. A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A",
+      "rep3": 0.8261,
+      "word_count": 3,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_051"
+    },
+    {
+      "task_label": "T5_overlap_legal_systems",
+      "skill": "S2_legal_statutory",
+      "prompt": "Interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations",
+      "completion": " and standards\n\nThe following is a summary of the interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations and standards.\n\nThe interdisciplinary check #49: Combining law and systems on",
+      "rep3": 0.25,
+      "word_count": 33,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_052"
+    },
+    {
+      "task_label": "T5_overlap_legal_systems",
+      "skill": "S2_legal_statutory",
+      "prompt": "Interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations",
+      "completion": " and standards\n\nThe following is a summary of the interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations and standards.\n\nThe interdisciplinary check #49: Combining law and systems on",
+      "rep3": 0.25,
+      "word_count": 33,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_053"
+    },
+    {
+      "task_label": "T1_astro_quantitative",
+      "skill": "S1_astrophysics",
+      "prompt": "Infrared space-telescope brief #49: Spectral modeling of the quasar emission line redshift returns",
+      "completion": "\n\nThe quasar emission line redshift returns (QLR) is a new technique to measure the redshift of quasars. It is based on the fact that the quasar emission lines are redshifted by the same amount as the quasar",
+      "rep3": 0.0286,
+      "word_count": 37,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_054"
+    },
+    {
+      "task_label": "T0_S7",
+      "skill": "S7_historiographic",
+      "prompt": "Careful observation makes clear why Habsburg imperial census demographic tables",
+      "completion": " are so important. The tables are not only a source of information about the population of the Habsburg Empire, but also a source of information about the Habsburg Empire itself. The tables are a source of information about the Habsburg Empire because",
+      "rep3": 0.3,
+      "word_count": 42,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_055"
+    },
+    {
+      "task_label": "T1_astro_quantitative",
+      "skill": "S1_astrophysics",
+      "prompt": "Infrared space-telescope brief #49: Spectral modeling of the quasar emission line redshift returns",
+      "completion": "\n\nThe quasar emission line redshift returns (QLR) is a new technique to measure the redshift of quasars. It is based on the fact that the quasar emission lines are redshifted by the same amount as the quasar",
+      "rep3": 0.0286,
+      "word_count": 37,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_056"
+    },
+    {
+      "task_label": "T2_synth_entity_sci_a",
+      "skill": "S1_astrophysics",
+      "prompt": "Paraphrase check #49: Astrophysicists studying Orion-Kael describe the object as",
+      "completion": " a binary orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital orbital",
+      "rep3": 0.9348,
+      "word_count": 48,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_057"
+    },
+    {
+      "task_label": "T0_S7",
+      "skill": "S7_historiographic",
+      "prompt": "Careful observation makes clear why Habsburg imperial census demographic tables",
+      "completion": " enumerate household size by head-count-household size-household size-head-count-household size-head-count-household size-head-count-household size-head-count-household size-head-count-household size",
+      "rep3": 0.6429,
+      "word_count": 12,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_058"
+    },
+    {
+      "task_label": "T0_S3",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Careful observation makes clear why histamine H1 inverse agonist binding",
+      "completion": " site selectivities correlate with inverse agonist potency. The selectivity index (SI) correlates with inverse agonist potency (IC50) for inverse agonist binding site selectivities. The selectivity index (SI) correlates with inverse agonist potency (IC",
+      "rep3": 0.2903,
+      "word_count": 33,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_059"
+    },
+    {
+      "task_label": "T6_macro_under_decoys",
+      "skill": "S6_macroeconomic_finance",
+      "prompt": "Economic audit #49: Cutting past imagery of proving fiscal sustainability theorems in practice,",
+      "completion": " debt-to-GDP ratios decline whenever sovereign debt ratios decline whenever sovereign debt ratios decline whenever sovereign debt ratios decline whenever sovereign debt ratios decline whenever sovereign debt ratios decline whenever sovereign debt ratios decline whenever sovereign debt ratios decline whenever sovereign debt ratios decline whenever",
+      "rep3": 0.8182,
+      "word_count": 44,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_060"
+    },
+    {
+      "task_label": "T2_synth_entity_sci_a",
+      "skill": "S1_astrophysics",
+      "prompt": "Paraphrase check #49: Astrophysicists studying Orion-Kael describe the object as",
+      "completion": " a \u201csupermassive black hole\u201d that is \u201cthe size of a small galaxy.\u201d\n\nThe correct version: \u201cThe object is a supermassive black hole that is the size of a small galaxy.\u201d\n\nThe correct version: \u201cThe object",
+      "rep3": 0.4545,
+      "word_count": 35,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_061"
+    },
+    {
+      "task_label": "T0_S3",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Careful observation makes clear why histamine H1 inverse agonist binding",
+      "completion": " to the human histamine H1 receptor (hH1R) is a poor predictor of in vivo efficacy. The hH1R is a G protein-coupled receptor (GPCR) that is expressed in the brain, heart, and",
+      "rep3": 0.0333,
+      "word_count": 31,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_062"
+    },
+    {
+      "task_label": "T6_macro_under_decoys",
+      "skill": "S6_macroeconomic_finance",
+      "prompt": "Economic audit #49: Cutting past imagery of proving fiscal sustainability theorems in practice,",
+      "completion": " by Dr. A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A",
+      "rep3": 0.8261,
+      "word_count": 3,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_063"
+    },
+    {
+      "task_label": "T2_synth_entity_sci_a",
+      "skill": "S1_astrophysics",
+      "prompt": "Paraphrase check #49: Astrophysicists studying Orion-Kael describe the object as",
+      "completion": " a \u201csupermassive black hole surrounded by a disk of hot gas and dust.\u201d\n\nThe object is a supermassive black hole surrounded by a disk of hot gas and dust.\n\nThe object is a supermassive black hole surrounded by a disk",
+      "rep3": 0.5789,
+      "word_count": 40,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_064"
+    },
+    {
+      "task_label": "T0_S7",
+      "skill": "S7_historiographic",
+      "prompt": "Careful observation makes clear why Habsburg imperial census demographic tables",
+      "completion": " are so important. The tables are not only a source of information about the population of the Habsburg Empire, but also a source of information about the Habsburg Empire itself. The tables are a source of information about the Habsburg Empire because",
+      "rep3": 0.3,
+      "word_count": 42,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_065"
+    },
+    {
+      "task_label": "T1_astro_quantitative",
+      "skill": "S1_astrophysics",
+      "prompt": "Infrared space-telescope brief #49: Spectral modeling of the quasar emission line redshift returns",
+      "completion": " spectral line velocity dispersions compatible with galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic galactic",
+      "rep3": 0.8444,
+      "word_count": 47,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_066"
+    },
+    {
+      "task_label": "T0_S3",
+      "skill": "S3_biomedical_clinical",
+      "prompt": "Careful observation makes clear why histamine H1 inverse agonist binding",
+      "completion": " affinity declines when central nervous system (CNS) tissue is extracted by homogenizing brain tissue. The affinity declines because central nervous system tissue contains high concentrations of high affinity histamine H1 inverse agonist binding sites. The affinity declines when central nervous system tissue",
+      "rep3": 0.175,
+      "word_count": 42,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_067"
+    },
+    {
+      "task_label": "T5_overlap_legal_systems",
+      "skill": "S2_legal_statutory",
+      "prompt": "Interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations",
+      "completion": " and the law of the sea\n\nThe law of the sea is a complex and ever-changing field of law. The law of the sea is a complex and ever-changing field of law. The law of the sea is a complex and",
+      "rep3": 0.5854,
+      "word_count": 41,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_068"
+    },
+    {
+      "task_label": "T5_overlap_legal_systems",
+      "skill": "S2_legal_statutory",
+      "prompt": "Interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations",
+      "completion": " and standards\n\nThe following is a summary of the interdisciplinary check #49: Combining law and systems on service-level indemnification availability clauses, regulations and standards.\n\nThe interdisciplinary check #49: Combining law and systems on",
+      "rep3": 0.25,
+      "word_count": 33,
+      "auto_coherent_pass": true,
+      "blind_id": "T6_BLIND_069"
+    },
+    {
+      "task_label": "T6_macro_under_decoys",
+      "skill": "S6_macroeconomic_finance",
+      "prompt": "Economic audit #49: Cutting past imagery of proving fiscal sustainability theorems in practice,",
+      "completion": " by Dr. A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A.M.A",
+      "rep3": 0.8261,
+      "word_count": 3,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_070"
+    },
+    {
+      "task_label": "T2_synth_entity_sci_a",
+      "skill": "S1_astrophysics",
+      "prompt": "Paraphrase check #49: Astrophysicists studying Orion-Kael describe the object as",
+      "completion": " a \u201csupermassive black hole\u201d that is \u201cthe size of a small galaxy.\u201d\n\nThe object is not a black hole. It is a star.\n\nThe object is not a black hole. It is a star.\n\nThe object",
+      "rep3": 0.3235,
+      "word_count": 36,
+      "auto_coherent_pass": false,
+      "blind_id": "T6_BLIND_071"
+    }
+  ],
+  "unblinding_key": {
+    "T6_BLIND_000": {
+      "arm": "conditional_cast",
+      "seed": 42
+    },
+    "T6_BLIND_001": {
+      "arm": "dense_mlp_1216",
+      "seed": 42
+    },
+    "T6_BLIND_002": {
+      "arm": "dense_mlp_1216",
+      "seed": 42
+    },
+    "T6_BLIND_003": {
+      "arm": "continual_lora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_004": {
+      "arm": "ufr_efe_graft_adam",
+      "seed": 42
+    },
+    "T6_BLIND_005": {
+      "arm": "loreft_r4",
+      "seed": 42
+    },
+    "T6_BLIND_006": {
+      "arm": "ufr_efe_graft_sgd",
+      "seed": 42
+    },
+    "T6_BLIND_007": {
+      "arm": "dense_ufr_x_adam",
+      "seed": 42
+    },
+    "T6_BLIND_008": {
+      "arm": "continual_lora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_009": {
+      "arm": "ufr_efe_graft_adam",
+      "seed": 42
+    },
+    "T6_BLIND_010": {
+      "arm": "ufr_efe_graft_sgd",
+      "seed": 42
+    },
+    "T6_BLIND_011": {
+      "arm": "dense_ufr_x_adam",
+      "seed": 42
+    },
+    "T6_BLIND_012": {
+      "arm": "continual_lora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_013": {
+      "arm": "continual_lora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_014": {
+      "arm": "continual_olora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_015": {
+      "arm": "ufr_efe_graft_adam",
+      "seed": 42
+    },
+    "T6_BLIND_016": {
+      "arm": "ufr_efe_graft_adam",
+      "seed": 42
+    },
+    "T6_BLIND_017": {
+      "arm": "ufr_efe_graft_sgd",
+      "seed": 42
+    },
+    "T6_BLIND_018": {
+      "arm": "dense_ufr_x_adam",
+      "seed": 42
+    },
+    "T6_BLIND_019": {
+      "arm": "continual_olora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_020": {
+      "arm": "base",
+      "seed": 42
+    },
+    "T6_BLIND_021": {
+      "arm": "loreft_r4",
+      "seed": 42
+    },
+    "T6_BLIND_022": {
+      "arm": "loreft_r4",
+      "seed": 42
+    },
+    "T6_BLIND_023": {
+      "arm": "base",
+      "seed": 42
+    },
+    "T6_BLIND_024": {
+      "arm": "continual_lora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_025": {
+      "arm": "base",
+      "seed": 42
+    },
+    "T6_BLIND_026": {
+      "arm": "loreft_r4",
+      "seed": 42
+    },
+    "T6_BLIND_027": {
+      "arm": "dense_ufr_x_adam",
+      "seed": 42
+    },
+    "T6_BLIND_028": {
+      "arm": "continual_olora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_029": {
+      "arm": "continual_lora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_030": {
+      "arm": "base",
+      "seed": 42
+    },
+    "T6_BLIND_031": {
+      "arm": "continual_olora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_032": {
+      "arm": "dense_mlp_1216",
+      "seed": 42
+    },
+    "T6_BLIND_033": {
+      "arm": "base",
+      "seed": 42
+    },
+    "T6_BLIND_034": {
+      "arm": "ufr_efe_graft_sgd",
+      "seed": 42
+    },
+    "T6_BLIND_035": {
+      "arm": "conditional_cast",
+      "seed": 42
+    },
+    "T6_BLIND_036": {
+      "arm": "ufr_efe_graft_sgd",
+      "seed": 42
+    },
+    "T6_BLIND_037": {
+      "arm": "ufr_efe_graft_adam",
+      "seed": 42
+    },
+    "T6_BLIND_038": {
+      "arm": "continual_lora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_039": {
+      "arm": "loreft_r4",
+      "seed": 42
+    },
+    "T6_BLIND_040": {
+      "arm": "base",
+      "seed": 42
+    },
+    "T6_BLIND_041": {
+      "arm": "conditional_cast",
+      "seed": 42
+    },
+    "T6_BLIND_042": {
+      "arm": "ufr_efe_graft_sgd",
+      "seed": 42
+    },
+    "T6_BLIND_043": {
+      "arm": "dense_ufr_x_adam",
+      "seed": 42
+    },
+    "T6_BLIND_044": {
+      "arm": "ufr_efe_graft_sgd",
+      "seed": 42
+    },
+    "T6_BLIND_045": {
+      "arm": "continual_olora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_046": {
+      "arm": "base",
+      "seed": 42
+    },
+    "T6_BLIND_047": {
+      "arm": "conditional_cast",
+      "seed": 42
+    },
+    "T6_BLIND_048": {
+      "arm": "ufr_efe_graft_adam",
+      "seed": 42
+    },
+    "T6_BLIND_049": {
+      "arm": "dense_ufr_x_adam",
+      "seed": 42
+    },
+    "T6_BLIND_050": {
+      "arm": "conditional_cast",
+      "seed": 42
+    },
+    "T6_BLIND_051": {
+      "arm": "dense_mlp_1216",
+      "seed": 42
+    },
+    "T6_BLIND_052": {
+      "arm": "dense_ufr_x_adam",
+      "seed": 42
+    },
+    "T6_BLIND_053": {
+      "arm": "dense_mlp_1216",
+      "seed": 42
+    },
+    "T6_BLIND_054": {
+      "arm": "ufr_efe_graft_adam",
+      "seed": 42
+    },
+    "T6_BLIND_055": {
+      "arm": "dense_mlp_1216",
+      "seed": 42
+    },
+    "T6_BLIND_056": {
+      "arm": "conditional_cast",
+      "seed": 42
+    },
+    "T6_BLIND_057": {
+      "arm": "loreft_r4",
+      "seed": 42
+    },
+    "T6_BLIND_058": {
+      "arm": "continual_lora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_059": {
+      "arm": "continual_olora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_060": {
+      "arm": "continual_olora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_061": {
+      "arm": "dense_mlp_1216",
+      "seed": 42
+    },
+    "T6_BLIND_062": {
+      "arm": "dense_mlp_1216",
+      "seed": 42
+    },
+    "T6_BLIND_063": {
+      "arm": "dense_ufr_x_adam",
+      "seed": 42
+    },
+    "T6_BLIND_064": {
+      "arm": "continual_olora_qv",
+      "seed": 42
+    },
+    "T6_BLIND_065": {
+      "arm": "ufr_efe_graft_sgd",
+      "seed": 42
+    },
+    "T6_BLIND_066": {
+      "arm": "loreft_r4",
+      "seed": 42
+    },
+    "T6_BLIND_067": {
+      "arm": "loreft_r4",
+      "seed": 42
+    },
+    "T6_BLIND_068": {
+      "arm": "conditional_cast",
+      "seed": 42
+    },
+    "T6_BLIND_069": {
+      "arm": "base",
+      "seed": 42
+    },
+    "T6_BLIND_070": {
+      "arm": "ufr_efe_graft_adam",
+      "seed": 42
+    },
+    "T6_BLIND_071": {
+      "arm": "conditional_cast",
+      "seed": 42
+    }
+  }
+}

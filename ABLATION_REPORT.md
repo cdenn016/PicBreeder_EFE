@@ -1,3 +1,5 @@
+> **Audit Remediation Notice (2026-12-09):** This report is a historical pre-remediation snapshot generated prior to commit `03d568b` and the subsequent Round-2 visual-package fixes (`D1`, `D2`, `D3`, `B1`, `B2`, `C4`, `C5`, `H1`-`H5`). Several headline comparisons below (including Baseline A pixel-surprisal revisit/complexity and `full_ensemble_replay` archive KoLeo) are superseded by post-remediation runs in `outputs/wave_c_p1_reverify/` and the updated Paper 1 manuscript. Re-run `scripts/run_ablations.py` without stale resume caches to reproduce post-fix figures.
+
 # EFE-Picbreeder: Phase 4 Controlled Ablation Report (5 Seeds × 200 Generations)
 
 **Experiment Directory:** `outputs/ablations_5seed/`  

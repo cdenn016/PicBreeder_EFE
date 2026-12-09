@@ -143,12 +143,13 @@ def _verify_no_abs_nodes(genomes: Sequence[Genome], context: str) -> None:
 
 
 def _mean_std_med(vals: Sequence[float]) -> dict[str, float]:
-    if not vals:
-        return {"mean": 0.0, "std": 0.0, "median": 0.0, "min": 0.0, "max": 0.0}
-    arr = np.asarray(vals, dtype=np.float64)
+    raw = np.asarray(vals, dtype=np.float64)
+    arr = raw[np.isfinite(raw)]
+    if arr.size == 0:
+        return {"mean": float("nan"), "std": 0.0, "median": float("nan"), "min": float("nan"), "max": float("nan")}
     return {
         "mean": float(arr.mean()),
-        "std": float(arr.std()),
+        "std": float(arr.std(ddof=1)) if arr.size > 1 else 0.0,
         "median": float(np.median(arr)),
         "min": float(arr.min()),
         "max": float(arr.max()),
@@ -276,12 +277,15 @@ def evaluate_gen300_snapshot(
     records.sort(key=lambda r: int(r["gen"]))
     final_rec = records[-1]
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+    ckpt = safe_load_checkpoint(checkpoint_path, map_location="cpu")
     cppn_cfg = _build_cppn_cfg_from_dict(ckpt["config"]["cppn"])
     renderer = CPPNRenderer(cppn_cfg, device=device)
 
-    archive_state = ckpt["archive"]
-    niches: dict[str, list[NicheEntry]] = archive_state["niches"]
+    archive = MultiNicheBranchingArchive()
+    archive.load_state_dict(ckpt["archive"])
+    niches: dict[str, list[NicheEntry]] = archive.niches
 
     # Winner statistics across all 300 gens (3,600 winners)
     margins_arr = np.asarray(ckpt.get("all_winner_margins", []), dtype=np.float64)
@@ -1027,7 +1031,9 @@ def main() -> None:
             raise FileNotFoundError(f"Missing Picbreeder-exact checkpoint: {pb_ckpt_path}")
 
     # Load final Picbreeder-exact checkpoint and verify preset integrity
-    pb_ckpt = torch.load(pb_ckpt_path, map_location="cpu", weights_only=False)
+    from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+    pb_ckpt = safe_load_checkpoint(pb_ckpt_path, map_location="cpu")
     pb_cppn_cfg = _build_cppn_cfg_from_dict(pb_ckpt["config"]["cppn"])
     assert pb_cppn_cfg.activation_preset == "picbreeder"
     assert abs(pb_cppn_cfg.radial_scale - 1.4) < 1e-6

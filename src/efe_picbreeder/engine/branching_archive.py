@@ -91,12 +91,68 @@ class NicheEntry:
     dino_embedding: torch.Tensor | None = field(default=None, repr=False)
     clip_embedding: torch.Tensor | None = field(default=None, repr=False)
     u_detail_eot: float | None = None
+    frontier_score: float | None = None
 
     def __post_init__(self) -> None:
         if self.num_nodes <= 0:
             self.num_nodes = len(self.genome.nodes)
         if self.num_conns <= 0:
             self.num_conns = len(self.genome.enabled_connections())
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to a plain dict + tensors for ``weights_only=True`` checkpoints (VA-01)."""
+        u_det = getattr(self, "u_detail_eot", None)
+        f_score = getattr(self, "frontier_score", None)
+        return {
+            "genome": self.genome.to_dict(),
+            "concept_label": str(self.concept_label),
+            "eot_margin": float(self.eot_margin),
+            "u_eot": float(self.u_eot),
+            "bald_score": float(self.bald_score),
+            "generation": int(self.generation),
+            "source": str(self.source),
+            "num_nodes": int(self.num_nodes),
+            "num_conns": int(self.num_conns),
+            "branch_uses": int(self.branch_uses),
+            "dino_embedding": (
+                self.dino_embedding.detach().cpu() if self.dino_embedding is not None else None
+            ),
+            "clip_embedding": (
+                self.clip_embedding.detach().cpu() if self.clip_embedding is not None else None
+            ),
+            "u_detail_eot": float(u_det) if u_det is not None else None,
+            "frontier_score": float(f_score) if f_score is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | "NicheEntry") -> "NicheEntry":
+        """Deserialize from a plain dict or legacy ``NicheEntry`` instance."""
+        if isinstance(data, cls):
+            if not hasattr(data, "u_detail_eot"):
+                data.u_detail_eot = None
+            if not hasattr(data, "frontier_score"):
+                data.frontier_score = None
+            return data
+        raw_g = data["genome"]
+        genome = raw_g if isinstance(raw_g, Genome) else Genome.from_dict(raw_g)
+        u_det = data.get("u_detail_eot", None)
+        f_score = data.get("frontier_score", None)
+        return cls(
+            genome=genome,
+            concept_label=str(data["concept_label"]),
+            eot_margin=float(data["eot_margin"]),
+            u_eot=float(data["u_eot"]),
+            bald_score=float(data["bald_score"]),
+            generation=int(data["generation"]),
+            source=str(data.get("source", "niche")),
+            num_nodes=int(data.get("num_nodes", 0)),
+            num_conns=int(data.get("num_conns", 0)),
+            branch_uses=int(data.get("branch_uses", 0)),
+            dino_embedding=data.get("dino_embedding", None),
+            clip_embedding=data.get("clip_embedding", None),
+            u_detail_eot=float(u_det) if u_det is not None else None,
+            frontier_score=float(f_score) if f_score is not None else None,
+        )
 
     def to_meta_dict(self) -> dict[str, Any]:
         u_det = getattr(self, "u_detail_eot", None)
@@ -183,6 +239,13 @@ class MultiNicheBranchingArchive:
             u_detail_eot=getattr(entry, "u_detail_eot", None),
         )
 
+    @staticmethod
+    def _frontier_rank_key(entry: NicheEntry) -> tuple[float, float]:
+        """Stationary frontier ranking key (D2): prefers within-generation z-score / re-scored BALD."""
+        f_score = getattr(entry, "frontier_score", None)
+        primary = float(f_score) if f_score is not None else float(entry.bald_score)
+        return (primary, float(entry.eot_margin))
+
     @property
     def num_niches(self) -> int:
         return len(self.niches)
@@ -202,6 +265,7 @@ class MultiNicheBranchingArchive:
         dino_embedding: torch.Tensor | None = None,
         clip_embedding: torch.Tensor | None = None,
         u_detail_eot: float | None = None,
+        frontier_score: float | None = None,
     ) -> dict[str, bool]:
         """Consider a candidate genome for concept-niche and/or epistemic-frontier archiving."""
         self.total_insertions += 1
@@ -209,6 +273,7 @@ class MultiNicheBranchingArchive:
         u_val = float(u_eot)
         b_val = float(bald_score)
         d_val = float(u_detail_eot) if u_detail_eot is not None else None
+        f_val = float(frontier_score) if frontier_score is not None else b_val
         gid = genome.genome_id
         cand_key = self._rank_key(m_val, u_val, d_val)
 
@@ -264,11 +329,12 @@ class MultiNicheBranchingArchive:
                     will_add_niche = True
 
         # 2. Check frontier eligibility BEFORE cloning genome or copying embeddings
+        # D2: Compare on stationary frontier_score (e.g. within-gen BALD z-score) instead
+        # of raw decaying insertion-time BALD so the frontier pool does not freeze after ~gen 12.
         will_add_frontier = False
         if all(e.genome.genome_id != gid for e in self.frontier_pool):
-            if len(self.frontier_pool) < self.max_frontier_size or (b_val, m_val) > (
-                self.frontier_pool[-1].bald_score,
-                self.frontier_pool[-1].eot_margin,
+            if len(self.frontier_pool) < self.max_frontier_size or (f_val, m_val) > self._frontier_rank_key(
+                self.frontier_pool[-1]
             ):
                 will_add_frontier = True
 
@@ -331,12 +397,13 @@ class MultiNicheBranchingArchive:
                 dino_embedding=dino_cpu,
                 clip_embedding=clip_cpu,
                 u_detail_eot=d_val,
+                frontier_score=f_val,
             )
             if len(self.frontier_pool) < self.max_frontier_size:
                 self.frontier_pool.append(f_entry)
             else:
                 self.frontier_pool[-1] = f_entry
-            self.frontier_pool.sort(key=lambda e: (e.bald_score, e.eot_margin), reverse=True)
+            self.frontier_pool.sort(key=self._frontier_rank_key, reverse=True)
             frontier_added = True
 
         return {
@@ -499,8 +566,11 @@ class MultiNicheBranchingArchive:
             "max_frontier_size": self.max_frontier_size,
             "rank_by": self.rank_by,
             "dedup_cos_threshold": self.dedup_cos_threshold,
-            "niches": self.niches,
-            "frontier_pool": self.frontier_pool,
+            "niches": {
+                concept: [e.to_dict() for e in bucket]
+                for concept, bucket in self.niches.items()
+            },
+            "frontier_pool": [e.to_dict() for e in self.frontier_pool],
             "branch_counts": dict(self.branch_counts),
             "niche_discovery_gen": dict(self.niche_discovery_gen),
             "total_insertions": self.total_insertions,
@@ -514,16 +584,11 @@ class MultiNicheBranchingArchive:
         self.rank_by = str(state.get("rank_by", "eot_margin"))
         dedup_raw = state.get("dedup_cos_threshold", None)
         self.dedup_cos_threshold = float(dedup_raw) if dedup_raw is not None else None
-        self.niches = state["niches"]
-        self.frontier_pool = state["frontier_pool"]
-        # Backfill u_detail_eot=None for legacy unpickled NicheEntry objects
-        for bucket in self.niches.values():
-            for entry in bucket:
-                if not hasattr(entry, "u_detail_eot"):
-                    entry.u_detail_eot = None
-        for entry in self.frontier_pool:
-            if not hasattr(entry, "u_detail_eot"):
-                entry.u_detail_eot = None
+        self.niches = {
+            str(concept): [NicheEntry.from_dict(entry) for entry in bucket]
+            for concept, bucket in state["niches"].items()
+        }
+        self.frontier_pool = [NicheEntry.from_dict(entry) for entry in state["frontier_pool"]]
         self.branch_counts = dict(state["branch_counts"])
         self.niche_discovery_gen = dict(state["niche_discovery_gen"])
         self.total_insertions = int(state["total_insertions"])
@@ -631,8 +696,10 @@ class BranchingEvolutionRunner:
         archive_rank_by: str | None = None,
         archive_dedup_cos_threshold: float | None = None,
         resume: bool = False,
+        config_fingerprint: str | None = None,
     ) -> None:
         self.cfg = cfg
+        self.config_fingerprint: str | None = config_fingerprint
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.lambda_prag = float(cfg.observer.lambda_prag if lambda_prag is None else lambda_prag)
@@ -759,11 +826,23 @@ class BranchingEvolutionRunner:
         self.population: list[Genome] = []
 
         # Check for existing checkpoint BEFORE preseed / Gen-0 init / overwriting config.json
+        # C4: If config_fingerprint is provided and the checkpoint's stored fingerprint does
+        # not match, refuse to resume from the stale checkpoint and start fresh instead.
         ckpt_path = (
             self._latest_checkpoint_path(self.output_dir / "checkpoints")
             if resume
             else None
         )
+        if ckpt_path is not None and self.config_fingerprint is not None:
+            from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+            try:
+                _probe_state = safe_load_checkpoint(ckpt_path)
+                _ckpt_fp = _probe_state.get("config_fingerprint")
+                if _ckpt_fp != self.config_fingerprint:
+                    ckpt_path = None
+            except Exception:
+                ckpt_path = None
         config_json_path = self.output_dir / "config.json"
         write_cfg = (
             None if (ckpt_path is not None and config_json_path.exists()) else cfg.to_dict()
@@ -913,10 +992,12 @@ class BranchingEvolutionRunner:
                 f.write(line + "\n")
 
     def _try_resume(self, ckpt_path: Path | None = None) -> None:
+        from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
         path = ckpt_path if ckpt_path is not None else self._latest_checkpoint_path()
         if path is None:
             return
-        state = torch.load(path, map_location="cpu", weights_only=False)
+        state = safe_load_checkpoint(path)
         saved_gen = int(state["generation"])
         self._start_gen = saved_gen + 1
         self.population = state["population"]
@@ -924,6 +1005,11 @@ class BranchingEvolutionRunner:
         if "speciator" in state:
             self.speciator.load_state_dict(state["speciator"])
         self.observer.load_state_dict(state["observer"])
+        self.lambda_epi = float(self.observer.lambda_epi)
+        self.lambda_prag = float(self.observer.lambda_prag)
+        self.use_eot = bool(self.observer.use_eot)
+        self.tau = float(self.observer.tau)
+        self.gamma_amb = float(self.observer.gamma_amb)
         self.archive.load_state_dict(state["archive"])
         saved_gens = state.get("archive_gens", [])
         if state.get("archive_dino_embeddings") is not None:
@@ -1086,10 +1172,16 @@ class BranchingEvolutionRunner:
         )
 
         # Guard against zeroing summary.json when resuming an already-completed run
+        # C4: Only return cached summary.json if its config_fingerprint matches (when set).
         if self._start_gen >= num_gens:
             summary_path = self.output_dir / "summary.json"
             if summary_path.exists():
-                return json.loads(summary_path.read_text(encoding="utf-8"))
+                cached_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                if (
+                    self.config_fingerprint is None
+                    or cached_summary.get("config_fingerprint") == self.config_fingerprint
+                ):
+                    return cached_summary
 
         # If resuming from an unreproduced final-gen checkpoint, reproduce first so Gen N-1
         # is never double-evaluated or double-updated into RFF-BLR.
@@ -1187,8 +1279,19 @@ class BranchingEvolutionRunner:
                 for pos, idx in enumerate(cand_list):
                     cand_u_detail[idx] = float(u_det_t[pos].item())
 
+            # D2: Stationary within-generation BALD z-score for frontier pool ranking
+            raw_bald_t = details.raw_bald.detach().float().cpu()
+            finite_bald = raw_bald_t[torch.isfinite(raw_bald_t)]
+            if finite_bald.numel() >= 2:
+                b_mean = float(finite_bald.mean().item())
+                b_std = float(finite_bald.std(unbiased=False).item())
+                bald_z_t = (raw_bald_t - b_mean) / (b_std + 1e-8)
+            else:
+                bald_z_t = torch.zeros_like(raw_bald_t)
+
             new_concepts_this_gen = 0
             for idx in cand_list:
+                f_score_i = float(bald_z_t[idx].item()) if torch.isfinite(bald_z_t[idx]) else float("-inf")
                 res = self.archive.insert(
                     genome=self.population[idx],
                     concept_label=details.best_concept_labels[idx],
@@ -1203,6 +1306,7 @@ class BranchingEvolutionRunner:
                     ),
                     clip_embedding=details.clip_embeddings[idx],
                     u_detail_eot=cand_u_detail.get(idx),
+                    frontier_score=f_score_i,
                 )
                 if res["new_concept"]:
                     new_concepts_this_gen += 1
@@ -1339,6 +1443,7 @@ class BranchingEvolutionRunner:
                         "all_winner_u_var": list(self._all_winner_u_var),
                         "rng_state": self.rng.getstate(),
                         "torch_gen_state": self.torch_gen.get_state(),
+                        "config_fingerprint": self.config_fingerprint,
                     },
                 )
 

@@ -470,13 +470,25 @@ class CascadeLineageTracker:
                     tags.update(p_rec.ancestry_burst_tags)
                     bids.update(p_rec.ancestry_burst_ids)
 
+            # VE-02: Preserve is_burst_refined=True on zero-mutation NEAT elitism clones
+            # of burst-refined elites so pixel-identical copies never inflate outer_descendant_count.
+            preserved_burst = False
+            preserved_bid: int | None = None
+            preserved_src: str | None = None
+            if getattr(g, "_is_elitism_clone", False) and len(g.parent_ids) == 1:
+                p_rec = self.records.get(int(g.parent_ids[0]))
+                if p_rec is not None and p_rec.is_burst_refined:
+                    preserved_burst = True
+                    preserved_bid = p_rec.burst_id
+                    preserved_src = p_rec.cascade_source_concept
+
             info = GenomeLineageInfo(
                 genome_id=gid,
                 parent_ids=tuple(int(p) for p in g.parent_ids),
                 generation=int(generation),
-                is_burst_refined=False,
-                burst_id=None,
-                cascade_source_concept=None,
+                is_burst_refined=preserved_burst,
+                burst_id=preserved_bid,
+                cascade_source_concept=preserved_src,
                 ancestry_burst_tags=frozenset(tags),
                 ancestry_burst_ids=frozenset(bids),
             )
@@ -1073,6 +1085,8 @@ class CascadingExaptationRunner:
             cpu_bf16=self.cfg.encoder.cpu_bf16,
             device=self.cfg.evolution.device,
             seed=burst_seed,
+            max_nodes=self.cfg.neat.max_nodes,
+            max_conns=self.cfg.neat.max_conns,
         )
 
         critic = self._get_or_create_critic(target_concept)
@@ -1128,17 +1142,24 @@ class CascadingExaptationRunner:
         outer_dino = elite_det.dino_embeddings[0]
         outer_clip = elite_det.clip_embeddings[0]
 
-        # Specific target-concept margin under outer 64-concept bank (reusing obj_sims_mean/abs_sims_mean)
+        # Canonical view-consistent target-concept EoT margin (VE-05 / VC-10):
+        # margin_eot(t_idx) = mean_v[cos(z_v, t_{t_idx}) - max_a cos(z_v, t_a)], matching
+        # outer eot_margin identically whenever outer_best_concept == target_concept.
         target_margin = outer_eot_margin
-        if (
-            target_concept in self.observer.concept_labels
-            and elite_det.obj_sims_mean is not None
-            and elite_det.abs_sims_mean is not None
-        ):
+        if target_concept in self.observer.concept_labels:
             t_idx = self.observer.concept_labels.index(target_concept)
-            target_sim = float(elite_det.obj_sims_mean[0, t_idx].item())
-            max_abs = float(elite_det.abs_sims_mean[0].max().item())
-            target_margin = target_sim - max_abs
+            if elite_det.concept_eot_margins is not None:
+                target_margin = float(elite_det.concept_eot_margins[0, t_idx].item())
+            elif elite_det.clip_view_embeddings is not None:
+                t_vec = self.observer.object_text_embeds[t_idx].to(
+                    elite_det.clip_view_embeddings.device
+                )
+                abs_t = self.observer.abstract_text_embeds.to(
+                    elite_det.clip_view_embeddings.device
+                )
+                t_views = elite_det.clip_view_embeddings[0] @ t_vec
+                max_abs_views = (elite_det.clip_view_embeddings[0] @ abs_t.T).max(dim=-1).values
+                target_margin = float((t_views - max_abs_views).mean().item())
 
         # Compute u_detail_eot under the exact same vectorized scorer used for outer candidates
         elite_clip_views = (
@@ -1208,13 +1229,14 @@ class CascadingExaptationRunner:
                         attach_lineage_attributes(
                             entry.genome, self.lineage.records[rebased_elite.genome_id]
                         )
-            self.lineage.record_niche_insertion(
-                genome=rebased_elite,
-                concept_label=outer_best_concept,
-                eot_margin=outer_eot_margin,
-                generation=gen,
-                in_burst_shift=True,
-            )
+                # VE-02: Gate cascade logging strictly on niche_added == True
+                self.lineage.record_niche_insertion(
+                    genome=rebased_elite,
+                    concept_label=outer_best_concept,
+                    eot_margin=outer_eot_margin,
+                    generation=gen,
+                    in_burst_shift=True,
+                )
 
         # Give newly burst-refined niche immediate fair branching priority
         if self.casc_cfg.reset_niche_branch_count_on_burst and target_concept in self.archive.branch_counts:
@@ -1293,11 +1315,20 @@ class CascadingExaptationRunner:
         current_population: Sequence[Genome],
         winner_idx: Sequence[int],
         scores_list: Sequence[float],
+        protected_tail: int = 0,
     ) -> list[Genome]:
-        """Inject the burst-refined elite, mutated children, and crossover hybrids into ``next_pop``."""
+        """Inject the burst-refined elite, mutated children, and crossover hybrids into ``next_pop``.
+
+        Preserves both outer elitism slots at the head ``[0 : elitism_guard]`` and any
+        Picbreeder ``branch_offspring`` at the tail ``[pop_size - protected_tail :]`` (VE-01).
+        """
         pop_size = len(next_pop)
         elitism_guard = min(max(0, int(self.cfg.neat.elitism)), pop_size)
-        max_replaceable = max(0, pop_size - elitism_guard)
+        protected_tail_clamped = min(
+            max(0, int(protected_tail)),
+            max(0, pop_size - elitism_guard),
+        )
+        max_replaceable = max(0, pop_size - elitism_guard - protected_tail_clamped)
         if max_replaceable == 0:
             self._last_injected_pop_count = 0
             return next_pop
@@ -1336,6 +1367,8 @@ class CascadingExaptationRunner:
                 float(scores_list[mate_idx]),
                 self.tracker,
                 self.rng,
+                max_nodes=self.cfg.neat.max_nodes,
+                max_conns=self.cfg.neat.max_conns,
             )
             mutate_genome(hybrid, self.cfg.neat, self.cfg.cppn, self.tracker, self.rng)
             injected.append(hybrid)
@@ -1344,10 +1377,11 @@ class CascadingExaptationRunner:
         if not injected:
             return next_pop
 
-        # Replace tail slots (preserving outer elitism at indices 0..elitism_guard-1)
+        # Replace non-elite core_pop slots strictly BEFORE any protected branch_offspring tail
         out_pop = list(next_pop)
-        start_pos = pop_size - len(injected)
-        out_pop[start_pos:] = injected
+        end_pos = pop_size - protected_tail_clamped
+        start_pos = end_pos - len(injected)
+        out_pop[start_pos:end_pos] = injected
         return out_pop
 
     def _reproduce_with_branching(
@@ -1364,6 +1398,7 @@ class CascadingExaptationRunner:
             and (self.archive.num_niches > 0 or len(self.archive.frontier_pool) > 0)
         )
         if not should_branch:
+            self._last_branch_offspring_count = 0
             next_pop = reproduce_population(
                 population=self.population,
                 scores=scores_list,
@@ -1382,6 +1417,7 @@ class CascadingExaptationRunner:
             prefer_underexplored=True,
         )
         if not branch_entries:
+            self._last_branch_offspring_count = 0
             next_pop = reproduce_population(
                 population=self.population,
                 scores=scores_list,
@@ -1441,6 +1477,7 @@ class CascadingExaptationRunner:
             reset_tracker=False,
         )
         next_pop = (core_pop + branch_offspring)[: self.cfg.evolution.pop_size]
+        self._last_branch_offspring_count = max(0, len(next_pop) - len(core_pop))
         return next_pop, len(branch_entries), branched_labels
 
     def run(
@@ -1539,6 +1576,16 @@ class CascadingExaptationRunner:
                 for pos, idx in enumerate(cand_list):
                     cand_u_detail[idx] = float(u_det_t[pos].item())
 
+            # D2: Stationary within-generation BALD z-score for frontier pool ranking
+            raw_bald_t = details.raw_bald.detach().float().cpu()
+            finite_bald = raw_bald_t[torch.isfinite(raw_bald_t)]
+            if finite_bald.numel() >= 2:
+                b_mean = float(finite_bald.mean().item())
+                b_std = float(finite_bald.std(unbiased=False).item())
+                bald_z_t = (raw_bald_t - b_mean) / (b_std + 1e-8)
+            else:
+                bald_z_t = torch.zeros_like(raw_bald_t)
+
             new_concepts_this_gen = 0
             cascade_events_this_gen = 0
             for idx in cand_list:
@@ -1546,6 +1593,7 @@ class CascadingExaptationRunner:
                 c_label = details.best_concept_labels[idx]
                 c_margin = float(details.eot_margin[idx].item())
                 c_u_eot = float(details.u_eot[idx].item())
+                f_score_i = float(bald_z_t[idx].item()) if torch.isfinite(bald_z_t[idx]) else float("-inf")
                 res = self.archive.insert(
                     genome=genome,
                     concept_label=c_label,
@@ -1560,18 +1608,19 @@ class CascadingExaptationRunner:
                     ),
                     clip_embedding=details.clip_embeddings[idx],
                     u_detail_eot=cand_u_detail.get(idx),
+                    frontier_score=f_score_i,
                 )
                 if res["new_concept"]:
                     new_concepts_this_gen += 1
-                if c_margin > self.archive.margin_threshold:
+                if res["niche_added"]:
                     # Mirror lineage attributes onto any archived clone
                     rec_info = self.lineage.get(genome.genome_id)
                     if rec_info is not None:
                         for entry in self.archive.niches.get(c_label, ()):
                             if entry.genome.genome_id == genome.genome_id:
                                 attach_lineage_attributes(entry.genome, rec_info)
-                    # Skip exact unmutated burst-refined elites (any in-burst shift was already
-                    # recorded with in_burst_shift=True at burst integration time).
+                    # VE-02: Gate cascade recording strictly on niche_added == True and skip
+                    # burst-refined elites (and their zero-mutation elitism clones).
                     if not self.lineage.is_burst_refined(genome.genome_id):
                         edges = self.lineage.record_niche_insertion(
                             genome=genome,
@@ -1648,6 +1697,7 @@ class CascadingExaptationRunner:
                         current_population=self.population,
                         winner_idx=winner_idx,
                         scores_list=score_t.tolist(),
+                        protected_tail=getattr(self, "_last_branch_offspring_count", 0),
                     )
                     if triggered_event is not None:
                         triggered_event.injected_pop_count = int(self._last_injected_pop_count)

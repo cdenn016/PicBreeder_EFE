@@ -25,6 +25,7 @@ All embedding-space metrics operate on L2-normalized perceptual embeddings
 from __future__ import annotations
 
 import math
+import numbers
 import threading
 from typing import Any, Sequence
 
@@ -333,9 +334,10 @@ class IncrementalArchiveStats:
                 self._gens_buf[:start].fill_(0)
                 self._gens_monotonic = False
             self._has_gens = True
-            if isinstance(gen, int):
-                self._gens_buf[start:end].fill_(gen)
-                if start > 0 and gen < int(self._gens_buf[start - 1].item()):
+            if isinstance(gen, numbers.Integral) and not isinstance(gen, bool):
+                g_int = int(gen)
+                self._gens_buf[start:end].fill_(g_int)
+                if start > 0 and g_int < int(self._gens_buf[start - 1].item()):
                     self._gens_monotonic = False
             else:
                 g_t = (
@@ -350,6 +352,10 @@ class IncrementalArchiveStats:
                     self._gens_monotonic = False
                 if m > 1 and not bool((g_t[1:] >= g_t[:-1]).all().item()):
                     self._gens_monotonic = False
+        elif self._has_gens:
+            # B9: Never leave _gens_buf slots uninitialized when gen=None follows tracked gens.
+            self._gens_buf[start:end].fill_(0)
+            self._gens_monotonic = False
 
         # Chan's parallel batch covariance update in float64 (zero cancellation drift)
         x64 = x.double()

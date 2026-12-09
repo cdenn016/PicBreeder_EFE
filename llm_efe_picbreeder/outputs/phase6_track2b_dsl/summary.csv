@@ -1,0 +1,5 @@
+arm,display_name,valid_niches_v5_mean,valid_niches_v5_sd,trace_only_niches_v5_mean,v5_max_u_detail_mean,v5_max_u_detail_sd,v5_top8_u_detail_mean,v5_top8_u_detail_sd,v5_fp_rate_mean,archive_degen_rate_mean,final_pop_degen_rate_mean,cov_erank_mean,vendi_score_mean,koleo_entropy_mean,lag10_revisit_mean,theta_fact_r_mean,theta_fact_r_sd,theta_straightness_mean,ista_verified_rate_mean,stitch_library_size_mean,stitch_compressed_compression_ratio_mean
+cascading_ast_stitch,Cascading AST + Stitch,9.6,0.8944,9.6,0.8877,0.0247,0.7336,0.0534,0.0,0.0,0.0375,5.3807,1.4044,-1.408,0.8737,0.1496,0.0665,0.1042,0.9818,11.4,2.3058
+flat_ast_branching,Flat Branching AST,9.4,0.5477,9.4,0.906,0.007,0.7862,0.0417,0.0,0.0,0.0875,5.5468,1.3606,-1.4277,0.8552,0.2216,0.0624,0.1257,1.0,0.0,1.0
+direct_goal_ast,Direct-Goal AST,1.0,0.0,1.0,0.898,0.0485,0.898,0.0485,0.0,0.0,0.025,1.0,1.0,0.0,0.9263,0.2712,0.0919,0.1238,1.0,0.0,1.0
+random_ast_null,Random AST Null,4.6,1.8166,4.6,0.7636,0.0674,0.627,0.1207,0.0,0.0,0.1187,3.1073,1.1827,-1.451,0.0,0.291,0.0671,0.1264,1.0,0.0,1.0

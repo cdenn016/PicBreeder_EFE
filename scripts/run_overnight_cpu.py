@@ -99,10 +99,15 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _mean_std(vals: list[float]) -> dict[str, float]:
-    if not vals:
-        return {"mean": 0.0, "std": 0.0}
-    m = sum(vals) / len(vals)
-    v = sum((x - m) ** 2 for x in vals) / len(vals)
+    """Compute finite mean and unbiased sample standard deviation (ddof=1 when n > 1)."""
+    finite = [float(v) for v in vals if math.isfinite(float(v))]
+    n = len(finite)
+    if n == 0:
+        return {"mean": float("nan"), "std": 0.0}
+    m = sum(finite) / n
+    if n == 1:
+        return {"mean": float(m), "std": 0.0}
+    v = sum((x - m) ** 2 for x in finite) / (n - 1)
     return {"mean": float(m), "std": float(math.sqrt(max(v, 0.0)))}
 
 
@@ -115,7 +120,9 @@ def _cppn_cfg_from_ckpt(ckpt: dict[str, Any]) -> CPPNConfig:
 
 
 def _load_winner_genome(run_dir: Path, ckpt_path: Path, device: torch.device) -> tuple[Genome, CPPNRenderer, dict[str, Any]]:
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+    ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
     population: list[Genome] = ckpt["population"]
     if not population:
         raise ValueError(f"Checkpoint has an empty population: {ckpt_path}")
@@ -403,7 +410,9 @@ def main(argv: list[str] | None = None) -> int:
                 ufr_checkpoints.append((seed, run_dir, ckpt_path))
 
             # Independent final-population evaluation
-            ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+            ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
             final_pop: list[Genome] = ckpt["population"]
             renderer = CPPNRenderer(cfg.cppn, device=device)
             final_imgs = renderer.render_batch(final_pop)

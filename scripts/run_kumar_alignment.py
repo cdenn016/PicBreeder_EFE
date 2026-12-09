@@ -46,6 +46,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from efe_picbreeder.config import CPPNConfig, resolve_device
 from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.cppn.renderer import CPPNRenderer
+from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
 from efe_picbreeder.diagnostics.layerize import (
     LayerColumnSweepReport,
     LayerMapsAndPCAReport,
@@ -63,10 +64,12 @@ from efe_picbreeder.diagnostics.weight_space import compute_psnr
 from efe_picbreeder.encoder.dinov2 import DINOv2Encoder
 
 
+MATCHED_GENERATIONS = 150
+MATCHED_CKPT_NAME = f"gen_{MATCHED_GENERATIONS - 1:04d}.pt"
 HERO_CHECKPOINTS: dict[int, tuple[Path, str]] = {
-    42: (ROOT / "outputs" / "hero_run", "gen_0199.pt"),
-    137: (ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137", "gen_0149.pt"),
-    256: (ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256", "gen_0149.pt"),
+    42: (ROOT / "outputs" / "hero_run", MATCHED_CKPT_NAME),
+    137: (ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137", MATCHED_CKPT_NAME),
+    256: (ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256", MATCHED_CKPT_NAME),
 }
 SEEDS = [42, 137, 256]
 RENDER_SIZE = 112
@@ -87,11 +90,15 @@ EDIT_TYPE = "warm_shift"
 
 
 def mean_std(values: list[float]) -> dict[str, float]:
-    n = len(values)
+    """Compute finite mean and unbiased sample standard deviation (ddof=1 when n > 1)."""
+    finite = [float(v) for v in values if math.isfinite(float(v))]
+    n = len(finite)
     if n == 0:
-        return {"mean": 0.0, "std": 0.0}
-    m = sum(values) / n
-    var = sum((v - m) ** 2 for v in values) / n
+        return {"mean": float("nan"), "std": 0.0}
+    m = sum(finite) / n
+    if n == 1:
+        return {"mean": float(m), "std": 0.0}
+    var = sum((v - m) ** 2 for v in finite) / (n - 1)
     return {"mean": float(m), "std": float(math.sqrt(max(var, 0.0)))}
 
 
@@ -118,7 +125,7 @@ def load_hero_checkpoint(
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Missing hero checkpoint for seed {seed}: {ckpt_path}")
 
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
     population: list[Genome] = ckpt.get("population", [])
     if not population:
         raise ValueError(f"Hero checkpoint for seed {seed} has an empty population: {ckpt_path}")
@@ -128,12 +135,15 @@ def load_hero_checkpoint(
     lineage_path = run_dir / "lineage.json"
     winner: Genome | None = None
     winner_score = float("nan")
+    ckpt_gen = int(ckpt.get("generation", -1))
     if lineage_path.exists():
         lineage = json.loads(lineage_path.read_text(encoding="utf-8"))
         if lineage:
-            max_gen = max(int(e["gen"]) for e in lineage)
-            final_entries = [e for e in lineage if int(e["gen"]) == max_gen]
-            top_entry = max(final_entries, key=lambda e: float(e.get("bald_score", 0.0)))
+            gen_entries = [e for e in lineage if int(e["gen"]) == ckpt_gen] if ckpt_gen >= 0 else []
+            if not gen_entries:
+                max_gen = max(int(e["gen"]) for e in lineage)
+                gen_entries = [e for e in lineage if int(e["gen"]) == max_gen]
+            top_entry = max(gen_entries, key=lambda e: float(e.get("bald_score", 0.0)))
             top_id = int(top_entry["genome_id"])
             winner_score = float(top_entry.get("bald_score", 0.0))
             for g in population:
@@ -171,10 +181,33 @@ def _train_worker(args: tuple[int, str, str, bool, str]) -> tuple[int, str, dict
     genome, renderer, _meta = load_hero_checkpoint(seed, dev)
     oracle = LayerizedCPPN(genome, renderer)
 
+    import hashlib as _hashlib
+
+    model_fp = _hashlib.sha256(
+        json.dumps(
+            {
+                "seed": int(seed),
+                "kind": str(kind),
+                "genome_id": int(genome.genome_id),
+                "layer_widths": list(oracle.layer_widths),
+                "train_steps": int(TRAIN_STEPS),
+                "train_lr": float(TRAIN_LR),
+                "render_size": int(RENDER_SIZE),
+                "target_psnr": float(TARGET_PSNR),
+                "early_stop_psnr": float(EARLY_STOP_PSNR),
+                "early_stop_mse": float(EARLY_STOP_MSE),
+                "max_restarts": int(MAX_RESTARTS),
+                "polish_steps": int(POLISH_STEPS),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
     if reuse_models and cache_path.exists():
         payload = torch.load(cache_path, map_location="cpu", weights_only=False)
-        info = payload["info"]
-        return seed, kind, info
+        if payload.get("config_fingerprint") == model_fp:
+            info = payload["info"]
+            return seed, kind, info
 
     t0 = time.perf_counter()
     if kind == "layerized_sgd":
@@ -215,6 +248,7 @@ def _train_worker(args: tuple[int, str, str, bool, str]) -> tuple[int, str, dict
         {
             "seed": seed,
             "kind": kind,
+            "config_fingerprint": model_fp,
             "layer_widths": list(model.layer_widths),
             "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
             "info": info,

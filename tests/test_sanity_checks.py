@@ -142,6 +142,7 @@ def test_evolution_runner_end_to_end_smoke(tmp_path: Path) -> None:
     assert metrics[-1]["archive_size"] == 12
 
 
+@pytest.mark.slow
 def test_dinov2_sanity_check_1_white_noise_trap(
     dinov2_encoder: DINOv2Encoder,
     sanity_mod,
@@ -183,6 +184,7 @@ def test_dinov2_sanity_check_1_white_noise_trap(
     assert res_rnd["passed"], f"RND Ensemble failed Check 1: {res_rnd}"
 
 
+@pytest.mark.slow
 def test_dinov2_sanity_check_2_decay_repulsion(
     dinov2_encoder: DINOv2Encoder,
     sanity_mod,
