@@ -23,8 +23,8 @@ Key features:
 - Complete multi-seed statistics computed from exact raw floats (mean, sample SD
   ``ddof=1``, population SD ``ddof=0``, min, max, per-seed values) and paired
   comparisons (exact paired seed win counts, exact ``2^n`` sign-flip permutation
-  p-values, paired Wilcoxon signed-rank p-values, and 10,000-resample paired
-  bootstrap 95% CIs).
+  p-values, paired Wilcoxon signed-rank p-values, and paired Student-t 95%
+  intervals on the mean difference).
 - Strictly repo-relative POSIX paths in all saved JSON, CSV, and figure metadata.
 """
 
@@ -91,7 +91,7 @@ from efe_picbreeder.diagnostics import (
 from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
 from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder, PixelEncoder
 from efe_picbreeder.engine import EvolutionRunner
-from efe_picbreeder.stats import sign_flip_pvalues
+from efe_picbreeder.stats import paired_t_interval, sign_flip_pvalues
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -270,27 +270,18 @@ def _paired_wilcoxon(diffs: np.ndarray) -> tuple[float | None, float]:
         return None, 1.0
 
 
-def _paired_bootstrap_ci(
-    diffs: np.ndarray,
-    num_resamples: int = 10_000,
-    seed: int = 2026,
-) -> tuple[float, float]:
-    """Deterministic paired bootstrap 95% percentile CI on mean difference."""
-    n = int(diffs.size)
-    if n == 0:
-        return 0.0, 0.0
-    rng = np.random.default_rng(seed)
-    idx = rng.integers(0, n, size=(num_resamples, n))
-    boot_means = diffs[idx].mean(axis=1)
-    lo, hi = np.percentile(boot_means, [2.5, 97.5])
-    return float(lo), float(hi)
+def _paired_t_ci95(diffs: np.ndarray) -> tuple[float, float]:
+    """Paired Student-t 95% interval on the mean difference; ``(nan, nan)`` if any diff is non-finite."""
+    d = np.asarray(diffs, dtype=np.float64).reshape(-1)
+    if d.size == 0 or not np.all(np.isfinite(d)):
+        return float("nan"), float("nan")
+    return paired_t_interval(d, confidence=0.95)
 
 
 def compute_paired_comparisons(
     per_regime_eval: dict[str, list[dict[str, float]]],
     seeds: list[int],
     metric_keys: list[str],
-    bootstrap_resamples: int = 10_000,
 ) -> dict[str, Any]:
     """Compute exact raw-float paired comparisons across matched seeds."""
     results: dict[str, Any] = {}
@@ -328,7 +319,7 @@ def compute_paired_comparisons(
 
             perm = _exact_paired_sign_flip_pvalues(diffs)
             w_stat, w_p = _paired_wilcoxon(diffs)
-            ci_lo, ci_hi = _paired_bootstrap_ci(diffs, num_resamples=bootstrap_resamples, seed=2026)
+            ci_lo, ci_hi = _paired_t_ci95(diffs)
 
             comp_metrics[k] = {
                 "direction": "lower_is_better" if lower_better else "higher_is_better",
@@ -353,9 +344,8 @@ def compute_paired_comparisons(
                 ),
                 "wilcoxon_stat": w_stat,
                 "wilcoxon_p_two_sided": w_p,
-                "bootstrap_ci95_low": ci_lo,
-                "bootstrap_ci95_high": ci_hi,
-                "bootstrap_resamples": bootstrap_resamples,
+                "ci95_diff": [ci_lo, ci_hi],
+                "ci_method": "paired_t",
             }
 
         results[comp_key] = {
@@ -1215,7 +1205,6 @@ def run_ablations(
         per_regime_eval=per_regime_eval,
         seeds=seeds,
         metric_keys=metric_keys,
-        bootstrap_resamples=10_000,
     )
 
     curves_path = figures_dir / "ablation_curves.png"

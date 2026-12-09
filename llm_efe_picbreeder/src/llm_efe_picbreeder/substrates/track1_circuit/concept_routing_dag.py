@@ -814,9 +814,19 @@ class Track1CircuitEvaluator:
 def load_multidomain_corpus(
     n_docs: int = 4096,
     seed: int = 42,
+    *,
+    allow_synthetic_fallback: bool = False,
 ) -> tuple[list[str], str]:
-    """Load ``n_docs`` clean, unique multi-domain real texts from cached WikiText-2."""
+    """Load ``n_docs`` clean, unique multi-domain real texts from cached WikiText-2.
+
+    If WikiText cannot be loaded or yields fewer than ``n_docs`` usable documents, a
+    ``RuntimeError`` naming the cause is raised, unless ``allow_synthetic_fallback=True``,
+    in which case a deterministic templated synthetic corpus is returned with source
+    label ``"deterministic_multidomain_fallback"`` (for isolated CI only; it is not a
+    substitute for real text in reported experiments).
+    """
     clean_re = re.compile(r"\s+")
+    failure: str
     try:
         from datasets import load_dataset
 
@@ -843,10 +853,17 @@ def load_multidomain_corpus(
             rng = random.Random(seed)
             chosen = rng.sample(candidates, n_docs)
             return chosen, "Salesforce/wikitext:wikitext-2-raw-v1 (train+val+test)"
-    except Exception:
-        pass
+        failure = f"WikiText-2 yielded {len(candidates)} usable documents, fewer than n_docs={n_docs}"
+    except Exception as exc:
+        failure = f"WikiText-2 could not be loaded: {exc!r}"
 
-    # Deterministic multi-domain fallback for isolated CI environments
+    if not allow_synthetic_fallback:
+        raise RuntimeError(
+            f"load_multidomain_corpus: {failure}. Pass allow_synthetic_fallback=True to use the "
+            "templated synthetic corpus instead."
+        )
+
+    # Deterministic multi-domain fallback for isolated CI environments (opt-in only)
     domains = [
         "Astronomy", "Biology", "Chemistry", "Economics", "Geology", "History",
         "Literature", "Mathematics", "Medicine", "Music", "Physics", "Architecture",

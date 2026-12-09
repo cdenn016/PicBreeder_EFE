@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import random
 import re
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
@@ -256,6 +257,10 @@ class PropositionGenome:
 # ---------------------------------------------------------------------------
 
 
+_MIN_WORDS_DEFAULT = 12
+_MIN_WORDS_DEPRECATION_WARNED = False
+
+
 def clean_generated_proposition(
     raw_text: str,
     *,
@@ -267,7 +272,21 @@ def clean_generated_proposition(
 
     Returns ``None`` if the completion is malformed, repetitive, contains markup/URLs,
     or falls outside ``[soft_min_words, max_words]``.
+
+    ``min_words`` is deprecated and ignored: the effective lower bound is
+    ``soft_min_words``. Enforcing ``min_words`` (default 12) would reject the 9 to 11
+    word propositions that the generation stop rule (which uses ``soft_min_words``)
+    produces. A non-default value triggers a one-time ``DeprecationWarning``.
     """
+    global _MIN_WORDS_DEPRECATION_WARNED
+    if int(min_words) != _MIN_WORDS_DEFAULT and not _MIN_WORDS_DEPRECATION_WARNED:
+        _MIN_WORDS_DEPRECATION_WARNED = True
+        warnings.warn(
+            f"clean_generated_proposition(min_words={min_words}) is ignored; the lower word "
+            f"bound is soft_min_words={soft_min_words}.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     if not raw_text or not str(raw_text).strip():
         return None
 
@@ -476,6 +495,9 @@ class BaseLLMMutator:
         self.total_clean_first_try: int = 0
         self.total_retries: int = 0
         self.total_fallbacks: int = 0
+        # Number of batches where the prefix-KV sampler raised and model.generate was used instead
+        self.kv_path_fallbacks: int = 0
+        self._kv_fallback_warned: bool = False
         self.op_counts: dict[str, int] = {k: 0 for k in MUTATION_OPERATOR_PREFIXES}
 
         if self.tokenizer is not None:
@@ -586,8 +608,18 @@ class BaseLLMMutator:
                     top_p=top_p,
                     seed=seed_val,
                 )
-            except (AttributeError, TypeError, RuntimeError):
-                pass
+            except (AttributeError, TypeError, RuntimeError) as exc:
+                # The fallback below is a different sampler (model.generate over the full
+                # prompt); count it and warn once so it is not silent.
+                self.kv_path_fallbacks += 1
+                if not self._kv_fallback_warned:
+                    self._kv_fallback_warned = True
+                    warnings.warn(
+                        f"BaseLLMMutator: prefix-KV generation failed for op {op_name!r} with "
+                        f"{exc!r}; falling back to model.generate (counted in kv_path_fallbacks).",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
 
         prefix = MUTATION_OPERATOR_PREFIXES[op_name]
         prompts = [prefix + s for s in suffixes]
@@ -960,6 +992,7 @@ class BaseLLMMutator:
             ),
             "total_retries": int(self.total_retries),
             "total_fallbacks": int(self.total_fallbacks),
+            "kv_path_fallbacks": int(self.kv_path_fallbacks),
             "op_counts": dict(self.op_counts),
             "cached_prefix_lengths": self.cached_prefix_lengths,
         }

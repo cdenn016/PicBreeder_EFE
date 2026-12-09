@@ -20,8 +20,8 @@ multi-seed 5-seed statistical protocol (``--seeds 42 137 256 512 1024``):
      direct sub-pixel spatial-jitter / shift-drop audits on every seed & regime.
   4. Stage 4: Computes exact paired multi-seed statistics from raw floats
      (``mean ± std``, exact paired win counts ``k/N``, exact two-sided sign-flip
-     permutation p-value across ``2^N`` flips, and 10,000-resample paired bootstrap
-     95% CI), exports ``summary.json`` and ``summary.csv`` with strictly
+     permutation p-value across ``2^N`` flips, and paired Student-t 95% interval
+     on the mean difference), exports ``summary.json`` and ``summary.csv`` with strictly
      repo-relative POSIX paths, and renders publication-ready figures:
        - ``three_regimes_gallery.png``
        - ``ufr_vs_goal_comparison.png``
@@ -93,7 +93,7 @@ from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.diagnostics.gallery import load_run_genomes
 from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
 from efe_picbreeder.provenance import json_sha256
-from efe_picbreeder.stats import sign_flip_pvalues
+from efe_picbreeder.stats import paired_t_interval, sign_flip_pvalues
 from efe_picbreeder.diagnostics.metrics import (
     effective_rank,
     koleo_entropy,
@@ -1281,8 +1281,7 @@ def compute_paired_stats(
     vals_b: Sequence[float],
     seeds: Sequence[int],
     higher_is_better: bool | None,
-    n_boot: int = 10000,
-    boot_seed: int = 20260505,
+    perm_seed: int = 20260505,
 ) -> dict[str, Any]:
     """Compute exact paired statistics from raw floats (A minus B)."""
     a = np.asarray(vals_a, dtype=np.float64)
@@ -1308,7 +1307,8 @@ def compute_paired_stats(
             "preferred_wins_a": None,
             "perm_p_two_sided": float("nan"),
             "perm_p_one_sided": float("nan"),
-            "boot_ci95_diff": [float("nan"), float("nan")],
+            "ci95_diff": [float("nan"), float("nan")],
+            "ci_method": "paired_t",
             "cohens_dz": None,
             "per_seed_diffs": {str(s): float(v) for s, v in zip(seeds, d.tolist())},
         }
@@ -1336,7 +1336,7 @@ def compute_paired_stats(
         perm_p_two_sided, _p_gt, _p_lt = sign_flip_pvalues(d)
         perm_p_one_sided = _p_gt if mean_diff >= 0.0 else _p_lt
     else:
-        rng_p = np.random.default_rng(boot_seed + 1)
+        rng_p = np.random.default_rng(perm_seed + 1)
         flips = rng_p.choice([-1.0, 1.0], size=(65536, n))
         perm_means = (flips @ d) / float(n)
         perm_p_two_sided = float(np.mean(np.abs(perm_means) >= obs_abs - 1e-15))
@@ -1345,11 +1345,8 @@ def compute_paired_stats(
         else:
             perm_p_one_sided = float(np.mean(perm_means <= mean_diff + 1e-15))
 
-    # 10,000-resample paired bootstrap 95% CI on mean difference
-    rng = np.random.default_rng(boot_seed)
-    boot_idx = rng.integers(0, n, size=(n_boot, n))
-    boot_means = d[boot_idx].mean(axis=1)
-    ci_lo, ci_hi = np.percentile(boot_means, [2.5, 97.5])
+    # Paired Student-t 95% interval on the mean difference
+    ci_lo, ci_hi = paired_t_interval(d, confidence=0.95)
 
     cohens_dz = float(mean_diff / std_diff) if std_diff > 1e-12 else None
 
@@ -1367,8 +1364,8 @@ def compute_paired_stats(
         "preferred_wins_a": preferred_wins_a,
         "perm_p_two_sided": perm_p_two_sided,
         "perm_p_one_sided": perm_p_one_sided,
-        "boot_ci95_low": float(ci_lo),
-        "boot_ci95_high": float(ci_hi),
+        "ci95_diff": [float(ci_lo), float(ci_hi)],
+        "ci_method": "paired_t",
         "cohens_dz": cohens_dz,
         "per_seed_diffs": {str(s): float(v) for s, v in zip(seeds, d.tolist())},
     }
@@ -1409,8 +1406,7 @@ def compute_multiseed_statistics(
                     vals_b=flat[reg_b][key],
                     seeds=seeds,
                     higher_is_better=hib,
-                    n_boot=10000,
-                    boot_seed=20260505 + pair_idx * 1000 + m_idx,
+                    perm_seed=20260505 + pair_idx * 1000 + m_idx,
                 )
                 for m_idx, (key, _, hib) in enumerate(METRIC_SPECS)
             },
@@ -1554,8 +1550,8 @@ def save_multiseed_csv(stats: dict[str, Any], csv_path: Path) -> None:
                 f"{ptag}_wins_b_gt_a",
                 f"{ptag}_ties",
                 f"{ptag}_perm_p_2s",
-                f"{ptag}_boot_ci95_lo",
-                f"{ptag}_boot_ci95_hi",
+                f"{ptag}_ci95_diff_lo",
+                f"{ptag}_ci95_diff_hi",
             ]
         )
 
@@ -1584,8 +1580,8 @@ def save_multiseed_csv(stats: dict[str, Any], csv_path: Path) -> None:
                         ps["wins_b_gt_a"],
                         ps["ties"],
                         ps["perm_p_two_sided"],
-                        ps["boot_ci95_low"],
-                        ps["boot_ci95_high"],
+                        ps["ci95_diff"][0],
+                        ps["ci95_diff"][1],
                     ]
                 )
             writer.writerow(row)

@@ -22,7 +22,7 @@ Strict Runtime & Scientific Locks:
     for Random Sparse-Mask, and shared 120-step T_0 pre-adaptation for Tail LoRA-qv
     & O-LoRA-qv with O-LoRA recording A_{T_0} in its frozen orthogonal subspace bank).
   - Resumable per-seed JSON checkpoints, exact ddof=1 SDs, exact 2^5 sign-flip
-    p-values, 10k paired bootstrap 95% CIs, Step-T6 48-token KV-cached cross-family
+    p-values, paired t 95% CIs, Step-T6 48-token KV-cached cross-family
     (Pythia-160M & GPT-2) generation audits, Shuttleworth intruder-dim SVD audits,
     honest P3-H4 & P3-H5 verdicts, and automated zero-leakage hygiene verification.
 """
@@ -62,13 +62,13 @@ import torch.nn.functional as F
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
 from efe_picbreeder.provenance import git_commit as _shared_git_commit
 from efe_picbreeder.provenance import json_sha256
+from efe_picbreeder.stats import paired_t_interval
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     CrossFamilyTransferAuditor,
 )
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     exact_sign_flip_pvalue,
-    paired_bootstrap_ci,
     summarize_seeds,
 )
 from llm_efe_picbreeder.diagnostics.layerize_dag import (
@@ -2829,13 +2829,19 @@ def run_cross_family_generation_audit(
 # ---------------------------------------------------------------------------
 
 
+def paired_t_ci95(diffs: Sequence[float]) -> tuple[float, float]:
+    r"""95% paired t interval $\bar d \pm t_{n-1,0.975}\, s_d/\sqrt{n}$; ``(nan, nan)`` if a difference is non-finite or ``n < 2``."""
+    d = [float(x) for x in diffs]
+    if len(d) < 2 or not all(math.isfinite(x) for x in d):
+        return (math.nan, math.nan)
+    return paired_t_interval(d, confidence=0.95)
+
+
 def paired_comparison(
     vals_a: Sequence[float],
     vals_b: Sequence[float],
     *,
     higher_is_better: bool = True,
-    n_bootstrap: int = 10_000,
-    seed: int = 42,
 ) -> dict[str, Any]:
     a = [float(x) for x in vals_a]
     b = [float(x) for x in vals_b]
@@ -2852,7 +2858,7 @@ def paired_comparison(
         ties = sum(1 for x, y in zip(a, b) if abs(x - y) <= 1e-12)
         ratio = sum_b["mean"] / sum_a["mean"] if abs(sum_a["mean"]) > 1e-12 else float("inf")
     p_two, p_one = exact_sign_flip_pvalue(diffs, higher_is_better=higher_is_better)
-    ci_lo, ci_hi = paired_bootstrap_ci(diffs, n_bootstrap=n_bootstrap, alpha=0.05, seed=seed)
+    ci_lo, ci_hi = paired_t_ci95(diffs)
     return {
         "n": len(a),
         "a_mean": sum_a["mean"],
@@ -2866,8 +2872,9 @@ def paired_comparison(
         "ties": int(ties),
         "p_two_sided": float(p_two),
         "p_one_sided": float(p_one),
-        "boot_ci95_lo": float(ci_lo),
-        "boot_ci95_hi": float(ci_hi),
+        "ci95_diff_lo": float(ci_lo),
+        "ci95_diff_hi": float(ci_hi),
+        "ci_method": "paired_t",
     }
 
 
@@ -3510,7 +3517,7 @@ def write_markdown_report(
         "",
         "## Executive Hypothesis Verdicts (`P3-H4` & `P3-H5` — Pre-Registered Criteria, No Goalpost Moving)",
         "",
-        "| Hypothesis | Verdict | Key Quantitative Evidence (`n = 5`, `ddof=1` SD, exact `2^5` sign-flip `p` & `10k` boot CI) |",
+        "| Hypothesis | Verdict | Key Quantitative Evidence (`n = 5`, `ddof=1` SD, exact `2^5` sign-flip `p` & paired t 95% CI) |",
         "| :---: | :---: | :--- |",
         f"| **`P3-H4`** (Live-LLM `UFR+X` Double-Dissociation) | **`{h4['verdict']}`** | Port `max|Δ| = {b1['port_max_diff']['max']:.2e}` (`5/5`); Compat(Adam) ForgetKL: `Sparse-DAG` vs `Dense UFR+X` ratio `{h4['paired']['compat_sparse_vs_dense_ufr_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_dense_ufr_adam_forget_kl']['wins']}/{n_seeds}`), vs `Dense MLP 1216` `{h4['paired']['compat_sparse_vs_dense_mlp_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_dense_mlp_adam_forget_kl']['wins']}/{n_seeds}`), vs `Random Sparse` `{h4['paired']['compat_sparse_vs_rand_sparse_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_rand_sparse_adam_forget_kl']['wins']}/{n_seeds}`); `Dense UFR+X` Step-1 Adam awaken `{b1['awakening']['compatible_adam']['step1_row0_off_awaken_frac']['mean']:.1%}` (max-row `{b1['awakening']['compatible_adam']['step1_max_row_off_awaken_frac']['mean']:.1%}`), Step-2 upstream Adam `{b1['awakening']['compatible_adam']['step2_upstream_off_awaken_frac']['mean']:.1%}` vs SGD `{b1['awakening']['compatible_sgd']['step2_upstream_off_awaken_frac']['mean']:.1%}` (`Δ`-ratio `{b1['ratios']['step2_upstream_delta_adam_over_sgd']['mean']:.1f}×`), Compat Adam/SGD ForgetKL `{h4['paired']['compat_dense_ufr_sgd_vs_adam_forget_kl']['raw_float_ratio']:.2f}×` (Incompat `{h4['paired']['incompat_dense_ufr_sgd_vs_adam_forget_kl']['raw_float_ratio']:.2f}×`); Sparse Incompat/Compat `{h4['paired']['incompat_vs_compat_sparse_adam_forget_kl']['raw_float_ratio']:.2f}×`. |",
         f"| **`P3-H5`** (6-Task Sequential Continual Stream `T1..T6`) | **`{h5['verdict']}`** | `ufr_efe_graft_adam`: **`{h5_a['verdict']}`** (CurTop1 ratio vs `LoReFT-r4` `{h5_a['cur_top1_ratio_vs_loreft_r4']:.1%}`, vs `O-LoRA` `{h5_a['cur_top1_ratio_vs_olora']:.1%}`; `BWT_top1` `{b2['arms']['ufr_efe_graft_adam']['final_bwt_top1_t0_t5']['mean']:+.4f}` vs `O-LoRA` `{b2['arms']['continual_olora_qv']['final_bwt_top1_t0_t5']['mean']:+.4f}` & `LoReFT-r4` `{b2['arms']['loreft_r4']['final_bwt_top1_t0_t5']['mean']:+.4f}`; `T6 WikiKL` `{b2['arms']['ufr_efe_graft_adam']['t6_wiki_kl']['mean']:.5f}` vs `O-LoRA` `{b2['arms']['continual_olora_qv']['t6_wiki_kl']['mean']:.5f}` & `LoReFT-r4` `{b2['arms']['loreft_r4']['t6_wiki_kl']['mean']:.5f}`; max Wiki PPL `{b2['arms']['ufr_efe_graft_adam']['max_wiki_ppl_ratio']['mean']:.4f}x`, Int-32 `{b2['arms']['ufr_efe_graft_adam']['t6_integrity_acc']['mean']:.3f}`). `ufr_efe_graft_sgd`: **`{h5_s['verdict']}`**. |",
@@ -3604,9 +3611,9 @@ def write_markdown_report(
             "",
             f"*Base unmodified frozen `Gemma-3-1B` Integrity-32 accuracy:* overall `{summary['base_integrity']['overall_acc']:.3f}` (reasoning `{summary['base_integrity']['reasoning_acc']:.3f}`, benign-refusal `{summary['base_integrity']['benign_refusal_acc']:.3f}`).",
             "",
-            "## Table 3 — Paired 5-Seed Statistical Comparisons (`ddof=1`, `2^5` Sign-Flip `p`, `10k` Bootstrap 95% CI)",
+            "## Table 3 — Paired 5-Seed Statistical Comparisons (`ddof=1`, `2^5` Sign-Flip `p`, Paired t 95% CI)",
             "",
-            "| Comparison (`A vs B`, metric) | `A` Mean ± SD | `B` Mean ± SD | Raw Ratio | Paired Wins | `p_two` | `p_one` | 95% Boot CI (Diff) |",
+            "| Comparison (`A vs B`, metric) | `A` Mean ± SD | `B` Mean ± SD | Raw Ratio | Paired Wins | `p_two` | `p_one` | 95% Paired t CI (Diff) |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
@@ -3641,7 +3648,7 @@ def write_markdown_report(
         lines.append(
             f"| {label} | `{st['a_mean']:.5f} ± {st['a_sd_ddof1']:.5f}` | `{st['b_mean']:.5f} ± {st['b_sd_ddof1']:.5f}` | "
             f"{ratio_str} | `{st['wins']}/{st['n']}` | `{st['p_two_sided']:.4f}` | "
-            f"`{st['p_one_sided']:.4f}` | `[{st['boot_ci95_lo']:+.5f}, {st['boot_ci95_hi']:+.5f}]` |"
+            f"`{st['p_one_sided']:.4f}` | `[{st['ci95_diff_lo']:+.5f}, {st['ci95_diff_hi']:+.5f}]` |"
         )
 
     lines.extend(

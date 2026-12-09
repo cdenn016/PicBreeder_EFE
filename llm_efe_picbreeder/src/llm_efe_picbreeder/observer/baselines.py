@@ -1301,12 +1301,8 @@ class LlmAsJudgeObserver:
         lines.append("Is the next candidate genuinely novel and interesting? Answer Yes or No.")
         return "\n".join(lines) + "\n"
 
-    @torch.inference_mode()
-    def _get_history_prefix_kv(self) -> tuple[DynamicCache, int]:
-        key = tuple(self.history_texts)
-        if self._cached_history_key == key and self._cached_prefix_kv is not None:
-            return self._cached_prefix_kv, self._cached_prefix_len
-
+    def _history_prefix_ids(self) -> list[int]:
+        """Token ids of the current history prefix (tail-truncated, BOS-prepended)."""
         prefix_str = self._build_history_prefix_text()
         p_ids = [int(t) for t in self.tokenizer.encode(prefix_str, add_special_tokens=False)]
         # Respect max_history_tokens by keeping the tail (most recent elites + question)
@@ -1317,6 +1313,15 @@ class LlmAsJudgeObserver:
             p_ids = [int(bos)] + p_ids
         if not p_ids:
             p_ids = [int(self.tokenizer.pad_token_id)]
+        return p_ids
+
+    @torch.inference_mode()
+    def _get_history_prefix_kv(self) -> tuple[DynamicCache, int]:
+        key = tuple(self.history_texts)
+        if self._cached_history_key == key and self._cached_prefix_kv is not None:
+            return self._cached_prefix_kv, self._cached_prefix_len
+
+        p_ids = self._history_prefix_ids()
 
         prefix_t = torch.tensor([p_ids], dtype=torch.long, device=self.device)
         out = self.model(input_ids=prefix_t, use_cache=True)
@@ -1528,6 +1533,9 @@ class LlmAsJudgeObserver:
             # Invalidate prefix cache when history changed
             self._cached_history_key = None
             self._cached_prefix_kv = None
+            # Report the post-update prefix length (tokenization only, no forward pass);
+            # the KV cache itself is rebuilt lazily on the next score_texts call.
+            self._cached_prefix_len = len(self._history_prefix_ids())
 
         return {
             "judge_history_size": float(len(self.history_texts)),

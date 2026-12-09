@@ -151,7 +151,11 @@ def load_hero_checkpoint(
                     winner = g
                     break
     if winner is None:
-        winner = population[0]
+        raise RuntimeError(
+            f"Could not identify the lineage winner for seed {seed} ({ckpt_path}): lineage.json is "
+            f"missing or empty, or its top genome_id is not in the checkpoint population. Refusing "
+            f"to substitute population[0]."
+        )
 
     meta = {
         "seed": seed,

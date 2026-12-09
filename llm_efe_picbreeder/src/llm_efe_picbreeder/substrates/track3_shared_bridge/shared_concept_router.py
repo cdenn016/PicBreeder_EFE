@@ -2104,6 +2104,18 @@ class SharedEditResult:
     step1_wL_row_awaken_frac: float = 0.0  # Prop. 6 Step-1 W^(L) row-c1 off-support awakening!
     step1_active_grad_awaken_frac: float = 0.0  # Prop. 6 Step-1 all active-grad off-support awakening!
     step2_cascade_awaken_frac: float = 0.0  # Prop. 6 Step-2 upstream cascade awakening!
+    # The three ``*_awaken_frac`` fields above use |w_t - w_0| > 0.5 * lr over weights
+    # pre-filtered to |g| > 1e-10 (Step-1 fields). That threshold is optimizer-dependent:
+    # Adam's first step is lr * g / (|g| + eps), about lr for any nonzero g, so under
+    # Adam the Step-1 fractions are about 1.0 by construction; under SGD the threshold
+    # tests |g_clipped| > 0.5. Do not compare them across optimizers. The
+    # ``*_grad_support_frac`` siblings below are optimizer-independent: the fraction of
+    # the population with |dL/dw| > 1e-12 (pre-clip gradient) at that step, where the
+    # population is the UNFILTERED off-support set (row c1 of W^(L); all layers) for
+    # Step 1, and the Step-1 zero-gradient upstream off-support set for Step 2.
+    step1_wL_row_grad_support_frac: float = 0.0
+    step1_active_grad_support_frac: float = 0.0
+    step2_cascade_grad_support_frac: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2123,7 +2135,21 @@ class SharedEditResult:
             "step1_wL_row_awaken_frac": float(self.step1_wL_row_awaken_frac),
             "step1_active_grad_awaken_frac": float(self.step1_active_grad_awaken_frac),
             "step2_cascade_awaken_frac": float(self.step2_cascade_awaken_frac),
+            "step1_wL_row_grad_support_frac": float(self.step1_wL_row_grad_support_frac),
+            "step1_active_grad_support_frac": float(self.step1_active_grad_support_frac),
+            "step2_cascade_grad_support_frac": float(self.step2_cascade_grad_support_frac),
         }
+
+
+def _grad_support_frac(grads: Sequence[torch.Tensor], masks: Sequence[torch.Tensor], tol: float = 1e-12) -> float:
+    r"""Optimizer-independent support fraction $|\{i \in \mathcal{M} : |g_i| > \mathrm{tol}\}| / |\mathcal{M}|$.
+
+    $\mathcal{M}$ pools the True entries of every mask; returns 0.0 when it is empty.
+    """
+    parts = [(g.abs()[m] > float(tol)).float() for g, m in zip(grads, masks) if bool(m.any().item())]
+    if not parts:
+        return 0.0
+    return float(torch.cat(parts).mean().item())
 
 
 def _build_concept_edit_mask_and_target(
@@ -2195,6 +2221,9 @@ def _run_compat_single_edit(
     step1_row_awaken = 0.0
     step1_act_awaken = 0.0
     step2_casc_awaken = 0.0
+    step1_row_gs = 0.0
+    step1_act_gs = 0.0
+    step2_casc_gs = 0.0
     w_init_all: list[torch.Tensor] = []
     off_masks_all: list[torch.Tensor] = []
     prev_zero_grad_off: list[torch.Tensor] = []
@@ -2222,6 +2251,17 @@ def _run_compat_single_edit(
                 off_m & (g.abs() <= 1e-10)
                 for off_m, g in zip(off_masks_all[:-1], step1_grads[:-1])
             ]
+            # Optimizer-independent Step-1 gradient support over the unfiltered off-support sets
+            step1_row_gs = _grad_support_frac([step1_grads[-1][c]], [off_masks_all[-1][c]])
+            step1_act_gs = _grad_support_frac(step1_grads, off_masks_all)
+
+        if track_prop6 and step == 1 and prev_zero_grad_off:
+            assert isinstance(model, LayerizedDAG)
+            step2_grads = [
+                lyr.weight.grad.detach() if lyr.weight.grad is not None else torch.zeros_like(lyr.weight)
+                for lyr in model.layers[:-1]
+            ]
+            step2_casc_gs = _grad_support_frac(step2_grads, prev_zero_grad_off)
 
         if grad_clip_norm > 0.0:
             torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=grad_clip_norm)
@@ -2284,6 +2324,9 @@ def _run_compat_single_edit(
         step1_wL_row_awaken_frac=step1_row_awaken,
         step1_active_grad_awaken_frac=step1_act_awaken,
         step2_cascade_awaken_frac=step2_casc_awaken,
+        step1_wL_row_grad_support_frac=step1_row_gs,
+        step1_active_grad_support_frac=step1_act_gs,
+        step2_cascade_grad_support_frac=step2_casc_gs,
     )
 
 
