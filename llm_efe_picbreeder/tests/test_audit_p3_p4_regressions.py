@@ -49,6 +49,9 @@ from llm_efe_picbreeder.grafting.tail_runner import CachedPrefixBatch, CachedTai
 from llm_efe_picbreeder.plasticity.baselines_p4 import GRACEAdapter, WISEAdapter
 from llm_efe_picbreeder.plasticity.dark_matter_audit import (
     SafeTailEvaluator,
+    compute_cross_block_coherence,
+    compute_dark_matter_audit,
+    compute_orthogonal_decomposition,
     exact_wilcoxon_signed_rank,
     generate_grafted_with_decay,
     paired_bootstrap_ci,
@@ -656,10 +659,19 @@ def _make_mock_p4_runs(seeds: list[int], *, gpt2_rep3_kv_decay: float = 0.05, uf
                     "kv_free_r4_l20": {
                         "lift_normalized_edit_norm": 0.06,
                         "engels_dm_ratio_factor": 2.2,
-                        "by_m": {"256": {"cos_psi": 0.58, "proj_norm_deficit": 0.42, "sin_psi": 0.81, "sin2_psi": 0.66}},
+                        "by_m": {
+                            "256": {
+                                "cos_psi": 0.58,
+                                "proj_norm_deficit": 0.42,
+                                "sin_psi": 0.81,
+                                "sin2_psi": 0.66,
+                                "excess_cos_over_null": 0.10,
+                                "excess_sin2_over_null": 0.05,
+                            }
+                        },
                     },
                     "kv_free_r4_vs_gs1_16k_l0_38": {
-                        "by_m": {"256": {"cos_psi": 0.50}},
+                        "by_m": {"256": {"cos_psi": 0.50, "excess_cos_over_null": 0.02}},
                     },
                 },
                 "token_decay_4tok_parity": {"kv_free_r4_l20": {"final_top1_diff": 0.0}},
@@ -699,7 +711,8 @@ def _make_mock_p4_runs(seeds: list[int], *, gpt2_rep3_kv_decay: float = 0.05, uf
                             "final_avg_top1_t1_t6": 0.78,
                             "final_bwt_top1_t0_t5": ufr_bwt,  # Positive BWT test!
                             "final_forget_kl_t0_t5": 0.08,
-                            "clean_w2_support_overlap": 0.02,
+                            "structural_mask_overlap_invariant": 0.02,
+                            "live_w2_support_overlap": 0.02,
                         }
                     },
                     "shared_randsparse_adam": {
@@ -707,7 +720,8 @@ def _make_mock_p4_runs(seeds: list[int], *, gpt2_rep3_kv_decay: float = 0.05, uf
                             "final_avg_top1_t1_t6": 0.62,
                             "final_bwt_top1_t0_t5": -0.05,
                             "final_forget_kl_t0_t5": 0.20,
-                            "clean_w2_support_overlap": 0.94,
+                            "structural_mask_overlap_invariant": 0.94,
+                            "live_w2_support_overlap": 0.94,
                         }
                     },
                     "shared_dense_adam": {
@@ -1208,3 +1222,1355 @@ def test_p4_none_lift_normalized_edit_norm_is_non_win_and_json_safe(tmp_path: Pa
     assert m2["lift_norm_saving_frac"]["n_valid"] == 1
     assert math.isclose(m2["lift_norm_saving_frac"]["mean"], 0.4, rel_tol=1e-9)
     json.dumps(sc2, allow_nan=False)
+
+
+# ===========================================================================
+# 9. ROUND-2 AUDIT (F1, F2, F3, F5, F7, F9, F12): Paper 4 regression tests
+# ===========================================================================
+
+
+def _c3_set(c3_runs: list[dict[str, Any]], arm: str, key: str, value: float) -> None:
+    for r in c3_runs:
+        r["arms"][arm]["summary"][key] = value
+
+
+def test_f1_h4_c3_is_scored_on_live_overlap_not_the_static_mask_invariant() -> None:
+    seeds3 = [42, 137, 256]
+    # Baseline: live UFR 0.02 (passes < 0.15) and live RSP 0.94 (passes > 0.85) -> c3 True.
+    c1_r, c2_r, c3_r, c1_b, c2_b = _make_mock_p4_runs(seeds3)
+    ok = score_pre_registered_hypotheses(seeds3, c1_r, c2_r, c3_r, c1_b, c2_b, n_boot=100)
+    assert ok["P4-H4"]["criteria"]["c3_w2_grad_overlap"] is True
+
+    # Measured live overlap 0.40 FAILS c3 even when the static structural mask value is 0.00 (UFR) / 0.95 (RSP).
+    c1_r, c2_r, c3_r, c1_b, c2_b = _make_mock_p4_runs(seeds3)
+    _c3_set(c3_r, "shared_ufr_adam", "live_w2_support_overlap", 0.40)
+    _c3_set(c3_r, "shared_ufr_adam", "structural_mask_overlap_invariant", 0.0)
+    _c3_set(c3_r, "shared_randsparse_adam", "structural_mask_overlap_invariant", 0.955)
+    bad = score_pre_registered_hypotheses(seeds3, c1_r, c2_r, c3_r, c1_b, c2_b, n_boot=100)
+    assert bad["P4-H4"]["criteria"]["c3_w2_grad_overlap"] is False
+    assert bad["P4-H4"]["verdict"] != "PASS (GO)"
+    m = bad["P4-H4"]["metrics"]
+    assert abs(m["ufr_live_w2_overlap"]["mean"] - 0.40) < 1e-12
+    assert abs(m["ufr_structural_mask_overlap_invariant"]["mean"] - 0.0) < 1e-12
+
+    # The structural invariant alone can never rescue or sink c3: live passes, invariant is garbage -> c3 True.
+    c1_r, c2_r, c3_r, c1_b, c2_b = _make_mock_p4_runs(seeds3)
+    _c3_set(c3_r, "shared_ufr_adam", "structural_mask_overlap_invariant", 0.99)
+    _c3_set(c3_r, "shared_randsparse_adam", "structural_mask_overlap_invariant", 0.01)
+    inv = score_pre_registered_hypotheses(seeds3, c1_r, c2_r, c3_r, c1_b, c2_b, n_boot=100)
+    assert inv["P4-H4"]["criteria"]["c3_w2_grad_overlap"] is True
+
+    # The runner no longer emits the old mislabeled key.
+    import inspect
+
+    import llm_efe_picbreeder.plasticity.p4_runner_core as core
+
+    src = inspect.getsource(core._compute_c3_mechanistic_grad_audit)
+    assert "structural_mask_overlap_invariant" in src and '"clean_w2_support_overlap"' not in src
+
+
+def test_f3_exact_analytic_isotropic_null_and_excess_over_null() -> None:
+    from llm_efe_picbreeder.plasticity.dark_matter_audit import analytic_isotropic_null
+
+    d, rank = 256, 32
+    gen = torch.Generator().manual_seed(2024)
+    atoms = torch.randn(rank, d, generator=gen)
+    dh_rand = torch.randn(6000, d, generator=gen)  # isotropic random directions
+    dec = compute_orthogonal_decomposition(dh_rand, atoms)
+    assert int(dec["rank"]) == rank and int(dec["d_model"]) == d
+    # Exact analytic null: null_sin2 = 1 - r/d, null_cos = sqrt(r/d); excess = raw - null.
+    assert dec["null_sin2"] == pytest.approx(1.0 - rank / d, abs=1e-12)
+    assert dec["null_cos"] == pytest.approx(math.sqrt(rank / d), abs=1e-12)
+    assert dec["excess_sin2_over_null"] == pytest.approx(dec["sin2_psi"] - dec["null_sin2"], abs=1e-12)
+    assert dec["excess_cos_over_null"] == pytest.approx(dec["cos_psi"] - dec["null_cos"], abs=1e-12)
+    # A random direction sits ON the null (empirical sin2 within 0.01 of 1 - r/d; cos within 0.03 of sqrt(r/d)).
+    assert abs(dec["excess_sin2_over_null"]) < 0.01
+    assert abs(dec["excess_cos_over_null"]) < 0.03
+    # An in-span edit has strongly NEGATIVE sin2 excess (and positive cos excess).
+    dh_span = torch.randn(64, rank, generator=gen) @ atoms
+    dec_in = compute_orthogonal_decomposition(dh_span, atoms)
+    assert dec_in["excess_sin2_over_null"] < -0.8 and dec_in["excess_cos_over_null"] > 0.4
+    # Pure function check, including the rank-deficient edge.
+    assert analytic_isotropic_null(0, 10) == (0.0, 1.0)
+    assert analytic_isotropic_null(10, 10) == (1.0, 0.0)
+
+    # compute_dark_matter_audit logs the null and the excess per m and for the active-support projection.
+    sae = _make_tiny_sae(d_model=32, d_sae=64)
+    atoms16 = F.normalize(sae.W_dec[:16].clone(), p=2, dim=-1)
+    h_t = torch.randn(20, 32, generator=gen) * 0.5
+    dh_t = torch.randn(20, 32, generator=gen)
+    rep = compute_dark_matter_audit(sae, [{16: atoms16}], [h_t], [dh_t], m_values=(16,))
+    row = rep["by_m"]["16"]
+    assert row["rank"] == pytest.approx(16.0) and row["null_sin2"] == pytest.approx(1.0 - 16 / 32)
+    assert row["excess_sin2_over_null"] == pytest.approx(row["sin2_psi"] - row["null_sin2"], abs=1e-9)
+    assert "active_sae_excess_sin2_over_null" in rep and "active_sae_null_cos" in rep
+
+
+def test_f3_scorer_requires_positive_excess_over_null_for_h2_c1() -> None:
+    seeds3 = [42, 137, 256]
+    c1_r, c2_r, c3_r, c1_b, c2_b = _make_mock_p4_runs(seeds3)
+    base = score_pre_registered_hypotheses(seeds3, c1_r, c2_r, c3_r, c1_b, c2_b, n_boot=100)
+    assert base["P4-H2"]["criteria"]["c1_dark_matter_efficiency"] is True
+    # Same raw sin2 = 0.66 (>= 0.58) but BELOW the isotropic null -> must fail.
+    for r in c1_r:
+        r["dark_matter_audits"]["kv_free_r4_l20"]["by_m"]["256"]["excess_sin2_over_null"] = -0.05
+    neg = score_pre_registered_hypotheses(seeds3, c1_r, c2_r, c3_r, c1_b, c2_b, n_boot=100)
+    assert neg["P4-H2"]["criteria"]["c1_dark_matter_efficiency"] is False
+    assert neg["P4-H2"]["metrics"]["kv_sin2_excess_over_null_256"]["mean"] == pytest.approx(-0.05)
+
+
+def test_f5_decay_parity_is_structural_and_not_an_h2_pass_or_kill_criterion() -> None:
+    seeds3 = [42, 137, 256]
+    c1_r, c2_r, c3_r, c1_b, c2_b = _make_mock_p4_runs(seeds3)
+    ref = score_pre_registered_hypotheses(seeds3, c1_r, c2_r, c3_r, c1_b, c2_b, n_boot=100)
+    for r in c1_r:  # a (fictional) 0.50 Top-1 parity break must not change H2 (it cannot occur with s0=3).
+        r["token_decay_4tok_parity"]["kv_free_r4_l20"]["final_top1_diff"] = 0.50
+    brk = score_pre_registered_hypotheses(seeds3, c1_r, c2_r, c3_r, c1_b, c2_b, n_boot=100)
+    assert brk["P4-H2"]["criteria"] == ref["P4-H2"]["criteria"]
+    meta = brk["P4-H2"]["metrics"]["token_decay_4tok_structural_window_parity_check"]
+    assert meta["kind"] == "structural_window_parity_check" and meta["scored"] is False
+    assert meta["max_abs_final_top1_diff"] == pytest.approx(0.50)
+
+
+def test_f9_theorem1_flag_requires_nondegenerate_blocks() -> None:
+    gen = torch.Generator().manual_seed(5)
+    healthy = [torch.randn(4, 64, generator=gen), torch.randn(4, 64, generator=gen), torch.randn(4, 64, generator=gen)]
+    ok = compute_cross_block_coherence(healthy)
+    assert ok["theorem1_bound_pass"] == 1.0 and ok["min_sigma_min"] > 1e-3
+    # A block made of duplicated atoms has sigma_min = 0: the old tautological flag still returned 1.0.
+    v = torch.randn(1, 64, generator=gen)
+    dup_block = v.repeat(3, 1)
+    bad = compute_cross_block_coherence([dup_block, healthy[0], healthy[1]])
+    assert bad["min_sigma_min"] <= 1e-6
+    assert bad["theorem1_bound_pass"] == 0.0
+    assert bad["theorem1_nondegenerate_blocks"] == 0.0
+    # Duplicated atoms across blocks are not by themselves degenerate blocks.
+    cross = compute_cross_block_coherence([healthy[0], healthy[0].clone()])
+    assert cross["theorem1_nondegenerate_blocks"] == 1.0
+
+
+def test_f12_mismatches_caught_increments_and_event_counts_are_not_truncated() -> None:
+    runner = _make_tiny_runner(d_model=32, num_layers=4, hook_layer=1)
+    cache = runner.cache_prefix_texts(
+        ["alpha beta gamma delta", "epsilon zeta eta theta"], max_length=10, last_k=4, gather_valid_last_k=True
+    )
+    safe = SafeTailEvaluator(runner, max_logged_events=3)
+    kw = dict(
+        last_k=4,
+        gather_valid_last_k=True,
+        base_logits=cache.base_logits,
+        kl_mask=cache.valid_last_k_mask,
+    )
+    # Clean pass without consensus: no mismatch.
+    safe.forward_tail_safe(cache.hidden_at_hook, cache, tag="clean", **kw)
+    assert safe.stats["mismatches_caught"] == 0
+
+    # force_consensus=True with a SMALL (1e-2) non-finite-free disagreement between passes: the old guard
+    # (anomaly check only) would not trigger; consensus must catch it and the counter must increment.
+    orig = safe._run_tail_once
+    n = {"i": 0}
+
+    def _drift(*a: Any, **k: Any) -> Any:
+        res = orig(*a, **k)
+        n["i"] += 1
+        if n["i"] % 2 == 1:  # every first pass of a (primary, recheck) pair is perturbed
+            res.logits = res.logits + 1e-2
+        return res
+
+    safe._run_tail_once = _drift  # type: ignore[method-assign]
+    for i in range(5):
+        safe.forward_tail_safe(cache.hidden_at_hook, cache, force_consensus=True, tag=f"drift{i}", **kw)
+    assert safe.stats["mismatches_caught"] >= 5
+    assert safe.stats["mismatch_diff_ge_1e-3"] >= 5
+    # Counts are exact; only the event PAYLOAD list is capped (3 here), never silently truncated at 50.
+    snap = safe.snapshot_stats()
+    assert snap["events_total"] >= 5 and len(snap["events"]) == 3
+    assert snap["mismatches_caught"] == safe.stats["mismatches_caught"]
+
+    # A NaN glitch is counted too and the FP32 fallback is re-verified (not returned blind).
+    safe._run_tail_once = orig  # type: ignore[method-assign]
+
+    def _nan_bf16(*a: Any, **k: Any) -> Any:
+        res = orig(*a, **k)
+        if not k.get("fp32_lm_head", False):
+            bad = res.logits.clone()
+            bad[0, 0, 0] = float("nan")
+            res.logits = bad
+        return res
+
+    before = safe.stats["mismatches_caught"]
+    safe._run_tail_once = _nan_bf16  # type: ignore[method-assign]
+    out = safe.forward_tail_safe(cache.hidden_at_hook, cache, tag="nan", **kw)
+    assert bool(torch.isfinite(out.logits).all().item())
+    assert safe.stats["mismatches_caught"] == before + 1
+    assert safe.stats["fp32_fallback_verified"] >= 1
+
+
+def test_f2_continuation_evals_default_to_consensus_and_support_fp32_lm_head() -> None:
+    from llm_efe_picbreeder.grafting.benchmark_suites import PromptContinuationItem
+    from llm_efe_picbreeder.plasticity.p4_runner_core import cache_prompt_continuation_split, eval_continuation_split
+
+    runner = _make_tiny_runner(d_model=32, num_layers=4, hook_layer=1)
+    safe_eval = SafeTailEvaluator(runner)
+    w_hook = FrozenWhiteningProjection(r_rogue=0, d_out=8).fit(
+        torch.randn(32, 32, generator=torch.Generator().manual_seed(7))
+    )
+    items = [
+        PromptContinuationItem(0, "t1", "p1", "alpha beta gamma", "delta epsilon"),
+        PromptContinuationItem(0, "t1", "p2", "alpha beta zeta", "delta theta"),
+    ]
+    pack = cache_prompt_continuation_split(
+        runner, safe_eval, items, w_hook=w_hook, compute_base_tail=True, tag="f2_pack"
+    )
+    seen: list[dict[str, Any]] = []
+    orig = safe_eval.forward_tail_safe
+
+    def _spy(*a: Any, **k: Any) -> Any:
+        seen.append({"force_consensus": k.get("force_consensus"), "eval_fp32_lm_head": k.get("eval_fp32_lm_head")})
+        return orig(*a, **k)
+
+    safe_eval.forward_tail_safe = _spy  # type: ignore[method-assign]
+    m_def, _ = eval_continuation_split(safe_eval, pack, single_mod=None, tag="f2_default")
+    assert seen and all(s["force_consensus"] is True and s["eval_fp32_lm_head"] is False for s in seen)
+    seen.clear()
+    m_fp, _ = eval_continuation_split(safe_eval, pack, single_mod=None, eval_fp32_lm_head=True, tag="f2_fp32")
+    assert seen and all(s["force_consensus"] is True and s["eval_fp32_lm_head"] is True for s in seen)
+    # Unedited model: both heads reproduce the cached base log-probs (lift ~ 0) on the tiny BF16-free runner.
+    assert abs(m_def["mean_logprob_lift"]) < 1e-3 and abs(m_fp["mean_logprob_lift"]) < 1e-2
+    assert safe_eval.stats["mismatches_caught"] == 0
+
+
+def test_f7_fingerprints_invalidate_resume_caches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    import llm_efe_picbreeder.plasticity.p4_runner_core as core
+
+    cfg = {"experiment": {"name": "x", "seeds": [1, 2], "output_root": "a"}, "routing": {"k": 1}, "stats": {"b": 10}}
+    fp = core.p4_config_seed_fingerprint(cfg, 42, suite="C1")
+    assert len(fp) == 64 and int(fp, 16) >= 0
+    assert fp == core.p4_config_seed_fingerprint(cfg, 42, suite="C1")
+    assert fp != core.p4_config_seed_fingerprint(cfg, 43, suite="C1")  # seed
+    assert fp != core.p4_config_seed_fingerprint(cfg, 42, suite="C2")  # suite
+    cfg2 = json.loads(json.dumps(cfg))
+    cfg2["routing"]["k"] = 2
+    assert fp != core.p4_config_seed_fingerprint(cfg2, 42, suite="C1")  # compute-relevant config
+    cfg3 = json.loads(json.dumps(cfg))
+    cfg3["stats"]["b"] = 99
+    cfg3["experiment"]["output_root"] = "elsewhere"
+    cfg3["experiment"]["seeds"] = [9]
+    assert fp == core.p4_config_seed_fingerprint(cfg3, 42, suite="C1")  # post-hoc / volatile keys excluded
+
+    # seed_json_status: missing / current / stale (mismatch) / legacy (no fingerprint)
+    p = tmp_path / "c1_seed_42.json"
+    assert core.seed_json_status(p, fp) == "missing"
+    core.atomic_write_json(p, core.attach_fingerprint({"suite": "C1", "seed": 42}, fp, seed=42))
+    assert core.seed_json_status(p, fp) == "current"
+    assert core.seed_json_status(p, core.p4_config_seed_fingerprint(cfg2, 42, suite="C1")) == "stale"
+    core.atomic_write_json(p, {"suite": "C1", "seed": 42})
+    assert core.seed_json_status(p, fp) == "legacy"
+
+    # C3 depends on the C1 anchor of the same seed: re-running C1 invalidates C3.
+    core.atomic_write_json(
+        tmp_path / "c1_seed_42.json",
+        core.attach_fingerprint({"suite": "C1", "timestamp_utc": "2026-01-01T00:00:00Z"}, fp, seed=42),
+    )
+    c3_a = core._c3_expected_fp(cfg, 42, tmp_path)
+    core.atomic_write_json(
+        tmp_path / "c1_seed_42.json",
+        core.attach_fingerprint({"suite": "C1", "timestamp_utc": "2026-02-02T00:00:00Z"}, fp, seed=42),
+    )
+    assert core._c3_expected_fp(cfg, 42, tmp_path) != c3_a
+
+    # Blind audit: re-running ONE seed makes the cached audit stale (previously reused on seed-list match).
+    class _FakeEval:
+        constructed = 0
+
+        def __init__(self, **_: Any) -> None:
+            type(self).constructed += 1
+
+        def evaluate_generations(self, samples: Any, suite_a: Any, seed: int) -> dict[str, Any]:
+            arms = {"base": {m: 1.0 for m in core_metrics}}
+            return {"auditors": {"pythia_160m": {"arms": arms}, "gpt2": {"arms": arms}}}
+
+    core_metrics = (
+        "target_zscore", "z_lift_vs_base", "auroc", "me_ppl_on", "me_ppl_off", "collapse_rate_on",
+        "collapse_rate_off", "rep3_on", "rep3_off", "off_exact_text_match", "blind_fluency_pass_rate",
+    )  # fmt: skip
+    monkeypatch.setattr(core, "BlindCrossFamilyEvaluator", _FakeEval)
+    for s in (1, 2):
+        core.atomic_write_json(
+            tmp_path / f"c1_seed_{s}.json",
+            core.attach_fingerprint({"generation_samples": {}, "timestamp_utc": "t0"}, f"fp{s}", seed=s),
+        )
+    first = core.run_blind_generation_audit_suite("C1", [1, 2], None, runs_dir=tmp_path, resume=True)  # type: ignore[arg-type]
+    assert _FakeEval.constructed == 1 and "fingerprint" in first
+    again = core.run_blind_generation_audit_suite("C1", [1, 2], None, runs_dir=tmp_path, resume=True)  # type: ignore[arg-type]
+    assert _FakeEval.constructed == 1 and again["fingerprint"] == first["fingerprint"]  # valid cache reused
+    core.atomic_write_json(  # seed 2 re-run: new timestamp
+        tmp_path / "c1_seed_2.json",
+        core.attach_fingerprint({"generation_samples": {}, "timestamp_utc": "t1"}, "fp2", seed=2),
+    )
+    third = core.run_blind_generation_audit_suite("C1", [1, 2], None, runs_dir=tmp_path, resume=True)  # type: ignore[arg-type]
+    assert _FakeEval.constructed == 2 and third["fingerprint"] != first["fingerprint"]
+    # Legacy audit without a fingerprint is never reused.
+    legacy = {k: v for k, v in third.items() if k != "fingerprint"}
+    core.atomic_write_json(tmp_path / "c1_blind_audit.json", legacy)
+    core.run_blind_generation_audit_suite("C1", [1, 2], None, runs_dir=tmp_path, resume=True)  # type: ignore[arg-type]
+    assert _FakeEval.constructed == 3
+
+# ===========================================================================
+# 10. ROUND-2 AUDIT: Paper 3 Gemma-3 regression tests (G2/G6/G7/G8/G9/G10/G11)
+# ===========================================================================
+
+# Append-ready pytest functions for tests/test_p3_grafting.py (Gemma-3 fixes G9 / G6 / G7 / G10 / G8 / G4 / G2 / G11).
+# Self-contained: each test loads scripts/run_p3_suite_{a,b}_gemma3.py via importlib inline (no heavy work at import).
+
+
+def _load_p3_gemma3_script(which: str):
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    fname = f"run_p3_suite_{which}_gemma3.py"
+    here = Path(__file__).resolve()
+    cwd = Path.cwd().resolve()
+    script = next(
+        p / "scripts" / fname
+        for p in [*here.parents, *cwd.parents, cwd, cwd / "llm_efe_picbreeder"]
+        if (p / "scripts" / fname).exists()
+    )
+    name = f"_p3_suite_{which}_gemma3_under_test"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, script)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _pad_target_fixture():
+    import torch
+
+    vocab = 7
+    # One row of true length 4 padded to 6 (pad id 0): last valid position (3) has a PAD next token.
+    input_ids = torch.tensor([[2, 3, 4, 5, 0, 0]])
+    attn = torch.tensor([[1, 1, 1, 1, 0, 0]])
+    pos = torch.tensor([[2, 3]])
+    valid = torch.tensor([[True, True]])
+    base = torch.zeros(1, 2, vocab)
+    graft = torch.zeros(1, 2, vocab)
+    graft[0, 0, 5] = 1.0  # position 2 -> true target token 5 (ids[3]) gets MORE mass
+    graft[0, 1, 0] = -8.0  # position 3 -> PAD target (id 0) heavily penalised; must NOT be scored
+    return base, graft, input_ids, attn, pos, valid
+
+
+def test_g9_gemma3_scripts_off_ppl_ratio_never_scores_pad_target():
+    import math
+
+    import torch
+    import torch.nn.functional as F
+
+    base, graft, input_ids, attn, pos, valid = _pad_target_fixture()
+    b_lp, g_lp = F.log_softmax(base, dim=-1), F.log_softmax(graft, dim=-1)
+    expected = math.exp(float(-g_lp[0, 0, 5] + b_lp[0, 0, 5]))  # only the single non-pad target
+    for which in ("a", "b"):
+        m = _load_p3_gemma3_script(which)
+        with_mask = m._off_ppl_ratio(base, graft, input_ids, pos, valid, attention_mask=attn)
+        no_mask = m._off_ppl_ratio(base, graft, input_ids, pos, valid)
+        assert abs(with_mask - expected) < 1e-6, which
+        assert with_mask < 1.0, which
+        assert no_mask > with_mask + 1e-3, which  # legacy (no attention mask) leaks the pad target into the ratio
+        only_pad = m._off_ppl_ratio(base, graft, input_ids, torch.tensor([[3, 4]]), valid, attention_mask=attn)
+        assert only_pad == 1.0, which
+
+
+def test_g6_gemma3_diverged_soft_prompt_control_cannot_grant_h1_beats_sp_3x():
+    import inspect
+
+    m = _load_p3_gemma3_script("a")
+    # Audit case: control fluency-cond lift -1.61, PPL 1.71x, UFR +0.0174.
+    bad = m.p3_h1_symmetric_verdict(0.0174, -1.61, 1.71, True, float("nan"), wins=5, n_seeds=5)
+    assert bad["h1_beats_sp_3x"] is False and bad["control_valid"] is False
+    assert not bad["verdict"].startswith("GO")
+    # A negative-lift control with a (meaningless) huge raw ratio must still never grant GO
+    neg = m.p3_h1_symmetric_verdict(0.5, -0.2, 1.0, False, 999999.0, wins=5, n_seeds=5)
+    assert neg["h1_beats_sp_3x"] is False and not neg["verdict"].startswith("GO")
+    zero = m.p3_h1_symmetric_verdict(0.5, 0.0, 1.0, False, 999999.0, wins=5, n_seeds=5)
+    assert zero["h1_beats_sp_3x"] is False and not zero["verdict"].startswith("GO")
+    nonfluent = m.p3_h1_symmetric_verdict(0.9, 0.1, 1.40, False, 9.0, wins=5, n_seeds=5)
+    assert nonfluent["h1_beats_sp_3x"] is False and nonfluent["control_fluent"] is False
+    ok = m.p3_h1_symmetric_verdict(0.6, 0.15, 1.02, False, 4.0, wins=5, n_seeds=5)
+    assert ok["h1_beats_sp_3x"] is True and ok["verdict"] == "GO (CONFIRMED)"
+    weak = m.p3_h1_symmetric_verdict(0.3, 0.2, 1.02, False, 1.5, wins=5, n_seeds=5)
+    assert weak["h1_beats_sp_3x"] is False
+    # 4/5 wins on a valid control is not 5/5 -> no GO
+    assert m.p3_h1_symmetric_verdict(0.6, 0.15, 1.02, False, 4.0, wins=4, n_seeds=5)["h1_beats_sp_3x"] is False
+    assert list(inspect.signature(m.p3_h1_symmetric_verdict).parameters)[:5] == [
+        "ufr_lift_mean", "control_lift_mean", "control_ppl_ratio", "control_diverged", "raw_float_ratio",
+    ]
+
+
+def test_g7_gemma3_guard_thresholds_symmetric_and_skipped_steps_counted():
+    import types
+
+    import torch
+    import torch.nn as nn
+
+    m = _load_p3_gemma3_script("b")
+    # --- single threshold set: result must not depend on any bounded/unbounded flag (flag no longer exists) ---
+    base = torch.zeros(1, 2, 5)
+    steer = base.clone()
+    steer[0, 0, 0] = 9.0  # large KL/lift outlier -> flagged identically for every arm
+    kl_mask = torch.ones(1, 2, dtype=torch.bool)
+    r1 = m.guard_anomaly_reason(steer, base_logits=base, target_ids=None, valid_mask=None, kl_mask=kl_mask)
+    r2 = m.guard_anomaly_reason(steer, base_logits=base, target_ids=None, valid_mask=None, kl_mask=kl_mask)
+    assert r1 is not None and r1 == r2 and r1.startswith("kl_outlier")
+    assert m.guard_anomaly_reason(base.clone(), base_logits=base, target_ids=None, valid_mask=None, kl_mask=kl_mask) is None
+    assert m.guard_anomaly_reason(base + float("nan"), base_logits=None, target_ids=None, valid_mask=None, kl_mask=None) == "non_finite_logits"
+
+    # --- evaluator: deterministic outlier is ACCEPTED (not silently swapped to a different-precision path) ---
+    class _Runner:
+        def __init__(self, logits):
+            self.logits = logits
+            self.calls = 0
+
+        def forward_tail(self, h, cache, fp32_head=False, **kw):
+            self.calls += 1
+            return types.SimpleNamespace(logits=self.logits.clone() + (1e-3 if fp32_head else 0.0))
+
+    runner = _Runner(steer)
+    ev = m.SafeTailEvaluator(runner)
+    outs = []
+    for flag in (True, False):  # legacy kwarg is accepted and IGNORED
+        o = ev.forward_tail_safe(
+            torch.zeros(1), None, base_logits=base, kl_mask=kl_mask, is_bounded_graft=flag, tag=f"arm_{flag}"
+        )
+        outs.append(o.logits)
+    assert torch.equal(outs[0], outs[1]) and torch.equal(outs[0], steer)  # BF16 path value kept for both
+    snap = ev.snapshot_stats()
+    assert snap["triggered"] == 2 and snap["deterministic_outlier_accepted"] == 2 and snap["fp32_lm_head_fallbacks"] == 0
+    assert snap["guard_thresholds"]["symmetric_across_arms"] is True
+
+    # --- skipped (non-finite) training steps are counted, never silent, and never touch the parameters ---
+    n, k, vocab = 6, 2, 5
+
+    class _Mod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(1))
+
+        def forward(self, h, cm):
+            return h * self.w
+
+    class _Cache:
+        def __init__(self, seq_len, kk):
+            self.batch_size, self.seq_len, self._kk = n, seq_len, kk
+            self.valid_last_k_indices = torch.zeros(n, kk, dtype=torch.long)
+            self.valid_last_k_mask = torch.ones(n, kk, dtype=torch.bool)
+            self.base_log_probs = torch.log_softmax(torch.zeros(n, kk, vocab), dim=-1)
+
+        def slice_batch(self, idx):
+            sub = _Cache(self.seq_len, self._kk)
+            sub.batch_size = len(idx)
+            sub.valid_last_k_indices = self.valid_last_k_indices[idx]
+            sub.valid_last_k_mask = self.valid_last_k_mask[idx]
+            sub.base_log_probs = self.base_log_probs[idx]
+            sub.hidden_at_hook = torch.ones(len(idx), 3, 4)
+            sub.content_mask = torch.ones(len(idx), 3, dtype=torch.bool)
+            return sub
+
+    class _TrainRunner:
+        calls = 0
+
+        def forward_tail(self, h, sub, position_indices=None, last_k=None, gather_valid_last_k=False, **kw):
+            type(self).calls += 1
+            kk = k if position_indices is not None else 4
+            logits = h.sum(dim=(1, 2)).reshape(-1, 1, 1).expand(-1, kk, vocab) * 0.01
+            if position_indices is not None and type(self).calls in (1, 5):  # NaN on-topic logits at steps 0 and 2
+                logits = logits + float("nan")
+            return types.SimpleNamespace(logits=logits)
+
+    train_pack = {
+        "cache": _Cache(seq_len=3, kk=k),
+        "pp": torch.zeros(n, k, dtype=torch.long),
+        "pv": torch.ones(n, k, dtype=torch.bool),
+        "tgt": torch.zeros(n, k, dtype=torch.long),
+    }
+    off_pack = {"cache": _Cache(seq_len=5, kk=4)}  # seq_len differs -> unfused path
+    mod = _Mod()
+    opt = torch.optim.SGD(mod.parameters(), lr=0.1)
+    res = m.train_kl_reg_adapter_steps(
+        _TrainRunner(), mod, list(mod.parameters()), opt, train_pack, off_pack, steps=4, batch_size=3, off_batch_size=2, seed=1
+    )
+    assert res["skipped_steps"] == 2
+    assert bool(torch.isfinite(mod.w).all())
+    assert res["train_ce_start"] == res["train_ce_start"] and res["train_ce_end"] == res["train_ce_end"]  # not NaN
+
+    # --- G4: optional val early stopping restores the best-val step and records it (default off => no val keys) ---
+    _TrainRunner.calls = 100  # no NaN injection
+    mod2 = _Mod()
+    opt2 = torch.optim.SGD(mod2.parameters(), lr=0.1)
+    seen_w: list[float] = []
+    scores = iter([0.1, 0.9, 0.2, 0.3])  # evaluated at steps 0, 2, 4, 5 (val_every=2, steps=5)
+
+    def _val() -> float:
+        seen_w.append(float(mod2.w.item()))
+        return next(scores)
+
+    res2 = m.train_kl_reg_adapter_steps(
+        _TrainRunner(), mod2, list(mod2.parameters()), opt2, train_pack, off_pack,
+        steps=5, batch_size=3, off_batch_size=2, seed=1, val_fn=_val, val_every=2,
+    )
+    assert res2["val_selected_step"] == 2 and res2["val_steps_trained"] == 5
+    assert abs(float(mod2.w.item()) - seen_w[1]) < 1e-9  # parameters restored to the step-2 snapshot
+    assert "val_selected_step" not in m.train_kl_reg_adapter_steps(
+        _TrainRunner(), _Mod(), [], torch.optim.SGD([nn.Parameter(torch.ones(1))], lr=0.1), train_pack, off_pack,
+        steps=1, batch_size=3, off_batch_size=2, seed=1,
+    )
+
+
+def test_g10_fp32_lm_head_kl_parity_vs_bf16_rounding_floor():
+    import copy
+
+    import torch
+    import torch.nn.functional as F
+
+    m = _load_p3_gemma3_script("b")
+    # --- synthetic logits at V=20,000: true KL ~5e-7, BF16-rounded KL sits on a ~1e-5 rounding floor ---
+    torch.manual_seed(0)
+    v = 20000
+    z = 3.0 * torch.randn(8, 4, v)
+    steer = z + 1e-3 * torch.randn(8, 4, v)
+    mask = torch.ones(8, 4, dtype=torch.bool)
+    kl32 = float(m.compute_kl_divergence(z, steer, mask)["mean_kl"])
+    kl16 = float(m.compute_kl_divergence(z.bfloat16().float(), steer.bfloat16().float(), mask)["mean_kl"])
+    assert kl32 < 2e-6
+    assert kl16 > 5e-6 and kl16 > 10.0 * kl32  # BF16 logit rounding floors the KL
+
+    # --- library: CachedTailRunner.project_logits(fp32_head=True) is FP32 and matches an FP32 reference ---
+    from transformers import Gemma3ForCausalLM, Gemma3TextConfig
+
+    from llm_efe_picbreeder.grafting import CachedTailRunner
+
+    torch.manual_seed(11)
+    cfg = Gemma3TextConfig(
+        vocab_size=512, hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=16, sliding_window=16,
+        layer_types=["sliding_attention", "sliding_attention", "full_attention", "sliding_attention"],
+    )
+    model = Gemma3ForCausalLM(cfg).eval().to(torch.bfloat16)
+
+    class _Tok:
+        pad_token_id, bos_token_id, eos_token_id, padding_side = 0, 1, 2, "right"
+
+    runner = CachedTailRunner(model, _Tok(), hook_layer=1, hook_site="resid_post", deeper_layer=2, dtype=torch.bfloat16)
+    h = (torch.randn(2, 5, 64) * 4.0).to(torch.bfloat16)
+    with torch.no_grad():
+        l32 = runner.project_logits(h, fp32_head=True)
+        l16 = runner.project_logits(h).float()
+        w32 = model.lm_head.weight.detach().float()
+        b32 = model.lm_head.bias.detach().float() if model.lm_head.bias is not None else None
+        ref = F.linear(model.model.norm(h.float()).float(), w32, b32)
+    assert l32.dtype == torch.float32
+    err32 = float((l32 - ref).abs().max())
+    err16 = float((l16 - ref).abs().max())
+    assert err32 < 1e-5 and err16 > 10.0 * err32
+
+
+def test_g8_orth_leak_design_fp32_vs_realized_bf16_uniform_and_not_measured_labels():
+    import torch
+    import torch.nn as nn
+
+    m = _load_p3_gemma3_script("b")
+    torch.manual_seed(3)
+    d, k = 64, 4
+    q_basis, _ = torch.linalg.qr(torch.randn(d, k), mode="reduced")
+    h = (torch.randn(2, 6, d) * 8.0).to(torch.bfloat16)
+    cm = torch.ones(2, 6, dtype=torch.bool)
+
+    class _Cache:
+        hidden_at_hook = h
+        content_mask = cm
+        h_norm = h.float().norm(dim=-1, keepdim=True)
+
+    class _InSpan(nn.Module):  # dh lies EXACTLY in span(Q); rho ~ 3e-3 so BF16 rounding of (h + dh) leaks mass out of span
+        def forward(self, hh, content_mask):
+            coords = torch.tensor([1.0, -0.5, 0.25, 0.75])
+            dh = (0.003 * hh.float().norm(dim=-1, keepdim=True)) * (q_basis @ coords).view(1, 1, -1)
+            return (hh.float() + dh).to(hh.dtype)
+
+    leaks = m.compute_subspace_orth_leaks(_InSpan(), _Cache, q_basis, None)
+    assert leaks["design_fp32"] is not None and leaks["realized_bf16"] is not None
+    assert leaks["design_fp32"] < 1e-4  # FP32 recomputation: ~0 leak (the old "0.000" headline)
+    assert leaks["realized_bf16"] > 0.05 and leaks["realized_bf16"] > 100.0 * leaks["design_fp32"]
+
+    out = m.audit_intruder_dimensions_arm("x", _InSpan(), None, {"cache": _Cache, "u": None}, q_basis)
+    assert out["subspace_orth_leak_design_fp32"] == leaks["design_fp32"]
+    assert out["subspace_orth_leak_rel"] == out["subspace_orth_leak_realized_bf16"]  # headline = realized, not design
+    assert out["intruder_label"].startswith("zero_by_construction")
+
+    # LoRA / O-LoRA: weight-space adapter -> not measured (None + label), NEVER the old literal 1.0
+    class _FakeLoRA:
+        def get_adapted_weight_pairs(self):
+            return []
+
+    lo = m.audit_intruder_dimensions_arm("continual_lora_qv", None, _FakeLoRA(), {"cache": _Cache, "u": None}, q_basis)
+    assert lo["subspace_orth_leak_rel"] is None and lo["orth_leak_label"] == "not_measured_weight_space_adapter"
+    assert lo["subspace_orth_leak_design_fp32"] is None and lo["subspace_orth_leak_realized_bf16"] is None
+
+    # LoReFT: realized leak measured; intruder count NOT the old literal 0.0
+    lr = m.audit_intruder_dimensions_arm(
+        "loreft_r4", m.LoReFTAdapter(d_model=d, rank=2, seed=1), None, {"cache": _Cache, "u": None}, q_basis
+    )
+    assert lr["mean_intruder_count"] is None and lr["total_intruder_count"] is None
+    assert lr["intruder_label"] == "not_measured_activation_space_adapter"
+    assert lr["subspace_orth_leak_realized_bf16"] is not None
+
+    # aggregation tolerates not-measured entries explicitly
+    agg = m._summarize_optional([None, None])
+    assert agg["mean"] is None and agg["not_measured"] is True
+    assert m._summarize_optional([1.0, 3.0])["mean"] == 2.0
+
+
+def test_g2_g11_gemma3_fingerprint_ckpt_version_and_yaml_wiring(monkeypatch):
+    import sys
+
+    import pytest
+
+    mb = _load_p3_gemma3_script("b")
+    ma = _load_p3_gemma3_script("a")
+
+    # --- fingerprints: any hyperparameter / commit change invalidates; same inputs match ---
+    for mod in (ma, mb):
+        base = mod.compute_run_fingerprint({"steps": 60, "lr": 0.005}, git_commit="abc")
+        same = mod.compute_run_fingerprint({"steps": 60, "lr": 0.005}, git_commit="abc")
+        assert mod.fingerprint_matches(base, same)[0] is True
+        ok, why = mod.fingerprint_matches(base, mod.compute_run_fingerprint({"steps": 100, "lr": 0.005}, git_commit="abc"))
+        assert ok is False and "steps" in why
+        ok, why = mod.fingerprint_matches(base, mod.compute_run_fingerprint({"steps": 60, "lr": 0.005}, git_commit="def"))
+        assert ok is False and "git_commit" in why
+        assert mod.fingerprint_matches(None, base)[0] is False  # legacy payload without fingerprint is rejected
+        # commit-insensitive mode: commit is not part of the hash
+        assert (
+            mod.compute_run_fingerprint({"s": 1}, git_commit="a", include_commit=False)["sha256"]
+            == mod.compute_run_fingerprint({"s": 1}, git_commit="b", include_commit=False)["sha256"]
+        )
+
+    # --- Suite B warm-start refuses pre-fix Suite A checkpoints unless explicitly allowed ---
+    with pytest.raises(RuntimeError, match="suite_a_ckpt_version"):
+        mb.check_suite_a_ckpt_version({}, 42, allow_legacy=False)
+    with pytest.raises(RuntimeError):
+        mb.check_suite_a_ckpt_version({"suite_a_ckpt_version": 1}, 42, allow_legacy=False)
+    assert mb.check_suite_a_ckpt_version({}, 42, allow_legacy=True)["suite_a_ckpt_version"] == 0
+    meta = mb.check_suite_a_ckpt_version({"suite_a_ckpt_version": ma.P3_SUITE_A_CKPT_VERSION, "fingerprint": {"sha256": "x"}}, 42, allow_legacy=False)
+    assert meta["suite_a_ckpt_fingerprint_sha256"] == "x" and ma.P3_SUITE_A_CKPT_VERSION >= mb.P3_MIN_SUITE_A_CKPT_VERSION
+
+    # --- G11: argparse default None -> YAML -> hardcoded fallback (Suite B: --b1-steps no longer pinned to 60 by argparse) ---
+    import yaml
+    from pathlib import Path
+
+    cfg_path = Path(mb.__file__).resolve().parents[1] / "configs" / "p3_gemma3_1b_full.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    args = mb.parse_args([])
+    assert args.b1_steps == int(cfg["suite_b1"]["steps"])
+    assert args.b2_steps_per_task == int(cfg["suite_b2"]["steps_per_task"])
+    assert args.eval_fp32_lm_head is True and args.use_val_early_stop is False  # G10 default ON, G4 default OFF
+    assert mb.parse_args(["--no-eval-fp32-lm-head"]).eval_fp32_lm_head is False
+    assert mb.parse_args(["--b1-steps", "7", "--use-val-early-stop"]).b1_steps == 7
+    assert mb.parse_args(["--use-val-early-stop"]).use_val_early_stop is True
+
+    monkeypatch.setattr(sys, "argv", ["prog"])
+    a_args = ma.parse_args()
+    sa = cfg.get("suite_a", {})
+    assert a_args.dense_steps == int(sa.get("dense_steps", ma._SUITE_A_DEFAULTS["dense_steps"]))
+    assert a_args.pop_size == int(sa.get("pop_size", ma._SUITE_A_DEFAULTS["pop_size"]))
+    assert a_args.runtime_cfg["observer"]["lambda_kl"] == float(cfg["observer"]["lambda_kl"])  # observer block is now live
+    assert ma._RT["graft"]["tau_gate"] == float(cfg["graft"]["tau_gate"])
+    monkeypatch.setattr(sys, "argv", ["prog", "--dense-steps", "3"])
+    assert ma.parse_args().dense_steps == 3
+
+
+# ===========================================================================
+# 11. ROUND-2 AUDIT: Paper 3 Gemma-2 regression tests (G2/G4/G6/G7/G8/G9/G10)
+# ===========================================================================
+
+"""Append-ready regression tests for run_p3_suite_b_gemma2.py (G2, G3-schema, G4, G7, G8, G9, G10).
+
+Plain pytest functions; the script is loaded via importlib (no heavy top-level work in the script).
+Merge by appending to tests/test_audit_p3_p4_regressions.py (or any test module); needs `pytest`, `torch`.
+"""
+import importlib.util
+import sys
+import types
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn as nn
+
+_SCRIPTS_DIR_G2 = Path(__file__).resolve().parents[1] / "scripts"  # tests/../scripts when merged into llm_efe_picbreeder/tests
+
+
+def _load_p3_gemma2_script(name: str, scripts_dir: Path | None = None):
+    if scripts_dir is not None:
+        path = scripts_dir / f"{name}.py"
+    else:
+        here = Path(__file__).resolve()
+        cwd = Path.cwd().resolve()
+        path = next(
+            p / "scripts" / f"{name}.py"
+            for p in [*here.parents, *cwd.parents, cwd, cwd / "llm_efe_picbreeder"]
+            if (p / "scripts" / f"{name}.py").exists()
+        )
+    mod_name = f"_gemma2_{name}"
+    if mod_name in sys.modules:
+        return sys.modules[mod_name]
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ----------------------------------------------------------------------------------------------
+# G9: off-topic PPL ratio must not score <pad> as the target (both Gemma-2 scripts)
+# ----------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("script", ["run_p3_suite_a_gemma2", "run_p3_suite_b_gemma2"])
+def test_g9_gemma2_off_ppl_ratio_masks_pad_next_token(script: str) -> None:
+    from llm_efe_picbreeder.grafting.atom_curator import _score_off_topic_kl_and_nll
+
+    mod = _load_p3_gemma2_script(script)
+    V = 6
+    # row 0: full length 4; row 1: only 2 real tokens, positions 2,3 are PAD (token 0)
+    input_ids = torch.tensor([[1, 2, 3, 4], [1, 2, 0, 0]])
+    attn = torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0]])
+    pos = torch.tensor([[0, 1], [0, 1]])  # last valid pos of row 1 is 1 -> next token (pos 2) is PAD
+    valid = torch.ones(2, 2, dtype=torch.bool)
+    base = torch.zeros(2, 2, V)
+    graft = torch.zeros(2, 2, V)
+    graft[1, 1, 0] = -30.0  # graft assigns ~zero probability to PAD: scoring it would explode the ratio
+    no_mask = mod._score_off_ppl_ratio(base, graft, input_ids, pos, valid)
+    masked = mod._score_off_ppl_ratio(base, graft, input_ids, pos, valid, attention_mask=attn)
+    assert no_mask > 1.5, "legacy behaviour scores the pad target"
+    assert masked == pytest.approx(1.0, abs=1e-6), masked
+    _kl, lib_ratio = _score_off_topic_kl_and_nll(base, graft, input_ids, pos, valid, attention_mask=attn)
+    assert masked == pytest.approx(lib_ratio, rel=1e-6)
+
+
+# ----------------------------------------------------------------------------------------------
+# G10: FP32 final norm + lm_head + softcap, honoured by safe_forward_tail
+# ----------------------------------------------------------------------------------------------
+class _StubRunner:
+    """Minimal CachedTailRunner stand-in: identity tail layers, BF16 lm_head, Gemma-2 softcap 30."""
+
+    def __init__(self, d: int = 16, vocab: int = 64) -> None:
+        torch.manual_seed(0)
+        self.device = torch.device("cpu")
+        self.dtype = torch.bfloat16
+        self.d_model = d
+        self.num_prefix_layers = 0
+        self.num_layers = 1
+        self.final_logit_softcapping = 30.0
+        self.model = types.SimpleNamespace(lm_head=nn.Linear(d, vocab, bias=False).to(torch.bfloat16))
+        self._final_norm = nn.LayerNorm(d, elementwise_affine=False)
+        self.forward_tail_calls = 0
+
+    def _run_layers(self, h, a, b, ctx, return_layer_idx=None):
+        return h, None
+
+    def forward_tail(self, h, cached_prefix, *, last_k=None, gather_valid_last_k=False, position_indices=None, return_layer_idx=None):
+        self.forward_tail_calls += 1
+        pos = position_indices
+        idx = pos.unsqueeze(-1).expand(-1, -1, self.d_model)
+        hh = torch.gather(h.to(self.dtype), 1, idx)
+        logits = self.model.lm_head(self._final_norm(hh).to(self.dtype))
+        sc = self.final_logit_softcapping
+        logits = torch.tanh(logits / sc) * sc
+        from llm_efe_picbreeder.grafting import TailForwardOutput
+
+        return TailForwardOutput(logits=logits, deeper_hidden=None, final_hidden=None, sliced_positions=pos, sliced_mask=None)
+
+
+def test_g10_fp32_lm_head_projection_is_float32_softcapped_and_more_precise() -> None:
+    mod = _load_p3_gemma2_script("run_p3_suite_b_gemma2")
+    r = _StubRunner()
+    h = (torch.randn(2, 3, 16) * 4).to(torch.bfloat16)
+    lg32 = mod.project_logits_fp32(r, h)
+    assert lg32.dtype == torch.float32
+    assert float(lg32.abs().max()) <= 30.0 + 1e-4  # softcap respected
+    # exact FP64 reference
+    w = r.model.lm_head.weight.detach().double()
+    ref = torch.nn.functional.layer_norm(h.double(), (16,))
+    ref = torch.tanh((ref @ w.T) / 30.0) * 30.0
+    err32 = float((lg32.double() - ref).abs().max())
+    bf = r.model.lm_head(r._final_norm(h).to(torch.bfloat16)).float()
+    bf = torch.tanh(bf / 30.0) * 30.0
+    err_bf = float((bf.detach().double() - ref).abs().max())
+    assert err32 < 1e-4 < err_bf, (err32, err_bf)
+    mod.clear_fp32_head_cache()
+
+
+def test_g10_safe_forward_tail_uses_fp32_head_by_default_and_flag_disables_it() -> None:
+    mod = _load_p3_gemma2_script("run_p3_suite_b_gemma2")
+    r = _StubRunner()
+    h = (torch.randn(2, 5, 16)).to(torch.bfloat16)
+    pos = torch.tensor([[1, 2], [2, 3]])
+    g_on = mod.SanityGuardStats()  # default True
+    assert g_on.eval_fp32_lm_head is True
+    stub_prefix = types.SimpleNamespace(tail_ctx=None)
+    out = mod.safe_forward_tail(r, h, stub_prefix, g_on, position_indices=pos, label="t")
+    assert out.logits.dtype == torch.float32 and g_on.fp32_head_evals == 1 and r.forward_tail_calls == 0
+    g_off = mod.SanityGuardStats(eval_fp32_lm_head=False)
+    out2 = mod.safe_forward_tail(r, h, stub_prefix, g_off, position_indices=pos, label="t")
+    assert g_off.fp32_head_evals == 0 and r.forward_tail_calls == 1
+    # the FP32 path agrees with the BF16 path to BF16 rounding only
+    assert float((out.logits - out2.logits.float()).abs().max()) < 0.5
+    mod.clear_fp32_head_cache()
+
+
+def test_g10_cli_flag_defaults_true_and_negation_works(monkeypatch) -> None:
+    mod = _load_p3_gemma2_script("run_p3_suite_b_gemma2")
+    monkeypatch.setattr(sys, "argv", ["x", "--config", "does_not_exist.yaml"])
+    assert mod.parse_args().eval_fp32_lm_head is True
+    monkeypatch.setattr(sys, "argv", ["x", "--config", "does_not_exist.yaml", "--no-eval-fp32-lm-head"])
+    assert mod.parse_args().eval_fp32_lm_head is False
+
+
+# ----------------------------------------------------------------------------------------------
+# G7: one threshold set for bounded and unbounded arms; skipped steps counted
+# ----------------------------------------------------------------------------------------------
+def test_g7_guard_thresholds_symmetric_across_bounded_and_unbounded() -> None:
+    mod = _load_p3_gemma2_script("run_p3_suite_b_gemma2")
+    r = _StubRunner()
+    h = torch.randn(2, 5, 16).to(torch.bfloat16)
+    pos = torch.tensor([[1, 2], [2, 3]])
+    tgt = torch.tensor([[3, 4], [5, 6]])
+    pv = torch.ones(2, 2, dtype=torch.bool)
+    ref = torch.zeros(2, 2, 64)  # uniform reference -> any confident logits look like a big 'lift'
+    stub_prefix = types.SimpleNamespace(tail_ctx=None)
+    res = {}
+    for bounded in (True, False):
+        g = mod.SanityGuardStats()
+        mod.safe_forward_tail(r, h * 3, stub_prefix, g, position_indices=pos, is_bounded_span=bounded, ref_logits=ref, target_ids=tgt, pred_valid=pv, label="sym")
+        res[bounded] = (g.retries_triggered, g.fp32_fallbacks, g.mismatches_caught)
+    assert res[True] == res[False], res
+    th = mod.GUARD_THRESHOLDS
+    assert isinstance(th, dict) and "row_max_abs_lift" in th
+
+
+def test_g7_training_skips_are_counted_not_silent() -> None:
+    mod = _load_p3_gemma2_script("run_p3_suite_b_gemma2")
+    from llm_efe_picbreeder.grafting import TailForwardOutput
+
+    class _Cache:
+        batch_size = 4
+        hidden_at_hook = torch.zeros(4, 3, 8)
+        content_mask = torch.ones(4, 3, dtype=torch.bool)
+        base_log_probs = torch.zeros(4, 2, 5)
+        valid_last_k_mask = torch.ones(4, 2, dtype=torch.bool)
+
+        def slice_batch(self, idx):
+            return self
+
+    class _Runner:
+        final_logit_softcapping = 30.0
+
+        def forward_tail(self, h, c, **kw):
+            n = h.shape[0]
+            return TailForwardOutput(
+                logits=torch.full((n, 2, 5), float("nan")), deeper_hidden=None, final_hidden=None, sliced_positions=None, sliced_mask=None
+            )
+
+    class _Ad(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.zeros(1))
+
+        def forward(self, h, cm):
+            return h + self.w
+
+    pack = {"cache": _Cache(), "pred_pos": torch.zeros(4, 2, dtype=torch.long), "pred_valid": torch.ones(4, 2, dtype=torch.bool), "target_ids": torch.zeros(4, 2, dtype=torch.long)}
+    out = mod.train_loreft_task(_Ad(), _Runner(), pack, {"cache": _Cache()}, steps=7, batch_size=2)
+    assert out["skipped_steps"] == 7 and out["skipped_reasons"] == {"nonfinite_logits": 7}
+    g = mod.SanityGuardStats()
+    g.record_skipped_steps(out["skipped_steps"], out["skipped_reasons"])
+    d = g.to_dict()
+    assert d["skipped_train_steps"] == 7 and d["skipped_train_reasons"]["nonfinite_logits"] == 7
+
+
+# ----------------------------------------------------------------------------------------------
+# G8: not-measured is None (never a literal 1.0 / 0.0); aggregation and formatting are None-safe
+# ----------------------------------------------------------------------------------------------
+def test_g8_not_measured_aggregates_to_none_and_formats_nm() -> None:
+    mod = _load_p3_gemma2_script("run_p3_suite_b_gemma2")
+    a = mod._agg_list([None, None, None])
+    assert a["mean"] is None and a["status"] == "not_measured" and a["n"] == 0
+    b = mod._agg_list([0.1, None, 0.3])
+    assert b["mean"] == pytest.approx(0.2) and b["status"] == "partially_measured" and b["n_missing"] == 1
+    assert mod._fmt_opt(a) == "n/m" and mod._fmt_opt(b, ".2f") == "0.20"
+    assert mod._opt_float(None) is None and mod._opt_float(2) == 2.0
+
+
+# ----------------------------------------------------------------------------------------------
+# G2: run fingerprint changes with config / hyperparameters / commit; mismatch is explained
+# ----------------------------------------------------------------------------------------------
+def test_g2_run_fingerprint_detects_changed_hyperparameters(tmp_path) -> None:
+    mod = _load_p3_gemma2_script("run_p3_suite_b_gemma2")
+    args = types.SimpleNamespace(**{k: 1 for k in mod._FP_ARG_KEYS})
+    ck = tmp_path / "seed_42.pt"
+    ck.write_bytes(b"ckpt-v1")
+    fp1 = mod.compute_run_fingerprint("b2", 42, args, {"suite_b2": {"steps_per_task": 40}}, ck)
+    ok, why = mod.fingerprint_matches(fp1, mod.compute_run_fingerprint("b2", 42, args, {"suite_b2": {"steps_per_task": 40}}, ck))
+    assert ok, why
+    args.b2_steps = 999
+    ok2, why2 = mod.fingerprint_matches(fp1, mod.compute_run_fingerprint("b2", 42, args, {"suite_b2": {"steps_per_task": 40}}, ck))
+    assert not ok2 and "hyperparams" in why2
+    args.b2_steps = 1
+    ck.write_bytes(b"ckpt-v2")  # stale Suite A checkpoint -> mismatch
+    ok3, why3 = mod.fingerprint_matches(fp1, mod.compute_run_fingerprint("b2", 42, args, {"suite_b2": {"steps_per_task": 40}}, ck))
+    assert not ok3 and "wave1_ckpt_sha256" in why3
+    ok4, why4 = mod.fingerprint_matches(None, fp1)
+    assert not ok4 and "legacy" in why4
+
+
+# ----------------------------------------------------------------------------------------------
+# G4: validation early stopping restores the best-val-lift checkpoint and records the chosen step
+# ----------------------------------------------------------------------------------------------
+def test_g4_val_early_stopper_restores_best_step() -> None:
+    mod = _load_p3_gemma2_script("run_p3_suite_b_gemma2")
+    V = 4
+    p = nn.Parameter(torch.zeros(1))
+    base = torch.zeros(1, 1, V)
+    pack = {"base_logits": base, "target_ids": torch.zeros(1, 1, dtype=torch.long), "pred_valid": torch.ones(1, 1, dtype=torch.bool)}
+
+    def logits_fn():  # lift = log-prob of the target token rises with p, then collapses past p=2
+        x = float(p.item())
+        lg = torch.zeros(1, 1, V)
+        lg[0, 0, 0] = x if x <= 2.0 else 4.0 - 4.0 * x  # peak at x=2
+        return lg
+
+    st = mod.ValEarlyStopper([p], logits_fn, pack, every=1, patience=2)
+    st.check(0)
+    stop = False
+    for step in range(1, 8):
+        with torch.no_grad():
+            p += 1.0
+        stop = st.check(step)
+        if stop:
+            break
+    info = st.finish(step)
+    assert info["enabled"] and info["chosen_step"] == 2 and info["stopped_early"]
+    assert float(p.item()) == pytest.approx(2.0)  # best checkpoint restored
+
+
+# === Suite A Gemma-2 regression tests ===
+# Append-ready pytest functions for tests/test_p3_grafting.py (Gemma-2 Suite A fixes G9 / G6 / G7 / G2).
+# Self-contained: each test loads scripts/run_p3_suite_a_gemma2.py via importlib inline.
+
+
+def _load_p3_suite_a_gemma2():
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    here = Path(__file__).resolve()
+    cwd = Path.cwd().resolve()
+    script = next(
+        p / "scripts" / "run_p3_suite_a_gemma2.py"
+        for p in [*here.parents, *cwd.parents, cwd, cwd / "llm_efe_picbreeder"]
+        if (p / "scripts" / "run_p3_suite_a_gemma2.py").exists()
+    )
+    name = "_p3_suite_a_gemma2_under_test"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, script)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_g9_gemma2_suite_a_off_ppl_ratio_never_scores_pad_target():
+    import math
+
+    import torch
+    import torch.nn.functional as F
+
+    m = _load_p3_suite_a_gemma2()
+    vocab = 7
+    # One row of true length 4 padded to 6 (pad id 0): last valid position (3) has a PAD next token.
+    input_ids = torch.tensor([[2, 3, 4, 5, 0, 0]])
+    attn = torch.tensor([[1, 1, 1, 1, 0, 0]])
+    pos = torch.tensor([[2, 3]])
+    valid = torch.tensor([[True, True]])
+    base = torch.zeros(1, 2, vocab)
+    graft = torch.zeros(1, 2, vocab)
+    graft[0, 0, 5] = 1.0  # position 2 -> true target token 5 (ids[3]) gets MORE mass
+    graft[0, 1, 0] = -8.0  # position 3 -> PAD target (id 0) is heavily penalised; must NOT be scored
+    with_mask = m._score_off_ppl_ratio(base, graft, input_ids, pos, valid, attention_mask=attn)
+    no_mask = m._score_off_ppl_ratio(base, graft, input_ids, pos, valid)
+    b_lp = F.log_softmax(base, dim=-1)
+    g_lp = F.log_softmax(graft, dim=-1)
+    expected = math.exp(float(-g_lp[0, 0, 5] + b_lp[0, 0, 5]))  # only the single non-pad target
+    assert abs(with_mask - expected) < 1e-6
+    assert with_mask < 1.0  # graft improves the only real target
+    assert no_mask > with_mask + 1e-3  # legacy behaviour leaks the pad target into the ratio
+    # every next-token is pad -> nothing to score -> neutral ratio
+    only_pad = m._score_off_ppl_ratio(base, graft, input_ids, torch.tensor([[3, 4]]), valid, attention_mask=attn)
+    assert only_pad == 1.0
+
+
+def test_g6_gemma2_diverged_soft_prompt_control_cannot_grant_h1_beats_sp_3x():
+    m = _load_p3_suite_a_gemma2()
+    # Audit case: control fluency-cond lift -1.61, PPL 1.71x, UFR +0.0174.
+    bad = m.p3_h1_symmetric_verdict(0.0174, -1.61, 1.71, True, float("nan"), wins=5, n_seeds=5)
+    assert bad["h1_beats_sp_3x"] is False
+    assert bad["control_valid"] is False
+    assert not bad["verdict"].startswith("GO")
+    # non-positive lift alone (finite, fluent, not diverged) is also invalid
+    zero = m.p3_h1_symmetric_verdict(0.5, 0.0, 1.0, False, 999999.0, wins=5, n_seeds=5)
+    assert zero["h1_beats_sp_3x"] is False and not zero["verdict"].startswith("GO")
+    # fluency check failed (ppl > 1.15) with positive lift: invalid
+    nonfluent = m.p3_h1_symmetric_verdict(0.9, 0.1, 1.40, False, 9.0, wins=5, n_seeds=5)
+    assert nonfluent["h1_beats_sp_3x"] is False
+    # healthy control: valid, ratio >= 3, 5/5 wins => True / GO
+    ok = m.p3_h1_symmetric_verdict(0.6, 0.15, 1.02, False, 4.0, wins=5, n_seeds=5)
+    assert ok["h1_beats_sp_3x"] is True and ok["verdict"] == "GO (CONFIRMED)"
+    # healthy control but ratio < 3 => not beaten
+    weak = m.p3_h1_symmetric_verdict(0.3, 0.2, 1.02, False, 1.5, wins=5, n_seeds=5)
+    assert weak["h1_beats_sp_3x"] is False
+    # signature must stay compatible with the Gemma-3 helper
+    import inspect
+
+    assert list(inspect.signature(m.p3_h1_symmetric_verdict).parameters)[:5] == [
+        "ufr_lift_mean", "control_lift_mean", "control_ppl_ratio", "control_diverged", "raw_float_ratio",
+    ]
+
+
+def test_g6_gemma2_cross_family_rule_requires_both_auditors_on_same_statistic():
+    m = _load_p3_suite_a_gemma2()
+
+    def t(pf, pp, gf, gp, pc=1.0, gc=1.0):
+        return {
+            "pythia_160m": {"on_full": {"lift_mean": pf, "p_one_sided": pp}, "on_cont": {"lift_mean": 1.0, "p_one_sided": pc}},
+            "gpt2": {"on_full": {"lift_mean": gf, "p_one_sided": gp}, "on_cont": {"lift_mean": 1.0, "p_one_sided": gc}},
+        }
+
+    assert m.p3_h1_cross_family_rule(t(0.5, 0.03, 0.4, 0.06))["ok"] is True
+    # one auditor failing (old OR-over-four-tests rule would pass via any single test)
+    assert m.p3_h1_cross_family_rule(t(0.5, 0.03, 0.4, 0.5, pc=0.01, gc=0.01))["ok"] is False
+    assert m.p3_h1_cross_family_rule(t(0.5, 0.03, -0.1, 0.01))["ok"] is False
+
+
+def test_g7_gemma2_training_counts_skipped_nonfinite_steps():
+    import types
+
+    import torch
+    import torch.nn as nn
+
+    m = _load_p3_suite_a_gemma2()
+    n, k, vocab = 8, 2, 5
+
+    class _Control(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.ones(1))
+
+        def forward(self, h, content_mask):
+            return h * self.w
+
+    class _Cache:
+        batch_size = n
+
+        def slice_batch(self, idx):
+            return types.SimpleNamespace(
+                hidden_at_hook=torch.ones(len(idx), 3, 4), content_mask=torch.ones(len(idx), 3, dtype=torch.bool)
+            )
+
+    class _Runner:
+        calls = 0
+
+        def forward_tail(self, h, sub, position_indices=None, **kw):
+            type(self).calls += 1
+            logits = h.sum(dim=(1, 2)).reshape(-1, 1, 1).expand(-1, k, vocab) * 0.01
+            if type(self).calls in (1, 3):  # inject non-finite logits at steps 0 and 2
+                logits = logits + float("nan")
+            return types.SimpleNamespace(logits=logits)
+
+    pack = {
+        "cache": _Cache(),
+        "pred_pos": torch.zeros(n, k, dtype=torch.long),
+        "pred_valid": torch.ones(n, k, dtype=torch.bool),
+        "target_ids": torch.zeros(n, k, dtype=torch.long),
+    }
+    ctl = _Control()
+    res = m.train_unconstrained_soft_prompt(ctl, _Runner(), pack, steps=6, batch_size=4, seed=1)
+    assert res["skipped_steps"] == 2
+    assert torch.isfinite(ctl.w).all()  # skipped steps never touched the parameters
+    assert res["init_ce"] == res["init_ce"] and res["final_ce"] == res["final_ce"]  # finite (not NaN)
+
+
+def test_g2_gemma2_run_fingerprint_changes_with_hparams_config_commit_and_version():
+    m = _load_p3_suite_a_gemma2()
+    base = m.compute_run_fingerprint({"a": 1}, {"baseline_steps": 45}, git_commit="abc")
+    assert base == m.compute_run_fingerprint({"a": 1}, {"baseline_steps": 45}, git_commit="abc")
+    assert base != m.compute_run_fingerprint({"a": 1}, {"baseline_steps": 100}, git_commit="abc")
+    assert base != m.compute_run_fingerprint({"a": 2}, {"baseline_steps": 45}, git_commit="abc")
+    assert base != m.compute_run_fingerprint({"a": 1}, {"baseline_steps": 45}, git_commit="def")
+    assert base != m.compute_run_fingerprint({"a": 1}, {"baseline_steps": 45}, git_commit="abc", script_version="v2")
+    assert m._resolve_opt(None, 100, 45, int) == (100, "yaml")
+    assert m._resolve_opt(None, None, 45, int) == (45, "default")
+    assert m._resolve_opt(7, 100, 45, int) == (7, "cli")
+
+
+# ===========================================================================
+# 12. ROUND-2 AUDIT: Paper 4 scripts regression tests (F2 CLI / F6 / F7 / F10)
+# ===========================================================================
+
+"""Regression tests for the P4 scripts fixes (F2 CLI, F6, F7, F10). Plain pytest functions.
+
+Merge into llm_efe_picbreeder/tests/test_p4_plasticity.py (or a sibling file). They only need
+CPU torch; no model or SAE downloads.
+"""
+
+import importlib.util
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+_SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def _load_p4_script(name: str):
+    path = _SCRIPTS / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_p4script_{name}", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# F7: resume fingerprints
+# ---------------------------------------------------------------------------
+
+
+def test_diag_fingerprint_deterministic_and_sensitive():
+    diag = _load_p4_script("run_p4_plasticity_diag")
+    cfg = {"steps_per_task": 50, "gen_max_new_tokens": 48, "multilayer_sites": [13, 17, 22]}
+    fp = diag.compute_run_fingerprint(cfg, 42)
+    assert fp == diag.compute_run_fingerprint(dict(reversed(list(cfg.items()))), 42)  # key order irrelevant
+    assert len(fp) == 64
+    assert fp != diag.compute_run_fingerprint({**cfg, "steps_per_task": 51}, 42)
+    assert fp != diag.compute_run_fingerprint(cfg, 43)
+    assert fp != diag.compute_run_fingerprint(cfg, 42, version="other_version")
+
+
+def test_diag_fingerprint_mismatch_forces_recompute():
+    diag = _load_p4_script("run_p4_plasticity_diag")
+    fp = diag.compute_run_fingerprint({"a": 1}, 42)
+    assert diag.fingerprint_matches({"run_fingerprint": fp, "summary": {}}, fp)
+    assert not diag.fingerprint_matches({"summary": {}}, fp)  # legacy cache without fingerprint
+    assert not diag.fingerprint_matches({"run_fingerprint": "deadbeef"}, fp)
+    assert not diag.fingerprint_matches(None, fp)
+    assert not diag.fingerprint_matches([fp], fp)
+
+
+def test_diag_blind_audit_fingerprint_tracks_generations():
+    diag = _load_p4_script("run_p4_plasticity_diag")
+    run_fp = diag.compute_run_fingerprint({"x": 1}, 42)
+    ver = diag.DIAG_FINGERPRINT_VERSION + "_blind_audit"
+    a = diag.compute_run_fingerprint({"run": run_fp, "samples": {"arm": ["one"]}}, 42, version=ver)
+    b = diag.compute_run_fingerprint({"run": run_fp, "samples": {"arm": ["two"]}}, 42, version=ver)
+    assert a != b  # re-running one arm changes its samples and must invalidate the cached audit
+
+
+# ---------------------------------------------------------------------------
+# F6: diag script hygiene
+# ---------------------------------------------------------------------------
+
+
+def test_diag_uses_shared_lib_and_is_marked_superseded():
+    diag = _load_p4_script("run_p4_plasticity_diag")
+    from llm_efe_picbreeder.plasticity import dark_matter_audit as dma
+
+    assert diag.SafeTailEvaluator is dma.SafeTailEvaluator  # no private copy
+    assert diag._shared_compute_dark_matter_audit is dma.compute_dark_matter_audit
+    src = (_SCRIPTS / "run_p4_plasticity_diag.py").read_text(encoding="utf-8")
+    assert "class SafeTailEvaluator" not in src
+    assert "torch.linalg.qr" not in src.split("def compute_orth_leak_against_basis")[0].split("def compute_dark_matter_audit")[-1]
+    assert "Pre-Audit Verbatim-Split Diagnostic" in diag.__doc__
+    assert diag.SUPERSEDED_TITLE == "Pre-Audit Verbatim-Split Diagnostic (Superseded)"
+    assert "\u2014" not in src
+
+
+def test_diag_pair_hash_distinguishes_continuations():
+    diag = _load_p4_script("run_p4_plasticity_diag")
+    assert diag._pair_hash("The capital of France is", " Paris") == diag._pair_hash("the capital  of france is", "paris ")
+    assert diag._pair_hash("The capital of France is", " Paris") != diag._pair_hash("The capital of France is", " Lyon")
+
+
+def test_diag_refuses_pre_fix_p3_reference_without_flag(monkeypatch):
+    diag = _load_p4_script("run_p4_plasticity_diag")
+    monkeypatch.setattr(sys, "argv", ["run_p4_plasticity_diag.py"])
+    with pytest.raises(SystemExit) as ei:
+        diag.main()
+    assert "Superseded" in str(ei.value)
+
+
+# ---------------------------------------------------------------------------
+# F10: natural-threshold dormancy gate in preflight
+# ---------------------------------------------------------------------------
+
+
+class _FakeRouter:
+    def __init__(self, taus, active: bool, d: int = 4):
+        self.task_taus = torch.tensor(taus, dtype=torch.float32)
+        self._active = active
+        self.d_model = d
+
+    def route(self, h, *, top1_only=True):
+        lead = h.shape[:-1]
+        n = int(self.task_taus.numel())
+        act = torch.full(lead, self._active, dtype=torch.bool)
+        gates = torch.where(act.unsqueeze(-1), torch.full((*lead, n), 0.5), torch.zeros((*lead, n)))
+        z = torch.zeros((*lead, n))
+        return SimpleNamespace(
+            gate_weights=gates,
+            active_mask=act,
+            best_task_idx=torch.where(act, torch.zeros(lead, dtype=torch.long), torch.full(lead, -1)),
+            best_task_gate=gates.max(dim=-1, keepdim=True).values,
+            raw_scores=z,
+            excess_z=z,
+        )
+
+
+class _FakeSafeEval:
+    def __init__(self, shift: float = 0.0):
+        self.shift = shift
+        self.calls: list[dict] = []
+
+    def forward_tail_safe(self, h, cache, **kw):
+        self.calls.append(kw)
+        base = cache.base_logits
+        return SimpleNamespace(logits=base + self.shift * (h.float().sum() - cache.hidden_at_hook.float().sum()))
+
+
+def _fake_cache(b=2, s=3, d=4, v=5, k=4):
+    g = torch.Generator().manual_seed(0)
+    return SimpleNamespace(
+        hidden_at_hook=torch.randn(b, s, d, generator=g),
+        content_mask=torch.tensor([[True, True, False], [True, True, True]]),
+        base_logits=torch.randn(b, k, v, generator=g),
+        valid_last_k_mask=torch.ones(b, k, dtype=torch.bool),
+    )
+
+
+def test_preflight_natural_dormancy_uses_real_taus_and_passes_when_dormant():
+    pre = _load_p4_script("run_p4_phase0_preflight")
+    cache = _fake_cache()
+    router = _FakeRouter([0.37, 0.52], active=False)
+    taus_before = router.task_taus.clone()
+    graft = lambda h, cm: h  # dormant graft: exact identity
+    se = _FakeSafeEval()
+    rep = pre.natural_dormancy_check(graft, router, cache, se, tag="t")
+    assert rep["forced_taus"] is False
+    assert rep["calibrated_taus"] == pytest.approx([0.37, 0.52])
+    assert torch.equal(router.task_taus, taus_before)  # never overwritten
+    assert rep["gate_max"] == 0.0 and rep["active_tokens"] == 0 and rep["edit_abs_max"] == 0.0
+    assert rep["gate_bitwise_zero"] is True and rep["mean_kl"] == 0.0 and rep["dormant_pass"] is True
+    assert se.calls and se.calls[0]["force_consensus"] is True  # benchmark eval path
+
+
+def test_preflight_natural_dormancy_fails_when_router_leaks_on_offtopic_text():
+    pre = _load_p4_script("run_p4_phase0_preflight")
+    cache = _fake_cache()
+    router = _FakeRouter([0.37], active=True)
+    graft = lambda h, cm: h + 1e-3 * cm.unsqueeze(-1).to(h.dtype)
+    rep = pre.natural_dormancy_check(graft, router, cache, _FakeSafeEval(shift=1.0), tag="t")
+    assert rep["active_tokens"] == int(cache.content_mask.sum())
+    assert rep["gate_max"] > 0.0
+    assert rep["gate_bitwise_zero"] is False
+    assert rep["dormant_pass"] is False  # a leaking router is reported, not masked by forcing taus
+
+
+def test_preflight_does_not_force_taus_to_make_dormancy_pass():
+    src = (_SCRIPTS / "run_p4_phase0_preflight.py").read_text(encoding="utf-8")
+    assert "task_taus.fill_" not in src
+    assert "1e6" not in src
+    assert "natural_dormancy" in src and "multilayer_safe_path_max_diff" in src
+
+
+# ---------------------------------------------------------------------------
+# F2 CLI: consensus flags on the gemma wrappers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["run_p4_all_gemma2", "run_p4_all_gemma3"])
+def test_wrapper_consensus_flags_validated_and_forwarded(name):
+    mod = _load_p4_script(name)
+    # no flags: argv forwarded untouched
+    assert mod.prepare_argv(["--suite", "c1"]) == ["--suite", "c1"]
+    # verify seed must be one of the requested seeds
+    with pytest.raises(SystemExit):
+        mod.prepare_argv(["--seeds", "1", "2", "--verify-consensus-seed", "3"])
+    supported = mod.build_p4_arg_parser(mod.DEFAULT_CONFIG, "x")._option_string_actions
+    argv = ["--force-consensus-evals", "--verify-consensus-seed", "1", "--seeds", "1", "2"]
+    if "--force-consensus-evals" in supported and "--verify-consensus-seed" in supported:
+        assert mod.prepare_argv(argv) == argv  # forwarded unchanged to run_p4_cli
+    else:
+        with pytest.raises(SystemExit):  # stale runner must not silently ignore a verification request
+            mod.prepare_argv(argv)
+
+
+def test_diag_dark_matter_adapter_delegates_to_shared_audit_and_keeps_report_keys():
+    diag = _load_p4_script("run_p4_plasticity_diag")
+    dm, n_atoms, n_tasks = 16, 64, 3
+    g = torch.Generator().manual_seed(0)
+
+    class _FakeSAE:
+        d_model = dm
+        apply_b_dec_to_input = False
+        W_dec = torch.nn.functional.normalize(torch.randn(n_atoms, dm, generator=g), dim=-1)
+
+        @property
+        def d_sae(self):
+            return n_atoms
+
+        def reconstruct(self, h):
+            a = torch.relu(h @ self.W_dec.T - 0.5)
+            return a, a @ self.W_dec
+
+        def preprocess_input(self, h):
+            return h
+
+    class _Bank:
+        def forward_delta(self, h, cm, **kw):
+            return 0.1 * torch.ones_like(h) * cm.unsqueeze(-1)
+
+    packs = [
+        {
+            "cache": SimpleNamespace(content_mask=torch.ones(4, 6, dtype=torch.bool)),
+            "h_layers": {17: torch.randn(4, 6, dm, generator=g)},
+            "pp": torch.randint(0, 6, (4, 4), generator=g),
+            "pv": torch.ones(4, 4, dtype=torch.bool),
+        }
+        for _ in range(n_tasks)
+    ]
+    atoms = {17: {t: {m: torch.randn(min(m, 16), dm, generator=g) for m in (8, 16, 64, 256)} for t in range(n_tasks)}}
+    out = diag.compute_dark_matter_audit({17: _FakeSAE()}, atoms, {17: _Bank()}, packs)
+    prim = out["primary"]
+    for k in (
+        "mean_rel_edit_norm", "proj_frac_m8", "proj_frac_m16", "proj_frac_m64", "proj_frac_m256",
+        "dark_matter_outside_m256", "proj_frac_active_sae_support", "dark_matter_outside_active_sae",
+        "sae_delta_recon_ratio", "sae_dark_matter_ratio_base", "sae_dark_matter_ratio_grafted", "sae_dark_matter_delta",
+    ):
+        assert k in prim
+    assert prim["dark_matter_outside_m256"] == pytest.approx(1.0 - prim["proj_frac_m256"])
+    assert 0.0 <= prim["proj_frac_m64"] <= 1.0

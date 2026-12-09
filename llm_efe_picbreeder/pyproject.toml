@@ -13,6 +13,8 @@ dependencies = [
     "transformers>=4.56,!=4.57.2",
     "safetensors>=0.4",
     "huggingface_hub>=0.25",
+    "datasets>=2.18",
+    "matplotlib>=3.8",
     "numpy>=1.26",
     "pyyaml>=6.0",
     "efe-picbreeder",

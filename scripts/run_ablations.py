@@ -213,26 +213,42 @@ def _count_unique_archived_genomes(lineage_path: Path) -> float:
 
 
 def _exact_paired_sign_flip_pvalues(diffs: np.ndarray) -> dict[str, float]:
-    """Exact paired sign-flip permutation p-values over all ``2^n`` sign flips."""
-    n = int(diffs.size)
+    """Exact paired sign-flip permutation p-values over all ``2^n`` sign flips.
+
+    C5: Returns ``float('nan')`` p-values if any input is non-finite (never p=0.0),
+    and always reports ``n_valid``.
+    """
+    d = np.asarray(diffs, dtype=np.float64).reshape(-1)
+    n = int(d.size)
+    n_valid = int(np.isfinite(d).sum())
     if n == 0:
         return {
             "two_sided": 1.0,
             "one_sided_a_gt_b": 1.0,
             "one_sided_a_lt_b": 1.0,
             "num_flips": 0,
+            "n_valid": 0,
         }
-    t_obs = float(np.mean(diffs))
-    if np.all(np.abs(diffs) <= 1e-15):
+    if n_valid < n:
+        return {
+            "two_sided": float("nan"),
+            "one_sided_a_gt_b": float("nan"),
+            "one_sided_a_lt_b": float("nan"),
+            "num_flips": 0,
+            "n_valid": n_valid,
+        }
+    t_obs = float(np.mean(d))
+    if np.all(np.abs(d) <= 1e-15):
         return {
             "two_sided": 1.0,
             "one_sided_a_gt_b": 1.0,
             "one_sided_a_lt_b": 1.0,
             "num_flips": int(1 << n),
+            "n_valid": n_valid,
         }
 
     signs = np.array(list(itertools.product((-1.0, 1.0), repeat=n)), dtype=np.float64)
-    perm_means = (signs * diffs[None, :]).mean(axis=1)
+    perm_means = (signs * d[None, :]).mean(axis=1)
     num_flips = int(perm_means.size)
     tol = 1e-15
     p_two = float(np.sum(np.abs(perm_means) >= abs(t_obs) - tol) / num_flips)
@@ -243,6 +259,7 @@ def _exact_paired_sign_flip_pvalues(diffs: np.ndarray) -> dict[str, float]:
         "one_sided_a_gt_b": p_gt,
         "one_sided_a_lt_b": p_lt,
         "num_flips": num_flips,
+        "n_valid": n_valid,
     }
 
 
@@ -871,8 +888,33 @@ def run_ablations(
             uniform_dino_path = run_dir / "uniform_dinov2_archive.json"
             lineage_fig_path = figures_dir / f"lineage_{regime_name}_seed{seed}.png"
 
+            import hashlib as _hashlib
+
+            fp_path = run_dir / "run_fingerprint.json"
+            run_fp = _hashlib.sha256(
+                json.dumps(
+                    {
+                        "regime": regime_name,
+                        "seed": int(seed),
+                        "generations": int(generations),
+                        "config": cfg.to_dict(),
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()
+            fp_matches = False
+            if fp_path.exists():
+                try:
+                    fp_matches = (
+                        json.loads(fp_path.read_text(encoding="utf-8")).get("config_fingerprint")
+                        == run_fp
+                    )
+                except Exception:
+                    fp_matches = False
+
             already_done = (
                 resume
+                and fp_matches
                 and metrics_path.exists()
                 and ckpt_path.exists()
                 and len(_load_jsonl(metrics_path)) >= generations
@@ -984,6 +1026,10 @@ def run_ablations(
                             )
 
                 runner.run(verbose=True, on_generation_end=_on_gen)
+                fp_path.write_text(
+                    json.dumps({"config_fingerprint": run_fp}, indent=2),
+                    encoding="utf-8",
+                )
                 metrics_hist = runner.logger.load_metrics()[:generations]
                 run_wall = time.perf_counter() - t_run0
                 completed_fresh += 1

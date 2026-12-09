@@ -623,8 +623,40 @@ class CachedTailRunner:
                 captured = h
         return h, captured
 
-    def project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """Apply final RMSNorm/LayerNorm + ``lm_head`` + optional Gemma-2 logit softcapping."""
+    def _fp32_head_params(self) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Lazily cached FP32 copies of ``lm_head`` weight/bias (G10; ~V*d*4 bytes, allocated only on first use)."""
+        cache = getattr(self, "_fp32_head_cache", None)
+        w_src = self.model.lm_head.weight
+        if cache is None or cache[2] is not w_src:
+            b_src = self.model.lm_head.bias
+            cache = (
+                w_src.detach().float().contiguous(),
+                b_src.detach().float().contiguous() if b_src is not None else None,
+                w_src,
+            )
+            self._fp32_head_cache = cache
+        return cache[0], cache[1]
+
+    def project_logits(self, hidden: torch.Tensor, *, fp32_head: bool = False) -> torch.Tensor:
+        """Apply final RMSNorm/LayerNorm + ``lm_head`` + optional Gemma-2 logit softcapping.
+
+        ``fp32_head=True`` (add-only, default False): run the final norm on an FP32 input and the ``lm_head`` matmul
+        + softcap in FP32, so KL values at the 1e-4 scale are not floored by BF16 logit rounding (audit G10).
+        """
+        if fp32_head:
+            h32 = hidden.float()
+            try:
+                normed = self._final_norm(h32)
+            except RuntimeError:  # norm params in a different dtype (e.g. LayerNorm): fall back to model-dtype norm
+                normed = self._final_norm(hidden)
+            normed = normed.float()
+            w32, b32 = self._fp32_head_params()
+            logits = F.linear(normed, w32, b32)
+            softcap = self.final_logit_softcapping
+            if softcap is not None and float(softcap) > 0.0:
+                sc = float(softcap)
+                logits = torch.tanh(logits / sc) * sc
+            return logits
         normed = self._final_norm(hidden)
         logits = self.model.lm_head(normed)
         softcap = self.final_logit_softcapping
@@ -780,6 +812,7 @@ class CachedTailRunner:
         position_indices: torch.Tensor | None = None,
         return_layer_idx: int | None = None,
         return_final_hidden: bool = False,
+        fp32_head: bool = False,
     ) -> TailForwardOutput:
         """Run frozen tail blocks ``[num_prefix_layers .. L-1]`` + norm + (sliced) ``lm_head``.
 
@@ -843,7 +876,7 @@ class CachedTailRunner:
         else:
             h_for_head = tail_hidden
 
-        logits = self.project_logits(h_for_head)
+        logits = self.project_logits(h_for_head, fp32_head=bool(fp32_head))
         return TailForwardOutput(
             logits=logits,
             deeper_hidden=deeper_h,

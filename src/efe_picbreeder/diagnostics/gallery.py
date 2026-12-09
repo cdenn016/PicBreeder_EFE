@@ -306,25 +306,39 @@ def trace_best_phylogenetic_chain(
         if rec.genome_id not in by_id or rec.bald_score > by_id[rec.genome_id].bald_score:
             by_id[rec.genome_id] = rec
 
-    # Memoized longest-ancestry-chain DP over the DAG (parent_id -> child_id)
-    memo: dict[int, list[int]] = {}
-
-    def _best_chain_to(gid: int) -> list[int]:
-        if gid in memo:
-            return memo[gid]
+    # Iterative longest-ancestry-chain DP over the DAG (parent_id -> child_id)
+    # B3: Processes nodes in ascending generation order with O(N) backpointers (no RecursionError).
+    chain_len: dict[int, int] = {}
+    best_parent: dict[int, int | None] = {}
+    root_of: dict[int, int] = {}
+    ordered_gids = sorted(by_id.keys(), key=lambda g: (by_id[g].gen, g))
+    for gid in ordered_gids:
         rec = by_id[gid]
-        best_prefix: list[int] = []
+        best_pid: int | None = None
         best_key: tuple[int, float] = (-1, -1e9)
         for pid in rec.parent_ids:
-            if pid in by_id and by_id[pid].gen < rec.gen:
-                prefix = _best_chain_to(pid)
-                key = (len(prefix), by_id[pid].bald_score + 0.02 * by_id[pid].num_nodes)
+            if pid in chain_len and by_id[pid].gen < rec.gen:
+                key = (chain_len[pid], by_id[pid].bald_score + 0.02 * by_id[pid].num_nodes)
                 if key > best_key:
                     best_key = key
-                    best_prefix = prefix
-        chain = best_prefix + [gid]
-        memo[gid] = chain
-        return chain
+                    best_pid = pid
+        if best_pid is None:
+            chain_len[gid] = 1
+            best_parent[gid] = None
+            root_of[gid] = gid
+        else:
+            chain_len[gid] = chain_len[best_pid] + 1
+            best_parent[gid] = best_pid
+            root_of[gid] = root_of[best_pid]
+
+    def _best_chain_to(gid: int) -> list[int]:
+        path: list[int] = []
+        cur: int | None = gid
+        while cur is not None:
+            path.append(cur)
+            cur = best_parent.get(cur)
+        path.reverse()
+        return path
 
     max_gen = max(r.gen for r in by_id.values())
     # Evaluate all late-generation candidates (prefer final generation, fall back to near-final)
@@ -332,20 +346,20 @@ def trace_best_phylogenetic_chain(
     if not candidates:
         candidates = list(by_id.values())
 
-    best_chain_ids: list[int] = []
+    best_cand_id: int | None = None
     best_score: tuple[int, int, float] = (-1, -1, -1e9)
     for cand in candidates:
-        chain_ids = _best_chain_to(cand.genome_id)
-        root = by_id[chain_ids[0]]
+        root = by_id[root_of[cand.genome_id]]
         span = cand.gen - root.gen
         # Prefer chains that reach Gen 0 & final gen, with strong structural growth & BALD
         reaches_both = int(root.gen == 0 and cand.gen == max_gen)
         complexity_gain = (cand.num_nodes - root.num_nodes) + 0.25 * (cand.num_conns - root.num_conns)
-        quality = complexity_gain + 12.0 * cand.bald_score + 0.05 * len(chain_ids)
+        quality = complexity_gain + 12.0 * cand.bald_score + 0.05 * chain_len[cand.genome_id]
         score = (reaches_both, span, quality)
         if score > best_score:
             best_score = score
-            best_chain_ids = chain_ids
+            best_cand_id = cand.genome_id
+    best_chain_ids: list[int] = _best_chain_to(best_cand_id) if best_cand_id is not None else []
 
     full_chain = [by_id[gid] for gid in best_chain_ids]
     if len(full_chain) <= num_stones:
@@ -570,20 +584,24 @@ def _compute_tree_y_layout(
             tree.add_edge(valid_parents[0], gid)
 
     # Sort roots by subtree size (largest clades near center/well-distributed)
+    # B3: Iterative post-order traversal (no RecursionError at depth > 1000).
     roots = [n for n in tree.nodes if tree.in_degree(n) == 0]
     subtree_size: dict[int, int] = {}
 
-    def _calc_size(u: int) -> int:
-        children = list(tree.successors(u))
-        if not children:
-            subtree_size[u] = 1
-            return 1
-        total = sum(_calc_size(c) for c in children)
-        subtree_size[u] = max(1, total)
-        return subtree_size[u]
-
     for r in roots:
-        _calc_size(r)
+        stack: list[tuple[int, bool]] = [(r, False)]
+        while stack:
+            u, expanded = stack.pop()
+            if expanded:
+                children = list(tree.successors(u))
+                if not children:
+                    subtree_size[u] = 1
+                else:
+                    subtree_size[u] = max(1, sum(subtree_size[c] for c in children))
+            else:
+                stack.append((u, True))
+                for c in tree.successors(u):
+                    stack.append((c, False))
 
     # Order roots so large surviving clades are centered and smaller ones alternate around them
     roots.sort(key=lambda r: (-subtree_size[r], records_by_id[r].gen, r))
@@ -604,26 +622,29 @@ def _compute_tree_y_layout(
     ordered_roots = _alternate_order(roots)
 
     y_pos: dict[int, float] = {}
-    leaf_cursor = [0.0]
+    leaf_cursor = 0.0
 
-    def _assign_y(u: int) -> float:
-        children = sorted(
-            tree.successors(u),
-            key=lambda c: (-subtree_size[c], records_by_id[c].species_id, c),
-        )
-        if not children:
-            y = leaf_cursor[0]
-            leaf_cursor[0] += 1.0
-            y_pos[u] = y
-            return y
-        balanced_children = _alternate_order(children)
-        child_ys = [_assign_y(c) for c in balanced_children]
-        y = 0.5 * (min(child_ys) + max(child_ys))
-        y_pos[u] = y
-        return y
-
+    # B3: Iterative post-order y-coordinate assignment preserving exact left-to-right leaf order.
     for r in ordered_roots:
-        _assign_y(r)
+        stack_y: list[tuple[int, list[int] | None]] = [(r, None)]
+        while stack_y:
+            u, balanced_children = stack_y.pop()
+            if balanced_children is not None:
+                child_ys = [y_pos[c] for c in balanced_children]
+                y_pos[u] = 0.5 * (min(child_ys) + max(child_ys))
+            else:
+                children = sorted(
+                    tree.successors(u),
+                    key=lambda c: (-subtree_size[c], records_by_id[c].species_id, c),
+                )
+                if not children:
+                    y_pos[u] = leaf_cursor
+                    leaf_cursor += 1.0
+                else:
+                    balanced = _alternate_order(children)
+                    stack_y.append((u, balanced))
+                    for c in reversed(balanced):
+                        stack_y.append((c, None))
 
     min_y = min(y_pos.values(), default=0.0)
     max_y = max(y_pos.values(), default=1.0)

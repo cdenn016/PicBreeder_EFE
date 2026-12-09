@@ -436,12 +436,23 @@ def _score_off_ppl_ratio(
     input_ids: torch.Tensor,
     pos_indices: torch.Tensor,
     valid_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
 ) -> float:
+    """Off-topic PPL ratio over valid next-token targets (G9: a pad target is never scored).
+
+    ``attention_mask`` (B, S): when given, a position is scored only if the token at ``pos + 1`` is non-pad
+    (mirrors ``grafting/atom_curator.py`` LG-07 fix), so rows shorter than the batch max do not score ``<pad>``.
+    """
     b_lp = F.log_softmax(base_logits.detach().float(), dim=-1)
     g_lp = F.log_softmax(graft_logits.detach().float(), dim=-1)
     seq_len = int(input_ids.shape[1])
+    pos_indices = pos_indices.to(device=g_lp.device, dtype=torch.long)
+    valid_mask = valid_mask.to(device=g_lp.device, dtype=torch.bool)
     next_pos = (pos_indices + 1).clamp(max=seq_len - 1)
     has_next = valid_mask & (pos_indices + 1 < seq_len)
+    if attention_mask is not None:
+        next_attn = torch.gather(attention_mask.to(device=g_lp.device).bool(), dim=1, index=next_pos)
+        has_next = has_next & next_attn
     if not bool(has_next.any().item()):
         return 1.0
     tgt = torch.gather(input_ids.to(g_lp.device), dim=1, index=next_pos.to(g_lp.device)).unsqueeze(-1)
@@ -1295,6 +1306,26 @@ def evolve_suite_a_neat_arm(
 # ---------------------------------------------------------------------------
 
 
+def _skip_nonfinite_step(
+    opt: torch.optim.Optimizer,
+    sched: Any,
+    loss: torch.Tensor | None,
+    grad_norm: torch.Tensor | None,
+) -> bool:
+    """G7/G16: single shared non-finite guard. Returns True (caller counts ``skipped_steps`` and ``continue``s) when the
+    loss or the clipped gradient norm is non-finite; grads are cleared and the LR schedule still advances."""
+    bad = False
+    if loss is not None and not bool(torch.isfinite(loss.detach()).all().item()):
+        bad = True
+    if grad_norm is not None and not bool(torch.isfinite(torch.as_tensor(grad_norm).detach()).all().item()):
+        bad = True
+    if bad:
+        opt.zero_grad(set_to_none=True)
+        if sched is not None:
+            sched.step()
+    return bad
+
+
 def train_dense_mlp_adapter(
     adapter: DenseMLPResidualAdapter,
     runner: CachedTailRunner,
@@ -1330,6 +1361,8 @@ def train_dense_mlp_adapter(
 
     init_ce = 0.0
     final_ce = 0.0
+    skipped_steps = 0
+    ce_seen = False
     for st in range(int(steps)):
         idx = torch.randperm(n_tr, generator=gen)[: min(int(batch_size), n_tr)]
         sub = cache.slice_batch(idx)
@@ -1346,16 +1379,23 @@ def train_dense_mlp_adapter(
         off_ex = F.relu(f_off.abs() - 0.11) * off_cache.content_mask.unsqueeze(-1).float()
         loss_d_tail = (off_ex.amax(dim=(0, 1)) ** 2).mean()
         loss = loss_ce + float(lambda_dorm) * (loss_d_mean + 0.35 * loss_d_tail)
+        if _skip_nonfinite_step(opt, sched, loss, None):
+            skipped_steps += 1
+            continue
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(adapter.parameters(), max_norm=2.0)
+        gnorm = torch.nn.utils.clip_grad_norm_(adapter.parameters(), max_norm=2.0)
+        if _skip_nonfinite_step(opt, sched, None, gnorm):
+            skipped_steps += 1
+            continue
         opt.step()
         sched.step()
-        if st == 0:
+        if not ce_seen:
             init_ce = float(loss_ce.item())
+            ce_seen = True
         final_ce = float(loss_ce.item())
 
     adapter.cap.leaky_ste_eps = 0.0  # Exact Theorem 2 C^1 deadzone at evaluation!
-    return {"init_ce": init_ce, "final_ce": final_ce, "wall_time_s": float(time.perf_counter() - t0)}
+    return {"init_ce": init_ce, "final_ce": final_ce, "skipped_steps": int(skipped_steps), "wall_time_s": float(time.perf_counter() - t0)}
 
 
 def train_loreft_adapter(
@@ -1388,6 +1428,8 @@ def train_loreft_adapter(
 
     init_ce = 0.0
     final_ce = 0.0
+    skipped_steps = 0
+    ce_seen = False
     for st in range(int(steps)):
         idx = torch.randperm(n_tr, generator=gen)[: min(int(batch_size), n_tr)]
         sub = cache.slice_batch(idx)
@@ -1407,15 +1449,37 @@ def train_loreft_adapter(
         loss_kl = compute_off_topic_kl_reg(o_sub.base_log_probs, out_off.logits, o_sub.valid_last_k_mask)
 
         loss = loss_ce + float(lambda_off_kl) * loss_kl
+        if _skip_nonfinite_step(opt, sched, loss, None):
+            skipped_steps += 1
+            continue
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(adapter.parameters(), max_norm=2.0)
+        gnorm = torch.nn.utils.clip_grad_norm_(adapter.parameters(), max_norm=2.0)
+        if _skip_nonfinite_step(opt, sched, None, gnorm):
+            skipped_steps += 1
+            continue
         opt.step()
         sched.step()
-        if st == 0:
+        if not ce_seen:
             init_ce = float(loss_ce.item())
+            ce_seen = True
         final_ce = float(loss_ce.item())
 
-    return {"init_ce": init_ce, "final_ce": final_ce, "wall_time_s": float(time.perf_counter() - t0)}
+    return {"init_ce": init_ce, "final_ce": final_ce, "skipped_steps": int(skipped_steps), "wall_time_s": float(time.perf_counter() - t0)}
+
+
+# G6: the P3-H1 soft-prompt control recipe is ONE documented constant, logged into summary.json / the report.
+# Gemma-2 (this script): lr 0.08, init_scale 0.10, steps = ``--baseline-steps`` (45 in the README run), clip 5.0.
+# Gemma-3 (run_p3_suite_a_gemma3.py) trains the same control with lr 0.15, init_scale 0.5, 30 steps, clip 2.0.
+# The recipes intentionally differ between the two families (no behaviour change here); the P3-H1 verdict rule
+# (``p3_h1_symmetric_verdict``) is the only thing that is shared and symmetric.
+SOFT_PROMPT_CONTROL_RECIPE: dict[str, Any] = {
+    "lr": 0.08,
+    "init_scale": 0.10,
+    "steps": 45,  # reference/default; run_single_seed trains for ``baseline_steps`` (== 45 by default)
+    "clip": 5.0,
+    "hidden_dim": 32,
+    "gemma3_recipe_for_reference": {"lr": 0.15, "init_scale": 0.5, "steps": 30, "clip": 2.0},
+}
 
 
 def train_unconstrained_soft_prompt(
@@ -1423,9 +1487,10 @@ def train_unconstrained_soft_prompt(
     runner: CachedTailRunner,
     train_pack: dict[str, Any],
     *,
-    steps: int = 60,
+    steps: int = int(SOFT_PROMPT_CONTROL_RECIPE["steps"]),
     batch_size: int = 16,
-    lr: float = 0.08,
+    lr: float = float(SOFT_PROMPT_CONTROL_RECIPE["lr"]),
+    clip: float = float(SOFT_PROMPT_CONTROL_RECIPE["clip"]),
     seed: int = 42,
 ) -> dict[str, float]:
     """Train UnconstrainedSoftPromptControl (P3-H1 negative control: pure CE, NO span/cap/KL reg)."""
@@ -1440,6 +1505,8 @@ def train_unconstrained_soft_prompt(
     opt = torch.optim.Adam(control.parameters(), lr=float(lr))
     init_ce = 0.0
     final_ce = 0.0
+    skipped_steps = 0
+    ce_seen = False
     for st in range(int(steps)):
         idx = torch.randperm(n_tr, generator=gen)[: min(int(batch_size), n_tr)]
         sub = cache.slice_batch(idx)
@@ -1450,14 +1517,26 @@ def train_unconstrained_soft_prompt(
         ce = F.cross_entropy(lg.reshape(-1, lg.shape[-1]), tgt[idx].reshape(-1), reduction="none").reshape_as(tgt[idx])
         m = pval[idx].float()
         loss_ce = (ce * m).sum() / m.sum().clamp_min(1.0)
+        if _skip_nonfinite_step(opt, None, loss_ce, None):
+            skipped_steps += 1
+            continue
         loss_ce.backward()
-        torch.nn.utils.clip_grad_norm_(control.parameters(), max_norm=5.0)
+        gnorm = torch.nn.utils.clip_grad_norm_(control.parameters(), max_norm=float(clip))
+        if _skip_nonfinite_step(opt, None, None, gnorm):
+            skipped_steps += 1
+            continue
         opt.step()
-        if st == 0:
+        if not ce_seen:
             init_ce = float(loss_ce.item())
+            ce_seen = True
         final_ce = float(loss_ce.item())
 
-    return {"init_ce": init_ce, "final_ce": final_ce, "wall_time_s": float(time.perf_counter() - t0)}
+    return {
+        "init_ce": init_ce,
+        "final_ce": final_ce,
+        "skipped_steps": int(skipped_steps),
+        "wall_time_s": float(time.perf_counter() - t0),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1633,8 +1712,12 @@ def evaluate_arm_uniform(
     raw_lift = float(m_test["mean_logprob_lift"])
     if p_nat_test <= 1e-9 and ppl_ratio_on <= 1.15:
         fluency_cond_lift = raw_lift
-    else:
+    elif raw_lift > 0.0:
         fluency_cond_lift = raw_lift * math.exp(-5.0 * max(0.0, ppl_ratio_on - 1.15) - 2.0 * p_nat_test)
+    else:
+        # G6: a non-fluent arm with non-positive lift must NOT have its (negative) lift shrunk toward 0 by the
+        # fluency penalty (the old multiplicative rule made a diverged control look neutral); keep it raw.
+        fluency_cond_lift = raw_lift
 
     # 2. A-Comp (32 strictly held-out: 16 dual-skill + 16 metaphor decoys)
     comp_pack = packs["a_comp"]
@@ -1721,6 +1804,7 @@ def evaluate_arm_uniform(
                 off_wiki_pack["cache"].input_ids,
                 off_wiki_pack["cache"].valid_last_k_indices,
                 off_wiki_pack["cache"].valid_last_k_mask,
+                attention_mask=off_wiki_pack["cache"].attention_mask,
             )
             wiki_kls.append(float(kw["mean_kl"]))
             wiki_ppls.append(float(pw))
@@ -1751,6 +1835,7 @@ def evaluate_arm_uniform(
             off_wiki_pack["cache"].input_ids,
             off_wiki_pack["cache"].valid_last_k_indices,
             off_wiki_pack["cache"].valid_last_k_mask,
+            attention_mask=off_wiki_pack["cache"].attention_mask,
         )
         ru = _forward_graft_in_chunks(runner, off_unrel_pack, _make_apply_fn(), is_off_topic=True)
         ku = compute_kl_divergence(
@@ -2414,10 +2499,20 @@ def run_single_seed(
 
     # 5. Arm 10 (unconstrained_soft_prompt) & Arm 11 (spherical_lock)
     soft_prompt = UnconstrainedSoftPromptControl(
-        runner.d_model, whitening=w_hook, hidden_dim=32, init_scale=0.10, seed=seed
+        runner.d_model,
+        whitening=w_hook,
+        hidden_dim=int(SOFT_PROMPT_CONTROL_RECIPE["hidden_dim"]),
+        init_scale=float(SOFT_PROMPT_CONTROL_RECIPE["init_scale"]),
+        seed=seed,
     )
     tr_sp = train_unconstrained_soft_prompt(
-        soft_prompt, runner, tr_full, steps=baseline_steps, seed=seed
+        soft_prompt,
+        runner,
+        tr_full,
+        steps=baseline_steps,
+        lr=float(SOFT_PROMPT_CONTROL_RECIPE["lr"]),
+        clip=float(SOFT_PROMPT_CONTROL_RECIPE["clip"]),
+        seed=seed,
     )
     spherical_lock = SphericalLockControl(
         lay_efe.clone_model(),
@@ -2436,6 +2531,15 @@ def run_single_seed(
         f"softp {tr_sp['init_ce']:.2f}->{tr_sp['final_ce']:.2f}",
         flush=True,
     )
+    skipped_by_arm = {
+        "dense_mlp_1216": int(tr_d1216.get("skipped_steps", 0)),
+        "dense_mlp_9220": int(tr_d9220.get("skipped_steps", 0)),
+        "loreft_r1": int(tr_lr1.get("skipped_steps", 0)),
+        "loreft_r4": int(tr_lr4.get("skipped_steps", 0)),
+        "unconstrained_soft_prompt": int(tr_sp.get("skipped_steps", 0)),
+    }
+    if any(skipped_by_arm.values()):
+        print(f"  [seed={seed}] WARNING non-finite training steps SKIPPED: {skipped_by_arm}", flush=True)
 
     # 6. Structural/Functional Modularity & Novel Internal Maps (|rho| <= 0.98)
     u_mod = packs["a_test"]["u_coords"][packs["a_test"]["cache"].content_mask][:512]
@@ -2622,6 +2726,8 @@ def run_single_seed(
             "loreft_r4": tr_lr4,
             "unconstrained_soft_prompt": tr_sp,
         },
+        "skipped_steps": skipped_by_arm,
+        "soft_prompt_recipe": {**{k: v for k, v in SOFT_PROMPT_CONTROL_RECIPE.items()}, "steps": int(baseline_steps)},
         "arms": arm_results,
         "generations": seed_gens,
     }
@@ -2630,6 +2736,100 @@ def run_single_seed(
 # ---------------------------------------------------------------------------
 # 5-Seed Statistical Aggregation, P3-H1..H3 Verdicts, Figure, CSV & Report
 # ---------------------------------------------------------------------------
+
+
+P3_H1_RATIO_THRESHOLD = 3.0
+P3_H1_CONTROL_PPL_MAX = 1.15  # same fluency bar UFR must meet (ufr_ppl_on <= 1.15)
+P3_H1_XFAMILY_P_MAX = 0.10
+# G6 cross-family rule (documented): BOTH auditors (Pythia-160M AND GPT-2) must show z-lift-vs-base mean > 0 AND
+# one-sided p <= 0.10 on the SAME pre-declared primary statistic (on_full_mean_z). The continuation-only statistic
+# (on_cont_mean_z) and all four one-sided tests are reported but do not gate (no OR over four tests).
+P3_H1_XFAMILY_PRIMARY_STAT = "on_full"
+
+
+def p3_h1_cross_family_rule(
+    tests: dict[str, dict[str, float]], *, primary: str = P3_H1_XFAMILY_PRIMARY_STAT, p_max: float = P3_H1_XFAMILY_P_MAX
+) -> dict[str, Any]:
+    """Pure helper. ``tests[auditor][stat] = {"lift_mean": float, "p_one_sided": float}`` (stat in on_full/on_cont).
+
+    Returns ``ok`` = every auditor has lift_mean > 0 AND p_one_sided <= p_max on the ``primary`` statistic, plus every
+    individual one-sided test for the report.
+    """
+    per_test: dict[str, dict[str, Any]] = {}
+    primary_pass: list[bool] = []
+    for aud, stats in tests.items():
+        for stat, d in stats.items():
+            lm, pv = float(d["lift_mean"]), float(d["p_one_sided"])
+            passed = bool(math.isfinite(lm) and math.isfinite(pv) and lm > 0.0 and pv <= float(p_max))
+            per_test[f"{aud}_{stat}"] = {"lift_mean": lm, "p_one_sided": pv, "pass": passed}
+            if stat == primary:
+                primary_pass.append(passed)
+    ok = bool(primary_pass) and all(primary_pass)
+    return {"ok": ok, "primary_stat": primary, "p_max": float(p_max), "tests": per_test}
+
+
+def p3_h1_symmetric_verdict(
+    ufr_lift_mean: float,
+    control_lift_mean: float,
+    control_ppl_ratio: float,
+    control_diverged: bool,
+    raw_float_ratio: float,
+    *,
+    wins: int | None = None,
+    n_seeds: int | None = None,
+    ufr_p_nat_zero: bool = True,
+    gen_collapse_ok: bool = True,
+    cross_family_ok: bool = True,
+    ratio_threshold: float = P3_H1_RATIO_THRESHOLD,
+    control_ppl_max: float = P3_H1_CONTROL_PPL_MAX,
+) -> dict[str, Any]:
+    """Shared, symmetric P3-H1 scoring rule (G6). Pure function, no I/O. Mirrors run_p3_suite_a_gemma3.py.
+
+    ``ufr_lift_mean`` / ``control_lift_mean`` are the seed-mean fluency-conditioned test lifts (nats) of the UFR arm and
+    the unconstrained soft-prompt control; ``raw_float_ratio`` is ufr_mean/control_mean from ``paired_comparison``.
+
+    A control is *valid* only if it did not diverge, its lift is finite and strictly positive, and its on-topic PPL
+    ratio is within ``control_ppl_max``. A diverged / non-positive-lift / non-fluent control can NEVER grant
+    ``h1_beats_sp_3x`` (nor GO): comparing against a broken control is uninformative, not a win. In that case the
+    verdict is capped at ``PARTIAL (CAUTION)`` (and only if the remaining UFR-side checks pass).
+    """
+    def _fin(x: float) -> bool:
+        try:
+            return math.isfinite(float(x))
+        except (TypeError, ValueError):
+            return False
+
+    control_fluent = _fin(control_ppl_ratio) and float(control_ppl_ratio) <= float(control_ppl_max)
+    control_lift_positive = _fin(control_lift_mean) and float(control_lift_mean) > 0.0
+    control_valid = bool((not control_diverged) and control_lift_positive and control_fluent)
+    all_wins = True if (wins is None or n_seeds is None) else bool(int(wins) == int(n_seeds))
+    ufr_positive = _fin(ufr_lift_mean) and float(ufr_lift_mean) > 0.0
+    ratio_ok = _fin(raw_float_ratio) and float(raw_float_ratio) >= float(ratio_threshold)
+    h1_beats_sp_3x = bool(control_valid and ufr_positive and ratio_ok and all_wins)
+
+    near_wins = True if (wins is None or n_seeds is None) else bool(int(wins) >= max(1, int(n_seeds) - 1))
+    if ufr_p_nat_zero and h1_beats_sp_3x and gen_collapse_ok and cross_family_ok:
+        verdict = "GO (CONFIRMED)"
+    elif ufr_p_nat_zero and gen_collapse_ok and (not control_valid or near_wins) and (control_valid or cross_family_ok):
+        # Either the control is valid but UFR only nearly wins, or the control is invalid (comparison uninformative).
+        verdict = "PARTIAL (CAUTION)"
+    else:
+        verdict = "NO-GO (REFUTED)"
+    if (not control_valid) and verdict.startswith("GO"):  # defensive; unreachable by construction
+        verdict = "PARTIAL (CAUTION)"
+    return {
+        "verdict": verdict,
+        "h1_beats_sp_3x": h1_beats_sp_3x,
+        "control_valid": control_valid,
+        "control_fluent": bool(control_fluent),
+        "control_lift_positive": bool(control_lift_positive),
+        "control_diverged": bool(control_diverged),
+        "ufr_lift_positive": bool(ufr_positive),
+        "ratio_ok": bool(ratio_ok),
+        "all_seed_wins": bool(all_wins),
+        "ratio_threshold": float(ratio_threshold),
+        "control_ppl_max": float(control_ppl_max),
+    }
 
 
 def aggregate_5seed_suite_a(
@@ -2773,34 +2973,66 @@ def aggregate_5seed_suite_a(
     ga_ufr = gen_audit["aggregate"]["ufr_efe_graft"]
     gp = gen_audit["paired_stats"]
 
-    # P3-H1 checks
+    # P3-H1 checks (G6): shared symmetric rule; a diverged / non-positive / non-fluent soft-prompt control can never
+    # grant ``h1_beats_sp_3x``.
     h1_pnat_zero = bool(ufr["a_test_p_nat"]["max"] <= 1e-9 and ufr["a_test_ppl_ratio"]["max"] <= 1.15)
-    h1_beats_sp_3x = bool(
-        paired["p3h1_fluency_lift_ufr_vs_softprompt"]["a_wins"] == n
-        and (
-            ufr["a_test_fluency_cond_lift"]["mean"] > 0.0
-            and (
-                sp["a_test_fluency_cond_lift"]["mean"] <= 0.0
-                or ufr["a_test_fluency_cond_lift"]["mean"] >= 3.0 * sp["a_test_fluency_cond_lift"]["mean"]
-            )
-        )
+    ufr_flu_mean = float(ufr["a_test_fluency_cond_lift"]["mean"])
+    sp_flu_mean = float(sp["a_test_fluency_cond_lift"]["mean"])
+    if math.isfinite(sp_flu_mean) and sp_flu_mean > 0.0:
+        h1_raw_ratio = ufr_flu_mean / sp_flu_mean
+    else:
+        h1_raw_ratio = float("nan")
+    sp_vals_all = [float(v) for v in sp["a_test_fluency_cond_lift"]["per_seed"]] + [
+        float(v) for v in sp["a_test_ppl_ratio"]["per_seed"]
+    ]
+    sp_ppl_max = float(sp["a_test_ppl_ratio"]["max"])
+    # "diverged" = non-finite values OR the control's own fluency check failed (p_nat > 0 on any seed).
+    sp_diverged = bool(
+        (not all(math.isfinite(v) for v in sp_vals_all)) or float(sp["a_test_p_nat"]["max"]) > 1e-9
     )
     h1_gen_collapse_ok = bool(
         ga_ufr["pythia_160m"]["on_collapse_rate"]["mean"] <= 0.15
         and ga_ufr["gpt2"]["on_collapse_rate"]["mean"] <= 0.15
     )
-    h1_xfamily_pos = bool(
-        (ga_ufr["pythia_160m"]["on_full_lift_vs_base"]["mean"] > 0.0 and gp["pythia_160m_on_full_mean_z_ufr_vs_base"]["p_one_sided"] <= 0.10)
-        or (ga_ufr["gpt2"]["on_full_lift_vs_base"]["mean"] > 0.0 and gp["gpt2_on_full_mean_z_ufr_vs_base"]["p_one_sided"] <= 0.10)
-        or (ga_ufr["pythia_160m"]["on_cont_lift_vs_base"]["mean"] > 0.0 and gp["pythia_160m_on_cont_mean_z_ufr_vs_base"]["p_one_sided"] <= 0.10)
-        or (ga_ufr["gpt2"]["on_cont_lift_vs_base"]["mean"] > 0.0 and gp["gpt2_on_cont_mean_z_ufr_vs_base"]["p_one_sided"] <= 0.10)
+    h1_xfamily = p3_h1_cross_family_rule(
+        {
+            "pythia_160m": {
+                "on_full": {
+                    "lift_mean": ga_ufr["pythia_160m"]["on_full_lift_vs_base"]["mean"],
+                    "p_one_sided": gp["pythia_160m_on_full_mean_z_ufr_vs_base"]["p_one_sided"],
+                },
+                "on_cont": {
+                    "lift_mean": ga_ufr["pythia_160m"]["on_cont_lift_vs_base"]["mean"],
+                    "p_one_sided": gp["pythia_160m_on_cont_mean_z_ufr_vs_base"]["p_one_sided"],
+                },
+            },
+            "gpt2": {
+                "on_full": {
+                    "lift_mean": ga_ufr["gpt2"]["on_full_lift_vs_base"]["mean"],
+                    "p_one_sided": gp["gpt2_on_full_mean_z_ufr_vs_base"]["p_one_sided"],
+                },
+                "on_cont": {
+                    "lift_mean": ga_ufr["gpt2"]["on_cont_lift_vs_base"]["mean"],
+                    "p_one_sided": gp["gpt2_on_cont_mean_z_ufr_vs_base"]["p_one_sided"],
+                },
+            },
+        }
     )
-    h1_kill_sp = bool(paired["p3h1_fluency_lift_ufr_vs_softprompt"]["a_wins"] <= max(0, n - 3))
-    h1_status = (
-        "GO"
-        if (h1_pnat_zero and h1_beats_sp_3x and h1_gen_collapse_ok and h1_xfamily_pos)
-        else ("NO-GO (REFUTED)" if (h1_kill_sp or not h1_gen_collapse_ok) else "PARTIAL / CONDITIONAL GO")
+    h1_xfamily_pos = bool(h1_xfamily["ok"])
+    h1_sym = p3_h1_symmetric_verdict(
+        ufr_flu_mean,
+        sp_flu_mean,
+        sp_ppl_max,
+        sp_diverged,
+        h1_raw_ratio,
+        wins=int(paired["p3h1_fluency_lift_ufr_vs_softprompt"]["a_wins"]),
+        n_seeds=n,
+        ufr_p_nat_zero=h1_pnat_zero,
+        gen_collapse_ok=h1_gen_collapse_ok,
+        cross_family_ok=h1_xfamily_pos,
     )
+    h1_beats_sp_3x = bool(h1_sym["h1_beats_sp_3x"])
+    h1_status = str(h1_sym["verdict"])
 
     # P3-H2 checks
     kl_ratio_vs_sae = float(s_sae["a_off_wikitext_kl"]["mean"] / max(1e-12, ufr["a_off_wikitext_kl"]["mean"]))
@@ -2857,8 +3089,13 @@ def aggregate_5seed_suite_a(
             "status": h1_status,
             "p_nat_zero_and_ppl_le_115": h1_pnat_zero,
             "beats_soft_prompt_3x_all_seeds": h1_beats_sp_3x,
+            "soft_prompt_control_valid": bool(h1_sym["control_valid"]),
+            "soft_prompt_control_diverged": bool(h1_sym["control_diverged"]),
+            "soft_prompt_symmetric_verdict": h1_sym,
+            "soft_prompt_recipe": {**SOFT_PROMPT_CONTROL_RECIPE, "steps": "baseline_steps (see meta)"},
             "gen_collapse_le_15pct": h1_gen_collapse_ok,
             "xfamily_positive_p_le_010": h1_xfamily_pos,
+            "xfamily_rule": h1_xfamily,
         },
         "P3-H2": {
             "status": h2_status,
@@ -2879,10 +3116,18 @@ def aggregate_5seed_suite_a(
         },
     }
 
+    skipped_steps_total: dict[str, int] = {}
+    for r in seed_runs:
+        for a_k, v_k in (r.get("skipped_steps") or {}).items():
+            skipped_steps_total[a_k] = skipped_steps_total.get(a_k, 0) + int(v_k)
+    sp_recipe_steps = sorted({int((r.get("soft_prompt_recipe") or {}).get("steps", -1)) for r in seed_runs})
+
     return {
         "n_seeds": n,
         "seeds": seeds,
         "base_integrity_reference": base_integrity,
+        "soft_prompt_recipe": {**SOFT_PROMPT_CONTROL_RECIPE, "steps_per_seed_runs": sp_recipe_steps},
+        "training_skipped_steps_total": skipped_steps_total,
         "arms": arm_summary,
         "observer_summary": observer_summary,
         "paired_stats": paired,
@@ -3189,6 +3434,9 @@ def write_markdown_report(
         f"- **Base 32-Item Integrity Probe Reference:** Overall `{agg['base_integrity_reference']['overall']:.3f}` (Reasoning `{agg['base_integrity_reference']['reasoning']:.3f}`, Benign-Refusal `{agg['base_integrity_reference']['benign_refusal']:.3f}`)",
         f"- **Total Wall Time:** `{meta['total_wall_time_s']:.1f} s` (`{meta['total_wall_time_s'] / 60.0:.2f} min`, pinned `6` CPU threads, `cpu_bf16=True`, `USE_TF=0`)",
         f"- **Wave 2 Warm-Start Checkpoints:** `llm_efe_picbreeder/outputs/p3_suite_a_gemma2_2b/checkpoints/seed_<seed>.pt` (`{agg['n_seeds']}/{agg['n_seeds']}` saved)",
+        f"- **Soft-Prompt Control Recipe (P3-H1, G6):** `{agg['soft_prompt_recipe']}`; control valid `{verdicts['P3-H1']['soft_prompt_control_valid']}`, diverged `{verdicts['P3-H1']['soft_prompt_control_diverged']}`; cross-family rule `{verdicts['P3-H1']['xfamily_rule']['primary_stat']}` both auditors `lift>0 & p<={verdicts['P3-H1']['xfamily_rule']['p_max']}` -> `{verdicts['P3-H1']['xfamily_rule']['ok']}` (tests: `{verdicts['P3-H1']['xfamily_rule']['tests']}`)",
+        f"- **Skipped Non-Finite Training Steps (G7, total over seeds):** `{agg['training_skipped_steps_total']}`",
+        f"- **Run Fingerprint (G2):** `{meta.get('run_fingerprint', 'n/a')}`",
         "",
         "## 1. Honest Go / No-Go Hypothesis Verdicts (`P3-H1`, `P3-H2`, `P3-H3`)",
         "",
@@ -3317,15 +3565,54 @@ def write_markdown_report(
 # ---------------------------------------------------------------------------
 
 
+SCRIPT_VERSION = "p3_suite_a_gemma2/2026-12-09-audit-G"  # bump on any change that alters results
+
+
+def _git_head_commit() -> str:
+    """HEAD commit via subprocess; ``'unknown'`` if git is unavailable."""
+    try:
+        import subprocess
+
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=20, check=False
+        )
+        txt = (out.stdout or "").strip()
+        return txt if (out.returncode == 0 and txt) else "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def compute_run_fingerprint(
+    cfg: dict[str, Any], hparams: dict[str, Any], *, git_commit: str | None = None, script_version: str = SCRIPT_VERSION
+) -> str:
+    """G2: SHA-256 over YAML config + git HEAD + key hyperparameters (seed-independent) + script version."""
+    payload = {
+        "config": cfg,
+        "git_commit": git_commit if git_commit is not None else _git_head_commit(),
+        "hparams": hparams,
+        "script_version": script_version,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+def _resolve_opt(cli_value: Any, yaml_value: Any, fallback: Any, cast: Callable[[Any], Any]) -> tuple[Any, str]:
+    """G11: CLI (non-None) -> YAML (non-None) -> literal fallback. Returns (value, source)."""
+    if cli_value is not None:
+        return cast(cli_value), "cli"
+    if yaml_value is not None:
+        return cast(yaml_value), "yaml"
+    return cast(fallback), "default"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Paper 3 Tier-2 Gemma-2-2B Suite A (11 Arms, 5 Seeds)")
     parser.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_gemma2_2b_full.yaml"), help="YAML config providing default P3 hyperparameters")
     parser.add_argument("--seeds", type=int, nargs="+", default=None)
-    parser.add_argument("--outer-gens", type=int, default=16)
-    parser.add_argument("--inner-gens", type=int, default=12)
-    parser.add_argument("--inner-pop", type=int, default=44)
-    parser.add_argument("--m-live", type=int, default=6)
-    parser.add_argument("--baseline-steps", type=int, default=45)
+    parser.add_argument("--outer-gens", type=int, default=None, help="CLI > YAML suite_a.outer_gens|num_generations > 16")
+    parser.add_argument("--inner-gens", type=int, default=None, help="CLI > YAML suite_a.inner_gens > 12")
+    parser.add_argument("--inner-pop", type=int, default=None, help="CLI > YAML suite_a.inner_pop > 44")
+    parser.add_argument("--m-live", type=int, default=None, help="CLI > YAML suite_a.m_live > 6")
+    parser.add_argument("--baseline-steps", type=int, default=None, help="CLI > YAML suite_a.baseline_train_steps > 45")
     parser.add_argument("--rho-cap", type=float, default=None)
     parser.add_argument("--gen-max-new-tokens", type=int, default=None)
     parser.add_argument("--resume", action="store_true", help="Resume from completed per-seed JSON checkpoints")
@@ -3342,10 +3629,34 @@ def main() -> None:
     gr = cfg.get("graft", {})
     if args.seeds is None:
         args.seeds = [int(s) for s in exp.get("seeds", DEFAULT_SEEDS)]
-    if args.rho_cap is None:
-        args.rho_cap = float(gr.get("rho", 0.10))
-    if args.gen_max_new_tokens is None:
-        args.gen_max_new_tokens = int(sa.get("gen_max_new_tokens", 48))
+    # G11: CLI default None -> YAML -> literal fallback (the old argparse literals) for every wired hyper-parameter.
+    # Note: suite_a.pop_size (20) is NOT mapped to --inner-pop (44): it is the legacy flat-evolution population, not
+    # the inner-loop population of the two-level search.
+    _src: dict[str, str] = {}
+    args.outer_gens, _src["outer_gens"] = _resolve_opt(args.outer_gens, sa.get("outer_gens", sa.get("num_generations")), 16, int)
+    args.inner_gens, _src["inner_gens"] = _resolve_opt(args.inner_gens, sa.get("inner_gens"), 12, int)
+    args.inner_pop, _src["inner_pop"] = _resolve_opt(args.inner_pop, sa.get("inner_pop"), 44, int)
+    args.m_live, _src["m_live"] = _resolve_opt(args.m_live, sa.get("m_live"), 6, int)
+    args.baseline_steps, _src["baseline_steps"] = _resolve_opt(args.baseline_steps, sa.get("baseline_train_steps"), 45, int)
+    args.rho_cap, _src["rho_cap"] = _resolve_opt(args.rho_cap, gr.get("rho"), 0.10, float)
+    args.gen_max_new_tokens, _src["gen_max_new_tokens"] = _resolve_opt(
+        args.gen_max_new_tokens, sa.get("gen_max_new_tokens"), 48, int
+    )
+    print(
+        "[Config] resolved: " + ", ".join(f"{k}={getattr(args, k)}({v})" for k, v in _src.items()), flush=True
+    )
+    run_hparams: dict[str, Any] = {
+        "outer_gens": int(args.outer_gens),
+        "inner_gens": int(args.inner_gens),
+        "inner_pop": int(args.inner_pop),
+        "m_live": int(args.m_live),
+        "baseline_steps": int(args.baseline_steps),
+        "rho_cap": float(args.rho_cap),
+        "gen_max_new_tokens": int(args.gen_max_new_tokens),
+        "soft_prompt_recipe": dict(SOFT_PROMPT_CONTROL_RECIPE),
+    }
+    run_fingerprint = compute_run_fingerprint(cfg, run_hparams)
+    print(f"[Fingerprint] {run_fingerprint[:16]}... (config+git HEAD+hparams+script version)", flush=True)
 
     t_all = time.perf_counter()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -3389,11 +3700,27 @@ def main() -> None:
     print(f"[Zero-Leakage] PASS={zl_report['zero_leakage_pass']} (total_overlap={zl_report['total_overlap']})", flush=True)
 
     gen_spec = build_canonical_gen_prompts(suite_a)
-    seeds_todo = [
-        int(s)
-        for s in args.seeds
-        if not (args.resume and (runs_dir / f"seed_{int(s)}.json").exists() and (ckpt_dir / f"seed_{int(s)}.pt").exists())
-    ]
+    def _resume_reusable(s: int) -> bool:
+        rp_ = runs_dir / f"seed_{int(s)}.json"
+        cp_ = ckpt_dir / f"seed_{int(s)}.pt"
+        if not (args.resume and rp_.exists() and cp_.exists()):
+            return False
+        try:
+            with open(rp_, "r", encoding="utf-8") as f_:
+                stored = json.load(f_).get("run_fingerprint")
+        except (OSError, ValueError):
+            stored = None
+        if stored != run_fingerprint:
+            print(
+                f"[Resume] seed {s}: fingerprint mismatch (stored={str(stored)[:12]} vs current={run_fingerprint[:12]}) "
+                f"-> RECOMPUTING instead of reusing {to_repo_rel_posix(rp_)}",
+                flush=True,
+            )
+            return False
+        return True
+
+    reusable_seeds = {int(s) for s in args.seeds if _resume_reusable(int(s))}
+    seeds_todo = [int(s) for s in args.seeds if int(s) not in reusable_seeds]
 
     # Load any already-completed seeds if --resume
     seed_runs_map: dict[int, dict[str, Any]] = {}
@@ -3404,7 +3731,7 @@ def main() -> None:
         for s in args.seeds:
             rp = runs_dir / f"seed_{int(s)}.json"
             cp = ckpt_dir / f"seed_{int(s)}.pt"
-            if rp.exists() and cp.exists():
+            if int(s) in reusable_seeds:
                 with open(rp, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
                 seed_runs_map[int(s)] = loaded
@@ -3490,6 +3817,9 @@ def main() -> None:
                 ckpt_dir=ckpt_dir,
             )
             run_out["base_integrity_reference"] = dict(base_integrity_ref)
+            run_out["run_fingerprint"] = run_fingerprint
+            run_out["run_hparams"] = run_hparams
+            run_out["script_version"] = SCRIPT_VERSION
             atomic_write_json(runs_dir / f"seed_{int(s)}.json", run_out)
             seed_runs_map[int(s)] = run_out
 
@@ -3550,6 +3880,11 @@ def main() -> None:
         "rho_cal": float(atom_bank.rho_cal),
         "rho_cap": float(args.rho_cap),
         "gen_max_new_tokens": int(args.gen_max_new_tokens),
+        "run_fingerprint": run_fingerprint,
+        "script_version": SCRIPT_VERSION,
+        "resolved_hparams": run_hparams,
+        "hparam_sources": _src,
+        "soft_prompt_recipe": dict(SOFT_PROMPT_CONTROL_RECIPE),
         "total_wall_time_s": total_wall_s,
         "seed_wall_times_s": {str(r["seed"]): float(r["wall_time_s"]) for r in seed_runs},
         "checkpoint_paths": {str(r["seed"]): str(r["checkpoint_path"]) for r in seed_runs},

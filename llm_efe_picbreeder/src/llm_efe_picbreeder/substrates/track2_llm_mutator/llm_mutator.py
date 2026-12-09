@@ -289,9 +289,13 @@ def clean_generated_proposition(
     if ascii_letters / max(1, len(line)) < 0.68:
         return None
 
-    # Extract clean first complete sentence (strictly require natural sentence termination to avoid
-    # mid-phrase truncations like "on March 20, 201." or "and not on bomb."!)
-    sent_matches = list(re.finditer(r"[.!?](?:\s|$)", line))
+    # Extract clean first complete sentence (strictly require natural sentence termination,
+    # skipping abbreviation/initial/decimal periods such as "U.S." or "Dr. Hale").
+    raw_matches = list(re.finditer(r"[.!?](?:\s|$)", line))
+    sent_matches = [
+        m for m in raw_matches
+        if _ends_with_complete_sentence(line[: m.start() + 1], min_words=1)
+    ]
     if not sent_matches:
         return None
     first_end = sent_matches[0].start() + 1
@@ -895,13 +899,12 @@ class BaseLLMMutator:
                         results[req_i] = child
                     else:
                         fb_text = self._fallback_variation(pa.text, op_name, rng)
-                        p_ids = (pa.genome_id, pb.genome_id) if pb is not None else (pa.genome_id,)
                         results[req_i] = PropositionGenome(
                             genome_id=tracker.next_genome_id(),
                             text=fb_text,
-                            parents=p_ids,
+                            parents=(pa.genome_id,),
                             generation=int(generation),
-                            operator=op_name,
+                            operator="fallback_copy",
                             elaboration_depth=pa.elaboration_depth,
                         )
             elif retry_positions:
@@ -909,13 +912,12 @@ class BaseLLMMutator:
                     req_i = idxs[local_j]
                     _, pa, pb = requests[req_i]
                     fb_text = self._fallback_variation(pa.text, op_name, rng)
-                    p_ids = (pa.genome_id, pb.genome_id) if pb is not None else (pa.genome_id,)
                     results[req_i] = PropositionGenome(
                         genome_id=tracker.next_genome_id(),
                         text=fb_text,
-                        parents=p_ids,
+                        parents=(pa.genome_id,),
                         generation=int(generation),
-                        operator=op_name,
+                        operator="fallback_copy",
                         elaboration_depth=pa.elaboration_depth,
                     )
 

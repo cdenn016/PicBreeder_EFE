@@ -473,6 +473,7 @@ def validate_dag_invariants(
     max_nodes: int = 24,
     max_depth: int = 6,
     check_all_edges_depth: bool = True,
+    macro_library: MacroLibrary | None = None,
 ) -> None:
     """Assert all strict Track-2 Concept-DAG structural invariants."""
     if len(dag.nodes) > max_nodes:
@@ -603,6 +604,34 @@ def validate_dag_invariants(
                 raise AssertionError(
                     f"ConceptDAG {dag.genome_id} MACRO_CALL node {nid} has duplicate enabled roles: {roles}."
                 )
+            # Every arg_i role present on any incoming edge (even disabled) must have an enabled edge,
+            # and arg indices must form a contiguous 0..k-1 prefix.
+            all_inc = [e for e in dag.edges.values() if e.out_id == nid]
+            disabled_arg_roles = {
+                e.role for e in all_inc if (not e.enabled) and e.role.startswith("arg_")
+            }
+            missing_disabled = disabled_arg_roles - set(roles)
+            if missing_disabled:
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} MACRO_CALL node {nid} has disabled required arg roles: {sorted(missing_disabled)}."
+                )
+            arg_indices = sorted(
+                int(r[4:]) for r in roles if r.startswith("arg_") and r[4:].isdigit()
+            )
+            if arg_indices and arg_indices != list(range(len(arg_indices))):
+                raise AssertionError(
+                    f"ConceptDAG {dag.genome_id} MACRO_CALL node {nid} has non-contiguous arg roles: {roles}."
+                )
+            if macro_library is not None and dag.nodes[nid].macro_id is not None:
+                macro = macro_library.get(dag.nodes[nid].macro_id)
+                if macro is not None:
+                    required_roles = {f"arg_{i}" for i in range(len(macro.arg_slots))}
+                    missing_req = required_roles - set(roles)
+                    if missing_req:
+                        raise AssertionError(
+                            f"ConceptDAG {dag.genome_id} MACRO_CALL node {nid} ({macro.macro_id}) "
+                            f"missing required arg roles {sorted(missing_req)} (enabled: {roles})."
+                        )
         elif kind == ConceptNodeKind.ROOT:
             if sum(1 for r in roles if r == "context") > 1:
                 raise AssertionError(
@@ -1321,9 +1350,19 @@ def mutate_toggle_or_prune(
     min_active_nodes: int = 8,
 ) -> bool:
     """Controlled structural simplification: toggle an optional edge or prune dead/redundant nodes."""
-    # 1. Try pruning unreachable (inactive) non-root nodes first with 55% probability
+    # 1. Try pruning unreachable (inactive) non-root nodes first with 55% probability.
+    # Never prune an inactive node that still feeds an existing MACRO_CALL node (prune the MACRO_CALL first).
     active = dag.active_node_ids()
-    inactive = [nid for nid in dag.nodes if nid not in active and nid != dag.root_id]
+    macro_arg_sources = {
+        e.in_id
+        for e in dag.edges.values()
+        if e.out_id in dag.nodes and dag.nodes[e.out_id].kind == ConceptNodeKind.MACRO_CALL
+    }
+    inactive = [
+        nid
+        for nid in dag.nodes
+        if nid not in active and nid != dag.root_id and nid not in macro_arg_sources
+    ]
     if inactive and rng.random() < 0.55:
         drop_id = rng.choice(inactive)
         del dag.nodes[drop_id]
@@ -1360,7 +1399,9 @@ def mutate_toggle_or_prune(
         if not siblings:
             continue
 
-        # Preserve binary arity on CLAUSE_JOIN and REL_OP core subject/object slots
+        # Preserve MACRO_CALL argument bindings and binary arity on CLAUSE_JOIN / REL_OP
+        if out_node.kind == ConceptNodeKind.MACRO_CALL:
+            continue
         if out_node.kind == ConceptNodeKind.CLAUSE_JOIN and len(siblings) < 2:
             continue
         if out_node.kind == ConceptNodeKind.REL_OP and edge.role in ("subject", "object") and len(siblings) < 2:
@@ -1594,9 +1635,51 @@ def crossover(
             child.nodes[chosen.in_id] = u_node.clone()
         if chosen.out_id not in child.nodes:
             child.nodes[chosen.out_id] = v_node.clone()
+        if child.nodes[chosen.out_id].kind == ConceptNodeKind.MACRO_CALL:
+            # Never leave a MACRO_CALL arg edge disabled if its slot is free
+            if not chosen.enabled and _can_enable_edge_dag(child, chosen):
+                chosen.enabled = True
         if chosen.enabled and not _can_enable_edge_dag(child, chosen):
             chosen.enabled = False
         child.edges[innov] = chosen
+
+    # Protect MACRO_CALL arg completeness: every MACRO_CALL node in child must retain
+    # all enabled arg_* roles that it had in its source parent; otherwise prune it cleanly.
+    incomplete_macros: list[int] = []
+    for nid, node in list(child.nodes.items()):
+        if node.kind != ConceptNodeKind.MACRO_CALL:
+            continue
+        src_p = p1 if (nid in p1.nodes and p1.nodes[nid].kind == ConceptNodeKind.MACRO_CALL) else (
+            p2 if (nid in p2.nodes and p2.nodes[nid].kind == ConceptNodeKind.MACRO_CALL) else None
+        )
+        if src_p is None:
+            continue
+        expected_roles = {
+            e.role for e in src_p.incoming_edges(nid, enabled_only=True) if e.role.startswith("arg_")
+        }
+        # First try re-enabling any matching disabled edge already in child
+        child_en_roles = {
+            e.role for e in child.incoming_edges(nid, enabled_only=True) if e.role.startswith("arg_")
+        }
+        if not expected_roles.issubset(child_en_roles):
+            for e in child.incoming_edges(nid, enabled_only=False):
+                if (not e.enabled) and e.role in (expected_roles - child_en_roles):
+                    if _can_enable_edge_dag(child, e):
+                        e.enabled = True
+                        child_en_roles.add(e.role)
+        # Check contiguity and completeness
+        arg_idxs = sorted(int(r[4:]) for r in child_en_roles if r.startswith("arg_") and r[4:].isdigit())
+        if (not expected_roles.issubset(child_en_roles)) or (
+            arg_idxs and arg_idxs != list(range(len(arg_idxs)))
+        ):
+            incomplete_macros.append(nid)
+
+    if incomplete_macros:
+        drop_set = set(incomplete_macros)
+        for nid in drop_set:
+            child.nodes.pop(nid, None)
+        for eid in [eid for eid, e in child.edges.items() if e.in_id in drop_set or e.out_id in drop_set]:
+            child.edges.pop(eid, None)
 
     # Fallback guarantee: ensure ROOT has at least one enabled incoming path
     if not child.incoming_edges(rid, enabled_only=True):

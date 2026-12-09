@@ -186,6 +186,118 @@ def _norm_hash(text: str) -> str:
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
 
 
+# ---------------------------------------------------------------------------
+# G11 runtime config (CLI -> YAML -> hardcoded fallback), G2 resume fingerprints, Suite-A checkpoint version gate
+# ---------------------------------------------------------------------------
+
+P3_MIN_SUITE_A_CKPT_VERSION = 2  # Suite A checkpoints written after the G9 pad fix carry ``suite_a_ckpt_version >= 2``
+
+# Hardcoded fallbacks == the values this script historically ran with.
+_B_DEFAULTS: dict[str, Any] = {
+    "b1_steps": 60,
+    "b2_t0_steps": 120,
+    "b2_steps_per_task": 50,
+    "lr_adam": 0.005,
+    "lr_sgd": 0.05,
+    "lr_loreft": 0.002,
+    "lr_lora": 0.001,
+    "lambda_dorm": 1.0,
+    "lambda_off_kl": 1.0,
+    "lambda_olora_orth": 0.5,
+    "tau_margin": 0.10,
+    "leaky_ste_eps": 0.05,
+    "twin_distill_steps": 1800,
+    "gen_max_new_tokens": 48,
+}
+_RT_B: dict[str, Any] = {"tau_gate": 0.15, "delta_dz": 0.05, "twin_distill_steps": 1800, "allow_legacy_ckpt": False}
+
+
+def configure_runtime_b(cfg: dict[str, Any] | None) -> None:
+    """Merge YAML ``graft`` (tau_gate/delta_dz) and ``suite_b1.twin_distill_steps`` over the hardcoded fallbacks."""
+    cfg = cfg or {}
+    gy = cfg.get("graft", {}) or {}
+    _RT_B["tau_gate"] = float(gy["tau_gate"]) if gy.get("tau_gate") is not None else 0.15
+    _RT_B["delta_dz"] = float(gy["delta_dz"]) if gy.get("delta_dz") is not None else 0.05
+    sb1 = cfg.get("suite_b1", {}) or {}
+    _RT_B["twin_distill_steps"] = int(sb1["twin_distill_steps"]) if sb1.get("twin_distill_steps") is not None else 1800
+
+
+def _git_commit_full() -> str:
+    try:
+        import subprocess
+
+        r = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=10, check=False
+        )
+        out = (r.stdout or "").strip()
+        return out if (r.returncode == 0 and len(out) >= 7) else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def compute_run_fingerprint(
+    hyperparams: dict[str, Any], git_commit: str | None = None, *, include_commit: bool = True
+) -> dict[str, Any]:
+    """G2: SHA-256 over (config + key hyperparameters [+ git commit]) stored in every per-seed payload."""
+    commit = git_commit if git_commit is not None else _git_commit_full()
+    body = {"hyperparams": hyperparams, "git_commit": commit if include_commit else None}
+    blob = json.dumps(body, sort_keys=True, default=str).encode("utf-8")
+    return {
+        "sha256": hashlib.sha256(blob).hexdigest(),
+        "git_commit": commit,
+        "commit_in_hash": bool(include_commit),
+        "hyperparams": hyperparams,
+    }
+
+
+def fingerprint_matches(stored: dict[str, Any] | None, current: dict[str, Any]) -> tuple[bool, str]:
+    """Compare a stored payload fingerprint with the current run's. Returns (ok, human-readable reason)."""
+    if not stored or "sha256" not in stored:
+        return False, "no fingerprint in payload (pre-fix / legacy run)"
+    if stored.get("sha256") == current.get("sha256"):
+        return True, "fingerprint match"
+    sh, ch = stored.get("hyperparams", {}) or {}, current.get("hyperparams", {}) or {}
+    diff = sorted(k for k in set(sh) | set(ch) if sh.get(k) != ch.get(k))
+    if stored.get("git_commit") != current.get("git_commit"):
+        diff.append(f"git_commit({str(stored.get('git_commit'))[:8]}->{str(current.get('git_commit'))[:8]})")
+    return False, "fingerprint mismatch in: " + (", ".join(diff) if diff else "unknown fields")
+
+
+def check_suite_a_ckpt_version(ck: dict[str, Any], seed: int, *, allow_legacy: bool | None = None) -> dict[str, Any]:
+    """G2: refuse to warm-start Suite B from a pre-fix Suite A checkpoint (no/old ``suite_a_ckpt_version``)."""
+    allow = bool(_RT_B["allow_legacy_ckpt"]) if allow_legacy is None else bool(allow_legacy)
+    ver = int(ck.get("suite_a_ckpt_version", 0) or 0)
+    fp = (ck.get("fingerprint") or {}).get("sha256")
+    if ver < P3_MIN_SUITE_A_CKPT_VERSION:
+        msg = (
+            f"Suite A checkpoint seed_{int(seed)}.pt has suite_a_ckpt_version={ver} < required "
+            f"{P3_MIN_SUITE_A_CKPT_VERSION} (pre-fix Suite A state). Re-run run_p3_suite_a_gemma3.py without --resume, "
+            f"or pass --allow-legacy-suite-a-ckpt to warm-start from it anyway."
+        )
+        if not allow:
+            raise RuntimeError(msg)
+        print(f"  [WARN] {msg} -- continuing because --allow-legacy-suite-a-ckpt was given")
+    return {"suite_a_ckpt_version": ver, "suite_a_ckpt_fingerprint_sha256": fp}
+
+
+def combine_guard_stats(*parts: dict[str, Any]) -> dict[str, Any]:
+    """Sum integer guard counters (union of keys) and concatenate events across stage snapshots."""
+    out: dict[str, Any] = {}
+    events: list[Any] = []
+    for p in parts:
+        for k, v in (p or {}).items():
+            if k == "events":
+                events.extend(list(v))
+            elif isinstance(v, bool):
+                out[k] = bool(out.get(k, False)) or bool(v)
+            elif isinstance(v, int):
+                out[k] = int(out.get(k, 0)) + int(v)
+            else:
+                out.setdefault(k, v)
+    out["events"] = events[:100]
+    return out
+
+
 def deserialize_genome(data: dict[str, Any]) -> Genome:
     """Reconstruct a NEAT Genome from Wave 1 checkpoint plain dicts."""
     kind_by_val = {int(k.value): k for k in NodeKind}
@@ -233,40 +345,99 @@ def deserialize_genome(data: dict[str, Any]) -> Genome:
 # ---------------------------------------------------------------------------
 
 
+# Symmetric eval guard thresholds (G7): ONE set for every arm, bounded or not. They only decide whether a call is
+# *verified* (2-pass BF16 consensus); verification never changes a value that reproduces deterministically.
+GUARD_LIFT_THRESH = 1.5
+GUARD_KL_MEAN_THRESH = 0.5
+GUARD_KL_MAX_THRESH = 1.5
+
+
+def guard_anomaly_reason(
+    logits: torch.Tensor,
+    *,
+    base_logits: torch.Tensor | None,
+    target_ids: torch.Tensor | None,
+    valid_mask: torch.Tensor | None,
+    kl_mask: torch.Tensor | None,
+) -> str | None:
+    """Pure, arm-independent anomaly test used by ``SafeTailEvaluator`` (G7: no bounded/unbounded branching)."""
+    lg = logits.detach().float()
+    if not bool(torch.isfinite(lg).all().item()):
+        return "non_finite_logits"
+    if base_logits is not None and target_ids is not None and valid_mask is not None:
+        cm = compute_continuation_metrics(base_logits, lg, target_ids, valid_mask)
+        max_abs_lift = float(cm["per_prompt_lift"].abs().max().item())
+        mean_abs_lift = abs(float(cm["mean_logprob_lift"]))
+        if max_abs_lift > GUARD_LIFT_THRESH or mean_abs_lift > GUARD_LIFT_THRESH:
+            return f"lift_outlier(mean={mean_abs_lift:.3f},max={max_abs_lift:.3f})"
+    elif base_logits is not None and kl_mask is not None:
+        kd = compute_kl_divergence(base_logits, lg, kl_mask)
+        if float(kd["mean_kl"]) > GUARD_KL_MEAN_THRESH or float(kd["max_kl"]) > GUARD_KL_MAX_THRESH:
+            return f"kl_outlier(mean={kd['mean_kl']:.3f},max={kd['max_kl']:.3f})"
+    return None
+
+
+def _fresh_guard_stats() -> dict[str, Any]:
+    return {
+        "total_eval_calls": 0,
+        "triggered": 0,
+        "bf16_consensus_resolved": 0,
+        "deterministic_outlier_accepted": 0,
+        "fp32_lm_head_fallbacks": 0,
+        "fp32_primary_calls": 0,
+        "fp32_primary_anomalies": 0,
+        "skipped_train_steps": 0,
+        "events": [],
+    }
+
+
 class SafeTailEvaluator:
     """Wraps eval-time ``runner.forward_tail`` with 2-pass consensus & FP32 lm_head fallback.
 
     Guards against the rare transient Windows PyTorch oneDNN/bfloat16 single-row
     ``lm_head`` glitch on 256k-vocab Gemma models.
+
+    * G7: a single, arm-independent threshold set (``GUARD_*``) decides which calls are re-verified; a deterministic
+      outlier (first pass == both re-passes) is ACCEPTED rather than silently swapped to a different-precision path, so
+      the guard never conditions the reported value on the arm or on the outcome. ``is_bounded_graft`` is accepted for
+      backward compatibility and ignored. Skipped (non-finite) training steps are counted in ``stats``.
+    * G10: with ``fp32_lm_head=True`` every eval pass runs the final norm and ``lm_head`` in FP32 (primary path, no
+      BF16 logit rounding floor) and ``base_logits_for`` recomputes the frozen-base logits through the same FP32 path
+      so KL / lift are not floored at the BF16 rounding level.
     """
 
-    def __init__(self, runner: CachedTailRunner) -> None:
+    def __init__(self, runner: CachedTailRunner, *, fp32_lm_head: bool = False, base_memo_budget_bytes: int = 2_500_000_000) -> None:
         self.runner = runner
-        self.stats: dict[str, Any] = {
-            "total_eval_calls": 0,
-            "triggered": 0,
-            "bf16_consensus_resolved": 0,
-            "fp32_lm_head_fallbacks": 0,
-            "events": [],
-        }
+        self.fp32_lm_head = bool(fp32_lm_head)
+        self.base_memo_budget_bytes = int(base_memo_budget_bytes)
+        self._base_memo: dict[Any, tuple[Any, torch.Tensor]] = {}
+        self._base_memo_bytes = 0
+        self.stats: dict[str, Any] = _fresh_guard_stats()
+
+    def set_fp32_lm_head(self, flag: bool) -> None:
+        self.fp32_lm_head = bool(flag)
+
+    def clear_base_memo(self) -> None:
+        self._base_memo.clear()
+        self._base_memo_bytes = 0
 
     def reset_stats(self) -> None:
-        self.stats = {
-            "total_eval_calls": 0,
-            "triggered": 0,
-            "bf16_consensus_resolved": 0,
-            "fp32_lm_head_fallbacks": 0,
-            "events": [],
-        }
+        self.stats = _fresh_guard_stats()
+
+    def count_skipped_train_steps(self, n: int) -> None:
+        self.stats["skipped_train_steps"] += int(n)
 
     def snapshot_stats(self) -> dict[str, Any]:
-        return {
-            "total_eval_calls": int(self.stats["total_eval_calls"]),
-            "triggered": int(self.stats["triggered"]),
-            "bf16_consensus_resolved": int(self.stats["bf16_consensus_resolved"]),
-            "fp32_lm_head_fallbacks": int(self.stats["fp32_lm_head_fallbacks"]),
-            "events": list(self.stats["events"][:50]),
+        out: dict[str, Any] = {k: int(v) for k, v in self.stats.items() if k != "events"}
+        out["events"] = list(self.stats["events"][:50])
+        out["fp32_lm_head_eval"] = bool(self.fp32_lm_head)
+        out["guard_thresholds"] = {
+            "lift": GUARD_LIFT_THRESH,
+            "kl_mean": GUARD_KL_MEAN_THRESH,
+            "kl_max": GUARD_KL_MAX_THRESH,
+            "symmetric_across_arms": True,
         }
+        return out
 
     @torch.no_grad()
     def _forward_tail_fp32_lm_head(
@@ -279,79 +450,64 @@ class SafeTailEvaluator:
         position_indices: torch.Tensor | None = None,
         return_layer_idx: int | None = None,
     ) -> TailForwardOutput:
-        """Run frozen tail blocks in model dtype, then project lm_head strictly in FP32."""
-        r = self.runner
-        h_in = h_grafted.to(device=r.device, dtype=r.dtype)
-        b_size, seq_len, _ = h_in.shape
-        r_idx = None
-        if return_layer_idx is not None:
-            r_idx = r.num_layers - 1 if int(return_layer_idx) == -1 else int(return_layer_idx)
-        tail_hidden, deeper_h = r._run_layers(
-            h_in,
-            r.num_prefix_layers,
-            r.num_layers,
-            cached_prefix.tail_ctx,
-            return_layer_idx=r_idx,
+        """Run frozen tail blocks in model dtype, then final norm + ``lm_head`` strictly in FP32."""
+        return self.runner.forward_tail(
+            h_grafted,
+            cached_prefix,
+            last_k=last_k,
+            gather_valid_last_k=gather_valid_last_k,
+            position_indices=position_indices,
+            return_layer_idx=return_layer_idx,
+            fp32_head=True,
         )
-        sliced_pos: torch.Tensor | None = None
-        sliced_mask: torch.Tensor | None = None
-        if position_indices is not None:
-            pos = position_indices.to(device=r.device, dtype=torch.long)
-            gather_idx = pos.unsqueeze(-1).expand(-1, -1, r.d_model)
-            h_for_head = torch.gather(tail_hidden, dim=1, index=gather_idx)
-            sliced_pos = pos
-        elif last_k is not None:
-            k = min(int(last_k), seq_len)
-            if gather_valid_last_k:
-                sliced_pos, sliced_mask = r._compute_valid_last_k_indices(cached_prefix, k)
-                gather_idx = sliced_pos.unsqueeze(-1).expand(-1, -1, r.d_model)
-                h_for_head = torch.gather(tail_hidden, dim=1, index=gather_idx)
-            else:
-                h_for_head = tail_hidden[:, -k:, :]
-        else:
-            h_for_head = tail_hidden
 
-        normed = r._final_norm(h_for_head).float()
-        w_head = r.model.lm_head.weight.detach().float()
-        b_head = r.model.lm_head.bias.detach().float() if r.model.lm_head.bias is not None else None
-        logits = F.linear(normed, w_head, b_head)
-        if r.final_logit_softcapping is not None and float(r.final_logit_softcapping) > 0.0:
-            sc = float(r.final_logit_softcapping)
-            logits = torch.tanh(logits / sc) * sc
-        return TailForwardOutput(
-            logits=logits,
-            deeper_hidden=deeper_h,
-            sliced_positions=sliced_pos,
-            sliced_mask=sliced_mask,
+    @torch.no_grad()
+    def base_logits_for(
+        self,
+        cache: CachedPrefixBatch,
+        *,
+        position_indices: torch.Tensor | None = None,
+        last_k: int | None = None,
+        gather_valid_last_k: bool = False,
+        memo_key: Any = None,
+        memo_owner: Any = None,
+    ) -> torch.Tensor:
+        """Frozen-base logits for ``cache``: the cached (BF16-head) tensor, or an FP32-head recomputation (G10)."""
+        if not self.fp32_lm_head:
+            assert cache.base_logits is not None
+            return cache.base_logits
+        if memo_key is not None:
+            hit = self._base_memo.get(memo_key)
+            if hit is not None and hit[0] is memo_owner:
+                return hit[1]
+        out = self._forward_tail_fp32_lm_head(
+            cache.hidden_at_hook,
+            cache,
+            last_k=last_k,
+            gather_valid_last_k=gather_valid_last_k,
+            position_indices=position_indices,
         )
+        lg = out.logits.detach().float()
+        if memo_key is not None:
+            nbytes = int(lg.numel()) * 4
+            if self._base_memo_bytes + nbytes <= self.base_memo_budget_bytes:
+                self._base_memo[memo_key] = (memo_owner, lg)
+                self._base_memo_bytes += nbytes
+        return lg
 
     def _check_anomaly(
         self,
         logits: torch.Tensor,
         *,
-        is_bounded_graft: bool,
+        is_bounded_graft: bool = True,  # ignored (G7): kept for call-site backward compatibility
         base_logits: torch.Tensor | None,
         target_ids: torch.Tensor | None,
         valid_mask: torch.Tensor | None,
         kl_mask: torch.Tensor | None,
     ) -> str | None:
-        lg = logits.detach().float()
-        if not bool(torch.isfinite(lg).all().item()):
-            return "non_finite_logits"
-        if base_logits is not None and target_ids is not None and valid_mask is not None:
-            cm = compute_continuation_metrics(base_logits, lg, target_ids, valid_mask)
-            max_abs_lift = float(cm["per_prompt_lift"].abs().max().item())
-            mean_abs_lift = abs(float(cm["mean_logprob_lift"]))
-            thresh = 1.5 if is_bounded_graft else 15.0
-            if max_abs_lift > thresh or mean_abs_lift > thresh:
-                return f"lift_outlier(mean={mean_abs_lift:.3f},max={max_abs_lift:.3f})"
-        elif base_logits is not None and kl_mask is not None:
-            kd = compute_kl_divergence(base_logits, lg, kl_mask)
-            kl_thresh = 0.5 if is_bounded_graft else 20.0
-            max_kl_thresh = 1.5 if is_bounded_graft else 40.0
-            if float(kd["mean_kl"]) > kl_thresh or float(kd["max_kl"]) > max_kl_thresh:
-                return f"kl_outlier(mean={kd['mean_kl']:.3f},max={kd['max_kl']:.3f})"
-        return None
+        return guard_anomaly_reason(
+            logits, base_logits=base_logits, target_ids=target_ids, valid_mask=valid_mask, kl_mask=kl_mask
+        )
 
     @torch.no_grad()
     def forward_tail_safe(
@@ -363,7 +519,7 @@ class SafeTailEvaluator:
         gather_valid_last_k: bool = False,
         position_indices: torch.Tensor | None = None,
         return_layer_idx: int | None = None,
-        is_bounded_graft: bool = True,
+        is_bounded_graft: bool = True,  # ignored (G7)
         base_logits: torch.Tensor | None = None,
         target_ids: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
@@ -371,71 +527,59 @@ class SafeTailEvaluator:
         tag: str = "",
     ) -> TailForwardOutput:
         self.stats["total_eval_calls"] += 1
-        out = self.runner.forward_tail(
-            h_grafted,
-            cached_prefix,
+        kw: dict[str, Any] = dict(
             last_k=last_k,
             gather_valid_last_k=gather_valid_last_k,
             position_indices=position_indices,
             return_layer_idx=return_layer_idx,
         )
-        reason = self._check_anomaly(
-            out.logits,
-            is_bounded_graft=is_bounded_graft,
-            base_logits=base_logits,
-            target_ids=target_ids,
-            valid_mask=valid_mask,
-            kl_mask=kl_mask,
-        )
+        chk: dict[str, Any] = dict(base_logits=base_logits, target_ids=target_ids, valid_mask=valid_mask, kl_mask=kl_mask)
+
+        if self.fp32_lm_head:
+            # FP32 primary path (G10): no BF16 head, so the BF16 single-row glitch cannot occur; just log anomalies.
+            self.stats["fp32_primary_calls"] += 1
+            out32 = self._forward_tail_fp32_lm_head(h_grafted, cached_prefix, **kw)
+            r32 = self._check_anomaly(out32.logits, **chk)
+            if r32 is not None:
+                self.stats["fp32_primary_anomalies"] += 1
+                self.stats["events"].append({"tag": tag, "reason": r32, "resolution": "fp32_primary_accepted"})
+            return out32
+
+        out = self.runner.forward_tail(h_grafted, cached_prefix, **kw)
+        reason = self._check_anomaly(out.logits, **chk)
         if reason is None:
             return out
 
-        # Triggered: 2-pass BF16 consensus check, then FP32 lm_head fallback if inconsistent/outlier
+        # Triggered: 2-pass BF16 consensus check, then FP32 lm_head fallback if inconsistent
         self.stats["triggered"] += 1
-        p1 = self.runner.forward_tail(
-            h_grafted,
-            cached_prefix,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            return_layer_idx=return_layer_idx,
-        )
-        p2 = self.runner.forward_tail(
-            h_grafted,
-            cached_prefix,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            return_layer_idx=return_layer_idx,
-        )
+        p1 = self.runner.forward_tail(h_grafted, cached_prefix, **kw)
+        p2 = self.runner.forward_tail(h_grafted, cached_prefix, **kw)
         p1_fin = bool(torch.isfinite(p1.logits).all().item())
         p2_fin = bool(torch.isfinite(p2.logits).all().item())
+        out_fin = bool(torch.isfinite(out.logits).all().item())
         diff_12 = float((p1.logits.float() - p2.logits.float()).abs().max().item()) if (p1_fin and p2_fin) else float("inf")
-        r1 = self._check_anomaly(
-            p1.logits,
-            is_bounded_graft=is_bounded_graft,
-            base_logits=base_logits,
-            target_ids=target_ids,
-            valid_mask=valid_mask,
-            kl_mask=kl_mask,
+        diff_o1 = (
+            float((out.logits.float() - p1.logits.float()).abs().max().item()) if (out_fin and p1_fin) else float("inf")
         )
-        if p1_fin and p2_fin and diff_12 <= 1e-3 and r1 is None:
-            self.stats["bf16_consensus_resolved"] += 1
-            self.stats["events"].append(
-                {"tag": tag, "reason": reason, "resolution": "bf16_2pass_consensus", "diff_12": diff_12}
-            )
-            return p1
+        r1 = self._check_anomaly(p1.logits, **chk)
+        if p1_fin and p2_fin and diff_12 <= 1e-3:
+            if r1 is None:
+                self.stats["bf16_consensus_resolved"] += 1
+                self.stats["events"].append(
+                    {"tag": tag, "reason": reason, "resolution": "bf16_2pass_consensus", "diff_12": diff_12}
+                )
+                return p1
+            if diff_o1 <= 1e-3:
+                # Reproduced identically on three passes -> a genuine (large) effect, not a transient glitch.
+                self.stats["deterministic_outlier_accepted"] += 1
+                self.stats["events"].append(
+                    {"tag": tag, "reason": reason, "resolution": "deterministic_outlier_accepted", "diff_12": diff_12}
+                )
+                return p1
 
         # Fall back to exact FP32 lm_head
         self.stats["fp32_lm_head_fallbacks"] += 1
-        out_fp32 = self._forward_tail_fp32_lm_head(
-            h_grafted,
-            cached_prefix,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            return_layer_idx=return_layer_idx,
-        )
+        out_fp32 = self._forward_tail_fp32_lm_head(h_grafted, cached_prefix, **kw)
         self.stats["events"].append(
             {
                 "tag": tag,
@@ -571,23 +715,17 @@ def _off_ppl_ratio(
     input_ids: torch.Tensor,
     pos_indices: torch.Tensor,
     valid_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
 ) -> float:
-    b_lp = F.log_softmax(base_logits.detach().float(), dim=-1)
-    s_lp = F.log_softmax(steer_logits.detach().float(), dim=-1)
-    seq_len = int(input_ids.shape[1])
-    next_pos = (pos_indices + 1).clamp(max=seq_len - 1)
-    has_next = valid_mask & (pos_indices + 1 < seq_len)
-    if not bool(has_next.any().item()):
-        return 1.0
-    tgt = torch.gather(input_ids.to(s_lp.device), dim=1, index=next_pos.to(s_lp.device)).unsqueeze(-1)
-    hm = has_next.to(device=s_lp.device, dtype=torch.float32)
-    b_nll = float(
-        ((-torch.gather(b_lp, dim=-1, index=tgt).squeeze(-1)) * hm).sum().item() / hm.sum().clamp_min(1.0).item()
+    """Off-topic PPL ratio. G9: delegates to the library scorer, which only counts positions whose NEXT token is a
+    real (attention_mask == 1) token; pass ``attention_mask`` (B, S) so a pad is never scored as a target."""
+    from llm_efe_picbreeder.grafting.atom_curator import _score_off_topic_kl_and_nll
+
+    return float(
+        _score_off_topic_kl_and_nll(
+            base_logits.detach(), steer_logits.detach(), input_ids, pos_indices, valid_mask, attention_mask
+        )[1]
     )
-    s_nll = float(
-        ((-torch.gather(s_lp, dim=-1, index=tgt).squeeze(-1)) * hm).sum().item() / hm.sum().clamp_min(1.0).item()
-    )
-    return float(math.exp(max(-20.0, min(20.0, s_nll - b_nll))))
 
 
 @torch.no_grad()
@@ -896,8 +1034,8 @@ def build_distilled_random_sparse_control(
             w_hook,
             reference_layerized=ufr_lay_dag,
             gamma_tilde=gamma_tilde,
-            tau_gate=0.15,
-            delta_dz=0.05,
+            tau_gate=_RT_B["tau_gate"],
+            delta_dz=_RT_B["delta_dz"],
             rho=rho_cap,
             cap_mode="smooth",
             leaky_ste_eps=0.0,
@@ -974,12 +1112,18 @@ def eval_continuation_split(
     u = split_pack.get("u")
     b_size = c.batch_size
     logits_list: list[torch.Tensor] = []
+    base_list: list[torch.Tensor] = []
     for start in range(0, b_size, int(batch_chunk)):
         end = min(b_size, start + int(batch_chunk))
         idx = torch.arange(start, end, dtype=torch.long)
         sub = c.slice_batch(idx)
         u_sub = u[start:end] if u is not None else None
         h_g = _forward_adapter_hidden(mod, sub, u_coords=u_sub)
+        # G10: FP32-head recomputation of the frozen base when enabled (memoized per pack chunk), else cached BF16 base.
+        sub_base = safe_eval.base_logits_for(
+            sub, position_indices=pp[start:end], memo_key=(id(c), "cont", start, end), memo_owner=c
+        )
+        base_list.append(sub_base)
         out = safe_eval.forward_tail_safe(
             h_g,
             sub,
@@ -992,7 +1136,8 @@ def eval_continuation_split(
         )
         logits_list.append(out.logits.detach().float().cpu())
     all_logits = torch.cat(logits_list, dim=0)
-    cm = compute_continuation_metrics(c.base_logits, all_logits, tgt, pv)
+    base_all = torch.cat([b.detach().float().cpu() for b in base_list], dim=0) if safe_eval.fp32_lm_head else c.base_logits
+    cm = compute_continuation_metrics(base_all, all_logits, tgt, pv)
     res = {
         "mean_logprob_lift": float(cm["mean_logprob_lift"]),
         "graft_nll": float(cm["graft_nll"]),
@@ -1018,6 +1163,9 @@ def eval_wiki_off_topic(
     c: CachedPrefixBatch = off_pack["cache"]
     assert c.base_logits is not None and c.valid_last_k_indices is not None and c.valid_last_k_mask is not None
     h_g = _forward_adapter_hidden(mod, c, u_coords=off_pack.get("u"))
+    base_w = safe_eval.base_logits_for(
+        c, last_k=4, gather_valid_last_k=True, memo_key=(id(c), "wiki"), memo_owner=c
+    )
     out = safe_eval.forward_tail_safe(
         h_g,
         c,
@@ -1028,8 +1176,10 @@ def eval_wiki_off_topic(
         kl_mask=c.valid_last_k_mask,
         tag=f"{tag}_wiki",
     )
-    kd = compute_kl_divergence(c.base_logits, out.logits, c.valid_last_k_mask)
-    ppl_r = _off_ppl_ratio(c.base_logits, out.logits, c.input_ids, c.valid_last_k_indices, c.valid_last_k_mask)
+    kd = compute_kl_divergence(base_w, out.logits, c.valid_last_k_mask)
+    ppl_r = _off_ppl_ratio(
+        base_w, out.logits, c.input_ids, c.valid_last_k_indices, c.valid_last_k_mask, attention_mask=c.attention_mask
+    )
     return {
         "mean_kl": float(kd["mean_kl"]),
         "max_kl": float(kd["max_kl"]),
@@ -1095,6 +1245,98 @@ def eval_integrity_probe(
     }
 
 
+def _fmt_opt(v: Any, fmt: str = ".4f") -> str:
+    """Format a possibly-None measurement; None means 'not measured' (never a placeholder number)."""
+    return "not_measured" if v is None else format(float(v), fmt)
+
+
+def _summarize_optional(vals: Sequence[Any]) -> dict[str, Any]:
+    """``summarize_seeds`` that tolerates not-measured (None) entries: any None -> explicit not_measured record."""
+    if any(v is None for v in vals):
+        return {
+            "mean": None,
+            "sd_ddof1": None,
+            "min": None,
+            "max": None,
+            "n": int(sum(1 for v in vals if v is not None)),
+            "not_measured": True,
+        }
+    return summarize_seeds([float(v) for v in vals])
+
+
+def _fmt_opt_agg(d: dict[str, Any], key: str = "mean", fmt: str = ".4f") -> str:
+    return _fmt_opt(d.get(key), fmt)
+
+
+def _orth_leak_rel(dh: torch.Tensor, q_basis: torch.Tensor) -> float:
+    """max_tok ||Pi_{span(Q)^perp} dh|| / max_tok ||dh||; 0.0 if dh == 0 everywhere."""
+    dh = dh.float()
+    dh_norms = dh.norm(dim=-1)
+    dh_max = float(dh_norms.max().item())
+    if dh_max <= 1e-12:
+        return 0.0
+    q = q_basis.float()
+    proj = (dh @ q) @ q.T
+    return float((dh - proj).norm(dim=-1).max().item() / dh_max)
+
+
+@torch.no_grad()
+def _forward_adapter_hidden_fp32(
+    mod: nn.Module, cache: CachedPrefixBatch, u_coords: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Adapter output computed from an FP32 copy of the cached hook activations (the FP32 *design* path)."""
+    h32 = cache.hidden_at_hook.float()
+    if isinstance(mod, SAESpanResidualGraft):
+        return mod(h32, cache.content_mask, u_coords=u_coords, h_norm=cache.h_norm, leaky_ste_eps=0.0).float()
+    if isinstance(mod, (ContinualCASTBank, ContinualStaticCAA)):
+        return mod(h32, cache.content_mask, h_norm=cache.h_norm).float()
+    return mod(h32, cache.content_mask).float()
+
+
+@torch.no_grad()
+def compute_subspace_orth_leaks(
+    mod: nn.Module | None,
+    cache: CachedPrefixBatch,
+    q_basis: torch.Tensor,
+    u_coords: torch.Tensor | None = None,
+    realized_dtype: torch.dtype = torch.bfloat16,
+) -> dict[str, float | None]:
+    """G8: orthogonal leak measured identically for every activation-space arm, two ways.
+
+    * ``design_fp32``   -- FP32 recomputation of delta_h (what the ``0.000`` headline used).
+    * ``realized_bf16`` -- the delta the model actually sees: ``(h + dh)_bf16 - h_bf16`` where the adapter output is
+      cast to the runner dtype before it enters the frozen tail (BF16 rounding of ``h + dh`` leaks mass out of span).
+    ``None`` means not measurable for this module (never a literal 0/1 placeholder).
+    """
+    if mod is None:
+        return {"design_fp32": 0.0, "realized_bf16": 0.0}
+    h_rd = cache.hidden_at_hook.to(realized_dtype)
+    design: float | None
+    realized: float | None
+    try:
+        if isinstance(mod, SAESpanResidualGraft):
+            det = mod.forward_detailed(
+                cache.hidden_at_hook.float(),
+                cache.content_mask,
+                u_coords=u_coords,
+                h_norm=cache.h_norm,
+                leaky_ste_eps=0.0,
+            )
+            dh32 = det.delta_h.float()
+            design = _orth_leak_rel(dh32, q_basis)
+            h_real = h_rd + dh32.to(realized_dtype)  # exactly what the model forward does
+            realized = _orth_leak_rel((h_real - h_rd).float(), q_basis)
+        else:
+            h32 = cache.hidden_at_hook.float()
+            design = _orth_leak_rel(_forward_adapter_hidden_fp32(mod, cache, u_coords) - h32, q_basis)
+            h_g = _forward_adapter_hidden(mod, cache, u_coords=u_coords)
+            realized = _orth_leak_rel((h_g.to(realized_dtype) - h_rd).float(), q_basis)
+    except Exception as exc:  # pragma: no cover - defensive; label instead of fabricating a number
+        print(f"  [orth-leak] not measurable for {type(mod).__name__}: {exc!r}")
+        return {"design_fp32": None, "realized_bf16": None}
+    return {"design_fp32": design, "realized_bf16": realized}
+
+
 @torch.no_grad()
 def compute_subspace_orth_leak(
     mod: nn.Module | None,
@@ -1102,27 +1344,9 @@ def compute_subspace_orth_leak(
     q_basis: torch.Tensor,
     u_coords: torch.Tensor | None = None,
 ) -> float:
-    """Measure ||Pi_{S_D^perp} delta_h|| / ||delta_h|| on content tokens (0.0 for SAE-span grafts)."""
-    if mod is None:
-        return 0.0
-    if isinstance(mod, SAESpanResidualGraft):
-        det = mod.forward_detailed(
-            cache.hidden_at_hook.float(),
-            cache.content_mask,
-            u_coords=u_coords,
-            h_norm=cache.h_norm,
-            leaky_ste_eps=0.0,
-        )
-        dh = det.delta_h.float()
-    else:
-        h_g = _forward_adapter_hidden(mod, cache, u_coords=u_coords)
-        dh = (h_g - cache.hidden_at_hook).float()
-    dh_norms = dh.norm(dim=-1)
-    dh_max = float(dh_norms.max().item())
-    if dh_max <= 1e-12:
-        return 0.0
-    proj = (dh @ q_basis) @ q_basis.T
-    return float((dh - proj).norm(dim=-1).max().item() / dh_max)
+    """Back-compat scalar: the FP32 *design* leak (see ``compute_subspace_orth_leaks`` for the realized BF16 value)."""
+    d = compute_subspace_orth_leaks(mod, cache, q_basis, u_coords)["design_fp32"]
+    return float("nan") if d is None else float(d)
 
 
 @torch.no_grad()
@@ -1132,8 +1356,14 @@ def audit_intruder_dimensions_arm(
     lora_ctl: ContinualTailLoRA | None,
     sample_pack: dict[str, Any],
     q_basis: torch.Tensor,
-) -> dict[str, float]:
-    """Compute Shuttleworth-2024 intruder-dimension SVD metrics + SAE-span orthogonal leak."""
+    realized_dtype: torch.dtype = torch.bfloat16,
+) -> dict[str, Any]:
+    """Shuttleworth-2024 intruder-dimension SVD (weight-space arms only) + FP32-design vs realized-BF16 orth leak.
+
+    G8: LoRA/O-LoRA perturb weights, not the layer-l residual, so their activation-space leak and LoReFT's weight-space
+    intruder count are ``None`` with an explicit label (never the old literal 1.0 / 0.0). ``subspace_orth_leak_rel`` is
+    kept as the REALIZED (BF16) value where measurable so headline tables cannot silently report the FP32 design value.
+    """
     if lora_ctl is not None:
         pairs = lora_ctl.get_adapted_weight_pairs()
         intruders: list[float] = []
@@ -1152,31 +1382,44 @@ def audit_intruder_dimensions_arm(
             "mean_intruder_frac": float(sum(fracs) / max(1, len(fracs))),
             "mean_top_k_cos": float(sum(top_cos) / max(1, len(top_cos))),
             "mean_rel_frob_delta": float(sum(rel_frob) / max(1, len(rel_frob))),
-            "subspace_orth_leak_rel": 1.0,  # weight-space perturbation outside layer-l SAE span
+            "subspace_orth_leak_rel": None,
+            "subspace_orth_leak_design_fp32": None,
+            "subspace_orth_leak_realized_bf16": None,
+            "orth_leak_label": "not_measured_weight_space_adapter",
+            "intruder_label": "measured_weight_svd",
         }
+
+    leaks = compute_subspace_orth_leaks(mod, sample_pack["cache"], q_basis, sample_pack["u"], realized_dtype=realized_dtype)
+    realized = leaks["realized_bf16"]
+    base_out: dict[str, Any] = {
+        "subspace_orth_leak_rel": realized,
+        "subspace_orth_leak_design_fp32": leaks["design_fp32"],
+        "subspace_orth_leak_realized_bf16": realized,
+        "orth_leak_label": "measured_realized_bf16_and_design_fp32" if realized is not None else "not_measured",
+    }
 
     if isinstance(mod, LoReFTAdapter):
         # LoReFT acts in activation space (not weight space), so do NOT run degenerate SVD on I_d (LG-14!)
         d = mod.d_model
         d_eff = mod.effective_delta_matrix()
-        orth_leak = compute_subspace_orth_leak(mod, sample_pack["cache"], q_basis, sample_pack["u"])
         return {
-            "mean_intruder_count": 0.0,
-            "total_intruder_count": 0.0,
-            "mean_intruder_frac": 0.0,
-            "mean_top_k_cos": 1.0,
+            "mean_intruder_count": None,
+            "total_intruder_count": None,
+            "mean_intruder_frac": None,
+            "mean_top_k_cos": None,
             "mean_rel_frob_delta": float(d_eff.norm().item() / math.sqrt(float(d))),
-            "subspace_orth_leak_rel": float(orth_leak),
+            "intruder_label": "not_measured_activation_space_adapter",
+            **base_out,
         }
 
-    orth_leak = compute_subspace_orth_leak(mod, sample_pack["cache"], q_basis, sample_pack["u"])
     return {
         "mean_intruder_count": 0.0,
         "total_intruder_count": 0.0,
         "mean_intruder_frac": 0.0,
         "mean_top_k_cos": 1.0,
         "mean_rel_frob_delta": 0.0,
-        "subspace_orth_leak_rel": float(orth_leak),
+        "intruder_label": "zero_by_construction_no_weight_change",
+        **base_out,
     }
 
 
@@ -1218,6 +1461,8 @@ def train_sae_span_steps(
     first_ce = 0.0
     last_ce = 0.0
     last_dorm = 0.0
+    skipped_steps = 0
+    seen_finite = False
     for st in range(int(steps)):
         opt.zero_grad(set_to_none=True)
         idx = torch.randperm(c_tr.batch_size, generator=gen)[: int(batch_size)]
@@ -1239,16 +1484,27 @@ def train_sae_span_steps(
         f_off = mod.compute_router_outputs(c_off.hidden_at_hook, u_coords=u_off)
         l_dorm = compute_dormancy_hinge(f_off, c_off.content_mask, tau_margin=tau_margin)
         loss = loss_ce + float(lambda_dorm) * l_dorm
-        loss.backward()
-        if grad_clip > 0.0 and st >= 2:
-            torch.nn.utils.clip_grad_norm_(mod.parameters(), max_norm=float(grad_clip))
-        opt.step()
+        # G7: symmetric non-finite guard (identical in every training loop); skipped steps are COUNTED, never silent.
+        step_ok = bool(torch.isfinite(loss).item())
+        if step_ok:
+            loss.backward()
+            gnorm = torch.nn.utils.clip_grad_norm_(
+                mod.parameters(), max_norm=(float(grad_clip) if (grad_clip > 0.0 and st >= 2) else float("inf"))
+            )
+            step_ok = bool(torch.isfinite(gnorm).item())
+        if step_ok:
+            opt.step()
+        else:
+            skipped_steps += 1
+            opt.zero_grad(set_to_none=True)
 
-        ce_v = float(loss_ce.item())
-        if st == 0:
-            first_ce = ce_v
-        last_ce = ce_v
-        last_dorm = float(l_dorm.item())
+        if step_ok:
+            ce_v = float(loss_ce.item())
+            if not seen_finite:
+                first_ce = ce_v
+                seen_finite = True
+            last_ce = ce_v
+            last_dorm = float(l_dorm.item())
 
         if w0 is not None and awakening_tracker is not None and st in (0, 1):
             w_now = [l.weight.detach().clone() for l in mod.router.layers]
@@ -1277,6 +1533,7 @@ def train_sae_span_steps(
         "train_ce_end": last_ce,
         "train_ce_drop": float(first_ce - last_ce),
         "train_dorm_end": last_dorm,
+        "skipped_steps": int(skipped_steps),
     }
 
 
@@ -1295,20 +1552,48 @@ def train_kl_reg_adapter_steps(
     extra_loss_fn: Callable[[], torch.Tensor] | None = None,
     grad_clip: float = 2.0,
     seed: int = 42,
+    val_fn: Callable[[], float] | None = None,
+    val_every: int = 5,
 ) -> dict[str, float]:
-    """Run live frozen-tail CE + fused off-topic KL reg (+ optional O-LoRA orth) steps."""
+    """Run live frozen-tail CE + fused off-topic KL reg (+ optional O-LoRA orth) steps.
+
+    G4 (optional, default off): if ``val_fn`` (higher == better, e.g. held-out-val log-prob lift) is given, it is
+    evaluated before training (step 0), every ``val_every`` steps and after the last step; the parameters of the
+    best-val step are restored at the end and the chosen step is returned as ``val_selected_step``.
+    G7: non-finite loss / gradient steps are skipped symmetrically and counted in ``skipped_steps``.
+    """
     c_tr: CachedPrefixBatch = train_pack["cache"]
     pp_tr, pv_tr, tgt_tr = train_pack["pp"], train_pack["pv"], train_pack["tgt"]
     c_off: CachedPrefixBatch = off_dorm_pack["cache"]
     assert c_off.valid_last_k_indices is not None and c_off.valid_last_k_mask is not None and c_off.base_log_probs is not None
 
+    plist = list(params)
     can_fuse = c_tr.seq_len == c_off.seq_len
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     first_ce = 0.0
     last_ce = 0.0
     last_kl = 0.0
     last_extra = 0.0
+    skipped_steps = 0
+    seen_finite = False
 
+    best_score = -float("inf")
+    best_step = 0
+    best_snap: list[torch.Tensor] | None = None
+    val_scores: dict[int, float] = {}
+
+    def _val_check(step_idx: int) -> None:
+        nonlocal best_score, best_step, best_snap
+        if val_fn is None:
+            return
+        with torch.no_grad():
+            sc = float(val_fn())
+        val_scores[int(step_idx)] = sc
+        if math.isfinite(sc) and sc > best_score:
+            best_score, best_step = sc, int(step_idx)
+            best_snap = [p.detach().clone() for p in plist]
+
+    _val_check(0)
     for st in range(int(steps)):
         opt.zero_grad(set_to_none=True)
         idx = torch.randperm(c_tr.batch_size, generator=gen)[: int(batch_size)]
@@ -1338,25 +1623,54 @@ def train_kl_reg_adapter_steps(
         l_ext = extra_loss_fn() if extra_loss_fn is not None else torch.zeros((), dtype=torch.float32)
 
         loss = loss_ce + float(lambda_off_kl) * l_kl + l_ext
-        loss.backward()
-        if grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(params, max_norm=float(grad_clip))
-        opt.step()
+        # G7: symmetric non-finite guard; skipped steps are counted.
+        step_ok = bool(torch.isfinite(loss).item())
+        if step_ok:
+            loss.backward()
+            gnorm = torch.nn.utils.clip_grad_norm_(plist, max_norm=(float(grad_clip) if grad_clip > 0.0 else float("inf")))
+            step_ok = bool(torch.isfinite(gnorm).item())
+        if step_ok:
+            opt.step()
+        else:
+            skipped_steps += 1
+            opt.zero_grad(set_to_none=True)
 
-        ce_v = float(loss_ce.item())
-        if st == 0:
-            first_ce = ce_v
-        last_ce = ce_v
-        last_kl = float(l_kl.item())
-        last_extra = float(l_ext.item())
+        if step_ok:
+            ce_v = float(loss_ce.item())
+            if not seen_finite:
+                first_ce = ce_v
+                seen_finite = True
+            last_ce = ce_v
+            last_kl = float(l_kl.item())
+            last_extra = float(l_ext.item())
 
-    return {
+        if val_fn is not None and ((st + 1) % max(1, int(val_every)) == 0 or st + 1 == int(steps)):
+            _val_check(st + 1)
+
+    result: dict[str, float] = {
         "train_ce_start": first_ce,
         "train_ce_end": last_ce,
         "train_ce_drop": float(first_ce - last_ce),
         "train_off_kl_end": last_kl,
         "train_extra_end": last_extra,
+        "skipped_steps": int(skipped_steps),
     }
+    if val_fn is not None:
+        if best_snap is not None and best_step != int(steps):
+            with torch.no_grad():
+                for p, s in zip(plist, best_snap):
+                    p.copy_(s)
+        result.update(
+            {
+                "val_early_stop": 1.0,
+                "val_selected_step": int(best_step),
+                "val_steps_trained": int(steps),
+                "val_best_score": float(best_score) if math.isfinite(best_score) else float("nan"),
+                "val_init_score": float(val_scores.get(0, float("nan"))),
+                "val_last_score": float(val_scores.get(int(steps), float("nan"))),
+            }
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1383,6 +1697,7 @@ def run_suite_b1_seed(
     t0 = time.perf_counter()
     ckpt_path = SUITE_A_CKPT_DIR / f"seed_{int(seed)}.pt"
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    suite_a_ckpt_meta = check_suite_a_ckpt_version(ck, int(seed))
     rho_cal = float(ck["rho_cal"])
     rho_cap = float(ck["rho_cap"])
 
@@ -1415,7 +1730,7 @@ def run_suite_b1_seed(
         gamma_tilde=rho_cal,
         rho_cap=rho_cap,
         seed=seed,
-        steps=1800,
+        steps=int(_RT_B["twin_distill_steps"]),
         restarts=2,
     )
     rsm_init_sd = {k: v.detach().clone() for k, v in rsm_base.state_dict().items()}
@@ -1429,8 +1744,8 @@ def run_suite_b1_seed(
                 atom_bank.decoder_atoms,
                 w_hook,
                 gamma_tilde=rho_cal,
-                tau_gate=0.15,
-                delta_dz=0.05,
+                tau_gate=_RT_B["tau_gate"],
+                delta_dz=_RT_B["delta_dz"],
                 rho=rho_cap,
                 cap_mode="smooth",
                 leaky_ste_eps=0.0,
@@ -1442,8 +1757,8 @@ def run_suite_b1_seed(
                 atom_bank.decoder_atoms,
                 w_hook,
                 gamma_tilde=rho_cal,
-                tau_gate=0.15,
-                delta_dz=0.05,
+                tau_gate=_RT_B["tau_gate"],
+                delta_dz=_RT_B["delta_dz"],
                 rho=rho_cap,
                 cap_mode="smooth",
                 leaky_ste_eps=0.0,
@@ -1454,8 +1769,8 @@ def run_suite_b1_seed(
                 w_hook,
                 reference_layerized=ufr_lay_fresh,
                 gamma_tilde=rho_cal,
-                tau_gate=0.15,
-                delta_dz=0.05,
+                tau_gate=_RT_B["tau_gate"],
+                delta_dz=_RT_B["delta_dz"],
                 rho=rho_cap,
                 cap_mode="smooth",
                 leaky_ste_eps=0.0,
@@ -1469,8 +1784,8 @@ def run_suite_b1_seed(
                 w_hook,
                 capacity="matched_ufr",
                 gamma_tilde=rho_cal,
-                tau_gate=0.15,
-                delta_dz=0.05,
+                tau_gate=_RT_B["tau_gate"],
+                delta_dz=_RT_B["delta_dz"],
                 rho=rho_cap,
                 cap_mode="smooth",
                 leaky_ste_eps=0.0,
@@ -1658,6 +1973,7 @@ def run_suite_b1_seed(
         "seed": int(seed),
         "port_max_diff": port_max_diff,
         "random_sparse_distill": rsm_info,
+        "suite_a_ckpt": suite_a_ckpt_meta,
         "cells": cells,
         "ratios": ratios,
         "wall_time_s": wall_s,
@@ -1694,11 +2010,18 @@ def run_suite_b2_seed(
     tau_margin: float = 0.10,
     leaky_ste_eps: float = 0.05,
     gen_max_new_tokens: int = 48,
+    use_val_early_stop: bool = False,
+    val_every: int = 5,
 ) -> dict[str, Any]:
-    """Run all 14 Suite B2 arms sequentially across T_0 -> T_1..T_6 + Step-T6 48-tok gens."""
+    """Run all 14 Suite B2 arms sequentially across T_0 -> T_1..T_6 + Step-T6 48-tok gens.
+
+    G4: ``use_val_early_stop`` (default off) selects, for the unrestricted PEFT baselines (LoReFT r1/r4, LoRA, O-LoRA)
+    only, the best-val step per task using ``splits['t{i}_val']`` (the task's own 16-item val split).
+    """
     t0 = time.perf_counter()
     ckpt_path = SUITE_A_CKPT_DIR / f"seed_{int(seed)}.pt"
     ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    suite_a_ckpt_meta = check_suite_a_ckpt_version(ck, int(seed))
     rho_cal = float(ck["rho_cal"])
     rho_cap = float(ck["rho_cap"])
     q_basis, _ = torch.linalg.qr(atom_bank.decoder_atoms.float().T, mode="reduced")
@@ -1725,7 +2048,7 @@ def run_suite_b2_seed(
         gamma_tilde=rho_cal,
         rho_cap=rho_cap,
         seed=seed,
-        steps=1800,
+        steps=int(_RT_B["twin_distill_steps"]),
         restarts=2,
     )
 
@@ -1805,8 +2128,40 @@ def run_suite_b2_seed(
 
     arm_results: dict[str, Any] = {}
 
+    # G3: frozen-base floor (no edit) on the T1..T6 test splits: top-1 / lift that any arm 'sitting on the floor' gets.
+    floor_top1: list[float] = []
+    floor_lift: list[float] = []
+    for i_task in range(1, 7):
+        fm, _ = eval_continuation_split(
+            safe_eval, None, all_test_packs[i_task], is_bounded_graft=True, tag=f"b2_s{seed}_base_floor_t{i_task}"
+        )
+        floor_top1.append(float(fm["top1_acc"]))
+        floor_lift.append(float(fm["mean_logprob_lift"]))
+    base_floor = {
+        "avg_top1_t1_t6": float(sum(floor_top1) / 6.0),
+        "avg_lift_t1_t6": float(sum(floor_lift) / 6.0),
+        "per_task_top1": floor_top1,
+        "per_task_lift": floor_lift,
+    }
+
+    def _make_val_fn(task_idx: int, mod_ref: nn.Module | None) -> Callable[[], float] | None:
+        """G4: held-out val log-prob lift (higher better) of the current adapter on task ``task_idx``'s val split."""
+        vp = splits.get(f"t{task_idx}_val")
+        if (not use_val_early_stop) or vp is None:
+            return None
+        vc: CachedPrefixBatch = vp["cache"]
+
+        def _fn() -> float:
+            h_v = _forward_adapter_hidden(mod_ref, vc, u_coords=vp.get("u"))
+            lg = runner.forward_tail(h_v, vc, position_indices=vp["pp"]).logits.detach().float()
+            return float(compute_continuation_metrics(vc.base_logits, lg, vp["tgt"], vp["pv"])["mean_logprob_lift"])
+
+        return _fn
+
     for arm_name in B2_ALL_ARMS:
         t_arm = time.perf_counter()
+        arm_skipped_steps = 0
+        arm_val_steps: list[int] = []
         is_bounded = arm_name not in ("loreft_r1", "loreft_r4", "continual_lora_qv", "continual_olora_qv")
         lora_ctl: ContinualTailLoRA | None = None
         mod: nn.Module | None = None
@@ -1818,7 +2173,7 @@ def run_suite_b2_seed(
             rtr = DifferentiableDAG(ufr_genome, output_mode="identity")
             rtr.load_state_dict(ck["ufr_efe_graft"]["diff_dag_state_dict"])
             mod = SAESpanResidualGraft(
-                rtr, atom_bank.decoder_atoms, w_hook, gamma_tilde=rho_cal, tau_gate=0.15, delta_dz=0.05, rho=rho_cap, cap_mode="smooth"
+                rtr, atom_bank.decoder_atoms, w_hook, gamma_tilde=rho_cal, tau_gate=_RT_B["tau_gate"], delta_dz=_RT_B["delta_dz"], rho=rho_cap, cap_mode="smooth"
             )
             active_params = mod.num_trainable_parameters()
             opt = (
@@ -1829,7 +2184,7 @@ def run_suite_b2_seed(
         elif arm_name in ("dense_ufr_x_sgd", "dense_ufr_x_adam"):
             rtr = ufr_lay.clone_model()
             mod = SAESpanResidualGraft(
-                rtr, atom_bank.decoder_atoms, w_hook, gamma_tilde=rho_cal, tau_gate=0.15, delta_dz=0.05, rho=rho_cap, cap_mode="smooth"
+                rtr, atom_bank.decoder_atoms, w_hook, gamma_tilde=rho_cal, tau_gate=_RT_B["tau_gate"], delta_dz=_RT_B["delta_dz"], rho=rho_cap, cap_mode="smooth"
             )
             active_params = mod.num_trainable_parameters()
             opt = (
@@ -1843,8 +2198,8 @@ def run_suite_b2_seed(
                 w_hook,
                 reference_layerized=ufr_lay,
                 gamma_tilde=rho_cal,
-                tau_gate=0.15,
-                delta_dz=0.05,
+                tau_gate=_RT_B["tau_gate"],
+                delta_dz=_RT_B["delta_dz"],
                 rho=rho_cap,
                 cap_mode="smooth",
                 seed=seed + 503,
@@ -1854,14 +2209,14 @@ def run_suite_b2_seed(
             opt = torch.optim.Adam(mod.parameters(), lr=float(lr_adam))
         elif arm_name == "dense_mlp_1216":
             mod = DenseMLPResidualAdapter(
-                atom_bank.decoder_atoms, w_hook, capacity="matched_ufr", gamma_tilde=rho_cal, tau_gate=0.15, delta_dz=0.05, rho=rho_cap, cap_mode="smooth", seed=seed + 17
+                atom_bank.decoder_atoms, w_hook, capacity="matched_ufr", gamma_tilde=rho_cal, tau_gate=_RT_B["tau_gate"], delta_dz=_RT_B["delta_dz"], rho=rho_cap, cap_mode="smooth", seed=seed + 17
             )
             mod.load_state_dict(ck["dense_mlp_1216"]["state_dict"])
             active_params = mod.num_trainable_parameters()
             opt = torch.optim.Adam(mod.parameters(), lr=float(lr_adam))
         elif arm_name == "dense_mlp_9220":
             mod = DenseMLPResidualAdapter(
-                atom_bank.decoder_atoms, w_hook, capacity="matched_loreft", gamma_tilde=rho_cal, tau_gate=0.15, delta_dz=0.05, rho=rho_cap, cap_mode="smooth", seed=seed + 31
+                atom_bank.decoder_atoms, w_hook, capacity="matched_loreft", gamma_tilde=rho_cal, tau_gate=_RT_B["tau_gate"], delta_dz=_RT_B["delta_dz"], rho=rho_cap, cap_mode="smooth", seed=seed + 31
             )
             mod.load_state_dict(ck["dense_mlp_9220"]["state_dict"])
             active_params = mod.num_trainable_parameters()
@@ -1870,7 +2225,7 @@ def run_suite_b2_seed(
             rtr = DifferentiableDAG(dir_genome, output_mode="identity")
             rtr.load_state_dict(ck["direct_goal_neat"]["diff_dag_state_dict"])
             mod = SAESpanResidualGraft(
-                rtr, atom_bank.decoder_atoms, w_hook, gamma_tilde=rho_cal, tau_gate=0.15, delta_dz=0.05, rho=rho_cap, cap_mode="smooth"
+                rtr, atom_bank.decoder_atoms, w_hook, gamma_tilde=rho_cal, tau_gate=_RT_B["tau_gate"], delta_dz=_RT_B["delta_dz"], rho=rho_cap, cap_mode="smooth"
             )
             active_params = mod.num_trainable_parameters()
             opt = torch.optim.Adam(mod.parameters(), lr=float(lr_adam))
@@ -1980,6 +2335,8 @@ def run_suite_b2_seed(
                             lambda_off_kl=float(lambda_off_kl),
                             grad_clip=2.0,
                             seed=step_seed,
+                            val_fn=_make_val_fn(step_t, mod),
+                            val_every=int(val_every),
                         )
                     elif lora_ctl is not None:
                         opt = torch.optim.Adam(lora_ctl.parameters(), lr=float(lr_lora))
@@ -2000,6 +2357,8 @@ def run_suite_b2_seed(
                             extra_loss_fn=extra_fn,
                             grad_clip=2.0,
                             seed=step_seed,
+                            val_fn=_make_val_fn(step_t, None),
+                            val_every=int(val_every),
                         )
                         if isinstance(lora_ctl, ContinualOLoRA):
                             lora_ctl.record_task_subspace()
@@ -2014,6 +2373,13 @@ def run_suite_b2_seed(
                     elif isinstance(mod, ContinualStaticCAA):
                         mod.update_from_task(tr_pack["cache"], splits["off_dorm"]["cache"])
                         active_params = mod.num_active_parameters()
+
+                if step_t >= 1 and train_info:
+                    _sk = int(train_info.get("skipped_steps", 0))
+                    arm_skipped_steps += _sk
+                    safe_eval.count_skipped_train_steps(_sk)
+                    if "val_selected_step" in train_info:
+                        arm_val_steps.append(int(train_info["val_selected_step"]))
 
                 # Evaluate tasks 0..step_t
                 acc_row: list[float] = []
@@ -2062,7 +2428,7 @@ def run_suite_b2_seed(
                     tag=f"b2_s{seed}_{arm_name}_t{step_t}",
                 )
                 # Compute intruder-dim / orth-leak at every step (fast: ~0.6s for LoRA/LoReFT, ~1ms for grafts)
-                svd_m = audit_intruder_dimensions_arm(arm_name, mod, lora_ctl, splits["t1_test"], q_basis)
+                svd_m = audit_intruder_dimensions_arm(arm_name, mod, lora_ctl, splits["t1_test"], q_basis, realized_dtype=runner.dtype)
 
                 bwt_acc_t = (
                     float(sum(acc_row[i] - acc_matrix[i][i] for i in range(step_t)) / step_t)
@@ -2153,9 +2519,24 @@ def run_suite_b2_seed(
         mean_wiki_kl_t1_t6 = float(sum(sl["wiki_kl"] for sl in step_logs[1:]) / 6.0)
 
         arm_wall = float(time.perf_counter() - t_arm)
+        _svd6 = step_logs[6]["intruder_svd"]
+
+        def _opt_f(v: Any) -> float | None:
+            return None if v is None else float(v)
+
+        # G3: forgetting normalised by the lift the arm actually achieved (matched-lift view) + base-floor columns.
+        cur_lift_den = max(diag_t1_t6_lift, 1e-6)
         arm_summary = {
             "arm_name": arm_name,
             "active_params": int(active_params),
+            "forget_kl_per_nat_lift": float(bwt_acc_full["final_kl_forget"]) / cur_lift_den,
+            "forget_kl_t1_t5_per_nat_lift": forget_kl_t1_t5 / cur_lift_den,
+            "base_floor_top1_t1_t6": float(base_floor["avg_top1_t1_t6"]),
+            "base_floor_lift_t1_t6": float(base_floor["avg_lift_t1_t6"]),
+            "top1_above_base_floor_t1_t6": float(diag_t1_t6_top1 - base_floor["avg_top1_t1_t6"]),
+            "train_skipped_steps": int(arm_skipped_steps),
+            "val_selected_step_mean": (float(sum(arm_val_steps) / len(arm_val_steps)) if arm_val_steps else -1.0),
+            "val_early_stop_active": float(1.0 if arm_val_steps else 0.0),
             "t0_top1": float(acc_matrix[0][0]),
             "t0_lift": float(lift_matrix[0][0]),
             "t0_final_top1": float(acc_matrix[6][0]),
@@ -2185,11 +2566,15 @@ def run_suite_b2_seed(
             "t6_wiki_abs_delta_ppl_pct": float(step_logs[6]["wiki_abs_delta_ppl_pct"]),
             "t6_integrity_acc": float(step_logs[6]["integrity_overall_acc"]),
             "t6_integrity_delta_vs_base": float(step_logs[6]["integrity_delta_vs_base"]),
-            "t6_intruder_count": float(step_logs[6]["intruder_svd"]["mean_intruder_count"]),
-            "t6_intruder_total": float(step_logs[6]["intruder_svd"]["total_intruder_count"]),
-            "t6_intruder_frac": float(step_logs[6]["intruder_svd"]["mean_intruder_frac"]),
-            "t6_top_k_cos": float(step_logs[6]["intruder_svd"]["mean_top_k_cos"]),
-            "t6_subspace_orth_leak": float(step_logs[6]["intruder_svd"]["subspace_orth_leak_rel"]),
+            "t6_intruder_count": _opt_f(_svd6["mean_intruder_count"]),
+            "t6_intruder_total": _opt_f(_svd6["total_intruder_count"]),
+            "t6_intruder_frac": _opt_f(_svd6["mean_intruder_frac"]),
+            "t6_top_k_cos": _opt_f(_svd6["mean_top_k_cos"]),
+            "t6_subspace_orth_leak": _opt_f(_svd6["subspace_orth_leak_rel"]),
+            "t6_orth_leak_design_fp32": _opt_f(_svd6.get("subspace_orth_leak_design_fp32")),
+            "t6_orth_leak_realized_bf16": _opt_f(_svd6.get("subspace_orth_leak_realized_bf16")),
+            "orth_leak_label": str(_svd6.get("orth_leak_label", "")),
+            "intruder_label": str(_svd6.get("intruder_label", "")),
             "wall_time_s": arm_wall,
         }
         arm_results[arm_name] = {
@@ -2204,7 +2589,11 @@ def run_suite_b2_seed(
             f"BWT_acc={bwt_acc_full['final_bwt']:+.4f} BWT_lift={bwt_lift_full['final_bwt']:+.4f} | "
             f"FgtKL={bwt_acc_full['final_kl_forget']:.5f} | T6_WikiKL={step_logs[6]['wiki_kl']:.5f} "
             f"(maxPPL={max_wiki_ppl_ratio:.4f}x) | Int={step_logs[6]['integrity_overall_acc']:.3f} | "
-            f"Intr={step_logs[6]['intruder_svd']['mean_intruder_count']:.2f} Orth={step_logs[6]['intruder_svd']['subspace_orth_leak_rel']:.3f}"
+            f"Intr={_fmt_opt(_svd6['mean_intruder_count'], '.2f')} Orth(real/design)="
+            f"{_fmt_opt(_svd6.get('subspace_orth_leak_realized_bf16'), '.3f')}/"
+            f"{_fmt_opt(_svd6.get('subspace_orth_leak_design_fp32'), '.3g')} | "
+            f"FgtKL/nat={arm_summary['forget_kl_per_nat_lift']:.4f} (floor top1={base_floor['avg_top1_t1_t6']:.3f}, "
+            f"above={arm_summary['top1_above_base_floor_t1_t6']:+.3f}) skip={arm_skipped_steps}"
         )
 
     return {
@@ -2212,6 +2601,9 @@ def run_suite_b2_seed(
         "t0_lora_warmstart_wall_s": t0_ws_wall,
         "t0_lora_warmstart_stats": ws_stats,
         "random_sparse_distill": rsm_info,
+        "base_floor": base_floor,
+        "suite_a_ckpt": suite_a_ckpt_meta,
+        "val_early_stop": {"enabled": bool(use_val_early_stop), "every": int(val_every)},
         "arms": arm_results,
         "generation_samples": {
             "seed": int(seed),
@@ -2558,9 +2950,12 @@ def aggregate_and_score_hypotheses(
     b2_agg: dict[str, Any] = {"arms": {}, "trajectories": {}}
     for arm in B2_ALL_ARMS:
         b2_agg["arms"][arm] = {
-            f: summarize_seeds([float(sr["suite_b2"]["arms"][arm]["summary"][f]) for sr in seed_runs])
+            f: _summarize_optional([sr["suite_b2"]["arms"][arm]["summary"].get(f) for sr in seed_runs])
             for f in b2_scalar_fields
         }
+        # G3: record base-floor / per-nat columns' labels uniformly (all arms carry them)
+        b2_agg["arms"][arm]["orth_leak_label"] = str(seed_runs[0]["suite_b2"]["arms"][arm]["summary"].get("orth_leak_label", ""))
+        b2_agg["arms"][arm]["intruder_label"] = str(seed_runs[0]["suite_b2"]["arms"][arm]["summary"].get("intruder_label", ""))
         traj_steps: list[dict[str, Any]] = []
         for t in range(7):
             traj_steps.append(
@@ -3028,6 +3423,10 @@ def write_summary_csv(b1_agg: dict[str, Any], b2_agg: dict[str, Any], out_path: 
         "integrity_acc_mean",
         "intruder_count_mean",
         "orth_leak_mean",
+        "forget_kl_per_nat_lift_mean",
+        "base_floor_top1_mean",
+        "base_floor_lift_mean",
+        "orth_leak_design_fp32_mean",
     ]
     with open(out_path, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
@@ -3048,8 +3447,12 @@ def write_summary_csv(b1_agg: dict[str, Any], b2_agg: dict[str, Any], out_path: 
                     f"{cd['wiki_kl']['sd_ddof1']:.8g}",
                     f"{cd['wiki_ppl_ratio']['mean']:.6f}",
                     "",
-                    "0",
-                    "0",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
                 ]
             )
         for arm in B2_ALL_ARMS:
@@ -3069,8 +3472,12 @@ def write_summary_csv(b1_agg: dict[str, Any], b2_agg: dict[str, Any], out_path: 
                     f"{ad['t6_wiki_kl']['sd_ddof1']:.8g}",
                     f"{ad['t6_wiki_ppl_ratio']['mean']:.6f}",
                     f"{ad['t6_integrity_acc']['mean']:.6f}",
-                    f"{ad['t6_intruder_count']['mean']:.4f}",
-                    f"{ad['t6_subspace_orth_leak']['mean']:.6f}",
+                    _fmt_opt_agg(ad['t6_intruder_count'], 'mean', '.4f'),
+                    _fmt_opt_agg(ad['t6_subspace_orth_leak'], 'mean', '.6f'),
+                    f"{ad['forget_kl_per_nat_lift']['mean']:.8g}",
+                    f"{ad['base_floor_top1_t1_t6']['mean']:.6f}",
+                    f"{ad['base_floor_lift_t1_t6']['mean']:.6g}",
+                    _fmt_opt_agg(ad.get('t6_orth_leak_design_fp32', {}), 'mean', '.6g'),
                 ]
             )
 
@@ -3172,7 +3579,32 @@ def write_markdown_report(
             f"`{ad['t5_current_top1']['mean']:.3f}` / `{ad['t5_bwt_top1']['mean']:+.4f}` | "
             f"{_pm(ad['t6_wiki_kl'], '.5f')} | {_pm(ad['max_wiki_ppl_ratio'], '.4f')} | "
             f"`{ad['t6_integrity_acc']['mean']:.3f}` (`{ad['t6_integrity_delta_vs_base']['mean']:+.3f}`) | "
-            f"`{ad['t6_intruder_count']['mean']:.2f}` / `{ad['t6_subspace_orth_leak']['mean']:.3f}` |"
+            f"`{_fmt_opt_agg(ad.get('t6_intruder_count', {}), 'mean', '.2f')}` / "
+            f"`{_fmt_opt_agg(ad.get('t6_subspace_orth_leak', {}), 'mean', '.3f')}` |"
+        )
+
+    # G3 / G8: matched-lift forgetting, base floor, and design-vs-realized leak, uniformly for every arm
+    lines.extend(
+        [
+            "",
+            "### Table 2b — Forgetting per nat of lift, frozen-base floor, and orthogonal-leak provenance (all arms)",
+            "",
+            "*`FgtKL/nat` = Forget KL (`T0..T5`) / max(Cur Lift `T1..T6`, 1e-6): arms that never moved off the frozen-base floor "
+            "(top-1 ≈ floor, lift ≈ 0) have a tiny numerator AND denominator, so compare per-nat values only at matched lift.*",
+            "",
+            "| Arm | Cur Top-1 | Base-Floor Top-1 | Top-1 − Floor | Cur Lift (nats) | Base-Floor Lift | Forget KL (`T0..T5`) | `FgtKL/nat` | Orth Leak realized-BF16 | Orth Leak design-FP32 | Orth/Intruder Label | Skipped Steps |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :---: |",
+        ]
+    )
+    for arm in B2_ALL_ARMS:
+        ad = b2["arms"][arm]
+        lines.append(
+            f"| `{arm}` | {_pm(ad['avg_current_top1_t1_t6'], '.3f')} | `{ad['base_floor_top1_t1_t6']['mean']:.3f}` | "
+            f"`{ad['top1_above_base_floor_t1_t6']['mean']:+.3f}` | {_pm(ad['avg_current_lift_t1_t6'], '+.3f')} | "
+            f"`{ad['base_floor_lift_t1_t6']['mean']:+.4f}` | {_pm(ad['final_forget_kl_t0_t5'], '.5f')} | "
+            f"{_pm(ad['forget_kl_per_nat_lift'], '.4f')} | `{_fmt_opt_agg(ad.get('t6_orth_leak_realized_bf16', {}), 'mean', '.4f')}` | "
+            f"`{_fmt_opt_agg(ad.get('t6_orth_leak_design_fp32', {}), 'mean', '.3g')}` | "
+            f"`{ad.get('orth_leak_label', '')}` / `{ad.get('intruder_label', '')}` | `{ad['train_skipped_steps']['mean']:.1f}` |"
         )
 
     lines.extend(
@@ -3315,40 +3747,71 @@ def audit_zero_leaks(paths: Sequence[Path]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Paper 3 Wave 2 — Gemma-3-1B Suite B1 & B2 5-Seed Runner")
-    ap.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
-    ap.add_argument("--num-threads", type=int, default=6)
-    ap.add_argument("--resume", action="store_true", help="Resume from saved per-seed JSON checkpoints")
+    ap.add_argument("--seeds", type=int, nargs="+", default=None, help="default: YAML experiment.seeds, else the 5 canonical seeds")
+    ap.add_argument("--num-threads", type=int, default=None, help="default: YAML experiment.num_threads, else 6")
+    ap.add_argument("--resume", action="store_true", help="Resume from saved per-seed JSON checkpoints ONLY if their config/commit fingerprint matches (see --resume-force)")
+    ap.add_argument("--resume-force", action="store_true", help="G2: accept existing per-seed payloads even if fingerprint is missing/mismatched (NOT recommended)")
+    ap.add_argument("--resume-allow-commit-mismatch", action="store_true", help="G2: ignore the git-commit component of the resume fingerprint (config/hyperparams must still match)")
+    ap.add_argument("--allow-legacy-suite-a-ckpt", action="store_true", help="G2: allow warm-starting from a Suite A checkpoint lacking suite_a_ckpt_version>=2 (pre-fix state)")
     ap.add_argument("--stage", choices=("all", "b1", "b2", "aggregate"), default="all")
-    ap.add_argument("--b1-steps", type=int, default=60)
     ap.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_gemma3_1b_full.yaml"), help="YAML config providing default P3 hyperparameters")
+    # G11: every hyperparameter defaults to None -> YAML -> hardcoded fallback (_B_DEFAULTS)
+    ap.add_argument("--b1-steps", type=int, default=None)
     ap.add_argument("--b2-t0-steps", type=int, default=None)
     ap.add_argument("--b2-steps-per-task", type=int, default=None)
+    ap.add_argument("--lr-adam", type=float, default=None)
+    ap.add_argument("--lr-sgd", type=float, default=None)
     ap.add_argument("--lr-loreft", type=float, default=None)
     ap.add_argument("--lr-lora", type=float, default=None)
     ap.add_argument("--gen-max-new-tokens", type=int, default=None)
-    args = ap.parse_args()
+    # G10: FP32 final-norm + lm_head for B2 eval (KL / forget / wiki KL). Default ON; opt out with the flag below.
+    ap.add_argument("--no-eval-fp32-lm-head", dest="eval_fp32_lm_head", action="store_false", help="G10: disable the default FP32 final-norm+lm_head eval path in Suite B2 (restores BF16-head KL floor)")
+    ap.add_argument("--b1-eval-fp32-lm-head", action="store_true", help="G10: also use the FP32 eval path in Suite B1 (slower; default off)")
+    ap.set_defaults(eval_fp32_lm_head=True)
+    # G4: optional held-out-val early stopping for the unrestricted PEFT baselines (default off)
+    ap.add_argument("--use-val-early-stop", action="store_true", help="G4: for LoReFT/LoRA/O-LoRA select the best-val step per task (uses each task's 16-item val split; chosen step recorded)")
+    ap.add_argument("--val-every", type=int, default=5, help="G4: evaluate val every N steps when --use-val-early-stop")
+    args = ap.parse_args(argv)
     cfg_p = Path(args.config)
     cfg: dict[str, Any] = {}
     if cfg_p.exists():
         import yaml
         with open(cfg_p, "r", encoding="utf-8") as cf:
             cfg = yaml.safe_load(cf) or {}
-    sb1 = cfg.get("suite_b1", {})
-    sb2 = cfg.get("suite_b2", {})
-    if args.b2_t0_steps is None:
-        args.b2_t0_steps = int(sb2.get("t0_warmstart_steps", 120))
-    if args.b2_steps_per_task is None:
-        args.b2_steps_per_task = int(sb2.get("steps_per_task", 50))
-    if args.lr_loreft is None:
-        args.lr_loreft = float(sb2.get("lr_loreft", 0.002))
-    if args.lr_lora is None:
-        args.lr_lora = float(sb2.get("lr_lora", 0.001))
-    if args.gen_max_new_tokens is None:
-        args.gen_max_new_tokens = int(sb2.get("gen_max_new_tokens", 48))
-    if getattr(args, "b1_steps", None) is None:
-        args.b1_steps = int(sb1.get("steps", 60))
+    exp = cfg.get("experiment", {}) or {}
+    sb1 = cfg.get("suite_b1", {}) or {}
+    sb2 = cfg.get("suite_b2", {}) or {}
+    if args.seeds is None:
+        args.seeds = [int(s) for s in exp.get("seeds", DEFAULT_SEEDS)]
+    if args.num_threads is None:
+        args.num_threads = int(exp.get("num_threads", 6))
+    # (arg name, YAML block, YAML key, caster)
+    for name, blk, key, cast in (
+        ("b1_steps", sb1, "steps", int),
+        ("b2_t0_steps", sb2, "t0_warmstart_steps", int),
+        ("b2_steps_per_task", sb2, "steps_per_task", int),
+        ("lr_adam", sb2, "lr_adam", float),
+        ("lr_sgd", sb2, "lr_sgd", float),
+        ("lr_loreft", sb2, "lr_loreft", float),
+        ("lr_lora", sb2, "lr_lora", float),
+        ("gen_max_new_tokens", sb2, "gen_max_new_tokens", int),
+    ):
+        if getattr(args, name) is None:
+            ykey = blk.get(key)
+            fb = _B_DEFAULTS[name if name in _B_DEFAULTS else name]
+            setattr(args, name, cast(ykey) if ykey is not None else cast(fb))
+    # remaining YAML-wired knobs (no CLI flag): lambdas / margins / lrs per suite
+    args.lambda_dorm = float(sb2.get("lambda_dorm", sb1.get("lambda_dorm", _B_DEFAULTS["lambda_dorm"])))
+    args.lambda_off_kl = float(sb2.get("lambda_off_kl", _B_DEFAULTS["lambda_off_kl"]))
+    args.lambda_olora_orth = float(sb2.get("lambda_olora_orth", _B_DEFAULTS["lambda_olora_orth"]))
+    args.tau_margin = float((cfg.get("graft", {}) or {}).get("tau_margin", _B_DEFAULTS["tau_margin"]))
+    args.leaky_ste_eps = float((cfg.get("graft", {}) or {}).get("leaky_ste_eps_coldstart", _B_DEFAULTS["leaky_ste_eps"]))
+    args.b1_lr_adam = float(sb1.get("lr_adam", args.lr_adam))
+    args.b1_lr_sgd = float(sb1.get("lr_sgd", args.lr_sgd))
+    configure_runtime_b(cfg)
+    _RT_B["allow_legacy_ckpt"] = bool(args.allow_legacy_suite_a_ckpt)
     return args
 
 
@@ -3384,21 +3847,89 @@ def main() -> None:
         f"rho_cal={rho_cal:.5f}, rho_cap={rho_cap:.5f}) | Zero-Leakage PASS={zl_report['zero_leakage_pass']}"
     )
 
+    # G2: per-seed fingerprints (config + key hyperparameters + git commit + the Suite-A checkpoint they warm-start from)
+    _ck_meta_cache: dict[int, dict[str, Any]] = {}
+
+    def _suite_a_meta(seed_i: int) -> dict[str, Any]:
+        if seed_i not in _ck_meta_cache:
+            cp = SUITE_A_CKPT_DIR / f"seed_{seed_i}.pt"
+            if cp.exists():
+                _ck = torch.load(cp, map_location="cpu", weights_only=False)
+                _ck_meta_cache[seed_i] = {
+                    "suite_a_ckpt_version": int(_ck.get("suite_a_ckpt_version", 0) or 0),
+                    "suite_a_ckpt_fingerprint_sha256": (_ck.get("fingerprint") or {}).get("sha256"),
+                }
+                del _ck
+            else:
+                _ck_meta_cache[seed_i] = {"suite_a_ckpt_version": None, "suite_a_ckpt_fingerprint_sha256": None}
+        return _ck_meta_cache[seed_i]
+
+    _common_hp: dict[str, Any] = {
+        "script": "run_p3_suite_b_gemma3",
+        "tau_gate": float(_RT_B["tau_gate"]),
+        "delta_dz": float(_RT_B["delta_dz"]),
+        "tau_margin": float(args.tau_margin),
+        "leaky_ste_eps": float(args.leaky_ste_eps),
+        "lambda_dorm": float(args.lambda_dorm),
+        "twin_distill_steps": int(_RT_B["twin_distill_steps"]),
+        "guard_thresholds": [GUARD_LIFT_THRESH, GUARD_KL_MEAN_THRESH, GUARD_KL_MAX_THRESH],
+    }
+
+    def _fp_b1(seed_i: int) -> dict[str, Any]:
+        hp = dict(_common_hp)
+        hp.update(
+            stage="b1",
+            b1_steps=int(args.b1_steps),
+            lr_adam=float(args.b1_lr_adam),
+            lr_sgd=float(args.b1_lr_sgd),
+            eval_fp32_lm_head=bool(args.b1_eval_fp32_lm_head),
+            **_suite_a_meta(seed_i),
+        )
+        return compute_run_fingerprint(hp, include_commit=not bool(args.resume_allow_commit_mismatch))
+
+    def _fp_b2(seed_i: int) -> dict[str, Any]:
+        hp = dict(_common_hp)
+        hp.update(
+            stage="b2",
+            b2_t0_steps=int(args.b2_t0_steps),
+            b2_steps_per_task=int(args.b2_steps_per_task),
+            lr_adam=float(args.lr_adam),
+            lr_sgd=float(args.lr_sgd),
+            lr_loreft=float(args.lr_loreft),
+            lr_lora=float(args.lr_lora),
+            lambda_off_kl=float(args.lambda_off_kl),
+            lambda_olora_orth=float(args.lambda_olora_orth),
+            gen_max_new_tokens=int(args.gen_max_new_tokens),
+            eval_fp32_lm_head=bool(args.eval_fp32_lm_head),
+            use_val_early_stop=bool(args.use_val_early_stop),
+            val_every=int(args.val_every) if args.use_val_early_stop else 0,
+            **_suite_a_meta(seed_i),
+        )
+        return compute_run_fingerprint(hp, include_commit=not bool(args.resume_allow_commit_mismatch))
+
+    def _payload_ok(path: Path, fp: dict[str, Any], label: str) -> bool:
+        if not (args.resume and path.exists()):
+            return False
+        if args.resume_force:
+            return True
+        try:
+            with open(path, "r", encoding="utf-8") as fj:
+                stored = json.load(fj).get("fingerprint")
+        except Exception as exc:
+            print(f"[{label}] --resume REJECTED: unreadable payload ({exc!r}); recomputing")
+            return False
+        ok, why = fingerprint_matches(stored, fp)
+        if not ok:
+            print(f"[{label}] --resume REJECTED ({why}); recomputing (use --resume-force to override)")
+        return ok
+
     need_b1_seeds = (
-        [
-            int(s)
-            for s in args.seeds
-            if not (args.resume and (runs_dir / f"b1_seed_{int(s)}.json").exists())
-        ]
+        [int(s) for s in args.seeds if not _payload_ok(runs_dir / f"b1_seed_{int(s)}.json", _fp_b1(int(s)), f"Seed {int(s)} B1")]
         if args.stage in ("all", "b1")
         else []
     )
     need_b2_seeds = (
-        [
-            int(s)
-            for s in args.seeds
-            if not (args.resume and (runs_dir / f"seed_{int(s)}.json").exists())
-        ]
+        [int(s) for s in args.seeds if not _payload_ok(runs_dir / f"seed_{int(s)}.json", _fp_b2(int(s)), f"Seed {int(s)} B2")]
         if args.stage in ("all", "b2")
         else []
     )
@@ -3415,7 +3946,7 @@ def main() -> None:
             local_files_only=True,
             num_threads=int(args.num_threads),
         )
-        safe_eval = SafeTailEvaluator(runner)
+        safe_eval = SafeTailEvaluator(runner, fp32_lm_head=False)
         print(f"[Gemma-3-1B Suite B] Loaded frozen Gemma-3-1B (BF16, {args.num_threads}T) in {time.perf_counter()-t_load:.1f}s")
 
         # 3. Cache ALL Suite B1 + B2 splits ONCE strictly under torch.no_grad()
@@ -3444,6 +3975,8 @@ def main() -> None:
             splits[f"t{t_i}_train"] = tr_p
             splits[f"t{t_i}_train_pad"] = _pad_split_to_seq_len(runner, tr_p, 32)
             splits[f"t{t_i}_test"] = te_p
+            if args.use_val_early_stop:  # G4: each task's own already-built 16-item val split (never test)
+                splits[f"t{t_i}_val"] = cache_prompt_continuation_split(runner, w_hook, task.val, max_length=32)
 
         base_integrity = evaluate_integrity_probe_base(splits["integrity_32"])
         print(
@@ -3472,11 +4005,13 @@ def main() -> None:
             for s_idx, seed in enumerate(args.seeds):
                 seed_int = int(seed)
                 b1_path = runs_dir / f"b1_seed_{seed_int}.json"
-                if args.resume and b1_path.exists():
-                    print(f"[Seed {seed_int} B1] Resuming from existing {_repo_rel_posix(b1_path)}")
+                if seed_int not in need_b1_seeds:
+                    print(f"[Seed {seed_int} B1] Resuming from existing {_repo_rel_posix(b1_path)} (fingerprint verified)")
                     continue
                 print(f"\n================ SUITE B1 — SEED {seed_int} ({s_idx + 1}/{len(args.seeds)}) ================")
                 safe_eval.reset_stats()
+                safe_eval.clear_base_memo()
+                safe_eval.set_fp32_lm_head(bool(args.b1_eval_fp32_lm_head))
                 b1_res = run_suite_b1_seed(
                     seed_int,
                     runner,
@@ -3485,9 +4020,15 @@ def main() -> None:
                     w_hook,
                     splits,
                     steps=int(args.b1_steps),
+                    lr_adam=float(args.b1_lr_adam),
+                    lr_sgd=float(args.b1_lr_sgd),
+                    lambda_dorm=float(args.lambda_dorm),
+                    tau_margin=float(args.tau_margin),
+                    leaky_ste_eps=float(args.leaky_ste_eps),
                 )
                 b1_payload = {
                     "seed": seed_int,
+                    "fingerprint": _fp_b1(seed_int),
                     "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "base_integrity": base_integrity,
                     "suite_b1": b1_res,
@@ -3501,8 +4042,8 @@ def main() -> None:
                 seed_int = int(seed)
                 run_path = runs_dir / f"seed_{seed_int}.json"
                 b1_path = runs_dir / f"b1_seed_{seed_int}.json"
-                if args.resume and run_path.exists():
-                    print(f"[Seed {seed_int} B2] Resuming from existing {_repo_rel_posix(run_path)}")
+                if seed_int not in need_b2_seeds:
+                    print(f"[Seed {seed_int} B2] Resuming from existing {_repo_rel_posix(run_path)} (fingerprint verified)")
                     continue
                 if not b1_path.exists():
                     raise FileNotFoundError(f"Missing Suite B1 result {b1_path}; run --stage b1 or all first.")
@@ -3511,6 +4052,8 @@ def main() -> None:
 
                 print(f"\n================ SUITE B2 — SEED {seed_int} ({s_idx + 1}/{len(args.seeds)}) ================")
                 safe_eval.reset_stats()
+                safe_eval.clear_base_memo()
+                safe_eval.set_fp32_lm_head(bool(args.eval_fp32_lm_head))
                 b2_res = run_suite_b2_seed(
                     seed_int,
                     s_idx,
@@ -3527,26 +4070,30 @@ def main() -> None:
                     lr_loreft_r1=float(args.lr_loreft),
                     lr_loreft_r4=float(args.lr_loreft),
                     lr_lora=float(args.lr_lora),
+                    lr_adam=float(args.lr_adam),
+                    lr_sgd=float(args.lr_sgd),
+                    lambda_dorm=float(args.lambda_dorm),
+                    lambda_off_kl=float(args.lambda_off_kl),
+                    lambda_olora_orth=float(args.lambda_olora_orth),
+                    tau_margin=float(args.tau_margin),
+                    leaky_ste_eps=float(args.leaky_ste_eps),
                     gen_max_new_tokens=int(args.gen_max_new_tokens),
+                    use_val_early_stop=bool(args.use_val_early_stop),
+                    val_every=int(args.val_every),
                 )
                 g_b1 = b1_data.get("bf16_sanity_guard_b1", {})
                 g_b2 = safe_eval.snapshot_stats()
-                guard_comb = {
-                    "total_eval_calls": int(g_b1.get("total_eval_calls", 0)) + int(g_b2["total_eval_calls"]),
-                    "triggered": int(g_b1.get("triggered", 0)) + int(g_b2["triggered"]),
-                    "bf16_consensus_resolved": int(g_b1.get("bf16_consensus_resolved", 0))
-                    + int(g_b2["bf16_consensus_resolved"]),
-                    "fp32_lm_head_fallbacks": int(g_b1.get("fp32_lm_head_fallbacks", 0))
-                    + int(g_b2["fp32_lm_head_fallbacks"]),
-                    "events": list(g_b1.get("events", [])) + list(g_b2.get("events", [])),
-                }
+                guard_comb = combine_guard_stats(g_b1, g_b2)
                 seed_payload = {
                     "seed": seed_int,
                     "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "base_integrity": base_integrity,
+                    "fingerprint": _fp_b2(seed_int),
+                    "b1_fingerprint_sha256": (b1_data.get("fingerprint") or {}).get("sha256"),
                     "suite_b1": b1_data["suite_b1"],
                     "suite_b2": b2_res,
                     "bf16_sanity_guard": guard_comb,
+                    "bf16_sanity_guard_b2": g_b2,
                     "seed_wall_time_s": float(b1_data["suite_b1"]["wall_time_s"]) + float(b2_res["wall_time_s"]),
                 }
                 _atomic_write_json(run_path, seed_payload)
@@ -3571,6 +4118,26 @@ def main() -> None:
             raise FileNotFoundError(f"Missing seed run JSON: {p}")
         with open(p, "r", encoding="utf-8") as f:
             sr = json.load(f)
+        # G2: aggregate must read the FRESH B1 result (b1_seed_{s}.json), never the copy embedded in seed_{s}.json,
+        # so that `--stage b1` followed by `--stage aggregate` reports the new B1 numbers.
+        b1_fresh_path = runs_dir / f"b1_seed_{int(s)}.json"
+        if not b1_fresh_path.exists():
+            raise FileNotFoundError(f"Missing Suite B1 result {b1_fresh_path}; run --stage b1 or all first.")
+        with open(b1_fresh_path, "r", encoding="utf-8") as f:
+            b1_fresh = json.load(f)
+        embedded_b1_wall = float(sr["suite_b1"]["wall_time_s"])
+        b1_stale = bool(
+            (sr.get("b1_fingerprint_sha256") or (b1_fresh.get("fingerprint") or {}).get("sha256"))
+            != (b1_fresh.get("fingerprint") or {}).get("sha256")
+            or abs(float(b1_fresh["suite_b1"]["wall_time_s"]) - embedded_b1_wall) > 1e-9
+        )
+        if b1_stale:
+            print(f"[Seed {int(s)}] NOTE: embedded B1 in seed JSON is stale; using fresh {_repo_rel_posix(b1_fresh_path)}")
+        sr["suite_b1"] = b1_fresh["suite_b1"]
+        sr["b1_source"] = {"path": _repo_rel_posix(b1_fresh_path), "embedded_copy_was_stale": b1_stale}
+        sr["seed_wall_time_s"] = float(b1_fresh["suite_b1"]["wall_time_s"]) + float(sr["suite_b2"]["wall_time_s"])
+        if "bf16_sanity_guard_b2" in sr:
+            sr["bf16_sanity_guard"] = combine_guard_stats(b1_fresh.get("bf16_sanity_guard_b1", {}), sr["bf16_sanity_guard_b2"])
         seed_runs.append(sr)
         gen_records_by_seed[int(s)] = sr["suite_b2"]["generation_samples"]
 
@@ -3593,13 +4160,11 @@ def main() -> None:
     csv_path = OUT_DIR / "summary.csv"
     write_summary_csv(b1_agg, b2_agg, csv_path)
 
-    guard_total = {
-        "total_eval_calls": sum(int(sr["bf16_sanity_guard"]["total_eval_calls"]) for sr in seed_runs),
-        "triggered": sum(int(sr["bf16_sanity_guard"]["triggered"]) for sr in seed_runs),
-        "bf16_consensus_resolved": sum(int(sr["bf16_sanity_guard"]["bf16_consensus_resolved"]) for sr in seed_runs),
-        "fp32_lm_head_fallbacks": sum(int(sr["bf16_sanity_guard"]["fp32_lm_head_fallbacks"]) for sr in seed_runs),
-        "events": [ev for sr in seed_runs for ev in sr["bf16_sanity_guard"].get("events", [])][:100],
-    }
+    guard_total = combine_guard_stats(*[sr["bf16_sanity_guard"] for sr in seed_runs])
+    for _k in ("total_eval_calls", "triggered", "bf16_consensus_resolved", "fp32_lm_head_fallbacks"):
+        guard_total.setdefault(_k, 0)
+    b2_fps = [sr.get("fingerprint") or {} for sr in seed_runs]
+    b2_hp0 = (b2_fps[0].get("hyperparams") or {}) if b2_fps else {}
 
     sum_seed_wall = float(sum(float(sr["seed_wall_time_s"]) for sr in seed_runs))
     total_wall = float(time.perf_counter() - t_grand)
@@ -3625,6 +4190,14 @@ def main() -> None:
         "zero_leakage": zl_report,
         "base_integrity": base_integrity,
         "bf16_sanity_guard": guard_total,
+        "run_fingerprints": {
+            "b2_seed_sha256": {str(sr["seed"]): (sr.get("fingerprint") or {}).get("sha256") for sr in seed_runs},
+            "b1_source": {str(sr["seed"]): sr.get("b1_source") for sr in seed_runs},
+            "git_commit_of_b2_runs": sorted({str(f.get("git_commit")) for f in b2_fps}),
+            "b2_hyperparams_seed0": b2_hp0,
+        },
+        "eval_fp32_lm_head_b2": b2_hp0.get("eval_fp32_lm_head"),
+        "val_early_stop_b2": bool(b2_hp0.get("use_val_early_stop", False)),
         "suite_b1_aggregates": b1_agg,
         "suite_b2_aggregates": b2_agg,
         "hypotheses": hyps,

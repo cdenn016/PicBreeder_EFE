@@ -109,8 +109,10 @@ def boltzmann_select(
                 beta_used = float(cfg.beta)
             logits = beta_used * z_scores
         else:
-            # VC-06 / VC-12: Compute z-scores & adaptive beta strictly over finite scores
-            # and map non-finite entries to exact -inf logits (zero selection probability).
+            # VC-06 / VC-12 / D3: Compute z-scores & adaptive beta strictly over finite scores,
+            # map non-finite entries to exact -inf logits (zero selection probability), and
+            # cap m = min(num_parents, n_finite) so topk NEVER returns non-finite candidates.
+            m = min(cfg.num_parents, n_finite)
             finite_vals = scores_1d[finite_mask]
             mean = finite_vals.mean()
             std = finite_vals.std(unbiased=False)
@@ -118,7 +120,7 @@ def boltzmann_select(
             z_scores = torch.full((n,), float("-inf"), dtype=torch.float64)
             z_scores[finite_mask] = z_finite
             if cfg.adaptive_beta:
-                beta_used = _solve_adaptive_beta(z_finite, target_n_eff=float(min(m, n_finite)))
+                beta_used = _solve_adaptive_beta(z_finite, target_n_eff=float(m))
             else:
                 beta_used = float(cfg.beta)
             logits = torch.full((n,), float("-inf"), dtype=torch.float64)

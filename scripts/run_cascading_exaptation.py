@@ -861,10 +861,17 @@ def _audit_top3_ufr(
 
 
 def _exact_sign_flip_p_value(diffs: np.ndarray) -> float:
-    """Exact two-sided paired sign-flip permutation p-value over all 2^n sign assignments."""
+    """Exact two-sided paired sign-flip permutation p-value over all 2^n sign assignments.
+
+    C5: Returns ``float('nan')`` if any input is non-finite (never silently p=0.0).
+    """
     d = np.asarray(diffs, dtype=np.float64).reshape(-1)
     n = int(d.size)
-    if n == 0 or np.all(np.abs(d) <= 1e-12):
+    if n == 0:
+        return 1.0
+    if not np.all(np.isfinite(d)):
+        return float("nan")
+    if np.all(np.abs(d) <= 1e-12):
         return 1.0
     obs = abs(float(d.sum()))
     tol = 1e-12 * max(1.0, obs)
@@ -921,6 +928,8 @@ def _summarize_array(vals: Sequence[float], seeds: Sequence[int]) -> dict[str, A
         "median": float(np.median(arr)) if arr.size else float("nan"),
         "min": float(arr.min()) if arr.size else float("nan"),
         "max": float(arr.max()) if arr.size else float("nan"),
+        "n_valid": int(arr.size),
+        "n_total": int(raw_arr.size),
         "per_seed": {str(int(s)): float(v) for s, v in zip(seeds, vals)},
         "values": [float(v) for v in vals],
     }
@@ -1934,6 +1943,17 @@ def run_single_seed(
             if args.archive_dedup_cos is not None and float(args.archive_dedup_cos) > 0.0
             else None
         )
+        # C4: Refuse to resume from stale checkpoints on config_fingerprint mismatch
+        flat_fp_mismatch = False
+        if flat_summary_path.exists():
+            try:
+                _old_flat_fp = json.loads(flat_summary_path.read_text(encoding="utf-8")).get(
+                    "config_fingerprint"
+                )
+                if _old_flat_fp != expected_fp:
+                    flat_fp_mismatch = True
+            except Exception:
+                flat_fp_mismatch = True
         flat_runner = BranchingEvolutionRunner(
             cfg=flat_exp_cfg,
             output_dir=flat_dir,
@@ -1942,7 +1962,8 @@ def run_single_seed(
             detail_scorer=detail_scorer,
             archive_rank_by=args.archive_rank_by,
             archive_dedup_cos_threshold=dedup_cos,
-            resume=bool(allow_resume and not args.force),
+            resume=bool(allow_resume and not args.force and not flat_fp_mismatch),
+            config_fingerprint=expected_fp,
         )
         flat_summary = flat_runner.run(verbose=True, render_showcase=True, showcase_tile_size=256)
         flat_archive = flat_runner.archive

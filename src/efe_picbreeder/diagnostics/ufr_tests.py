@@ -116,7 +116,10 @@ def _mean_std(vals: Sequence[float]) -> tuple[float, float]:
     if n == 0:
         return 0.0, 0.0
     m = sum(vals) / n
-    var = sum((v - m) ** 2 for v in vals) / n
+    if n == 1:
+        return float(m), 0.0
+    # B6: Sample standard deviation (ddof=1) consistent with layerize._mean_std
+    var = sum((v - m) ** 2 for v in vals) / (n - 1)
     return float(m), float(math.sqrt(max(var, 0.0)))
 
 
@@ -419,14 +422,22 @@ def compute_bilateral_symmetry_energy(
     rgb_flip = torch.flip(rgb, dims=[-1])
     raw_out_mse = float((rgb - rgb_flip).pow(2).mean().item())
     ch_energies: list[float] = []
+    max_out_var = 0.0
     for c in range(rgb.shape[0]):
         ch = rgb[c]
         ch_f = rgb_flip[c]
         var_c = float(ch.var(unbiased=False).item())
+        if var_c > max_out_var:
+            max_out_var = var_c
         ch_energies.append(float((ch - ch_f).pow(2).mean().item()) / (var_c + eps))
     out_sym = sum(ch_energies) / max(1, len(ch_energies))
 
-    ratio = hidden_mean / (out_sym + eps) if len(all_vals) > 0 else 0.0
+    # B4: Use active_mean (so dead/constant hidden nodes do not bias energy toward 0)
+    # and return NaN when no active hidden nodes exist or output variance is below active_var_eps.
+    if len(active_vals) == 0 or max_out_var <= active_var_eps:
+        ratio = float("nan")
+    else:
+        ratio = active_mean / (out_sym + eps)
 
     return SymmetryEnergyReport(
         num_hidden_nodes=len(all_vals),

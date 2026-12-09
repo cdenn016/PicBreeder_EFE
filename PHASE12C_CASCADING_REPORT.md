@@ -1,3 +1,5 @@
+> **Audit Remediation Notice (2026-12-09):** This report is a historical pre-remediation snapshot generated prior to commit `03d568b` and the subsequent Round-2 visual-package fixes (`D1`, `D2`, `D3`, `B1`, `B2`, `C4`, `C5`, `H1`-`H5`). Several headline 5-seed comparisons below (including archive max `u_detail_eot`, top-16 `u_detail_eot`, max broad margin, and niche breadth) are superseded by post-remediation runs in `outputs/wave_c_p1_reverify/` and the updated Paper 1 manuscript. Re-run `scripts/run_cascading_exaptation.py` without stale resume caches to reproduce post-fix figures.
+
 # Phase 12C Report: 5-Seed Closed-Loop Cascading Exaptation vs. Matched-Budget Flat Branching (Table 6)
 
 **Date:** 2026-12-04  

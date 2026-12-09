@@ -36,6 +36,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 import argparse
 import copy
 import csv
+import hashlib
 import json
 import math
 import random
@@ -2256,15 +2257,18 @@ def evaluate_verdicts(
     phase5_audits: dict[str, Any],
     blind_audit: dict[str, Any] | None,
     parity_audit: dict[str, Any],
+    *,
+    max_deepity_rate_pct: float = 15.0,
 ) -> dict[str, str]:
     # H2 Anti-Deepity Cure verdict
+    max_dp = float(max_deepity_rate_pct)
     if blind_audit and "llm_mut_cascading_efe" in blind_audit.get("arms", {}):
         deep_pct = float(blind_audit["arms"]["llm_mut_cascading_efe"]["deepity_rate_pct"])
         subw_pct = float(blind_audit["arms"]["llm_mut_cascading_efe"]["subword_illusion_rate_pct"])
         coh_pct = float(blind_audit["arms"]["llm_mut_cascading_efe"]["coherent_rate_pct"])
         nll_c = arm_summaries.get("llm_mut_cascading_efe", {}).get("mean_nll", {}).get("mean", 99.0)
-        if deep_pct <= 15.0 and subw_pct <= 15.0 and nll_c <= 4.25:
-            h2_v = f"GO (DEEPITY CURED: {deep_pct:.1f}% <= 15% GATE, {coh_pct:.1f}% COHERENT, MEAN NLL={nll_c:.2f})"
+        if deep_pct <= max_dp and subw_pct <= max_dp and nll_c <= 4.25:
+            h2_v = f"GO (DEEPITY CURED: {deep_pct:.1f}% <= {max_dp:.1f}% GATE, {coh_pct:.1f}% COHERENT, MEAN NLL={nll_c:.2f})"
         else:
             h2_v = f"NO-GO / PARTIAL (DEEPITY={deep_pct:.1f}%, SUBWORD={subw_pct:.1f}%, COHERENT={coh_pct:.1f}%, NLL={nll_c:.2f})"
     else:
@@ -2323,7 +2327,7 @@ def main() -> None:
     parser.add_argument("--seeds", type=int, nargs="*", default=None)
     parser.add_argument("--arms", type=str, nargs="*", default=None)
     parser.add_argument("--outer-gens-cascading", type=int, default=None)
-    parser.add_argument("--resume", action="store_true", default=True)
+    parser.add_argument("--resume", action="store_true", default=False)
     parser.add_argument("--no-resume", dest="resume", action="store_false")
     parser.add_argument("--aggregate-only", action="store_true")
     parser.add_argument("--skip-phase5", action="store_true")
@@ -2379,16 +2383,44 @@ def main() -> None:
     def _ckpt_path(arm: str, s: int) -> Path:
         return runs_dir / f"{arm}_seed{s}.json"
 
+    def _p3b_run_fp(arm: str, s: int) -> str:
+        raw = json.dumps(
+            {"arm": str(arm), "seed": int(s), "outer_gens_casc": int(outer_gens_casc), "cfg": cfg},
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def _can_resume_p3b(arm: str, s: int) -> bool:
+        cp = _ckpt_path(arm, s)
+        if not cp.exists():
+            return False
+        try:
+            with open(cp, "r", encoding="utf-8") as f:
+                return json.load(f).get("config_fingerprint") == _p3b_run_fp(arm, s)
+        except Exception:
+            return False
+
     scrub_ckpt_path = runs_dir / "sae_scrub_report.json"
     phase5_ckpt_path = runs_dir / "phase5_audits.json"
+    p5_fp = hashlib.sha256(
+        json.dumps({"seeds": seeds, "arms": arms, "outer_gens_casc": int(outer_gens_casc), "cfg": cfg}, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
 
     pending_runs = [
         (a, s)
         for s in seeds
         for a in arms
-        if (not args.aggregate_only) and ((not args.resume) or (not _ckpt_path(a, s).exists()))
+        if (not args.aggregate_only) and ((not args.resume) or (not _can_resume_p3b(a, s)))
     ]
-    need_phase5 = (not args.aggregate_only) and (not args.skip_phase5) and ((not args.resume) or (not phase5_ckpt_path.exists()))
+    p5_cached_ok = False
+    if args.resume and (not pending_runs) and phase5_ckpt_path.exists():
+        try:
+            with open(phase5_ckpt_path, "r", encoding="utf-8") as f:
+                p5_cached_ok = json.load(f).get("config_fingerprint") == p5_fp
+        except Exception:
+            p5_cached_ok = False
+    need_phase5 = (not args.aggregate_only) and (not args.skip_phase5) and (not p5_cached_ok)
 
     encoder = None
     clean_bank = None
@@ -2533,7 +2565,7 @@ def main() -> None:
 
                 for arm in ordered_arms:
                     cp = _ckpt_path(arm, s)
-                    if args.resume and cp.exists():
+                    if args.resume and _can_resume_p3b(arm, s):
                         print(f"[Phase 3B] [RESUME/SKIP] {arm:22s} seed={s}", flush=True)
                         continue
 
@@ -2658,6 +2690,7 @@ def main() -> None:
                     if is_llm and mutator is not None:
                         rec["mutator_stats_cumulative"] = mutator.stats_dict()
 
+                    rec["config_fingerprint"] = _p3b_run_fp(arm, s)
                     atomic_write_json(cp, rec)
                     m = rec["metrics"]
                     print(
@@ -2687,7 +2720,7 @@ def main() -> None:
 
     # Phase 5 Validation Audits (ISTA + Continual-Edit Retention + Cross-Family Transfer)
     phase5_audits: dict[str, Any] = {}
-    if phase5_ckpt_path.exists() and (args.resume or args.aggregate_only):
+    if phase5_ckpt_path.exists() and (p5_cached_ok or args.aggregate_only):
         with open(phase5_ckpt_path, "r", encoding="utf-8") as f:
             phase5_audits = json.load(f)
         print(f"[Phase 3B] Loaded cached Phase 5 audits from {to_repo_rel_posix(phase5_ckpt_path)}", flush=True)
@@ -2716,6 +2749,7 @@ def main() -> None:
             encoder, clean_bank, whitening, runs_by_arm, ref_texts, seeds, p5_cfg
         )
         phase5_audits = {
+            "config_fingerprint": p5_fp,
             "corpus_source": ref_src,
             "wall_time_s": round(time.perf_counter() - t_p5, 2),
             "ista": ista_res,
@@ -2752,26 +2786,52 @@ def main() -> None:
         "per_seed": per_seed_parity,
     }
 
-    # Optional manually verified Seed-42 blind audit JSON
-    blind_audit: dict[str, Any] | None = None
-    blind_path = Path(args.blind_audit_json) if args.blind_audit_json else (runs_dir / "blind_audit_seed42.json")
-    if not blind_path.is_absolute():
-        blind_path = (REPO_ROOT / blind_path).resolve()
-    if blind_path.exists():
-        with open(blind_path, "r", encoding="utf-8") as f:
-            blind_audit = json.load(f)
-
-    arm_summaries, paired_comps = compute_5seed_statistics(
-        runs_by_arm, seeds, n_bootstrap=int(cfg["audit"]["bootstrap_resamples"])
-    )
-    verdicts = evaluate_verdicts(arm_summaries, paired_comps, phase5_audits, blind_audit, parity_audit)
-
     blind_seed = int(cfg["audit"]["blind_audit_seed"])
     seed42_top16 = {
         a: runs_by_arm[a][blind_seed].get("top_elites", [])
         for a in ALL_ARMS
         if a in runs_by_arm and blind_seed in runs_by_arm[a]
     }
+
+    # Optional manually verified Seed-42 blind audit JSON — validate realized texts match current run (A10)
+    blind_audit: dict[str, Any] | None = None
+    blind_path = Path(args.blind_audit_json) if args.blind_audit_json else (runs_dir / f"blind_audit_seed{blind_seed}.json")
+    if not blind_path.is_absolute():
+        blind_path = (REPO_ROOT / blind_path).resolve()
+    if blind_path.exists():
+        with open(blind_path, "r", encoding="utf-8") as f:
+            loaded_blind = json.load(f)
+        if isinstance(loaded_blind, dict) and isinstance(loaded_blind.get("arms"), dict):
+            valid_arms: dict[str, Any] = {}
+            for a_k, a_val in loaded_blind["arms"].items():
+                cur_texts = {
+                    str(r.get("realized_text", r.get("text", ""))).strip()
+                    for r in seed42_top16.get(a_k, [])
+                    if str(r.get("realized_text", r.get("text", ""))).strip()
+                }
+                aud_rows = a_val.get("rows", []) if isinstance(a_val, dict) else []
+                aud_texts = {
+                    str(r.get("realized_text", r.get("text", ""))).strip()
+                    for r in aud_rows
+                    if str(r.get("realized_text", r.get("text", ""))).strip()
+                }
+                if cur_texts and aud_texts and cur_texts.issubset(aud_texts):
+                    valid_arms[a_k] = a_val
+            if valid_arms:
+                blind_audit = {**loaded_blind, "arms": valid_arms}
+
+    arm_summaries, paired_comps = compute_5seed_statistics(
+        runs_by_arm, seeds, n_bootstrap=int(cfg["audit"]["bootstrap_resamples"])
+    )
+    max_deepity_pct = float(cfg["audit"].get("h2_max_deepity_rate_pct", 15.0))
+    verdicts = evaluate_verdicts(
+        arm_summaries,
+        paired_comps,
+        phase5_audits,
+        blind_audit,
+        parity_audit,
+        max_deepity_rate_pct=max_deepity_pct,
+    )
 
     summary_json_path = out_dir / "summary.json"
     summary_csv_path = out_dir / "summary.csv"

@@ -567,17 +567,30 @@ def _compute_concept_drifts(
     scores_after: torch.Tensor,  # (M,)
     target_idx: int,
     prev_edited_indices: set[int],
+    probed_indices: Sequence[int] | set[int] | None = None,
 ) -> tuple[float, float, float, float]:
-    """Compute ``(delta_target, delta_unrel_mean, delta_unrel_max, prev_edited_forgetting)``."""
+    """Compute ``(delta_target, delta_unrel_mean, delta_unrel_max, prev_edited_forgetting)``.
+
+    When ``probed_indices`` is provided, unrelated drift is averaged strictly over the
+    probed non-target concept IDs so sparse probe vectors are never diluted by unprobed
+    zero-padded entries.
+    """
     b = scores_before.detach().cpu().float().reshape(-1)
     a = scores_after.detach().cpu().float().reshape(-1)
     m = int(b.numel())
     delta_tgt = float((a[target_idx] - b[target_idx]).item()) if 0 <= target_idx < m else 0.0
 
     diff_abs = (a - b).abs()
-    unrel_mask = torch.ones((m,), dtype=torch.bool)
-    if 0 <= target_idx < m:
-        unrel_mask[target_idx] = False
+    if probed_indices is not None:
+        unrel_mask = torch.zeros((m,), dtype=torch.bool)
+        for idx in probed_indices:
+            ii = int(idx)
+            if 0 <= ii < m and ii != target_idx:
+                unrel_mask[ii] = True
+    else:
+        unrel_mask = torch.ones((m,), dtype=torch.bool)
+        if 0 <= target_idx < m:
+            unrel_mask[target_idx] = False
     if bool(unrel_mask.any().item()):
         unrel_mean = float(diff_abs[unrel_mask].mean().item())
         unrel_max = float(diff_abs[unrel_mask].max().item())
@@ -726,7 +739,11 @@ class ContinualEditRetentionBenchmark:
                 nll_after, art_nll_a, corp_nll_a = _eval_unified_nll(after_text)
 
                 d_tgt, d_unrel_m, d_unrel_x, prev_f = _compute_concept_drifts(
-                    before_scores, after_scores, c_t, prev_edited
+                    before_scores,
+                    after_scores,
+                    c_t,
+                    prev_edited,
+                    probed_indices=ordered_concepts,
                 )
                 prev_edited.add(c_t)
                 steps.append(
@@ -784,12 +801,16 @@ class ContinualEditRetentionBenchmark:
             t0 = time.perf_counter()
             texts_before, s_mat_before, diag_before = _eval_library_matrix()
             c_t = int(spec.target_concept_idx)
-            row_t = key_to_row.get(c_t, 0)
+            if c_t not in key_to_row:
+                raise KeyError(
+                    f"Target concept index {c_t} ({spec.target_concept_label!r}) not found in "
+                    f"archive_dags (available keys: {ordered_keys}). Refusing silent fallback to row 0."
+                )
+            row_t = key_to_row[c_t]
             edited_before = s_mat_before[row_t]  # (M,)
             nll_before, art_nll_b, corp_nll_b = _eval_unified_nll(texts_before[row_t])
 
-            if c_t in current_dags:
-                current_dags[c_t] = apply_localized_edit_fn(current_dags[c_t], spec, rng)
+            current_dags[c_t] = apply_localized_edit_fn(current_dags[c_t], spec, rng)
 
             texts_after, s_mat_after, diag_after = _eval_library_matrix()
             edited_after = s_mat_after[row_t]  # (M,)
@@ -799,7 +820,7 @@ class ContinualEditRetentionBenchmark:
                 edited_before, edited_after, c_t, prev_edited
             )
             _, lib_unrel_m, lib_unrel_x, lib_prev_f = _compute_concept_drifts(
-                diag_before, diag_after, c_t, prev_edited
+                diag_before, diag_after, c_t, prev_edited, probed_indices=ordered_keys
             )
 
             # Combine edited-artifact off-diagonal cross-concept drift with any cross-niche
@@ -1019,7 +1040,11 @@ class ContinualEditRetentionBenchmark:
                 _invalidate_prefix_cache()
                 after_scores, nll_after, art_nll_a, corp_nll_a = _eval_probes(target_probe_txt)
                 d_tgt, d_unrel_m, d_unrel_x, prev_f = _compute_concept_drifts(
-                    before_scores, after_scores, c_t, prev_edited
+                    before_scores,
+                    after_scores,
+                    c_t,
+                    prev_edited,
+                    probed_indices=ordered_concepts,
                 )
                 prev_edited.add(c_t)
 

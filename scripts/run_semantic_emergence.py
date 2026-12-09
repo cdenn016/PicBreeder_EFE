@@ -1279,6 +1279,29 @@ def compute_paired_stats(
     b = np.asarray(vals_b, dtype=np.float64)
     d = a - b
     n = int(d.size)
+    finite_mask = np.isfinite(d)
+    n_valid = int(finite_mask.sum())
+
+    if n == 0 or n_valid < n:
+        # C5: Non-finite diffs must return NaN p-values (never p=0.0) and report n_valid.
+        return {
+            "n_seeds": n,
+            "n_valid": n_valid,
+            "mean_a": float(np.nanmean(a)) if np.any(np.isfinite(a)) else float("nan"),
+            "mean_b": float(np.nanmean(b)) if np.any(np.isfinite(b)) else float("nan"),
+            "mean_diff": float("nan"),
+            "std_diff": float("nan"),
+            "ratio_of_means": None,
+            "wins_a_gt_b": int(np.sum(d[finite_mask] > 1e-12)),
+            "wins_b_gt_a": int(np.sum(d[finite_mask] < -1e-12)),
+            "ties": int(np.sum(np.abs(d[finite_mask]) <= 1e-12)),
+            "preferred_wins_a": None,
+            "perm_p_two_sided": float("nan"),
+            "perm_p_one_sided": float("nan"),
+            "boot_ci95_diff": [float("nan"), float("nan")],
+            "cohens_dz": None,
+            "per_seed_diffs": {str(s): float(v) for s, v in zip(seeds, d.tolist())},
+        }
 
     mean_a = float(np.mean(a))
     mean_b = float(np.mean(b))
@@ -1323,6 +1346,7 @@ def compute_paired_stats(
 
     return {
         "n_seeds": n,
+        "n_valid": n_valid,
         "mean_a": mean_a,
         "mean_b": mean_b,
         "mean_diff": mean_diff,
@@ -2661,9 +2685,21 @@ def main() -> None:
             for s in seeds
         }
 
+        # C10: Under --replot-only, preserve existing saved summary config if present
+        # instead of overwriting with current CLI defaults.
+        existing_summary_path = out_dir / "summary.json"
+        saved_cfg_block: dict[str, Any] | None = None
+        if args.replot_only and existing_summary_path.exists():
+            try:
+                saved_cfg_block = json.loads(
+                    existing_summary_path.read_text(encoding="utf-8")
+                ).get("config")
+            except Exception:
+                saved_cfg_block = None
+
         payload: dict[str, Any] = {
             "experiment": "Phase 9 Multi-Seed Semantic Emergence & Goal-Free vs. Fixed-Goal UFR/FER",
-            "config": {
+            "config": saved_cfg_block if isinstance(saved_cfg_block, dict) else {
                 "seeds": seeds,
                 "num_seeds": len(seeds),
                 "pop_size": args.pop_size,

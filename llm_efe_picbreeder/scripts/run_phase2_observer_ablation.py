@@ -37,6 +37,7 @@ os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 import argparse
 import csv
 import gc
+import hashlib
 import inspect
 import json
 import math
@@ -2075,36 +2076,43 @@ def write_phase2_report(summary: dict[str, Any], report_path: Path) -> None:
     c_knn = summary["paired_comparisons"].get("full_frozen_batchbald_vs_whitened_asal_knn", {})
     c_llm = summary["paired_comparisons"].get("full_frozen_batchbald_vs_llm_as_judge", {})
     if c_raw and c_onl and c_knn and c_llm:
+        def _w(comp: dict[str, Any], key: str) -> str:
+            d = comp.get(key, {})
+            return f"{d.get('wins_a', d.get('wins', 0))}/{d.get('n', 0)}"
+
+        def _p1(comp: dict[str, Any], key: str) -> str:
+            d = comp.get(key, {})
+            pv = d.get("sign_flip_p_one", d.get("p_one_sided"))
+            return f"{pv:.4f}" if pv is not None else "N/A"
+
         lines.extend(
             [
                 "",
-                "### Candid Mechanistic Diagnosis (Archive vs. Selected-Winner Geometry)",
+                "### Candid Mechanistic Diagnosis (Computed Dynamically)",
                 (
-                    f"- **Confirmed Strengths (Anti-Loop, Theorem 3B, Anti-Sycophancy, Jitter Control):** "
-                    f"`full_frozen_batchbald` is the **only** regime achieving Lag-10 revisit `< 0.01` on `5/5` seeds "
-                    f"(`{c_raw['lag10_revisit_rate']['a_mean']:.5f}` vs. Raw `{c_raw['lag10_revisit_rate']['b_mean']:.5f}` [`{c_raw['lag10_revisit_rate']['ratio_b_over_a']:.2f}×` lower, `5/5`], "
-                    f"Online `{c_onl['lag10_revisit_rate']['b_mean']:.5f}` [`{c_onl['lag10_revisit_rate']['ratio_b_over_a']:.2f}×` lower, `5/5`], "
-                    f"ASAL k-NN `{c_knn['lag10_revisit_rate']['b_mean']:.5f}` [`{c_knn['lag10_revisit_rate']['ratio_b_over_a']:.2f}×` lower, `4/5`], "
-                    f"and LLM-as-Judge `{c_llm['lag10_revisit_rate']['b_mean']:.5f}` [`{c_llm['lag10_revisit_rate']['ratio_b_over_a']:.1f}×` lower, `5/5`]). "
-                    f"It live-confirms **Theorem 3B** against `online_whitened_rff` (`5/5` higher Archive RBF Gram eRank `{c_onl['archive_rbf_gram_erank']['ratio_a_over_b']:.2f}×`, "
-                    f"`5/5` Vendi `{c_onl['archive_vendi_score']['ratio_a_over_b']:.2f}×`, `5/5` Semantic Entropy, `4/5` Archive KoLeo, `5/5` lower revisit), "
-                    f"live-reproduces **VLM-Picbreeder/QDAIF collapse** on `llm_as_judge` (`5/5` across every diversity & revisit metric), "
-                    f"and cuts selected-winner EoT jitter `V_EoT` `5/5` vs. both `raw_unwhitened_rff` (`{c_raw['mean_v_eot']['ratio_b_over_a']:.2f}×` lower) and `whitened_asal_knn` (`{c_knn['mean_v_eot']['ratio_b_over_a']:.2f}×` lower)."
+                    f"- **Lag-10 Revisit & EoT Jitter:** "
+                    f"`full_frozen_batchbald` Lag-10 revisit = `{c_raw['lag10_revisit_rate']['a_mean']:.5f}` vs. "
+                    f"Raw `{c_raw['lag10_revisit_rate']['b_mean']:.5f}` (`{c_raw['lag10_revisit_rate']['ratio_b_over_a']:.2f}x` lower, `{_w(c_raw, 'lag10_revisit_rate')}`), "
+                    f"Online `{c_onl['lag10_revisit_rate']['b_mean']:.5f}` (`{c_onl['lag10_revisit_rate']['ratio_b_over_a']:.2f}x` lower, `{_w(c_onl, 'lag10_revisit_rate')}`), "
+                    f"ASAL k-NN `{c_knn['lag10_revisit_rate']['b_mean']:.5f}` (`{c_knn['lag10_revisit_rate']['ratio_b_over_a']:.2f}x` lower, `{_w(c_knn, 'lag10_revisit_rate')}`), "
+                    f"LLM-as-Judge `{c_llm['lag10_revisit_rate']['b_mean']:.5f}` (`{c_llm['lag10_revisit_rate']['ratio_b_over_a']:.1f}x` lower, `{_w(c_llm, 'lag10_revisit_rate')}`). "
+                    f"Vs. `online_whitened_rff`: Archive RBF Gram eRank `{c_onl['archive_rbf_gram_erank']['ratio_a_over_b']:.2f}x` (`{_w(c_onl, 'archive_rbf_gram_erank')}`), "
+                    f"Vendi `{c_onl['archive_vendi_score']['ratio_a_over_b']:.2f}x` (`{_w(c_onl, 'archive_vendi_score')}`), "
+                    f"Archive KoLeo (`{_w(c_onl, 'archive_koleo_entropy')}`). "
+                    f"EoT jitter `V_EoT` vs. Raw: `{c_raw['mean_v_eot']['ratio_b_over_a']:.2f}x` (`{_w(c_raw, 'mean_v_eot')}`), vs. ASAL k-NN: `{c_knn['mean_v_eot']['ratio_b_over_a']:.2f}x` (`{_w(c_knn, 'mean_v_eot')}`)."
                 ),
                 (
-                    f"- **Hard Kill Criterion / Honest Refutation (`full_frozen_batchbald` vs. `raw_unwhitened_rff` on Archive Breadth):** "
-                    f"Despite dominating `raw_unwhitened_rff` by **`+{c_raw['winner_koleo_entropy']['diff_mean']:.2f}` nats** on fixed-sample Winner-Trajectory KoLeo (`5/5`, `p_one=0.0312`), "
-                    f"`{c_raw['lag10_revisit_rate']['ratio_b_over_a']:.2f}×` lower Lag-10 revisit (`5/5`), `{c_raw['mean_v_eot']['ratio_b_over_a']:.2f}×` lower `V_EoT` (`5/5`), "
-                    f"and higher elite quality (`Max`/`Top-8 u_detail` `4/5`), `full_frozen_batchbald` **lost `0/5`** to `raw_unwhitened_rff` on Archive RBF Gram eRank "
-                    f"(`{c_raw['archive_rbf_gram_erank']['a_mean']:.2f}` vs `{c_raw['archive_rbf_gram_erank']['b_mean']:.2f}`), Archive Vendi (`{c_raw['archive_vendi_score']['a_mean']:.2f}` vs `{c_raw['archive_vendi_score']['b_mean']:.2f}`), "
-                    f"and Occupied Valid Niches (`{c_raw['occupied_valid_niches']['a_mean']:.1f}` vs `{c_raw['occupied_valid_niches']['b_mean']:.1f}`), winning only `3/5` on Archive KoLeo. "
-                    f"Mechanistically, raw anisotropic collapse (`cos ~ 0.996`) flattens `raw_unwhitened_rff`'s epistemic BALD landscape and omits whitened jitter suppression (`V_EoT = {c_raw['mean_v_eot']['b_mean']:.4f}` vs `{c_raw['mean_v_eot']['a_mean']:.4f}`), "
-                    f"turning parent selection into high-jitter, duplicate-heavy (`Winner KoLeo = {c_raw['winner_koleo_entropy']['b_mean']:.2f}`) quasi-random drift that scatters shallower (`{summary['regime_summary']['raw_unwhitened_rff']['metrics']['final_mean_dag_depth']['mean']:.2f}D` vs `{summary['regime_summary']['full_frozen_batchbald']['metrics']['final_mean_dag_depth']['mean']:.2f}D`), lower-detail sentences into more niche buckets—whereas `full_frozen_batchbald`'s strong `alpha_jit=2.0` + whitened BALD concentrates on low-jitter, deeper multi-clause structures."
+                    f"- **Archive Breadth vs. `raw_unwhitened_rff`:** "
+                    f"Winner-Trajectory KoLeo diff `{c_raw['winner_koleo_entropy']['diff_mean']:+.2f}` nats (`{_w(c_raw, 'winner_koleo_entropy')}`, `p_one={_p1(c_raw, 'winner_koleo_entropy')}`), "
+                    f"Archive RBF Gram eRank `{c_raw['archive_rbf_gram_erank']['a_mean']:.2f}` vs `{c_raw['archive_rbf_gram_erank']['b_mean']:.2f}` (`{_w(c_raw, 'archive_rbf_gram_erank')}`), "
+                    f"Archive Vendi `{c_raw['archive_vendi_score']['a_mean']:.2f}` vs `{c_raw['archive_vendi_score']['b_mean']:.2f}` (`{_w(c_raw, 'archive_vendi_score')}`), "
+                    f"Occupied Valid Niches `{c_raw['occupied_valid_niches']['a_mean']:.1f}` vs `{c_raw['occupied_valid_niches']['b_mean']:.1f}` (`{_w(c_raw, 'occupied_valid_niches')}`), "
+                    f"Archive KoLeo (`{_w(c_raw, 'archive_koleo_entropy')}`)."
                 ),
                 (
-                    f"- **Archive KoLeo vs. Winner KoLeo Decoupling (`whitened_asal_knn`):** "
-                    f"Against `whitened_asal_knn`, `full_frozen_batchbald` wins `5/5` on fixed-sample Winner KoLeo (`+{c_knn['winner_koleo_entropy']['diff_mean']:.2f}` nats, `p_one=0.0312`) and `5/5` on `V_EoT` (`{c_knn['mean_v_eot']['ratio_b_over_a']:.2f}×` lower), "
-                    f"but wins only `3/5` on Archive KoLeo (`{c_knn['archive_koleo_entropy']['a_mean']:.4f}` vs `{c_knn['archive_koleo_entropy']['b_mean']:.4f}`) because `SymmetricConceptArchive`'s built-in `tau_dup=0.995` cosine deduplication and 3-slot niche cap already regularize spacing among archived elites."
+                    f"- **Archive vs. Winner KoLeo (`whitened_asal_knn`):** "
+                    f"Winner KoLeo diff `{c_knn['winner_koleo_entropy']['diff_mean']:+.2f}` nats (`{_w(c_knn, 'winner_koleo_entropy')}`, `p_one={_p1(c_knn, 'winner_koleo_entropy')}`), "
+                    f"Archive KoLeo `{c_knn['archive_koleo_entropy']['a_mean']:.4f}` vs `{c_knn['archive_koleo_entropy']['b_mean']:.4f}` (`{_w(c_knn, 'archive_koleo_entropy')}`)."
                 ),
             ]
         )
@@ -2210,7 +2218,21 @@ def main() -> None:
         flush=True,
     )
 
-    # 3. Check existing checkpoints and execute missing (regime, seed) runs
+    # 3. Check existing checkpoints and execute missing (regime, seed) runs (fingerprint-gated, A2)
+    def _p2_run_fp(reg_name: str, seed_val: int) -> str:
+        raw = json.dumps(
+            {
+                "regime": str(reg_name),
+                "seed": int(seed_val),
+                "outer_gens": int(target_gens),
+                "outer_pop": int(target_pop),
+                "cfg": cfg,
+            },
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
     runs_by_regime: dict[str, dict[int, dict[str, Any]]] = {r: {} for r in regimes}
     pending_jobs: list[tuple[str, int, Path]] = []
 
@@ -2220,8 +2242,14 @@ def main() -> None:
             if (args.resume or args.report_only) and ckpt_p.exists():
                 with open(ckpt_p, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
+                fp_ok = (
+                    True
+                    if args.report_only
+                    else (loaded.get("config_fingerprint") == _p2_run_fp(reg, int(s)))
+                )
                 if (
-                    loaded.get("status") == "completed"
+                    fp_ok
+                    and loaded.get("status") == "completed"
                     and loaded.get("regime") == reg
                     and int(loaded.get("seed", -1)) == int(s)
                     and int(loaded.get("outer_gens", -1)) == int(target_gens)
@@ -2265,6 +2293,7 @@ def main() -> None:
                 screened_lexicon=screened_lexicon,
                 outer_gens_override=target_gens,
             )
+            payload["config_fingerprint"] = _p2_run_fp(reg, int(s))
             _atomic_write_json(ckpt_p, payload)
             runs_by_regime[reg][int(s)] = payload
 

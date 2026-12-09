@@ -30,6 +30,28 @@ from llm_efe_picbreeder.teacher.discrete_eot import compute_aleatoric_variance
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
 
+def compute_raw_finite_mask(
+    raw_or_whitened: torch.Tensor,
+    *,
+    jitter_var: torch.Tensor | None = None,
+    layer_var: torch.Tensor | None = None,
+    r_nat: torch.Tensor | None = None,
+    device: torch.device | None = None,
+) -> torch.Tensor:
+    """Compute per-row finite mask BEFORE any nan_to_num sanitization (E1)."""
+    b_size = int(raw_or_whitened.shape[0])
+    mask = torch.isfinite(raw_or_whitened).reshape(b_size, -1).all(dim=-1)
+    if device is not None:
+        mask = mask.to(device=device)
+    if jitter_var is not None:
+        mask = mask & torch.isfinite(jitter_var.to(device=mask.device)).reshape(b_size)
+    if layer_var is not None:
+        mask = mask & torch.isfinite(layer_var.to(device=mask.device)).reshape(b_size)
+    if r_nat is not None:
+        mask = mask & torch.isfinite(r_nat.to(device=mask.device)).reshape(b_size)
+    return mask
+
+
 @dataclass
 class BatchSelectionResult:
     """Output of sequential rank-1 Woodbury BatchBALD/DPP parent selection."""
@@ -175,6 +197,13 @@ class WhitenedBatchRffBlrObserver:
         alpha_nat: float = 0.0,
     ) -> ObserverScores:
         """Compute exact closed-form conditional BALD ``I_t(o; theta)`` in float64."""
+        raw_finite = compute_raw_finite_mask(
+            raw_or_whitened,
+            jitter_var=jitter_var,
+            layer_var=layer_var,
+            r_nat=r_nat,
+            device=self.device,
+        )
         _, psi, alea = self.compute_psi_and_aleatoric(
             raw_or_whitened,
             already_whitened=already_whitened,
@@ -186,6 +215,15 @@ class WhitenedBatchRffBlrObserver:
         )
         epi = ((psi @ self.rff.covariance) * psi).sum(dim=-1).clamp_min(0.0)
         bald = 0.5 * torch.log1p(epi / alea)
+        valid = (
+            raw_finite
+            & torch.isfinite(psi).all(dim=-1)
+            & torch.isfinite(alea)
+            & (alea > 0.0)
+            & torch.isfinite(bald)
+        )
+        bald = torch.where(valid, bald, torch.full_like(bald, float("-inf")))
+        epi = torch.where(valid, epi, torch.zeros_like(epi))
         return ObserverScores(score=bald, epistemic=epi, aleatoric=alea)
 
     @torch.no_grad()
@@ -234,6 +272,13 @@ class WhitenedBatchRffBlrObserver:
         the chosen winners afterwards via ``update(...)``.
         """
         t0 = time.perf_counter()
+        raw_finite = compute_raw_finite_mask(
+            raw_or_whitened,
+            jitter_var=jitter_var,
+            layer_var=layer_var,
+            r_nat=r_nat,
+            device=self.device,
+        )
         z_mean, psi, alea = self.compute_psi_and_aleatoric(
             raw_or_whitened,
             already_whitened=already_whitened,
@@ -253,10 +298,9 @@ class WhitenedBatchRffBlrObserver:
             prag_t = pragmatic_scores.to(device=self.device, dtype=torch.float64).reshape(n_cand)
 
         gen: torch.Generator | None = None
-        if stochastic:
+        if stochastic and seed is not None:
             gen = torch.Generator(device=self.device)
-            if seed is not None:
-                gen.manual_seed(int(seed))
+            gen.manual_seed(int(seed))
 
         # Exact algebraic equivalent of sequential p x p rank-1 Woodbury downdates
         # in the B x B posterior kernel Gram G^(m) = Psi Sigma^(m) Psi^T:
@@ -264,7 +308,8 @@ class WhitenedBatchRffBlrObserver:
         #   => G^(m+1)  = G^(m)     - (g_p g_p^T)/(r + G^(m)_{p,p}),  g_p = G^(m)_{:, p}
         # In-place BLAS rank-1 addr_ update -> zero allocations inside the M-step loop!
         finite_mask = (
-            torch.isfinite(psi).all(dim=-1)
+            raw_finite
+            & torch.isfinite(psi).all(dim=-1)
             & torch.isfinite(alea)
             & (alea > 0.0)
         )

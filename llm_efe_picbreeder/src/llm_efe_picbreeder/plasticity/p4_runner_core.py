@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -75,6 +76,7 @@ from llm_efe_picbreeder.plasticity.baselines_p4 import (
 from llm_efe_picbreeder.plasticity.dark_matter_audit import (
     BlindCrossFamilyEvaluator,
     SafeTailEvaluator,
+    analytic_isotropic_null,
     assert_clean_report_text,
     compute_cross_block_coherence,
     compute_dark_matter_audit,
@@ -261,6 +263,88 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+# ---------------------------------------------------------------------------
+# AUDIT F7: SHA-256 config + seed fingerprints for resume caches
+# ---------------------------------------------------------------------------
+
+P4_FINGERPRINT_SCHEMA = 2
+_VOLATILE_EXPERIMENT_KEYS = frozenset(
+    {"output_root", "preflight_dir", "num_threads", "num_interop_threads", "seeds", "local_files_only"}
+)
+
+
+def p4_config_seed_fingerprint(cfg: dict[str, Any], seed: int, *, suite: str = "", upstream: str = "") -> str:
+    """SHA-256 over the compute-relevant config, the seed, the suite tag and any upstream artifact id.
+
+    ``stats`` (post-hoc aggregation knobs) and volatile ``experiment`` keys (paths, thread counts, the
+    seed LIST) are excluded so that only changes that can alter a per-seed result invalidate a cache.
+    """
+    cfg_eff = {k: v for k, v in dict(cfg).items() if k != "stats"}
+    if isinstance(cfg_eff.get("experiment"), dict):
+        cfg_eff["experiment"] = {
+            k: v for k, v in cfg_eff["experiment"].items() if k not in _VOLATILE_EXPERIMENT_KEYS
+        }
+    blob = json.dumps(
+        {
+            "schema": P4_FINGERPRINT_SCHEMA,
+            "suite": str(suite),
+            "seed": int(seed),
+            "upstream": str(upstream),
+            "config": cfg_eff,
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def attach_fingerprint(payload: dict[str, Any], fp: str, *, seed: int | None = None) -> dict[str, Any]:
+    payload["fingerprint"] = {"sha256": str(fp), "schema": P4_FINGERPRINT_SCHEMA}
+    if seed is not None:
+        payload["fingerprint"]["seed"] = int(seed)
+    return payload
+
+
+def _read_json_or_none(path: Path) -> dict[str, Any] | None:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def seed_json_status(path: Path, expected_fp: str) -> str:
+    """Return ``"missing"``, ``"current"``, ``"stale"`` (fingerprint mismatch) or ``"legacy"`` (no fingerprint)."""
+    if not path.exists():
+        return "missing"
+    data = _read_json_or_none(path)
+    if data is None:
+        return "stale"
+    fp = (data.get("fingerprint") or {}).get("sha256")
+    if fp is None:
+        return "legacy"
+    return "current" if str(fp) == str(expected_fp) else "stale"
+
+
+def _upstream_id(payload: dict[str, Any] | None) -> str:
+    """Identity of an upstream per-seed artifact (its fingerprint + write timestamp)."""
+    if not payload:
+        return "none"
+    return f"{(payload.get('fingerprint') or {}).get('sha256', 'legacy')}@{payload.get('timestamp_utc', '')}"
+
+
+def _c3_expected_fp(cfg: dict[str, Any], seed: int, runs_dir: Path) -> str:
+    c1_payload = _read_json_or_none(runs_dir / f"c1_seed_{int(seed)}.json")
+    return p4_config_seed_fingerprint(cfg, seed, suite="C3", upstream=_upstream_id(c1_payload))
+
+
+def _expected_seed_fp(cfg: dict[str, Any], suite: str, seed: int, runs_dir: Path) -> str:
+    if suite.upper() == "C3":
+        return _c3_expected_fp(cfg, seed, runs_dir)
+    return p4_config_seed_fingerprint(cfg, seed, suite=suite.upper())
+
+
 def _deserialize_genome(data: dict[str, Any]) -> Genome:
     kind_by_val = {int(k.value): k for k in NodeKind}
     kind_by_name = {k.name.upper(): k for k in NodeKind}
@@ -304,28 +388,33 @@ def _deserialize_genome(data: dict[str, Any]) -> Genome:
     )
 
 
+_GUARD_COUNT_KEYS: tuple[str, ...] = (
+    "total_eval_calls",
+    "triggered",
+    "bf16_consensus_resolved",
+    "fp32_lm_head_fallbacks",
+    "mismatches_caught",
+    "mismatch_diff_ge_1e-3",
+    "mismatch_diff_ge_1",
+    "mismatch_diff_ge_100",
+    "fp32_fallback_verified",
+    "fp32_fallback_unverified",
+    "events_total",
+)
+
+
 def _reset_safe_eval(safe_eval: SafeTailEvaluator) -> None:
-    safe_eval.stats = {
-        "total_eval_calls": 0,
-        "triggered": 0,
-        "bf16_consensus_resolved": 0,
-        "fp32_lm_head_fallbacks": 0,
-        "mismatches_caught": 0,
-        "events": [],
-    }
+    safe_eval.stats = {k: 0 for k in _GUARD_COUNT_KEYS}
+    safe_eval.stats["events"] = []
 
 
 def _merge_guard_stats(stats_list: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    merged: dict[str, Any] = {
-        "total_eval_calls": 0,
-        "triggered": 0,
-        "bf16_consensus_resolved": 0,
-        "fp32_lm_head_fallbacks": 0,
-        "mismatches_caught": 0,
-        "events": [],
-    }
+    """Sum guard counters across stat dicts. Counters are exact (never truncated); only the
+    ``events`` payload list is a bounded sample (AUDIT F12)."""
+    merged: dict[str, Any] = {k: 0 for k in _GUARD_COUNT_KEYS}
+    merged["events"] = []
     for st in stats_list:
-        for k in ("total_eval_calls", "triggered", "bf16_consensus_resolved", "fp32_lm_head_fallbacks", "mismatches_caught"):
+        for k in _GUARD_COUNT_KEYS:
             merged[k] += int(st.get(k, 0))
         merged["events"].extend(list(st.get("events", []))[:10])
     return merged
@@ -864,11 +953,18 @@ def eval_continuation_split(
     layer_grafts: dict[int, nn.Module] | None = None,
     pass_prompt_last_pos: bool = False,
     strict_kl_guard: bool = True,
-    force_consensus: bool = False,
+    force_consensus: bool | None = None,
+    eval_fp32_lm_head: bool | None = None,
     tag: str = "",
     batch_chunk: int = 64,
     return_logits: bool = False,
 ) -> tuple[dict[str, float], torch.Tensor | None]:
+    # AUDIT F2: continuation evals (Top-1/Lift/BWT/FgtKL) run consensus by default and can run the
+    # final norm + lm_head in FP32; ``None`` defers to the evaluator's policy.
+    if force_consensus is None:
+        force_consensus = bool(getattr(safe_eval, "continuation_force_consensus", True))
+    if eval_fp32_lm_head is None:
+        eval_fp32_lm_head = bool(getattr(safe_eval, "continuation_fp32_lm_head", False))
     c: CachedPrefixBatch = split_pack["cache"]
     pp, pv, tgt = split_pack["pp"], split_pack["pv"], split_pack["tgt"]
     u = split_pack.get("u")
@@ -893,6 +989,7 @@ def eval_continuation_split(
                 prompt_last_positions=p_last,
                 strict_kl_guard=strict_kl_guard,
                 force_consensus=force_consensus,
+                eval_fp32_lm_head=eval_fp32_lm_head,
                 base_logits=sub.base_logits,
                 target_ids=tgt[start:end],
                 valid_mask=pv[start:end],
@@ -907,6 +1004,7 @@ def eval_continuation_split(
                 position_indices=pp_sub,
                 strict_kl_guard=strict_kl_guard,
                 force_consensus=force_consensus,
+                eval_fp32_lm_head=eval_fp32_lm_head,
                 base_logits=sub.base_logits,
                 target_ids=tgt[start:end],
                 valid_mask=pv[start:end],
@@ -916,6 +1014,8 @@ def eval_continuation_split(
         if (not bool(torch.isfinite(logits_chunk).all().item())) or float(logits_chunk.abs().max().item()) > 300.0:
             safe_eval.stats["triggered"] += 1
             safe_eval.stats["fp32_lm_head_fallbacks"] += 1
+            if hasattr(safe_eval, "_record_mismatch"):
+                safe_eval._record_mismatch(float("inf"))
             if layer_grafts:
                 min_l = min(layer_grafts.keys())
                 out_fp = safe_eval._run_tail_once(
@@ -1009,6 +1109,8 @@ def eval_off_topic_kl(
         if (not bool(torch.isfinite(logits_chunk).all().item())) or float(logits_chunk.abs().max().item()) > 300.0:
             safe_eval.stats["triggered"] += 1
             safe_eval.stats["fp32_lm_head_fallbacks"] += 1
+            if hasattr(safe_eval, "_record_mismatch"):
+                safe_eval._record_mismatch(float("inf"))
             if layer_grafts:
                 min_l = min(layer_grafts.keys())
                 out_fp = safe_eval._run_tail_once(
@@ -1608,7 +1710,14 @@ def verify_decay_4tok_parity(
     *,
     tag_prefix: str,
 ) -> dict[str, float]:
-    """Verify exact 0.00e+00 4-token target hidden/logit parity between Constant & Decay(s0=3)."""
+    """Structural window-parity check between Constant & Decay(s0=3) on 4-token targets.
+
+    AUDIT F5: prediction positions are ``p_last .. p_last+3`` and the decay factor is exactly 1.0
+    for offsets <= 3 (``s0=3``), so hidden/logit parity on the scored 4-token window holds BY
+    CONSTRUCTION of ``s0=3``. This is a ``structural_window_parity_check`` (a wiring/regression
+    guard), NOT an empirical result and NOT evidence that decay is harmless on longer targets. The
+    only decayed positions lie beyond the scored window and are causally downstream of it.
+    """
     max_logit_diff = 0.0
     max_hidden_diff = 0.0
     acc_const: list[float] = []
@@ -1636,6 +1745,8 @@ def verify_decay_4tok_parity(
         if diff > 0.0:
             safe_eval.stats["triggered"] += 1
             safe_eval.stats["fp32_lm_head_fallbacks"] += 1
+            if hasattr(safe_eval, "_record_mismatch"):
+                safe_eval._record_mismatch(diff)
             lg_c_fp = safe_eval._run_tail_once(h_c, c, position_indices=pp, fp32_lm_head=True).logits.detach().float().cpu()
             lg_d_fp = safe_eval._run_tail_once(h_d, c, position_indices=pp, fp32_lm_head=True).logits.detach().float().cpu()
             diff = float((lg_c_fp - lg_d_fp).abs().max().item())
@@ -1647,6 +1758,8 @@ def verify_decay_4tok_parity(
     mean_c = float(sum(acc_const) / max(1, len(acc_const)))
     mean_d = float(sum(acc_decay) / max(1, len(acc_decay)))
     return {
+        "parity_kind": "structural_window_parity_check",
+        "parity_holds_by_construction_of_s0_3": True,
         "max_4tok_hidden_diff": max_hidden_diff,
         "max_4tok_logit_diff": max_logit_diff,
         "const_final_top1": mean_c,
@@ -2415,11 +2528,15 @@ def run_suite_c1_seed(
     sae_dec_sum = dict(arms["dyn_sae_m256"]["summary"])
     sae_dec_sum["arm_name"] = "dyn_sae_m256_decay"
     sae_dec_sum["decay_4tok_parity"] = sae_parity
+    sae_dec_sum["metrics_copied_from_non_decay_arm"] = "dyn_sae_m256"
+    sae_dec_sum["independently_measured_on_4tok_splits"] = False
     arms["dyn_sae_m256_decay"] = {"source": "zero_retrain_decay_view", "summary": sae_dec_sum}
 
     kv_dec_sum = dict(arms[kv_r4_name]["summary"])
     kv_dec_sum["arm_name"] = "kv_free_r4_decay"
     kv_dec_sum["decay_4tok_parity"] = kv_parity
+    kv_dec_sum["metrics_copied_from_non_decay_arm"] = kv_r4_name
+    kv_dec_sum["independently_measured_on_4tok_splits"] = False
     arms["kv_free_r4_decay"] = {"source": "zero_retrain_decay_view", "summary": kv_dec_sum}
 
     # 7. Direct Continual-Editing Baselines: GRACE & WISE
@@ -2876,14 +2993,21 @@ def _eval_zero_retrain_c2_ablation(
     fgt_kl = float(sum(t12_kl_row[:11]) / 11.0)
     active_params = int(ablation_mod.num_active_parameters()) if hasattr(ablation_mod, "num_active_parameters") else 0
 
+    # AUDIT F4: a zero-retrain router/key swap has NO diagonal of its own. The swapped router is
+    # registered with all 12 tasks at once, so the only reference available is the HYBRID arm's
+    # diagonal logits/accuracies. The KL and the BWT below therefore measure
+    # "router-swap divergence + forgetting" against a DIFFERENT arm; they are reported under explicit
+    # ``router_swap_*_vs_hybrid_diag`` names and are deliberately NOT stored as ``final_forget_kl_t1_t11``
+    # / ``final_bwt_top1_t1_t11`` (the trained-arm FgtKL / BWT columns). CurT1 is copied from the hybrid.
     summary: dict[str, Any] = {
         "arm_name": arm_name,
         "active_params": active_params,
-        "avg_current_top1_t1_t12": float(sum(ref_diag_acc) / 12.0),
+        "reference_kind": "hybrid_arm_diagonal_not_own_diagonal",
+        "avg_current_top1_t1_t12_copied_from_hybrid": float(sum(ref_diag_acc) / 12.0),
         "final_avg_top1_t1_t12": fin_t1,
         "final_avg_lift_t1_t12": float(sum(t12_lift_row) / 12.0),
-        "final_bwt_top1_t1_t11": bwt,
-        "final_forget_kl_t1_t11": fgt_kl,
+        "router_swap_bwt_vs_hybrid_diag": bwt,
+        "router_swap_kl_vs_hybrid_diag": fgt_kl,
         "t12_wiki_kl": float(wk_m["mean_kl"]),
         "max_wiki_kl": float(wk_m["mean_kl"]),
         "t12_wiki_ppl_ratio": float(wk_m["ppl_ratio"]),
@@ -3069,6 +3193,8 @@ def run_suite_c2_seed(
     sae_d_sum = dict(arms["dyn_sae_m256_hybrid"]["summary"])
     sae_d_sum["arm_name"] = "dyn_sae_m256_hybrid_decay"
     sae_d_sum["decay_4tok_parity"] = c2_sae_parity
+    sae_d_sum["metrics_copied_from_non_decay_arm"] = "dyn_sae_m256_hybrid"
+    sae_d_sum["independently_measured_on_4tok_splits"] = False
     arms["dyn_sae_m256_hybrid_decay"] = {"source": "zero_retrain_decay_view", "summary": sae_d_sum}
 
     _gen_arm("dyn_sae_m256_hybrid", sae_hyb_mod, None)
@@ -3157,6 +3283,8 @@ def run_suite_c2_seed(
     kv_d_sum = dict(arms["kv_free_r4_hybrid"]["summary"])
     kv_d_sum["arm_name"] = "kv_free_r4_hybrid_decay"
     kv_d_sum["decay_4tok_parity"] = c2_kv_parity
+    kv_d_sum["metrics_copied_from_non_decay_arm"] = "kv_free_r4_hybrid"
+    kv_d_sum["independently_measured_on_4tok_splits"] = False
     arms["kv_free_r4_hybrid_decay"] = {"source": "zero_retrain_decay_view", "summary": kv_d_sum}
     _gen_arm("kv_free_r4_hybrid", kv_hyb_mod, None)
     _gen_arm("kv_free_r4_hybrid_decay", kv_hyb_mod, decay_gate)
@@ -3447,7 +3575,10 @@ def _compute_c3_mechanistic_grad_audit(
         "live_w2_support_overlap": float(ov_live["mean_w2_support_overlap"]),
         "live_w2_grad_abs_cosine": float(ov_live["mean_w2_grad_abs_cosine"]),
         "live_jacobian_abs_cosine": _mean_pair_cos(jac_vecs_live),
-        "clean_w2_support_overlap": float(ov_clean["mean_w2_support_overlap"]),
+        # AUDIT F1: the clean branch zeroes every input block except task t and forces any_clean=1, so
+        # its W2 support overlap is fixed by topology + seed (mask2 & block-t fan-in); it is a
+        # STRUCTURAL INVARIANT of the masks, never a data measurement, and is not scored by P4-H4.
+        "structural_mask_overlap_invariant": float(ov_clean["mean_w2_support_overlap"]),
         "clean_w2_grad_abs_cosine": float(ov_clean["mean_w2_grad_abs_cosine"]),
         "clean_jacobian_abs_cosine": _mean_pair_cos(jac_vecs_clean),
     }
@@ -3588,7 +3719,7 @@ def run_suite_c3_seed(
             strict_kl_guard=False,
         )
         mech = res["extras"]["mechanistic"]
-        res["summary"]["clean_w2_support_overlap"] = mech["clean_w2_support_overlap"]
+        res["summary"]["structural_mask_overlap_invariant"] = mech["structural_mask_overlap_invariant"]
         res["summary"]["live_w2_support_overlap"] = mech["live_w2_support_overlap"]
         res["summary"]["live_jacobian_abs_cosine"] = mech["live_jacobian_abs_cosine"]
         res["summary"]["clean_jacobian_abs_cosine"] = mech["clean_jacobian_abs_cosine"]
@@ -3626,11 +3757,21 @@ def run_blind_generation_audit_suite(
     local_files_only: bool = True,
 ) -> dict[str, Any]:
     out_path = runs_dir / f"{suite_tag.lower()}_blind_audit.json"
+    # AUDIT F7: the cached audit is only valid for the exact per-seed generation files it was computed
+    # from (their fingerprints + write timestamps), so re-running ONE seed invalidates it.
+    seed_ids = []
+    for _s in seeds:
+        _pl = _read_json_or_none(runs_dir / f"{suite_tag.lower()}_seed_{int(_s)}.json")
+        seed_ids.append([int(_s), _upstream_id(_pl)])
+    audit_fp = hashlib.sha256(
+        json.dumps({"schema": P4_FINGERPRINT_SCHEMA, "suite": suite_tag, "seeds": seed_ids}, sort_keys=True).encode("utf-8")
+    ).hexdigest()
     if resume and out_path.exists():
         with open(out_path, "r", encoding="utf-8") as f:
             cached = json.load(f)
-        if cached.get("seeds") == [int(s) for s in seeds]:
+        if cached.get("seeds") == [int(s) for s in seeds] and (cached.get("fingerprint") or {}).get("sha256") == audit_fp:
             return cached
+        print(f"[{suite_tag}] blind audit cache is stale or unfingerprinted; recomputing.", flush=True)
 
     t0 = time.perf_counter()
     evaluator = BlindCrossFamilyEvaluator(
@@ -3670,6 +3811,7 @@ def run_blind_generation_audit_suite(
     payload = {
         "suite": suite_tag,
         "seeds": [int(s) for s in seeds],
+        "fingerprint": {"sha256": audit_fp, "schema": P4_FINGERPRINT_SCHEMA},
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "by_seed": by_seed,
         "aggregated": agg,
@@ -3686,6 +3828,36 @@ def run_blind_generation_audit_suite(
 
 def _extract_seed_vals(runs: Sequence[dict[str, Any]], arm: str, key: str) -> list[float]:
     return [float(r["arms"][arm]["summary"][key]) for r in runs]
+
+
+# Residual-stream widths used ONLY to back-fill the analytic null for pre-F3 seed JSONs that did not
+# log ``rank`` / ``d_model`` per audit row (new runs log both and never use this table).
+_KNOWN_D_MODEL: dict[str, int] = {"google/gemma-3-1b-pt": 1152, "google/gemma-2-2b": 2304}
+
+
+def _audit_row_excess(
+    audit_by_m_row: dict[str, Any], m_key: str, kind: str, d_model_fallback: int | None
+) -> float | None:
+    """Excess of the raw cos / sin2 over the exact analytic isotropic random-direction null (AUDIT F3).
+
+    ``kind`` is ``"cos"`` or ``"sin2"``. Uses the logged excess when present; otherwise back-fills the null
+    from ``rank ~= m`` and the model width. Returns ``None`` when the null cannot be determined (the caller
+    must then treat the excess criterion as NOT met rather than assume it).
+    """
+    key = "excess_cos_over_null" if kind == "cos" else "excess_sin2_over_null"
+    if key in audit_by_m_row:
+        return float(audit_by_m_row[key])
+    if d_model_fallback is None:
+        return None
+    null_cos, null_sin2 = analytic_isotropic_null(int(m_key), int(d_model_fallback))
+    if kind == "cos":
+        return float(audit_by_m_row["cos_psi"]) - null_cos
+    return float(audit_by_m_row["sin2_psi"]) - null_sin2
+
+
+def _mean_or_none(xs: Sequence[float | None]) -> float | None:
+    vals = [float(x) for x in xs if x is not None]
+    return float(np.mean(vals)) if (vals and len(vals) == len(xs)) else None
 
 
 def _blind_avg_across_auditors(
@@ -3718,6 +3890,7 @@ def score_pre_registered_hypotheses(
     kv_r4_arm: str | None = None,
     control_sae_names: Sequence[str] = (),
     n_boot: int = 10000,
+    d_model: int | None = None,
 ) -> dict[str, Any]:
     """Identical, honest pre-registered scoring for P4-H1..P4-H4 (+ P4-H5 on cross-SAE models).
 
@@ -3803,6 +3976,16 @@ def score_pre_registered_hypotheses(
     kv_def256 = [float(r["dark_matter_audits"][kv_r4_arm]["by_m"]["256"]["proj_norm_deficit"]) for r in c1_runs]
     kv_sin256 = [float(r["dark_matter_audits"][kv_r4_arm]["by_m"]["256"]["sin_psi"]) for r in c1_runs]
     kv_sin2_256 = [float(r["dark_matter_audits"][kv_r4_arm]["by_m"]["256"]["sin2_psi"]) for r in c1_runs]
+    # AUDIT F3: raw cos / sin2 against a rank-m subspace are near chance (null cos = sqrt(m/d), null
+    # sin2 = 1 - m/d); score and report the EXCESS over that analytic isotropic null as well.
+    kv_sin2_exc_256 = [
+        _audit_row_excess(r["dark_matter_audits"][kv_r4_arm]["by_m"]["256"], "256", "sin2", d_model) for r in c1_runs
+    ]
+    kv_cos_exc_256 = [
+        _audit_row_excess(r["dark_matter_audits"][kv_r4_arm]["by_m"]["256"], "256", "cos", d_model) for r in c1_runs
+    ]
+    kv_sin2_exc_mean = _mean_or_none(kv_sin2_exc_256)
+    kv_cos_exc_mean = _mean_or_none(kv_cos_exc_256)
     kv_dm_fac = [float(r["dark_matter_audits"][kv_r4_arm]["engels_dm_ratio_factor"]) for r in c1_runs]
     # lift_normalized_edit_norm is None whenever an arm's mean test lift <= 0 (negative-lift arm).
     # Such seeds are NON-wins and are excluded from the saving-fraction summary (never float(None)!).
@@ -3820,6 +4003,7 @@ def score_pre_registered_hypotheses(
         and norm_save_wins >= maj_s
         and float(np.mean(kv_def256)) >= 0.35
         and float(np.mean(kv_sin2_256)) >= 0.58
+        and (kv_sin2_exc_mean is not None and kv_sin2_exc_mean > 0.0)
         and engels_wins == all_s
     )
 
@@ -3839,13 +4023,16 @@ def score_pre_registered_hypotheses(
         for kr, dr, br, col in zip(kv_rep3, kv_dec_rep3, base_rep3, kv_dec_col)
         if (col == 0.0 and ((kr - dr) / max(1e-9, kr) >= 0.15 or dr <= br + 0.03))
     )
-    h2_c3 = max(kv_dec_drop) <= 0.005 and decay_cure_wins >= maj_s
+    # AUDIT F5: the 4-token Top-1 parity (max(kv_dec_drop) ~ 0) holds BY CONSTRUCTION of s0=3 (decay is
+    # exactly 1.0 for offsets <= 3 and the only decayed position is never scored), so it cannot fail and
+    # is reported as a ``structural_window_parity_check``, NOT used as an empirical pass or kill criterion.
+    # The empirical content of c3 is the blind-generation fluency cure on the decayed arm.
+    h2_c3 = decay_cure_wins >= maj_s
     kv_beats_sae_both_wins = sum(1 for sr, kr, sf, kf in zip(sae_rep3, kv_rep3, sae_flu, kv_flu) if (kr < sr and kf > sf))
     h2_kill = (
         float(np.mean(kv_sin2_256)) < 0.20
         or kv_beats_sae_both_wins >= maj_s
         or float(np.mean(kv_dec_rep3)) >= float(np.mean(kv_rep3))
-        or max(kv_dec_drop) > 0.01
     )
     h2_verdict = "FAIL (NO-GO)" if h2_kill else ("PASS (GO)" if (h2_c1 and h2_c2 and h2_c3) else "PARTIAL")
 
@@ -3942,8 +4129,25 @@ def score_pre_registered_hypotheses(
     ufr_s_fkl = _extract_seed_vals(c3_runs, "shared_ufr_momsgd", "final_forget_kl_t0_t5")
     rsp_s_fkl = _extract_seed_vals(c3_runs, "shared_randsparse_momsgd", "final_forget_kl_t0_t5")
 
-    ufr_clean_w2 = _extract_seed_vals(c3_runs, "shared_ufr_adam", "clean_w2_support_overlap")
-    rsp_clean_w2 = _extract_seed_vals(c3_runs, "shared_randsparse_adam", "clean_w2_support_overlap")
+    # AUDIT F1: P4-H4 c3 is scored on the MEASURED live W2 gradient-support overlap. The structural
+    # mask invariant (formerly ``clean_w2_support_overlap``) is reported separately and never scored.
+    ufr_live_w2 = _extract_seed_vals(c3_runs, "shared_ufr_adam", "live_w2_support_overlap")
+    rsp_live_w2 = _extract_seed_vals(c3_runs, "shared_randsparse_adam", "live_w2_support_overlap")
+
+    def _opt_seed_vals(arm: str, *keys: str) -> list[float]:
+        out_v: list[float] = []
+        for r in c3_runs:
+            summ = r["arms"][arm]["summary"]
+            for k in keys:
+                if k in summ:
+                    out_v.append(float(summ[k]))
+                    break
+        return out_v
+
+    ufr_struct_mask = _opt_seed_vals("shared_ufr_adam", "structural_mask_overlap_invariant", "clean_w2_support_overlap")
+    rsp_struct_mask = _opt_seed_vals(
+        "shared_randsparse_adam", "structural_mask_overlap_invariant", "clean_w2_support_overlap"
+    )
 
     h4_fin_u_vs_r = full_paired_comparison(ufr_a_fin, rsp_a_fin, n_resamples=n_boot)
     h4_fgt_r_over_u = float(np.mean(rsp_a_fgt) / max(1e-9, float(np.mean(ufr_a_fgt))))
@@ -3970,7 +4174,7 @@ def score_pre_registered_hypotheses(
     sgd_drop_2x_wins = sum(1 for a, s in zip(ufr_a_fkl, ufr_s_fkl) if a / max(1e-9, s) >= 2.0)
     sgd_ratio_2x_wins = sum(1 for u, r in zip(ufr_s_fkl, rsp_s_fkl) if r / max(1e-9, u) >= 2.0)
     h4_c2 = sgd_drop_2x_wins >= maj_s or sgd_ratio_2x_wins >= maj_s
-    h4_c3 = float(np.mean(rsp_clean_w2)) > 0.85 and float(np.mean(ufr_clean_w2)) < 0.15
+    h4_c3 = float(np.mean(rsp_live_w2)) > 0.85 and float(np.mean(ufr_live_w2)) < 0.15
 
     rsp_ties_ufr = sum(
         1 for uf, rf, ufg, rfg in zip(ufr_a_fin, rsp_a_fin, ufr_a_fgt, rsp_a_fgt) if (rf >= uf or rfg <= ufg)
@@ -4013,12 +4217,25 @@ def score_pre_registered_hypotheses(
                 "kv_proj_deficit_256": summarize_seeds(kv_def256),
                 "kv_sin_psi_256": summarize_seeds(kv_sin256),
                 "kv_sin2_psi_256": summarize_seeds(kv_sin2_256),
+                "kv_sin2_excess_over_null_256": (
+                    summarize_seeds([float(x) for x in kv_sin2_exc_256]) if kv_sin2_exc_mean is not None else None
+                ),
+                "kv_cos_excess_over_null_256": (
+                    summarize_seeds([float(x) for x in kv_cos_exc_256]) if kv_cos_exc_mean is not None else None
+                ),
+                "c1_scored_on": "raw sin2 >= 0.58 AND mean excess sin2 over analytic isotropic null > 0",
                 "kv_engels_dm_factor": summarize_seeds(kv_dm_fac),
                 "lift_norm_saving_frac": _summarize_valid_seeds(norm_saving_fracs, n_total=len(norm_saving_per_seed)),
                 "norm_save_20pct_wins": f"{norm_save_wins}/{n_s}",
                 "engels_18x_wins": f"{engels_wins}/{n_s}",
                 "sae_beats_kv_fluency_wins": f"{sae_beats_kv_flu_wins}/{n_s}",
                 "decay_cure_wins": f"{decay_cure_wins}/{n_s}",
+                "token_decay_4tok_structural_window_parity_check": {
+                    "kind": "structural_window_parity_check",
+                    "holds_by_construction_of_s0_3": True,
+                    "max_abs_final_top1_diff": float(max(kv_dec_drop)),
+                    "scored": False,
+                },
                 "kv_decay_vs_persist_rep3": full_paired_comparison(kv_dec_rep3, kv_rep3, n_resamples=n_boot),
                 "sae_vs_kv_persist_rep3": full_paired_comparison(sae_rep3, kv_rep3, n_resamples=n_boot),
             },
@@ -4068,8 +4285,14 @@ def score_pre_registered_hypotheses(
                 "rsp_over_ufr_sgd_fkl_ratio": float(np.mean(rsp_s_fkl) / max(1e-9, float(np.mean(ufr_s_fkl)))),
                 "sgd_drop_2x_wins": f"{sgd_drop_2x_wins}/{n_s}",
                 "sgd_ratio_2x_wins": f"{sgd_ratio_2x_wins}/{n_s}",
-                "ufr_clean_w2_overlap": summarize_seeds(ufr_clean_w2),
-                "rsp_clean_w2_overlap": summarize_seeds(rsp_clean_w2),
+                "c3_scored_on": "live_w2_support_overlap (measured); thresholds rsp > 0.85 and ufr < 0.15",
+                "ufr_live_w2_overlap": summarize_seeds(ufr_live_w2),
+                "rsp_live_w2_overlap": summarize_seeds(rsp_live_w2),
+                "ufr_structural_mask_overlap_invariant": summarize_seeds(ufr_struct_mask),
+                "rsp_structural_mask_overlap_invariant": summarize_seeds(rsp_struct_mask),
+                "structural_mask_overlap_note": (
+                    "Fixed by mask topology and seed (no model, no data); NOT a measurement and NOT scored."
+                ),
                 "ufr_adam_vs_sgd_fkl": full_paired_comparison(ufr_s_fkl, ufr_a_fkl, n_resamples=n_boot),
                 "ufr_vs_rsp_sgd_fkl": full_paired_comparison(ufr_s_fkl, rsp_s_fkl, n_resamples=n_boot),
             },
@@ -4096,7 +4319,20 @@ def score_pre_registered_hypotheses(
                 and float(np.mean(m256_ppl)) <= 1.05
                 and float(np.mean(c2_hyb_ppl)) <= 1.05
             )
-            h5_c2 = prim_lower_coh and (prim_cov_plus3_wins == all_s)
+            cos256_ctrl0_exc = [
+                _audit_row_excess(r["dark_matter_audits"][dm_key_c0]["by_m"]["256"], "256", "cos", d_model)
+                for r in c1_runs
+            ]
+            ctrl0_cos_exc_mean = _mean_or_none(cos256_ctrl0_exc)
+            # AUDIT F3: both cos256 values sit ~0.06 above the SAME null, so coverage must be positive
+            # over the null for BOTH the primary and the control before a +3pp gap means anything.
+            both_above_null = (
+                kv_cos_exc_mean is not None
+                and ctrl0_cos_exc_mean is not None
+                and kv_cos_exc_mean > 0.0
+                and ctrl0_cos_exc_mean > 0.0
+            )
+            h5_c2 = prim_lower_coh and (prim_cov_plus3_wins == all_s) and both_above_null
             h5_kill = (
                 any(v == "FAIL (NO-GO)" for v in (h1_verdict, h2_verdict, h3_verdict, h4_verdict))
                 or float(np.mean(m256_ppl)) > 1.05
@@ -4113,6 +4349,9 @@ def score_pre_registered_hypotheses(
                 "metrics": {
                     "primary_vs_ctrl0_cos256": full_paired_comparison(kv_cos256, cos256_ctrl0, n_resamples=n_boot),
                     "primary_cov_plus3pp_wins": f"{prim_cov_plus3_wins}/{n_s}",
+                    "primary_cos256_excess_over_null_mean": kv_cos_exc_mean,
+                    "ctrl0_cos256_excess_over_null_mean": ctrl0_cos_exc_mean,
+                    "both_cos256_above_isotropic_null": bool(both_above_null),
                     "primary_lower_coherence": prim_lower_coh,
                     "primary_m64_op_norm": coh_prim,
                     "control_m64_op_norms": coh_ctrls,
@@ -4260,6 +4499,23 @@ def run_aggregation(
     runs_dir = out_dir / "runs"
     fig_dir = out_dir / "figures"
     c1_runs, c2_runs, c3_runs = [], [], []
+    fp_status: dict[str, dict[str, str]] = {}
+    for s in seeds:
+        for _suite in ("C1", "C2", "C3"):
+            st = seed_json_status(
+                runs_dir / f"{_suite.lower()}_seed_{int(s)}.json", _expected_seed_fp(cfg, _suite, int(s), runs_dir)
+            )
+            fp_status.setdefault(_suite, {})[str(int(s))] = st
+            if st == "stale":
+                raise RuntimeError(
+                    f"{_suite} seed {int(s)} JSON fingerprint does not match the current config/upstream "
+                    f"artifacts (stale cache); re-run that seed before aggregating."
+                )
+            if st == "legacy":
+                print(
+                    f"WARNING: {_suite} seed {int(s)} JSON has no config fingerprint (pre-F7 artifact).",
+                    flush=True,
+                )
     for s in seeds:
         with open(runs_dir / f"c1_seed_{int(s)}.json", "r", encoding="utf-8") as f:
             c1_runs.append(json.load(f))
@@ -4295,6 +4551,9 @@ def run_aggregation(
         "final_avg_top1_t1_t12",
         "final_bwt_top1_t1_t11",
         "final_forget_kl_t1_t11",
+        "avg_current_top1_t1_t12_copied_from_hybrid",
+        "router_swap_kl_vs_hybrid_diag",
+        "router_swap_bwt_vs_hybrid_diag",
         "para_top1",
         "para_route_recall",
         "para_pair_collision",
@@ -4311,7 +4570,7 @@ def run_aggregation(
         "final_forget_kl_t0_t5",
         "t6_wiki_kl",
         "max_wiki_ppl_ratio",
-        "clean_w2_support_overlap",
+        "structural_mask_overlap_invariant",
         "live_w2_support_overlap",
     )
 
@@ -4330,6 +4589,7 @@ def run_aggregation(
         c2_blind,
         control_sae_names=ctrl_names,
         n_boot=n_boot,
+        d_model=_KNOWN_D_MODEL.get(str(cfg["model"]["model_id"])),
     )
 
     guard_all = _merge_guard_stats(
@@ -4349,6 +4609,7 @@ def run_aggregation(
         "wikitext_source": str(suite_a.wikitext_source),
         "zero_leakage": zl_report,
         "bf16_sanity_guard": guard_all,
+        "seed_fingerprint_status": fp_status,
         "figures": figs,
         "hypotheses": hypotheses,
         "suite_c1": {"arms": c1_agg, "blind_generation": {"aggregated": c1_blind["aggregated"]}},
@@ -4380,11 +4641,78 @@ def build_p4_arg_parser(default_config: str, description: str) -> argparse.Argum
     ap.add_argument("--num-threads", type=int, default=None, help="Override CPU thread count from config")
     ap.add_argument("--resume", action="store_true", help="Skip seeds with existing checkpoint JSONs")
     ap.add_argument(
+        "--force-consensus-evals",
+        action="store_true",
+        help=(
+            "AUDIT F2: strict evaluation policy for ALL continuation evals: forced BF16 2-pass consensus AND "
+            "final norm + lm_head in FP32 (continuation evals already run consensus by default)."
+        ),
+    )
+    ap.add_argument(
+        "--verify-consensus-seed",
+        type=int,
+        default=None,
+        help=(
+            "AUDIT F2: re-run ONE seed end-to-end under the strict policy (force_consensus=True + FP32 lm_head) "
+            "into <output_root>/consensus_verify/ and write a comparison against the main run's metrics."
+        ),
+    )
+    ap.add_argument(
         "--dry-run",
         action="store_true",
         help="Verify config, datasets, SHA-256 overlap, Phase 0 artifacts, and Suite A T0 UFR checkpoints only",
     )
     return ap
+
+
+def _numeric_leaves(obj: Any, prefix: str = "") -> dict[str, float]:
+    out: dict[str, float] = {}
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in ("events", "generation_samples", "fingerprint", "bf16_sanity_guard", "consensus_verification"):
+                continue
+            out.update(_numeric_leaves(v, f"{prefix}/{k}"))
+    elif isinstance(obj, bool):
+        pass
+    elif isinstance(obj, (int, float)) and math.isfinite(float(obj)):
+        out[prefix] = float(obj)
+    return out
+
+
+def compare_consensus_verification(main_payload: dict[str, Any] | None, ver_payload: dict[str, Any]) -> dict[str, Any]:
+    """AUDIT F2 falsification report: strict-policy re-run vs the main run of the same seed.
+
+    Reports guard mismatches (events above 1e-3 / 1 / 100 logits) and the max absolute change of every
+    arm-level Top-1 / FgtKL / Lift / BWT summary metric.
+    """
+    guard = ver_payload.get("bf16_sanity_guard", {})
+    rep: dict[str, Any] = {
+        "policy": {"force_consensus": True, "eval_fp32_lm_head": True},
+        "mismatches_caught": int(guard.get("mismatches_caught", 0)),
+        "mismatch_diff_ge_1e-3": int(guard.get("mismatch_diff_ge_1e-3", 0)),
+        "mismatch_diff_ge_1": int(guard.get("mismatch_diff_ge_1", 0)),
+        "mismatch_diff_ge_100": int(guard.get("mismatch_diff_ge_100", 0)),
+        "fp32_fallback_unverified": int(guard.get("fp32_fallback_unverified", 0)),
+        "total_eval_calls": int(guard.get("total_eval_calls", 0)),
+        "main_run_available": main_payload is not None,
+    }
+    if main_payload is not None:
+        a, b = _numeric_leaves(main_payload.get("arms", {})), _numeric_leaves(ver_payload.get("arms", {}))
+        shared = sorted(set(a) & set(b))
+        deltas = {k: abs(a[k] - b[k]) for k in shared}
+        keyed = {
+            tag: max((d for k, d in deltas.items() if any(t in k for t in toks)), default=0.0)
+            for tag, toks in (
+                ("max_abs_diff_top1", ("top1",)),
+                ("max_abs_diff_forget_kl", ("forget_kl",)),
+                ("max_abs_diff_lift", ("lift",)),
+                ("max_abs_diff_bwt", ("bwt",)),
+            )
+        }
+        rep.update(keyed)
+        rep["n_metrics_compared"] = len(shared)
+        rep["unchanged_at_1e-3"] = bool(all(v <= 1e-3 for v in keyed.values()) and rep["mismatch_diff_ge_1e-3"] == 0)
+    return rep
 
 
 def run_p4_cli(
@@ -4413,6 +4741,26 @@ def run_p4_cli(
     fig_dir = out_dir / "figures"
     runs_dir.mkdir(parents=True, exist_ok=True)
     fig_dir.mkdir(parents=True, exist_ok=True)
+    ver_dir = out_dir / "consensus_verify"
+
+    def _enter_strict_policy(se: SafeTailEvaluator) -> None:
+        se.continuation_force_consensus = True
+        se.continuation_fp32_lm_head = True
+
+    def _exit_strict_policy(se: SafeTailEvaluator, *, strict_default: bool) -> None:
+        se.continuation_force_consensus = True
+        se.continuation_fp32_lm_head = bool(strict_default)
+
+    def _write_verification(vdir: Path, suite: str, s: int, payload: dict[str, Any], main_dir: Path) -> None:
+        vdir.mkdir(parents=True, exist_ok=True)
+        main_payload = _read_json_or_none(main_dir / f"{suite.lower()}_seed_{s}.json")
+        payload["consensus_verification"] = compare_consensus_verification(main_payload, payload)
+        atomic_write_json(vdir / f"{suite.lower()}_seed_{s}.json", payload)
+        print(
+            f"[{exp_cfg['name']}] consensus-verify {suite} seed {s}: "
+            f"{json.dumps(payload['consensus_verification'], sort_keys=True)}",
+            flush=True,
+        )
 
     p3_phase0_path = _resolve_repo_path(exp_cfg["p3_phase0_artifacts"])
     p3_a_ckpt_dir: Path | None = None
@@ -4435,16 +4783,34 @@ def run_p4_cli(
         flush=True,
     )
 
-    need_c1 = [s for s in seeds if args.suite in ("c1", "all") and not (args.resume and (runs_dir / f"c1_seed_{s}.json").exists())]
-    need_c2 = [s for s in seeds if args.suite in ("c2", "all") and not (args.resume and (runs_dir / f"c2_seed_{s}.json").exists())]
-    need_c3 = [s for s in seeds if args.suite in ("c3", "all") and not (args.resume and (runs_dir / f"c3_seed_{s}.json").exists())]
+    # AUDIT F7: --resume only reuses a per-seed JSON whose SHA-256 config+seed fingerprint is current.
+    def _resume_ok(suite: str, s: int) -> bool:
+        if not args.resume:
+            return False
+        status = seed_json_status(runs_dir / f"{suite.lower()}_seed_{s}.json", _expected_seed_fp(cfg, suite, s, runs_dir))
+        if status in ("stale", "legacy"):
+            print(f"[{exp_cfg['name']}] {suite} seed {s}: cached JSON is {status} (fingerprint); recomputing.", flush=True)
+        return status == "current"
+
+    need_c1 = [s for s in seeds if args.suite in ("c1", "all") and not _resume_ok("C1", s)]
+    need_c2 = [s for s in seeds if args.suite in ("c2", "all") and not _resume_ok("C2", s)]
+    # C3 consumes the C1 anchor of the same seed: a re-run C1 seed forces its C3 to be recomputed.
+    need_c3 = [s for s in seeds if args.suite in ("c3", "all") and (s in need_c1 or not _resume_ok("C3", s))]
+
+    verify_seed = args.verify_consensus_seed
+    if verify_seed is not None and int(verify_seed) not in seeds:
+        raise ValueError(f"--verify-consensus-seed {verify_seed} is not in the seed list {seeds}")
+    ver_c1 = [int(verify_seed)] if (verify_seed is not None and args.suite in ("c1", "all")) else []
+    ver_c2 = [int(verify_seed)] if (verify_seed is not None and args.suite in ("c2", "all")) else []
+    ver_c3 = [int(verify_seed)] if (verify_seed is not None and args.suite in ("c3", "all")) else []
+    any_c1, any_c2, any_c3 = bool(need_c1 or ver_c1), bool(need_c2 or ver_c2), bool(need_c3 or ver_c3)
 
     # Guard .pt / Phase-0 checks behind active execution (so --suite aggregate never fails! — LG-31).
     # NEVER require or load pre-fix outputs/p3_suite_b_*/runs/seed_*.json!
-    if need_c1 or need_c2 or need_c3 or args.dry_run:
+    if any_c1 or any_c2 or any_c3 or args.dry_run:
         if not p3_phase0_path.exists():
             raise FileNotFoundError(f"Missing Paper 3 Phase 0 artifact: {p3_phase0_path}")
-        if (need_c1 or args.dry_run) and p3_a_ckpt_dir is not None:
+        if (any_c1 or args.dry_run) and p3_a_ckpt_dir is not None:
             for s in seeds:
                 p3_a = p3_a_ckpt_dir / f"seed_{s}.pt"
                 if not p3_a.exists():
@@ -4458,7 +4824,7 @@ def run_p4_cli(
         )
         return {"dry_run": True, "zero_leakage": zl_report, "seeds": seeds}
 
-    if need_c1 or need_c2 or need_c3:
+    if any_c1 or any_c2 or any_c3:
         mcfg = cfg["model"]
         hook_layer = int(mcfg["hook_layer"])
         ml_sites = [int(x) for x in mcfg.get("multilayer_sites", [hook_layer])]
@@ -4478,16 +4844,20 @@ def run_p4_cli(
             assert float(runner.final_logit_softcapping or 0.0) == float(expected_softcap), (
                 f"Expected softcap {expected_softcap}, got {runner.final_logit_softcapping}"
             )
-        safe_eval = SafeTailEvaluator(runner)
+        safe_eval = SafeTailEvaluator(
+            runner,
+            continuation_force_consensus=True,
+            continuation_fp32_lm_head=bool(args.force_consensus_evals),
+        )
 
         p3_art = torch.load(p3_phase0_path, map_location="cpu", weights_only=False)
         atom_bank = CuratedAtomBank.from_state_dict(p3_art["atom_bank"])
         w_hook = FrozenWhiteningProjection.from_state_dict(p3_art["whitening_hook_state_dict"])
 
         sae_by_layer, control_saes = load_model_saes_from_cfg(
-            cfg, need_multilayer=bool(need_c1), need_controls=bool(need_c1)
+            cfg, need_multilayer=bool(any_c1), need_controls=bool(any_c1)
         )
-        active_ml_sites = ml_sites if (need_c1 and len(ml_sites) > 1) else [hook_layer]
+        active_ml_sites = ml_sites if (any_c1 and len(ml_sites) > 1) else [hook_layer]
 
         t0_evo_items = [it for s in SKILL_NAMES for it in (suite_a.evo_v0[s] + suite_a.evo_v1[s])]
         t0_test_items = [it for s in SKILL_NAMES for it in (suite_a.test_std[s] + suite_a.test_para[s])]
@@ -4532,7 +4902,7 @@ def run_p4_cli(
             for cname, csae in control_saes.items()
         }
 
-        if need_c1 or need_c3:
+        if any_c1 or any_c3:
             c1_splits = dict(common_splits)
             for i_t, task in enumerate(c1.tasks, start=1):
                 c1_splits[f"t{i_t}_train"] = cache_prompt_continuation_split(
@@ -4576,7 +4946,7 @@ def run_p4_cli(
                     )
                     recruited_atoms_controls[cname].append(atoms_by_m)
 
-            if need_c1:
+            if any_c1:
                 c1_pad_len = max(
                     [c1_splits["off_dorm"]["cache"].seq_len]
                     + [c1_splits[f"t{i}_train"]["cache"].seq_len for i in range(1, 7)]
@@ -4587,7 +4957,9 @@ def run_p4_cli(
                         runner, c1_splits[f"t{i_t}_train"], c1_pad_len
                     )
 
-            for s in need_c1:
+            for s, is_ver in [(s_, False) for s_ in need_c1] + [(s_, True) for s_ in ver_c1]:
+                if is_ver:
+                    _enter_strict_policy(safe_eval)
                 res_c1 = run_suite_c1_seed(
                     s,
                     cfg,
@@ -4607,9 +4979,16 @@ def run_p4_cli(
                     base_step0_cache,
                     p3_a_ckpt_dir=p3_a_ckpt_dir,
                 )
-                atomic_write_json(runs_dir / f"c1_seed_{s}.json", res_c1)
+                attach_fingerprint(res_c1, p4_config_seed_fingerprint(cfg, s, suite="C1"), seed=s)
+                if is_ver:
+                    _exit_strict_policy(safe_eval, strict_default=bool(args.force_consensus_evals))
+                    _write_verification(ver_dir, "C1", s, res_c1, runs_dir)
+                else:
+                    atomic_write_json(runs_dir / f"c1_seed_{s}.json", res_c1)
 
-            for s in need_c3:
+            for s, is_ver in [(s_, False) for s_ in need_c3] + [(s_, True) for s_ in ver_c3]:
+                if is_ver:
+                    _enter_strict_policy(safe_eval)
                 res_c3 = run_suite_c3_seed(
                     s,
                     cfg,
@@ -4621,11 +5000,16 @@ def run_p4_cli(
                     recruited_atoms[hook_layer],
                     base_integrity,
                     base_step0_cache,
-                    c1_runs_dir=runs_dir,
+                    c1_runs_dir=(ver_dir if (is_ver and ver_c1) else runs_dir),
                 )
-                atomic_write_json(runs_dir / f"c3_seed_{s}.json", res_c3)
+                if is_ver:
+                    _exit_strict_policy(safe_eval, strict_default=bool(args.force_consensus_evals))
+                    _write_verification(ver_dir, "C3", s, res_c3, runs_dir)
+                else:
+                    attach_fingerprint(res_c3, _c3_expected_fp(cfg, s, runs_dir), seed=s)
+                    atomic_write_json(runs_dir / f"c3_seed_{s}.json", res_c3)
 
-        if need_c2:
+        if any_c2:
             c2_max_l = int(cfg["suite_c2"]["max_length"])
             c2_splits = dict(common_splits)
             c2_splits["near_miss"] = cache_off_topic_split(
@@ -4660,7 +5044,9 @@ def run_p4_cli(
             n16_probe_cache = run_c2_n16_trigger_scaling_probe(
                 c2, c2_splits, bg_by_layer[hook_layer], sae_by_layer[hook_layer], cfg["routing"], hook_layer
             )
-            for s in need_c2:
+            for s, is_ver in [(s_, False) for s_ in need_c2] + [(s_, True) for s_ in ver_c2]:
+                if is_ver:
+                    _enter_strict_policy(safe_eval)
                 res_c2 = run_suite_c2_seed(
                     s,
                     cfg,
@@ -4674,7 +5060,12 @@ def run_p4_cli(
                     base_integrity,
                     n16_probe_cache,
                 )
-                atomic_write_json(runs_dir / f"c2_seed_{s}.json", res_c2)
+                attach_fingerprint(res_c2, p4_config_seed_fingerprint(cfg, s, suite="C2"), seed=s)
+                if is_ver:
+                    _exit_strict_policy(safe_eval, strict_default=bool(args.force_consensus_evals))
+                    _write_verification(ver_dir, "C2", s, res_c2, runs_dir)
+                else:
+                    atomic_write_json(runs_dir / f"c2_seed_{s}.json", res_c2)
 
     if args.suite in ("aggregate", "all"):
         summary = run_aggregation(

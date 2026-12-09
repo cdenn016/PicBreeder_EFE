@@ -570,9 +570,10 @@ def test_ve03_early_output_excluded_and_ve09_wide_pca_and_nan_empty() -> None:
     # Early output 4 & its pass-throughs MUST be excluded from hidden-layer audits
     rep = extract_layer_maps_and_pca(layerized, renderer, render_size=16)
     assert rep.num_structural_novel == 2  # exactly the 2 hidden nodes (10, 11)
-    # layer_widths[1:-1] = [6, 6] includes early output 4 (layer 1) and its pass-through (layer 2);
-    # both MUST be excluded from total_hidden_neurons (12 - 2 == 10)
-    assert rep.total_hidden_neurons == sum(layerized.layer_widths[1:-1]) - 2
+    # B1: total_hidden_neurons counts only genuine structural hidden nodes (2), while
+    # all_slot_total_hidden_neurons excludes early output 4 & its pass-through (12 - 2 == 10).
+    assert rep.total_hidden_neurons == 2
+    assert rep.all_slot_total_hidden_neurons == sum(layerized.layer_widths[1:-1]) - 2
 
     # VE-09: Wide hidden layer (w_l > size**2) must not crash PCA
     g_wide = create_initial_genome(cppn_cfg, tracker, rng=random.Random(8))
@@ -929,3 +930,432 @@ def test_va05_va06_va09_script_config_fingerprint_and_stats(tmp_path: Path) -> N
         device="cpu",
     )
     assert png_path.exists() and png_path.stat().st_size > 0
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Visual Package Audit Regressions (D1-D3, B1-B4, B6, B9, B11, C4, C5, H2-H5)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_d1_species_sharing_does_not_hijack_archived_parent_share() -> None:
+    """D1: Injected archive parents (species_id < 0) must get ~n_branch/(n_winners+n_branch)."""
+    from efe_picbreeder.config import CPPNConfig, NEATConfig
+    from efe_picbreeder.cppn.neat import reproduce_population
+
+    cppn_cfg = CPPNConfig(render_size=16, init_hidden_nodes=2)
+    neat_cfg = NEATConfig(use_species_sharing=True, elitism=0, crossover_rate=0.0)
+
+    for num_species in (1, 2, 6):
+        archived_hits = 0
+        total_draws = 0
+        for seed in range(25):
+            rng = random.Random(1000 + seed)
+            tracker = InnovationTracker(initial_node_id=cppn_cfg.num_inputs + cppn_cfg.num_outputs)
+            pop: list[Genome] = []
+            for i in range(64):
+                g = create_initial_genome(cppn_cfg, tracker, rng)
+                g.species_id = i % num_species
+                pop.append(g)
+            scores = [float(i) for i in range(64)]
+            winners = list(range(8))
+
+            # Append 3 archived parents with negative pseudo-species IDs (exact D1 setup)
+            archived_gids: set[int] = set()
+            breeding_pop = list(pop)
+            breeding_scores = list(scores)
+            breeding_parents = list(winners)
+            for idx_b in range(3):
+                ag = create_initial_genome(cppn_cfg, tracker, rng)
+                ag.species_id = -(idx_b + 1)
+                archived_gids.add(ag.genome_id)
+                breeding_parents.append(len(breeding_pop))
+                breeding_pop.append(ag)
+                breeding_scores.append(100.0 + idx_b)
+
+            children = reproduce_population(
+                population=breeding_pop,
+                scores=breeding_scores,
+                parent_indices=breeding_parents,
+                pop_size=48,
+                neat_cfg=neat_cfg,
+                cppn_cfg=cppn_cfg,
+                tracker=tracker,
+                rng=rng,
+                elite_pool_indices=winners,
+                reset_tracker=False,
+            )
+            for ch in children:
+                total_draws += 1
+                if ch.parent_ids and ch.parent_ids[0] in archived_gids:
+                    archived_hits += 1
+
+        share = archived_hits / float(total_draws)
+        expected = 3.0 / 11.0  # ~0.2727
+        assert abs(share - expected) < 0.05, (
+            f"D1 regression for {num_species} species: archived share={share:.3f}, "
+            f"expected ~{expected:.3f} (pre-fix was 0.81-0.96)"
+        )
+
+
+def test_r2_b1_layerize_excludes_passthrough_nodes_from_symmetry_and_denominator() -> None:
+    """B1: 3-node symmetric hidden chain + x->output skip must give E_sym == 0.0 & total_hidden == 3."""
+    from efe_picbreeder.cppn.activations import ACTIVATION_NAME_TO_ID
+    from efe_picbreeder.cppn.genome import ConnGene, NodeGene, NodeKind
+    from efe_picbreeder.diagnostics.layerize import LayerizedCPPN, extract_layer_maps_and_pca
+
+    cfg = CPPNConfig(render_size=32, color_mode="rgb")
+    renderer = CPPNRenderer(cfg, device=torch.device("cpu"))
+
+    # 3 structural hidden nodes fed strictly by bilaterally symmetric (y, d) across 3 layers,
+    # plus an antisymmetric x -> output skip connection that creates x pass-through slots.
+    nodes = {
+        0: NodeGene(0, NodeKind.INPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),  # x (antisym)
+        1: NodeGene(1, NodeKind.INPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),  # y (sym)
+        2: NodeGene(2, NodeKind.INPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),  # d (sym)
+        3: NodeGene(3, NodeKind.INPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),  # b (sym)
+        4: NodeGene(4, NodeKind.OUTPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+        5: NodeGene(5, NodeKind.OUTPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+        6: NodeGene(6, NodeKind.OUTPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+        7: NodeGene(7, NodeKind.HIDDEN, ACTIVATION_NAME_TO_ID["sin"], 0.0),
+        8: NodeGene(8, NodeKind.HIDDEN, ACTIVATION_NAME_TO_ID["cos"], 0.0),
+        9: NodeGene(9, NodeKind.HIDDEN, ACTIVATION_NAME_TO_ID["tanh"], 0.0),
+    }
+    conns = {
+        1: ConnGene(in_id=1, out_id=7, weight=2.0, enabled=True, innovation_id=1),  # y -> h7
+        2: ConnGene(in_id=7, out_id=8, weight=1.5, enabled=True, innovation_id=2),  # h7 -> h8
+        3: ConnGene(in_id=2, out_id=8, weight=1.0, enabled=True, innovation_id=3),  # d -> h8
+        4: ConnGene(in_id=8, out_id=9, weight=1.5, enabled=True, innovation_id=4),  # h8 -> h9
+        5: ConnGene(in_id=9, out_id=4, weight=1.0, enabled=True, innovation_id=5),  # h9 -> R
+        6: ConnGene(in_id=0, out_id=5, weight=1.0, enabled=True, innovation_id=6),  # x -> G (skip!)
+        7: ConnGene(in_id=2, out_id=6, weight=1.0, enabled=True, innovation_id=7),  # d -> B
+    }
+    genome = Genome(genome_id=1, nodes=nodes, connections=conns)
+    model = LayerizedCPPN(genome, renderer)
+    rep = extract_layer_maps_and_pca(model, renderer, render_size=32)
+
+    assert rep.total_hidden_neurons == 3
+    assert rep.num_structural_novel == 3
+    assert rep.all_slot_total_hidden_neurons > 3  # pass-throughs existed in all-slot view
+    assert rep.raw_hidden_sym_energy == pytest.approx(0.0, abs=1e-6)
+    assert rep.raw_active_hidden_sym_energy == pytest.approx(0.0, abs=1e-6)
+    assert rep.pca_active_hidden_sym_energy == pytest.approx(0.0, abs=1e-6)
+    assert rep.novel_map_fraction == pytest.approx(rep.num_novel_maps / 3.0, abs=1e-9)
+
+
+def test_r2_b2_logger_torn_jsonl_repair_and_continue(tmp_path: Path) -> None:
+    """B2: Torn final line without newline must be repaired by truncate_from_gen, and load_metrics continues."""
+    run_dir = tmp_path / "torn_run"
+    logger = RunLogger(run_dir)
+    for g in range(3):
+        logger.log_generation({"gen": g, "val": float(g)})
+    # Simulate crash leaving torn partial line with NO trailing newline
+    with logger.metrics_path.open("a", encoding="utf-8") as f:
+        f.write('{"gen": 3, "val": ')
+
+    with pytest.warns(RuntimeWarning):
+        logger.truncate_from_gen(3)
+
+    # Now append gen 3 cleanly and verify it is readable
+    logger.log_generation({"gen": 3, "val": 3.0})
+    loaded = logger.load_metrics()
+    assert [r["gen"] for r in loaded] == [0, 1, 2, 3]
+
+    # Also verify load_metrics continues past a corrupted middle line
+    logger.metrics_path.write_text(
+        '{"gen": 0}\n{CORRUPT_JSON\n{"gen": 1}\n',
+        encoding="utf-8",
+    )
+    with pytest.warns(RuntimeWarning):
+        recs = logger.load_metrics()
+    assert [r["gen"] for r in recs] == [0, 1]
+
+
+def test_r2_c4_branching_runner_refuses_stale_fingerprint_resume(tmp_path: Path) -> None:
+    """C4: Mismatched config_fingerprint on resume must NOT load stale checkpoint."""
+    from efe_picbreeder.engine.branching_archive import BranchingEvolutionRunner
+    from efe_picbreeder.encoder.base import BaseEncoder, EncodedBatch
+    from efe_picbreeder.observer.semantic_efe import EoTSemanticEfeObserver
+
+    class _DummyMultiEncoder(BaseEncoder):
+        def __init__(self) -> None:
+            self.dino_dim = 8
+            self.clip_dim = 8
+
+        @property
+        def dim(self) -> int:
+            return 16
+
+        def encode(self, images: torch.Tensor) -> torch.Tensor:
+            b = images.shape[0]
+            return torch.nn.functional.normalize(torch.ones((b, 16), dtype=torch.float32), dim=-1)
+
+    cfg = load_config(REPO_ROOT / "configs" / "rff_dinov2_hsv.yaml")
+    cfg.evolution.generations = 2
+    cfg.evolution.pop_size = 4
+    cfg.selection.num_parents = 2
+    cfg.cppn.render_size = 16
+    cfg.observer.preseed_trivial = False
+
+    run_dir = tmp_path / "c4_run"
+    (run_dir / "checkpoints").mkdir(parents=True)
+    # Write a stale checkpoint at gen 1 with old_fp
+    tracker = InnovationTracker(initial_node_id=7)
+    pop = [create_initial_genome(cfg.cppn, tracker, random.Random(i)) for i in range(4)]
+    enc = _DummyMultiEncoder()
+    obs = EoTSemanticEfeObserver(
+        object_text_embeds=torch.nn.functional.normalize(torch.randn(4, 8), dim=-1),
+        abstract_text_embeds=torch.nn.functional.normalize(torch.randn(2, 8), dim=-1),
+        concept_labels=["a", "b", "c", "d"],
+        abstract_labels=["x", "y"],
+        dino_dim=8,
+        clip_dim=8,
+        num_features=16,
+        seed=0,
+        device="cpu",
+    )
+    torch.save(
+        {
+            "generation": 1,
+            "population": [g.to_dict() for g in pop],
+            "tracker": tracker.state_dict(),
+            "observer": obs.state_dict(),
+            "archive": MultiNicheBranchingArchive().state_dict(),
+            "config_fingerprint": "old_fp_111",
+        },
+        run_dir / "checkpoints" / "gen_0001.pt",
+    )
+    (run_dir / "summary.json").write_text(
+        json.dumps({"generations": 2, "config_fingerprint": "old_fp_111"}),
+        encoding="utf-8",
+    )
+
+    runner = BranchingEvolutionRunner(
+        cfg=cfg,
+        output_dir=run_dir,
+        encoder=enc,
+        observer=obs,
+        resume=True,
+        config_fingerprint="new_fp_222",
+    )
+    assert runner._start_gen == 0
+
+
+def test_r2_c5_all_five_sign_flip_implementations_return_nan_on_nan() -> None:
+    """C5: NaN diffs must return NaN p-values (never 0.0) across all 5 visual scripts."""
+    import numpy as np
+
+    diffs = np.array([0.1, -0.2, float("nan"), 0.3, 0.05], dtype=np.float64)
+    a = [1.1, 0.8, float("nan"), 1.3, 1.05]
+    b = [1.0, 1.0, 1.0, 1.0, 1.0]
+
+    mod_p10 = _load_script_module("run_phase10_ablation.py")
+    assert math.isnan(mod_p10._exact_paired_sign_flip_pvalue(diffs))
+
+    mod_abl = _load_script_module("run_ablations.py")
+    res_abl = mod_abl._exact_paired_sign_flip_pvalues(diffs)
+    assert math.isnan(res_abl["two_sided"])
+    assert res_abl["n_valid"] == 4
+
+    mod_casc = _load_script_module("run_cascading_exaptation.py")
+    assert math.isnan(mod_casc._exact_sign_flip_p_value(diffs))
+
+    mod_rev = _load_script_module("run_wave_c_p1_reverify.py")
+    res_rev = mod_rev._exact_sign_flip_p(a, b)
+    assert math.isnan(res_rev["p_two"])
+    assert res_rev["n_valid"] == 4
+
+    mod_sem = _load_script_module("run_semantic_emergence.py")
+    res_sem = mod_sem.compute_paired_stats(a, b, [1, 2, 3, 4, 5], higher_is_better=True)
+    assert math.isnan(res_sem["perm_p_two_sided"])
+    assert res_sem["n_valid"] == 4
+
+
+def test_r2_d2_frontier_pool_uses_stationary_score_not_stale_raw_bald() -> None:
+    """D2: Late-gen stepping stones with high stationary frontier_score displace gen-0 entries."""
+    cppn_cfg = CPPNConfig(render_size=16)
+    tracker = InnovationTracker(initial_node_id=7)
+    rng = random.Random(7)
+    archive = MultiNicheBranchingArchive(max_frontier_size=4)
+
+    for i in range(4):
+        g = create_initial_genome(cppn_cfg, tracker, rng)
+        archive.insert(
+            genome=g,
+            concept_label="cat",
+            eot_margin=-0.1,
+            u_eot=0.1,
+            bald_score=1.0,
+            generation=0,
+            frontier_score=0.5 + 0.1 * i,
+        )
+
+    late_g = create_initial_genome(cppn_cfg, tracker, rng)
+    res = archive.insert(
+        genome=late_g,
+        concept_label="dog",
+        eot_margin=-0.1,
+        u_eot=0.1,
+        bald_score=0.05,  # decayed raw BALD
+        generation=50,
+        frontier_score=2.5,  # strong within-generation z-score
+    )
+    assert res["frontier_added"] is True
+    assert archive.frontier_pool[0].genome.genome_id == late_g.genome_id
+    assert archive.frontier_pool[0].generation == 50
+
+
+def test_r2_d3_boltzmann_select_caps_m_at_n_finite() -> None:
+    """D3: When n_finite < num_parents, boltzmann_select must return only finite candidates."""
+    from efe_picbreeder.config import SelectionConfig
+    from efe_picbreeder.cppn.selection import boltzmann_select
+
+    scores = torch.tensor([float("nan")] * 5 + [1.0, 2.0, float("inf")], dtype=torch.float32)
+    cfg = SelectionConfig(mode="boltzmann", num_parents=4, adaptive_beta=True)
+    for seed in range(50):
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        res = boltzmann_select(scores, cfg, generator=gen)
+        assert len(res.parent_indices) == 2
+        assert set(res.parent_indices) == {5, 6}
+        for idx in res.parent_indices:
+            assert float(res.probabilities[idx].item()) > 0.0
+
+
+def test_r2_b3_phylogeny_helpers_iterative_at_depth_1500() -> None:
+    """B3: Deep 1500-gen lineage chains must not raise RecursionError."""
+    from efe_picbreeder.diagnostics.gallery import (
+        GenomeRecord,
+        _compute_tree_y_layout,
+        trace_best_phylogenetic_chain,
+    )
+
+    dummy_g = create_initial_genome(CPPNConfig(render_size=16), InnovationTracker(7), random.Random(0))
+    records: list[GenomeRecord] = []
+    for g in range(1500):
+        records.append(
+            GenomeRecord(
+                genome=dummy_g,
+                gen=g,
+                genome_id=g + 1,
+                parent_ids=(g,) if g > 0 else (),
+                species_id=0,
+                bald_score=0.5,
+                epistemic=0.1,
+                aleatoric=0.05,
+                num_nodes=10,
+                num_conns=15,
+            )
+        )
+    sampled_chain, full_chain = trace_best_phylogenetic_chain(records)
+    assert len(full_chain) == 1500
+    assert len(sampled_chain) == 10
+    assert full_chain[0].gen == 0 and full_chain[-1].gen == 1499
+
+    by_id = {r.genome_id: r for r in records}
+    pos, _tree, _dag = _compute_tree_y_layout(by_id)
+    assert len(pos) == 1500
+
+
+def test_r2_b4_b6_b9_b11_diagnostics_fixes() -> None:
+    """B4, B6, B9, B11: ddof=1, NaN ratio guard, IncrementalArchiveStats gen handling, true median."""
+    import numpy as np
+    from efe_picbreeder.cppn.activations import ACTIVATION_NAME_TO_ID
+    from efe_picbreeder.cppn.genome import NodeGene, NodeKind
+    from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
+    from efe_picbreeder.diagnostics.semantic_emergence import SemanticScoreBatch
+    from efe_picbreeder.diagnostics.ufr_tests import _mean_std, compute_bilateral_symmetry_energy
+
+    # B6: ddof=1
+    m, s = _mean_std([1.0, 2.0, 3.0])
+    assert m == pytest.approx(2.0)
+    assert s == pytest.approx(1.0)
+
+    # B4: constant hidden + constant output -> NaN ratio (not hidden_mean / 1e-6)
+    cfg = CPPNConfig(render_size=16, color_mode="rgb")
+    renderer = CPPNRenderer(cfg, device=torch.device("cpu"))
+    nodes = {
+        0: NodeGene(0, NodeKind.INPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+        1: NodeGene(1, NodeKind.INPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+        2: NodeGene(2, NodeKind.INPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+        3: NodeGene(3, NodeKind.INPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+        4: NodeGene(4, NodeKind.OUTPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+        5: NodeGene(5, NodeKind.OUTPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+        6: NodeGene(6, NodeKind.OUTPUT, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+        7: NodeGene(7, NodeKind.HIDDEN, ACTIVATION_NAME_TO_ID["identity"], 0.0),
+    }
+    genome = Genome(genome_id=1, nodes=nodes, connections={})
+    sym_rep = compute_bilateral_symmetry_energy(genome, renderer, render_size=16)
+    assert math.isnan(sym_rep.internal_to_output_ratio)
+
+    # B9: IncrementalArchiveStats handles np.int64 and gen=None after tracked gen
+    stats = IncrementalArchiveStats(dim=4, initial_capacity=4)
+    stats.append(torch.randn(2, 4), gen=np.int64(30))
+    stats.append(torch.randn(2, 4), gen=None)
+    assert stats.gens_list() == [30, 30, 0, 0]
+    assert stats._gens_monotonic is False
+
+    # B11: SemanticScoreBatch.summarize() uses true median (quantile 0.5)
+    sem = SemanticScoreBatch(
+        clip_embeddings=torch.zeros((4, 4)),
+        obj_sims=torch.zeros((4, 2)),
+        abs_sims=torch.zeros((4, 2)),
+        max_obj_sim=torch.zeros(4),
+        best_obj_idx=torch.zeros(4, dtype=torch.long),
+        max_abs_sim=torch.zeros(4),
+        best_abs_idx=torch.zeros(4, dtype=torch.long),
+        objectness_margin=torch.tensor([0.1, 0.2, 0.3, 0.4]),
+        u_broad=torch.zeros(4),
+        skull_sim=torch.zeros(4),
+        best_obj_prompts=["a"] * 4,
+        best_obj_short_labels=["a"] * 4,
+        best_abs_prompts=["b"] * 4,
+    )
+    assert sem.summarize()["median_margin"] == pytest.approx(0.25)
+
+
+def test_r2_h2_h3_h4_h5_observer_encoder_and_hybrid_fixes() -> None:
+    """H2, H3, H4, H5: PixelEncoder normalize for RFF-BLR, 0*-inf guard, int index, bool mask."""
+    from efe_picbreeder.app.hybrid_efe import compute_hybrid_scores
+    from efe_picbreeder.engine.runner import build_encoder
+
+    # H2: HybridEfeSession & runner RFF-BLR use normalize=True; PixelSurprisal keeps normalize=False
+    sess = HybridEfeSession(pop_size=4, num_parents=2, render_size=16, encoder_backend="pixel", device="cpu")
+    sess.ensure_initialized()
+    assert getattr(sess.encoder, "normalize", False) is True
+
+    cfg_rff = load_config(REPO_ROOT / "configs" / "baseline_a_pixel_surprisal.yaml")
+    cfg_rff.observer.kind = "rff_blr"
+    enc_rff = build_encoder(cfg_rff, torch.device("cpu"))
+    assert getattr(enc_rff, "normalize", False) is True
+
+    cfg_surp = load_config(REPO_ROOT / "configs" / "baseline_a_pixel_surprisal.yaml")
+    enc_surp = build_encoder(cfg_surp, torch.device("cpu"))
+    assert getattr(enc_surp, "normalize", True) is False
+
+    # H3: 0.0 * -inf must not yield NaN, and telemetry must serialize with allow_nan=False
+    bald_raw = torch.tensor([1.0, 2.0, float("-inf")], dtype=torch.float32)
+    embs = torch.tensor([[1.0, 0.0], [0.0, 1.0], [float("nan"), 0.0]], dtype=torch.float32)
+    prefs = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+    bd = compute_hybrid_scores(bald_raw, embs, prefs, lambda_prag=0.0)
+    assert not torch.isnan(bd.hybrid_score).any()
+    assert math.isinf(float(bd.hybrid_score[2].item())) and float(bd.hybrid_score[2].item()) < 0.0
+    serialized = json.dumps(sess.get_state_summary(), allow_nan=False)
+    assert "candidates" in serialized
+
+    # H4: update(batch_of_10, 3) updates on 1 candidate (index 3), NOT all 10
+    z = torch.nn.functional.normalize(torch.randn(10, 8), dim=-1)
+    batch10 = EncodedBatch(embeddings=z)
+    obs_int = RffBlrObserver(embed_dim=8, num_features=32, seed=5)
+    obs_list = RffBlrObserver(embed_dim=8, num_features=32, seed=5)
+    obs_int.update(batch10, 3)
+    obs_list.update(batch10, [3])
+    assert obs_int.num_observations == 1
+    assert torch.allclose(obs_int.score(batch10).score, obs_list.score(batch10).score, atol=1e-12)
+
+    # H5: EncodedBatch.select handles 1D bool mask properly
+    z4 = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+    b4 = EncodedBatch(embeddings=z4, jitter_var=torch.tensor([0.1, 0.2, 0.3, 0.4]))
+    mask = torch.tensor([False, True, False, True], dtype=torch.bool)
+    sub = b4.select(mask)
+    assert len(sub) == 2
+    assert torch.allclose(sub.embeddings, z4[[1, 3]])
+    assert sub.jitter_var is not None and torch.allclose(sub.jitter_var, torch.tensor([0.2, 0.4]))

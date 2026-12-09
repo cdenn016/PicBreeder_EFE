@@ -1,7 +1,8 @@
-"""Multi-Scale Random Fourier Feature Bayesian Linear / Online GP Observer.
+"""Multi-Scale Random Fourier Feature Bayesian Linear Regression Observer.
 
 Implements the primary exact BALD / Expected Free Energy observer from
-RESEARCH_NOTES.md & ARCHITECTURE.md:
+RESEARCH_NOTES.md & ARCHITECTURE.md using exact Bayesian linear regression
+in the p-dimensional RFF space:
 
 1. Multi-scale RFF map psi: S^{d-1} -> R^p (default p=1024, L={0.4, 0.8, 1.4}):
        psi_l(z) = sqrt(2 / p_l) * cos(Omega_l z + b_l)
@@ -18,7 +19,9 @@ RESEARCH_NOTES.md & ARCHITECTURE.md:
        Lambda_{t+1} = Lambda_t + Psi_S^T R_S^{-1} Psi_S
        Sigma_{t+1}  = Sigma_t - Sigma_t Psi_S^T (R_S + Psi_S Sigma_t Psi_S^T)^{-1} Psi_S Sigma_t
    Since Lambda_{t+1} >= Lambda_t in the Loewner order, Sigma_{t+1} <= Sigma_t
-   monotonically, providing exact infinite memory with zero catastrophic forgetting.
+   monotonically, providing exact sufficient-statistic memory in the p-dimensional
+   RFF feature space (note: as a finite-rank approximation of rank p, epistemic
+   variance undergoes finite-rank saturation once cumulative observations N >= p).
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ if TYPE_CHECKING:
 
 
 class RffBlrObserver(BaseObserver):
-    """Exact online Multi-Scale RFF Bayesian Linear Regression / GP observer."""
+    """Exact Bayesian linear regression observer in the p-dimensional Multi-Scale RFF space."""
 
     def __init__(
         self,

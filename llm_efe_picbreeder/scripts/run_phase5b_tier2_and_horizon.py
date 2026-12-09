@@ -37,6 +37,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 import argparse
 import copy
 import csv
+import hashlib
 import json
 import math
 import random
@@ -1568,9 +1569,30 @@ def load_or_build_gemma2_2b_prep(
     jr_key: str,
 ) -> tuple[FrozenWhiteningProjection, CuratedConceptBank, CuratedConceptBank, dict[str, Any]]:
     """Load cached Gemma-2-2B shared whitening & curated/scrubbed banks (or build identically if missing)."""
+    prep_cache_config = {
+        "model_id": str(getattr(encoder, "model_id", "")),
+        "hook_layer": int(getattr(encoder, "hook_layer", -1)),
+        "mat_key": str(mat_key),
+        "jr_key": str(jr_key),
+        "d_sae_mat": int(sae_mat.d_sae),
+        "d_sae_jr": int(sae_jr.d_sae),
+        "scrub_cfg": {
+            "min_word_len": int(scrub_cfg.min_word_len),
+            "top_k_tokens": int(scrub_cfg.top_k_tokens),
+            "min_whole_word_ratio": float(scrub_cfg.min_whole_word_ratio),
+            "min_raw_boundary_hits": int(scrub_cfg.min_raw_boundary_hits),
+            "min_lowercase_semantic_words": int(scrub_cfg.min_lowercase_semantic_words),
+            "min_distinct_lemmas": int(scrub_cfg.min_distinct_lemmas),
+            "max_concepts": scrub_cfg.max_concepts,
+        },
+    }
     if prep_pt.exists():
         ckpt = torch.load(prep_pt, map_location="cpu", weights_only=False)
-        if mat_key in ckpt.get("banks", {}) and jr_key in ckpt.get("banks", {}):
+        if (
+            ckpt.get("cache_config") == prep_cache_config
+            and mat_key in ckpt.get("banks", {})
+            and jr_key in ckpt.get("banks", {})
+        ):
             whitening = FrozenWhiteningProjection.from_state_dict(ckpt["whitening_state_dict"])
             b_mat = _restore_bank_from_dict(ckpt["banks"][mat_key]["clean_bank"])
             b_jr = _restore_bank_from_dict(ckpt["banks"][jr_key]["clean_bank"])
@@ -1679,6 +1701,7 @@ def load_or_build_gemma2_2b_prep(
             "bank_wdec_mean_abs_cos": float(sim.mean().item()),
             "bank_wdec_max_abs_cos": float(sim.max().item()),
         }
+    saved["cache_config"] = prep_cache_config
     prep_pt.parent.mkdir(parents=True, exist_ok=True)
     torch.save(saved, prep_pt)
     return load_or_build_gemma2_2b_prep(prep_pt, encoder, sae_mat, sae_jr, scrub_cfg, mat_key, jr_key)
@@ -1822,6 +1845,7 @@ def collect_teacher_reference_concept_passages(
     *,
     top_k_ref: int = 12,
     top_k_elites_per_seed: int = 16,
+    tau: float = 15.0,
 ) -> tuple[dict[str, list[str]], dict[str, list[tuple[str, str]]], set[int]]:
     """Identify unbiased real WikiText-2 positive reference passages for each arm's evolved concepts."""
     ref_list = [str(t) for t in ref_texts]
@@ -1869,7 +1893,7 @@ def collect_teacher_reference_concept_passages(
                 )
                 assert eb.sae_pooled is not None
                 zw = whitening.transform(eb.pooled_residual, dtype=torch.float32)
-                cal = bank.score_calibrated(eb.sae_pooled, z_white=zw, r_nat=None, tau=15.0)
+                cal = bank.score_calibrated(eb.sae_pooled, z_white=zw, r_nat=None, tau=float(tau))
                 chunks.append(cal["s_pos"].detach().cpu().float())
             s_pos_cache_by_sae[cache_k] = torch.cat(chunks, dim=0)
 
@@ -2548,6 +2572,8 @@ def evaluate_verdicts(
     cross_family: dict[str, Any],
     blind_audit: dict[str, Any] | None,
     parity_audit: dict[str, Any],
+    *,
+    max_deepity_rate_pct: float = 15.0,
 ) -> dict[str, str]:
     # Exp A: H3 Longer-Horizon Cascading vs Flat verdict
     c_vs_f = paired.get("llm_mut_cascading_3600__vs__llm_mut_flat_3600", {})
@@ -2618,7 +2644,7 @@ def evaluate_verdicts(
                 dp = float(blind_audit["arms"][a_k]["deepity_rate_pct"])
                 cp = float(blind_audit["arms"][a_k]["coherent_rate_pct"])
                 parts.append(f"{a_k}: {dp:.1f}% deepity / {cp:.1f}% coherent")
-                if dp > 15.0:
+                if dp > float(max_deepity_rate_pct):
                     all_pass = False
         blind_v = ("GO (" if all_pass else "PARTIAL (") + "; ".join(parts) + ")"
     else:
@@ -2997,7 +3023,7 @@ def main() -> None:
     parser.add_argument("--timing-probe", action="store_true")
     parser.add_argument("--only-exp-a", action="store_true")
     parser.add_argument("--only-exp-b", action="store_true")
-    parser.add_argument("--resume", action="store_true", default=True)
+    parser.add_argument("--resume", action="store_true", default=False)
     parser.add_argument("--no-resume", dest="resume", action="store_false")
     parser.add_argument("--aggregate-only", action="store_true")
     parser.add_argument("--skip-audits", action="store_true")
@@ -3059,33 +3085,79 @@ def main() -> None:
                 max_words=int(m_cfg["max_words"]),
                 soft_min_words=int(m_cfg["soft_min_words"]),
                 max_retries=int(m_cfg["max_retries"]),
-                use_prefix_kv_cache=True,
+                use_prefix_kv_cache=bool(m_cfg.get("use_prefix_kv_cache", True)),
             )
         )
         run_timing_probe(cfg, mut)
         return
 
+    cpu_bf16_flag = bool(exp_cfg.get("cpu_bf16", True))
+    sae_dtype = torch.bfloat16 if cpu_bf16_flag else torch.float32
+
+    def _p5b_run_fp(arm: str, s: int) -> str:
+        raw = json.dumps({"arm": str(arm), "seed": int(s), "cfg": cfg}, sort_keys=True, default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    def _can_resume_p5b(arm: str, s: int) -> bool:
+        cp = _ckpt_path(arm, s)
+        if not cp.exists():
+            return False
+        try:
+            with open(cp, "r", encoding="utf-8") as f:
+                return json.load(f).get("config_fingerprint") == _p5b_run_fp(arm, s)
+        except Exception:
+            return False
+
     run_exp_a_flag = not args.only_exp_b
     run_exp_b_flag = not args.only_exp_a
+    exp_a_arms = tuple(cfg.get("exp_a_horizon", {}).get("arms", EXP_A_ARMS))
+    exp_b_arms = tuple(cfg.get("exp_b_tier2", {}).get("arms", EXP_B_ARMS))
 
     pending_a = [
         (a, s)
         for s in seeds
-        for a in EXP_A_ARMS
-        if run_exp_a_flag and (not args.aggregate_only) and ((not args.resume) or (not _ckpt_path(a, s).exists()))
+        for a in exp_a_arms
+        if run_exp_a_flag and (not args.aggregate_only) and ((not args.resume) or (not _can_resume_p5b(a, s)))
     ]
     pending_b = [
         (a, s)
         for s in seeds
-        for a in EXP_B_ARMS
-        if run_exp_b_flag and (not args.aggregate_only) and ((not args.resume) or (not _ckpt_path(a, s).exists()))
+        for a in exp_b_arms
+        if run_exp_b_flag and (not args.aggregate_only) and ((not args.resume) or (not _can_resume_p5b(a, s)))
     ]
 
     ista_ckpt = runs_dir / "ista_audits.json"
     cf_ckpt = runs_dir / "cross_family_audits.json"
     meta_ckpt = runs_dir / "prep_meta.json"
-    need_ista = (not args.skip_audits) and (not args.aggregate_only) and ((not args.resume) or (not ista_ckpt.exists()))
-    need_cf = (not args.skip_audits) and (not args.aggregate_only) and ((not args.resume) or (not cf_ckpt.exists()))
+
+    ista_audits: dict[str, Any] = {}
+    if ista_ckpt.exists() and (args.resume or args.aggregate_only):
+        with open(ista_ckpt, "r", encoding="utf-8") as f:
+            ista_audits = json.load(f)
+
+    # Fix A5: evaluate missing arms/seeds per experiment instead of short-circuiting on file existence!
+    requested_arms = (exp_a_arms if run_exp_a_flag else ()) + (exp_b_arms if run_exp_b_flag else ())
+    need_ista = (
+        (not args.skip_audits)
+        and (not args.aggregate_only)
+        and (
+            (not args.resume)
+            or bool(pending_a or pending_b)
+            or any(a not in ista_audits for a in requested_arms)
+        )
+    )
+    cf_fp = hashlib.sha256(
+        json.dumps({"seeds": seeds, "arms": list(requested_arms), "cfg": cfg}, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+    cf_cached_ok = False
+    if cf_ckpt.exists() and (args.resume or args.aggregate_only) and (not pending_a) and (not pending_b):
+        try:
+            with open(cf_ckpt, "r", encoding="utf-8") as f:
+                cf_loaded = json.load(f)
+            cf_cached_ok = args.aggregate_only or (cf_loaded.get("config_fingerprint") == cf_fp)
+        except Exception:
+            cf_cached_ok = False
+    need_cf = (not args.skip_audits) and (not args.aggregate_only) and (not cf_cached_ok)
 
     mutator: UnifiedBatchLLMMutator | None = None
     if pending_a or pending_b:
@@ -3104,7 +3176,7 @@ def main() -> None:
                 max_words=int(m_cfg["max_words"]),
                 soft_min_words=int(m_cfg["soft_min_words"]),
                 max_retries=int(m_cfg["max_retries"]),
-                use_prefix_kv_cache=True,
+                use_prefix_kv_cache=bool(m_cfg.get("use_prefix_kv_cache", True)),
             )
         )
         print(
@@ -3124,11 +3196,6 @@ def main() -> None:
             n_ref=int(cfg["audit"]["cross_family_ref_n"]), n_val=512, seed=42
         )
 
-    ista_audits: dict[str, Any] = {}
-    if ista_ckpt.exists() and (args.resume or args.aggregate_only):
-        with open(ista_ckpt, "r", encoding="utf-8") as f:
-            ista_audits = json.load(f)
-
     cf_concept_refs: dict[str, list[str]] = {}
     cf_arm_elites: dict[str, list[tuple[str, str]]] = {}
     cf_used_pos: set[int] = set()
@@ -3137,7 +3204,7 @@ def main() -> None:
     # STAGE 1: EXPERIMENT A (Gemma-3-1B Longer-Horizon 3,600 Evals)
     # =======================================================================
     need_teacher_a = bool(pending_a) or (
-        run_exp_a_flag and ((need_ista and any(a not in ista_audits for a in EXP_A_ARMS)) or need_cf)
+        run_exp_a_flag and ((need_ista and (bool(pending_a) or any(a not in ista_audits for a in exp_a_arms))) or need_cf)
     )
     if need_teacher_a:
         ta = cfg["exp_a_horizon"]["teacher"]
@@ -3150,7 +3217,7 @@ def main() -> None:
             width=str(ta["width"]),
             l0=str(ta["l0"]),
             site=str(ta["hook_site"]),
-            dtype=torch.bfloat16,
+            dtype=sae_dtype,
             local_files_only=bool(ta.get("local_files_only", True)),
         )
         enc_a = LLMTeacherSAEEncoder.from_pretrained(
@@ -3158,7 +3225,7 @@ def main() -> None:
             sae=sae_a,
             hook_layer=int(ta["hook_layer"]),
             hook_site=str(ta["hook_site"]),
-            cpu_bf16=True,
+            cpu_bf16=cpu_bf16_flag,
             local_files_only=bool(ta.get("local_files_only", True)),
             num_threads=num_threads,
         )
@@ -3199,7 +3266,7 @@ def main() -> None:
 
             for s in seeds:
                 cp_c = _ckpt_path("llm_mut_cascading_3600", s)
-                if args.resume and cp_c.exists():
+                if args.resume and _can_resume_p5b("llm_mut_cascading_3600", s):
                     with open(cp_c, "r", encoding="utf-8") as f:
                         prev_c = json.load(f)
                     b_act = int(prev_c["metrics"]["num_bursts"])
@@ -3217,6 +3284,7 @@ def main() -> None:
                         top_k_elites=int(cfg["audit"]["blind_audit_top_k"]),
                         compute_absorption=False,
                     )
+                    rec_c["config_fingerprint"] = _p5b_run_fp("llm_mut_cascading_3600", s)
                     atomic_write_json(cp_c, rec_c)
                     mc = rec_c["metrics"]
                     print(
@@ -3236,7 +3304,7 @@ def main() -> None:
                     burst_pop=int(evo_a["burst_pop"]),
                 )
                 cp_f = _ckpt_path("llm_mut_flat_3600", s)
-                if args.resume and cp_f.exists():
+                if args.resume and _can_resume_p5b("llm_mut_flat_3600", s):
                     print(f"[Exp A] [RESUME/SKIP] llm_mut_flat_3600      seed={s}", flush=True)
                 else:
                     print(
@@ -3250,6 +3318,7 @@ def main() -> None:
                         top_k_elites=int(cfg["audit"]["blind_audit_top_k"]),
                         compute_absorption=False,
                     )
+                    rec_f["config_fingerprint"] = _p5b_run_fp("llm_mut_flat_3600", s)
                     atomic_write_json(cp_f, rec_f)
                     mf = rec_f["metrics"]
                     print(
@@ -3301,7 +3370,7 @@ def main() -> None:
     # STAGE 2: EXPERIMENT B (Tier-2 Gemma-2-2B Matryoshka 32k vs JumpReLU 16k)
     # =======================================================================
     need_teacher_b = bool(pending_b) or (
-        run_exp_b_flag and ((need_ista and any(a not in ista_audits for a in EXP_B_ARMS)) or need_cf)
+        run_exp_b_flag and ((need_ista and (bool(pending_b) or any(a not in ista_audits for a in exp_b_arms))) or need_cf)
     )
     if need_teacher_b:
         tb = cfg["exp_b_tier2"]["teacher"]
@@ -3310,7 +3379,7 @@ def main() -> None:
             layer=int(tb["hook_layer"]),
             repo_id=str(tb["matryoshka_sae"]["repo_id"]),
             variant=str(tb["matryoshka_sae"]["variant"]),
-            dtype=torch.bfloat16,
+            dtype=sae_dtype,
             local_files_only=bool(tb.get("local_files_only", True)),
         )
         sae_jr = load_gemma_scope1_sae(
@@ -3318,7 +3387,7 @@ def main() -> None:
             layer=int(tb["hook_layer"]),
             width=str(tb["jumprelu_sae"]["width"]),
             average_l0=int(tb["jumprelu_sae"]["average_l0"]),
-            dtype=torch.bfloat16,
+            dtype=sae_dtype,
             local_files_only=bool(tb.get("local_files_only", True)),
         )
         enc_b = LLMTeacherSAEEncoder.from_pretrained(
@@ -3326,7 +3395,7 @@ def main() -> None:
             sae=sae_mat,
             hook_layer=int(tb["hook_layer"]),
             hook_site=str(tb["hook_site"]),
-            cpu_bf16=True,
+            cpu_bf16=cpu_bf16_flag,
             local_files_only=bool(tb.get("local_files_only", True)),
             num_threads=num_threads,
         )
@@ -3421,6 +3490,7 @@ def main() -> None:
                         top_k_elites=int(cfg["audit"]["blind_audit_top_k"]),
                         compute_absorption=True,
                     )
+                    rec_b["config_fingerprint"] = _p5b_run_fp(arm_b, s)
                     atomic_write_json(cp_b, rec_b)
                     mb = rec_b["metrics"]
                     print(
@@ -3490,7 +3560,7 @@ def main() -> None:
     # STAGE 3: HELD-OUT CROSS-FAMILY TRANSFER AUDIT (Pythia-160M & GPT-2)
     # =======================================================================
     cross_family_audits: dict[str, Any] = {}
-    if cf_ckpt.exists() and (args.resume or args.aggregate_only):
+    if cf_ckpt.exists() and cf_cached_ok:
         with open(cf_ckpt, "r", encoding="utf-8") as f:
             cross_family_audits = json.load(f)
     elif need_cf and cf_concept_refs and cf_arm_elites:
@@ -3503,6 +3573,7 @@ def main() -> None:
         cross_family_audits = evaluate_cross_family_models(
             cf_concept_refs, cf_arm_elites, null_ref, cfg["audit"]["cross_family_models"]
         )
+        cross_family_audits["config_fingerprint"] = cf_fp
         atomic_write_json(cf_ckpt, cross_family_audits)
 
     # =======================================================================
@@ -3545,13 +3616,38 @@ def main() -> None:
         "exp_b": _check_pair_parity("gemma2_2b_matryoshka_32k", "gemma2_2b_jumprelu_16k"),
     }
 
+    blind_seed = int(cfg["audit"]["blind_audit_seed"])
+    seed42_top16 = {
+        a: runs_by_arm[a][blind_seed].get("top_elites", [])
+        for a in all_arms
+        if a in runs_by_arm and blind_seed in runs_by_arm[a]
+    }
+
     blind_audit: dict[str, Any] | None = None
-    blind_path = Path(args.blind_audit_json) if args.blind_audit_json else (runs_dir / "blind_audit_seed42.json")
+    blind_path = Path(args.blind_audit_json) if args.blind_audit_json else (runs_dir / f"blind_audit_seed{blind_seed}.json")
     if not blind_path.is_absolute():
         blind_path = (REPO_ROOT / blind_path).resolve()
     if blind_path.exists():
         with open(blind_path, "r", encoding="utf-8") as f:
-            blind_audit = json.load(f)
+            loaded_blind = json.load(f)
+        if isinstance(loaded_blind, dict) and isinstance(loaded_blind.get("arms"), dict):
+            valid_arms: dict[str, Any] = {}
+            for a_k, a_val in loaded_blind["arms"].items():
+                cur_texts = {
+                    str(r.get("realized_text", r.get("text", ""))).strip()
+                    for r in seed42_top16.get(a_k, [])
+                    if str(r.get("realized_text", r.get("text", ""))).strip()
+                }
+                aud_rows = a_val.get("rows", []) if isinstance(a_val, dict) else []
+                aud_texts = {
+                    str(r.get("realized_text", r.get("text", ""))).strip()
+                    for r in aud_rows
+                    if str(r.get("realized_text", r.get("text", ""))).strip()
+                }
+                if cur_texts and aud_texts and cur_texts.issubset(aud_texts):
+                    valid_arms[a_k] = a_val
+            if valid_arms:
+                blind_audit = {**loaded_blind, "arms": valid_arms}
 
     comparisons = [
         ("llm_mut_cascading_3600", "llm_mut_flat_3600"),
@@ -3561,14 +3657,16 @@ def main() -> None:
         runs_by_arm, seeds, comparisons, n_bootstrap=int(cfg["audit"]["bootstrap_resamples"])
     )
     horizon_traj = extract_horizon_trajectories(runs_by_arm, seeds)
-    verdicts = evaluate_verdicts(arm_summaries, paired_comps, ista_audits, cross_family_audits, blind_audit, parity_audit)
-
-    blind_seed = int(cfg["audit"]["blind_audit_seed"])
-    seed42_top16 = {
-        a: runs_by_arm[a][blind_seed].get("top_elites", [])
-        for a in all_arms
-        if a in runs_by_arm and blind_seed in runs_by_arm[a]
-    }
+    max_deepity_pct = float(cfg["audit"].get("h2_max_deepity_rate_pct", 15.0))
+    verdicts = evaluate_verdicts(
+        arm_summaries,
+        paired_comps,
+        ista_audits,
+        cross_family_audits,
+        blind_audit,
+        parity_audit,
+        max_deepity_rate_pct=max_deepity_pct,
+    )
 
     summary_json_path = out_dir / "summary.json"
     summary_csv_path = out_dir / "summary.csv"

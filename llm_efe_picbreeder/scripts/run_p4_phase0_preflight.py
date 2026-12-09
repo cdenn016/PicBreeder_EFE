@@ -14,7 +14,10 @@ benchmarks on ``google/gemma-3-1b-pt`` and ``google/gemma-2-2b``:
      and ``WikiText-2`` (live cached HuggingFace ``Salesforce/wikitext``) splits!
   4. Verifies exact ``0.00e+00`` 4-token target parity for Theorem 2 exponential token
      decay (``s0=3, lambda=0.5``) on live Gemma-3-1B and Gemma-2-2B forward passes, plus
-     bitwise ``0.0`` dormant KL on held-out WikiText-2!
+     the dormancy gate with the NATURAL calibrated router thresholds (real ``register_task``
+     taus, never forced): zero active tokens, gate bitwise ``0.0`` and KL ``0.0`` on held-out
+     off-topic WikiText-2. Tail evals use ``force_consensus=True`` like the benchmark, and
+     the Gemma-3-1B multi-layer ``forward_tail_safe(layer_grafts=...)`` path is exercised.
   5. Runs cross-SAE baseline coherence & coverage check at identical ``Gemma-2-2B L20``
      activations comparing ``32k Matryoshka`` vs. ``16k Gemma Scope 1 L0=38``!
   6. Saves clean JSON + Markdown report to ``outputs/p4_phase0_preflight/`` verified
@@ -82,6 +85,68 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 @torch.no_grad()
+def natural_dormancy_check(
+    graft: Any,
+    router: Any,
+    eval_cache: Any,
+    safe_eval: Any,
+    *,
+    tag: str,
+) -> dict[str, Any]:
+    """Dormancy gate with the NATURAL calibrated thresholds (no forced taus).
+
+    ``router`` must already carry the real per-task ``tau`` values produced by
+    ``register_task`` (the same calibration path the benchmark uses). The check routes
+    neutral off-topic text through the router and asserts, on content tokens only, that
+    no task fires (``gate == 0.0`` bitwise, zero active tokens, edit norm exactly 0.0),
+    then measures the downstream KL with the benchmark's ``force_consensus=True`` eval
+    path. Nothing here overwrites ``task_taus``: a router that leaks on off-topic text is
+    reported as a FAIL instead of being masked by an artificial threshold.
+    """
+    h_hook = eval_cache.hidden_at_hook
+    cm = eval_cache.content_mask.to(device=h_hook.device).bool()
+    routing = router.route(h_hook, top1_only=True)
+    gate_w = routing.gate_weights
+    n_content = int(cm.sum().item())
+    n_active = int((routing.active_mask.to(cm.device).bool() & cm).sum().item())
+    if n_content > 0 and int(gate_w.shape[-1]) > 0:
+        gate_max = float(gate_w.abs().amax(dim=-1)[cm].max().item())
+    else:
+        gate_max = 0.0
+
+    h_g = graft(h_hook, eval_cache.content_mask)
+    delta = (h_g.float() - h_hook.float()).abs().amax(dim=-1)
+    delta_max = float(delta[cm].max().item()) if n_content > 0 else 0.0
+
+    lg = safe_eval.forward_tail_safe(
+        h_g,
+        eval_cache,
+        last_k=4,
+        gather_valid_last_k=True,
+        force_consensus=True,
+        base_logits=eval_cache.base_logits,
+        kl_mask=eval_cache.valid_last_k_mask,
+        tag=tag,
+    ).logits
+    kl = compute_kl_divergence(eval_cache.base_logits, lg, eval_cache.valid_last_k_mask)
+    taus = [float(x) for x in router.task_taus.detach().float().cpu().tolist()]
+    gate_bitwise_zero = bool(gate_max == 0.0 and n_active == 0 and delta_max == 0.0)
+    mean_kl = float(kl["mean_kl"])
+    return {
+        "calibrated_taus": taus,
+        "forced_taus": False,
+        "content_tokens": n_content,
+        "active_tokens": n_active,
+        "gate_max": gate_max,
+        "edit_abs_max": delta_max,
+        "gate_bitwise_zero": gate_bitwise_zero,
+        "mean_kl": mean_kl,
+        "exact_zero_frac": float(kl["exact_zero_frac"]),
+        "dormant_pass": bool(gate_bitwise_zero and mean_kl == 0.0),
+    }
+
+
+@torch.no_grad()
 def _check_gemma3_preflight(
     cfg: dict[str, Any],
     suite_a: Any,
@@ -136,7 +201,10 @@ def _check_gemma3_preflight(
     cache = runner.cache_prefix(ids, attn, content_mask=cm, compute_base_tail=False)
     assert not cache.hidden_at_hook.is_inference(), "Prefix cache MUST NOT be inference tensor!"
 
-    tail_out = safe_eval.forward_tail_safe(cache.hidden_at_hook, cache, tag="g3_parity_tail")
+    # force_consensus=True mirrors the benchmark's off-topic and base eval path.
+    tail_out = safe_eval.forward_tail_safe(
+        cache.hidden_at_hook, cache, force_consensus=True, tag="g3_parity_tail"
+    )
     full_logits = runner.forward_full_with_hook(ids, attn)
     bf16_tail_max_diff = float((tail_out.logits.float() - full_logits.float()).abs().max().item())
 
@@ -173,6 +241,20 @@ def _check_gemma3_preflight(
     ml_logits = runner.project_logits(ml_tail_h)
     ml_piecewise_max_diff = float((ml_logits.float() - full_logits.float()).abs().max().item())
 
+    # Benchmark multi-layer eval path: SafeTailEvaluator.forward_tail_safe(layer_grafts=..., position_indices=pp)
+    # starting from the first site's resid_post, with consensus forced (as eval_continuation_split can do).
+    vocab = int(full_logits.shape[-1])
+    ml_safe = safe_eval.forward_tail_safe(
+        h13,
+        cache,
+        layer_grafts=ml_grafts,
+        position_indices=pp,
+        force_consensus=True,
+        tag="g3_ml_safe_path",
+    ).logits
+    full_at_pp = torch.gather(full_logits, 1, pp.to(full_logits.device).unsqueeze(-1).expand(-1, -1, vocab))
+    ml_safe_path_max_diff = float((ml_safe.float() - full_at_pp.float()).abs().max().item())
+
     # 4. Exact 0.00e+00 4-token target parity for TokenDecayGate(s0=3, lambda=0.5) + bitwise 0.0 dormant KL
     h_t1_valid = cache.hidden_at_hook[cache.content_mask]
     _, atoms_by_m, _ = recruit_nested_sae_atoms(bg17, sae_by_layer[17], h_t1_valid, m_values=(8, 16, 64, 256))
@@ -190,8 +272,12 @@ def _check_gemma3_preflight(
 
     h_const = sae_graft(cache.hidden_at_hook, cache.content_mask)
     h_decay = sae_graft_decay(cache.hidden_at_hook, cache.content_mask, prompt_last_positions=prompt_last_pos)
-    lg_const = safe_eval.forward_tail_safe(h_const, cache, position_indices=pp, tag="g3_4tok_const").logits.float()
-    lg_decay = safe_eval.forward_tail_safe(h_decay, cache, position_indices=pp, tag="g3_4tok_decay").logits.float()
+    lg_const = safe_eval.forward_tail_safe(
+        h_const, cache, position_indices=pp, force_consensus=True, tag="g3_4tok_const"
+    ).logits.float()
+    lg_decay = safe_eval.forward_tail_safe(
+        h_decay, cache, position_indices=pp, force_consensus=True, tag="g3_4tok_decay"
+    ).logits.float()
     decay_4tok_max_diff = float((lg_const - lg_decay).abs().max().item())
     active_delta_norm = float((h_const.float() - cache.hidden_at_hook.float()).norm().item())
 
@@ -199,34 +285,9 @@ def _check_gemma3_preflight(
     wiki_eval = runner.cache_prefix_texts(
         suite_a.off_test_wikitext[:8], max_length=32, compute_base_tail=True, last_k=4, gather_valid_last_k=True
     )
-    dorm_router = HybridSAEKeyGate(bg17, sae_by_layer[17], sae_weight=0.35, key_atoms_per_task=32)
-    dorm_router.register_task(h_t1_valid, bg17)
-    # Test natural calibrated dormancy + strict outside-cone dormancy
-    h_wiki_nat = sae_graft(wiki_eval.hidden_at_hook, wiki_eval.content_mask)
-    lg_wiki_nat = safe_eval.forward_tail_safe(
-        h_wiki_nat,
-        wiki_eval,
-        last_k=4,
-        gather_valid_last_k=True,
-        base_logits=wiki_eval.base_logits,
-        kl_mask=wiki_eval.valid_last_k_mask,
-        tag="g3_wiki_nat",
-    ).logits
-    wiki_nat_kl = compute_kl_divergence(wiki_eval.base_logits, lg_wiki_nat, wiki_eval.valid_last_k_mask)
-
-    # Strictly dormant outside cone (verify bitwise 0.0)
-    dorm_router.task_taus.fill_(1e6)
-    h_wiki_dorm = sae_graft.with_router(dorm_router)(wiki_eval.hidden_at_hook, wiki_eval.content_mask)
-    lg_wiki_dorm = safe_eval.forward_tail_safe(
-        h_wiki_dorm,
-        wiki_eval,
-        last_k=4,
-        gather_valid_last_k=True,
-        base_logits=wiki_eval.base_logits,
-        kl_mask=wiki_eval.valid_last_k_mask,
-        tag="g3_wiki_dorm",
-    ).logits
-    wiki_dorm_kl = compute_kl_divergence(wiki_eval.base_logits, lg_wiki_dorm, wiki_eval.valid_last_k_mask)
+    # Natural calibrated dormancy: real taus from register_task, no forced thresholds.
+    dorm_nat = natural_dormancy_check(sae_graft, hyb_router, wiki_eval, safe_eval, tag="g3_wiki_nat")
+    wiki_nat_kl = {"mean_kl": dorm_nat["mean_kl"], "exact_zero_frac": dorm_nat["exact_zero_frac"]}
 
     mean_h17_norm = float(cache.h_norm.squeeze(-1)[cache.content_mask].mean().item())
     wall_s = float(time.perf_counter() - t0)
@@ -241,12 +302,12 @@ def _check_gemma3_preflight(
         "mean_hook_norm": mean_h17_norm,
         "bf16_tail_max_diff": bf16_tail_max_diff,
         "multilayer_piecewise_max_diff": ml_piecewise_max_diff,
+        "multilayer_safe_path_max_diff": ml_safe_path_max_diff,
         "token_decay_4tok_max_diff": decay_4tok_max_diff,
         "token_decay_active_delta_norm": active_delta_norm,
         "wiki_natural_mean_kl": float(wiki_nat_kl["mean_kl"]),
         "wiki_natural_exact_zero_frac": float(wiki_nat_kl["exact_zero_frac"]),
-        "wiki_outside_cone_mean_kl": float(wiki_dorm_kl["mean_kl"]),
-        "wiki_outside_cone_exact_zero_frac": float(wiki_dorm_kl["exact_zero_frac"]),
+        "natural_dormancy": dorm_nat,
         "safe_tail_stats": safe_eval.snapshot_stats(),
         "wall_time_s": wall_s,
     }
@@ -318,7 +379,9 @@ def _check_gemma2_preflight(
     )
     cache = runner.cache_prefix(ids, attn, content_mask=cm, compute_base_tail=False)
     assert not cache.hidden_at_hook.is_inference()
-    tail_out = safe_eval.forward_tail_safe(cache.hidden_at_hook, cache, tag="g2_parity_tail")
+    tail_out = safe_eval.forward_tail_safe(
+        cache.hidden_at_hook, cache, force_consensus=True, tag="g2_parity_tail"
+    )
     full_logits = runner.forward_full_with_hook(ids, attn)
     bf16_tail_max_diff = float((tail_out.logits.float() - full_logits.float()).abs().max().item())
 
@@ -381,8 +444,12 @@ def _check_gemma2_preflight(
 
     h_const = sae_graft(cache.hidden_at_hook, cache.content_mask)
     h_decay = sae_graft_decay(cache.hidden_at_hook, cache.content_mask, prompt_last_positions=prompt_last_pos)
-    lg_const = safe_eval.forward_tail_safe(h_const, cache, position_indices=pp, tag="g2_4tok_const").logits.float()
-    lg_decay = safe_eval.forward_tail_safe(h_decay, cache, position_indices=pp, tag="g2_4tok_decay").logits.float()
+    lg_const = safe_eval.forward_tail_safe(
+        h_const, cache, position_indices=pp, force_consensus=True, tag="g2_4tok_const"
+    ).logits.float()
+    lg_decay = safe_eval.forward_tail_safe(
+        h_decay, cache, position_indices=pp, force_consensus=True, tag="g2_4tok_decay"
+    ).logits.float()
     decay_4tok_max_diff = float((lg_const - lg_decay).abs().max().item())
     active_delta_norm = float((h_const.float() - cache.hidden_at_hook.float()).norm().item())
 
@@ -390,32 +457,9 @@ def _check_gemma2_preflight(
     wiki_eval = runner.cache_prefix_texts(
         suite_a.off_test_wikitext[:8], max_length=32, compute_base_tail=True, last_k=4, gather_valid_last_k=True
     )
-    h_wiki_nat = sae_graft(wiki_eval.hidden_at_hook, wiki_eval.content_mask)
-    lg_wiki_nat = safe_eval.forward_tail_safe(
-        h_wiki_nat,
-        wiki_eval,
-        last_k=4,
-        gather_valid_last_k=True,
-        base_logits=wiki_eval.base_logits,
-        kl_mask=wiki_eval.valid_last_k_mask,
-        tag="g2_wiki_nat",
-    ).logits
-    wiki_nat_kl = compute_kl_divergence(wiki_eval.base_logits, lg_wiki_nat, wiki_eval.valid_last_k_mask)
-
-    dorm_router = HybridSAEKeyGate(bg_mat, sae_mat, sae_weight=0.35, key_atoms_per_task=32)
-    dorm_router.register_task(h_t1_valid, bg_mat)
-    dorm_router.task_taus.fill_(1e6)
-    h_wiki_dorm = sae_graft.with_router(dorm_router)(wiki_eval.hidden_at_hook, wiki_eval.content_mask)
-    lg_wiki_dorm = safe_eval.forward_tail_safe(
-        h_wiki_dorm,
-        wiki_eval,
-        last_k=4,
-        gather_valid_last_k=True,
-        base_logits=wiki_eval.base_logits,
-        kl_mask=wiki_eval.valid_last_k_mask,
-        tag="g2_wiki_dorm",
-    ).logits
-    wiki_dorm_kl = compute_kl_divergence(wiki_eval.base_logits, lg_wiki_dorm, wiki_eval.valid_last_k_mask)
+    # Natural calibrated dormancy: real taus from register_task, no forced thresholds.
+    dorm_nat = natural_dormancy_check(sae_graft, hyb_router, wiki_eval, safe_eval, tag="g2_wiki_nat")
+    wiki_nat_kl = {"mean_kl": dorm_nat["mean_kl"], "exact_zero_frac": dorm_nat["exact_zero_frac"]}
 
     mean_h20_norm = float(cache.h_norm.squeeze(-1)[cache.content_mask].mean().item())
     wall_s = float(time.perf_counter() - t0)
@@ -434,8 +478,7 @@ def _check_gemma2_preflight(
         "token_decay_active_delta_norm": active_delta_norm,
         "wiki_natural_mean_kl": float(wiki_nat_kl["mean_kl"]),
         "wiki_natural_exact_zero_frac": float(wiki_nat_kl["exact_zero_frac"]),
-        "wiki_outside_cone_mean_kl": float(wiki_dorm_kl["mean_kl"]),
-        "wiki_outside_cone_exact_zero_frac": float(wiki_dorm_kl["exact_zero_frac"]),
+        "natural_dormancy": dorm_nat,
         "cross_sae_l20": {
             "matryoshka_32k_coherence_m64": coh_mat,
             "gs1_16k_l0_38_coherence_m64": coh_gs1,
@@ -473,7 +516,8 @@ def _build_preflight_markdown(summary: dict[str, Any]) -> str:
         f"| Single-Layer BF16 Tail Parity (`max|Delta|`) | `{g3['bf16_tail_max_diff']:.3e}` | `{g2['bf16_tail_max_diff']:.3e}` | `0.000e+00` | `{'PASS' if g3['bf16_tail_max_diff'] == 0.0 and g2['bf16_tail_max_diff'] == 0.0 else 'FAIL'}` |",
         f"| Multi-Layer Piecewise Parity (`L13->L17->L22`) | `{g3['multilayer_piecewise_max_diff']:.3e}` | `N/A (L20 single-layer)` | `0.000e+00` | `{'PASS' if g3['multilayer_piecewise_max_diff'] == 0.0 else 'FAIL'}` |",
         f"| Token-Decay 4-Token Target Parity (`s0=3, lam=0.5`) | `{g3['token_decay_4tok_max_diff']:.3e}` (`||dh||={g3['token_decay_active_delta_norm']:.1f}`) | `{g2['token_decay_4tok_max_diff']:.3e}` (`||dh||={g2['token_decay_active_delta_norm']:.1f}`) | `0.000e+00` | `{'PASS' if g3['token_decay_4tok_max_diff'] == 0.0 and g2['token_decay_4tok_max_diff'] == 0.0 else 'FAIL'}` |",
-        f"| Dormant Off-Topic WikiText-2 KL (Outside Cone) | `{g3['wiki_outside_cone_mean_kl']:.3e}` (`{100.0 * g3['wiki_outside_cone_exact_zero_frac']:.1f}%` zero) | `{g2['wiki_outside_cone_mean_kl']:.3e}` (`{100.0 * g2['wiki_outside_cone_exact_zero_frac']:.1f}%` zero) | `0.000e+00` | `{'PASS' if g3['wiki_outside_cone_mean_kl'] == 0.0 and g2['wiki_outside_cone_mean_kl'] == 0.0 else 'FAIL'}` |",
+        f"| Natural-Threshold Dormancy on Off-Topic WikiText-2 (calibrated taus, no forcing): gate, active tokens, KL | `gate={g3['natural_dormancy']['gate_max']:.1e}`, `active={g3['natural_dormancy']['active_tokens']}/{g3['natural_dormancy']['content_tokens']}`, `KL={g3['natural_dormancy']['mean_kl']:.3e}` | `gate={g2['natural_dormancy']['gate_max']:.1e}`, `active={g2['natural_dormancy']['active_tokens']}/{g2['natural_dormancy']['content_tokens']}`, `KL={g2['natural_dormancy']['mean_kl']:.3e}` | `gate=0` bitwise, `KL=0` | `{'PASS' if g3['natural_dormancy']['dormant_pass'] and g2['natural_dormancy']['dormant_pass'] else 'FAIL'}` |",
+        f"| Multi-Layer Benchmark Eval Path (`forward_tail_safe(layer_grafts=...)`, forced consensus) | `{g3['multilayer_safe_path_max_diff']:.3e}` | `N/A` | `0.000e+00` | `{'PASS' if g3['multilayer_safe_path_max_diff'] == 0.0 else 'FAIL'}` |",
         f"| Natural Calibrated Hybrid WikiText-2 KL | `{g3['wiki_natural_mean_kl']:.5f}` (`{100.0 * g3['wiki_natural_exact_zero_frac']:.1f}%` zero) | `{g2['wiki_natural_mean_kl']:.5f}` (`{100.0 * g2['wiki_natural_exact_zero_frac']:.1f}%` zero) | `<= 0.01` | `{'PASS' if g3['wiki_natural_mean_kl'] <= 0.01 and g2['wiki_natural_mean_kl'] <= 0.01 else 'WARN'}` |",
         f"| SHA-256 Zero-Leakage (A + C1 + C2 + C3 + Para + NM + WT2) | `{leak['total_overlap']}` overlaps (`{summary['wikitext_source']}`) | Shared across both models | `0` overlaps | `{'PASS' if leak['zero_leakage_pass'] else 'FAIL'}` |",
         "",
@@ -537,25 +581,31 @@ def main() -> None:
     print(
         f"[Phase 0] Gemma-3-1B PASS ({g3_res['wall_time_s']:.1f}s): "
         f"BF16_parity={g3_res['bf16_tail_max_diff']:.3e}, ML_parity={g3_res['multilayer_piecewise_max_diff']:.3e}, "
-        f"Decay_4tok={g3_res['token_decay_4tok_max_diff']:.3e}, DormKL={g3_res['wiki_outside_cone_mean_kl']:.3e}"
+        f"Decay_4tok={g3_res['token_decay_4tok_max_diff']:.3e}, "
+        f"MLsafe={g3_res['multilayer_safe_path_max_diff']:.3e}, "
+        f"NaturalDormancy={'PASS' if g3_res['natural_dormancy']['dormant_pass'] else 'FAIL'} "
+        f"(gate_max={g3_res['natural_dormancy']['gate_max']:.1e}, KL={g3_res['natural_dormancy']['mean_kl']:.3e})"
     )
 
     g2_res = _check_gemma2_preflight(cfg_g2, suite_a, c1, num_threads=8)
     print(
         f"[Phase 0] Gemma-2-2B PASS ({g2_res['wall_time_s']:.1f}s): "
         f"BF16_parity={g2_res['bf16_tail_max_diff']:.3e}, "
-        f"Decay_4tok={g2_res['token_decay_4tok_max_diff']:.3e}, DormKL={g2_res['wiki_outside_cone_mean_kl']:.3e}"
+        f"Decay_4tok={g2_res['token_decay_4tok_max_diff']:.3e}, "
+        f"NaturalDormancy={'PASS' if g2_res['natural_dormancy']['dormant_pass'] else 'FAIL'} "
+        f"(gate_max={g2_res['natural_dormancy']['gate_max']:.1e}, KL={g2_res['natural_dormancy']['mean_kl']:.3e})"
     )
 
     all_go = (
         leak_report["zero_leakage_pass"]
         and g3_res["bf16_tail_max_diff"] == 0.0
         and g3_res["multilayer_piecewise_max_diff"] == 0.0
+        and g3_res["multilayer_safe_path_max_diff"] == 0.0
         and g3_res["token_decay_4tok_max_diff"] == 0.0
-        and g3_res["wiki_outside_cone_mean_kl"] == 0.0
+        and bool(g3_res["natural_dormancy"]["dormant_pass"])
         and g2_res["bf16_tail_max_diff"] == 0.0
         and g2_res["token_decay_4tok_max_diff"] == 0.0
-        and g2_res["wiki_outside_cone_mean_kl"] == 0.0
+        and bool(g2_res["natural_dormancy"]["dormant_pass"])
     )
 
     summary = {

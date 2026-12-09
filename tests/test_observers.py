@@ -149,9 +149,9 @@ class TestRffBlrObserver:
 
         # Convention 1: update(batch, selected_indices)
         obs1.update(batch, sel_idx, generation=1)
-        # Convention 2: update(selected_batch, generation)
+        # Convention 2: update(selected_batch, generation=t)
         sub_batch = EncodedBatch(embeddings=batch.embeddings[sel_idx])
-        obs2.update(sub_batch, 1)
+        obs2.update(sub_batch, generation=1)
 
         probe = EncodedBatch(embeddings=_unit_sphere(6, 16, seed=33))
         assert torch.allclose(obs1.score(probe).score, obs2.score(probe).score, atol=1e-7)

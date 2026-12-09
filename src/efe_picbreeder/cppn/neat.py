@@ -415,6 +415,7 @@ def reproduce_population(
     rng: random.Random,
     elite_pool_indices: list[int] | None = None,
     reset_tracker: bool = True,
+    parent_weights: list[float] | None = None,
 ) -> list[Genome]:
     """Generate the next population of size `pop_size` from selected `parent_indices`.
 
@@ -448,23 +449,46 @@ def reproduce_population(
     for idx in parent_indices:
         by_species.setdefault(population[idx].species_id, []).append(idx)
 
-    # VC-08: Explicit NEAT species fitness sharing (Stanley & Miikkulainen, 2002):
-    # weight parent sampling inversely by population species size so smaller structural
-    # species receive protected offspring slots when use_species_sharing=True.
-    parent_weights: list[float] | None = None
-    if neat_cfg.use_species_sharing and len(by_species) > 1:
+    # VC-08 / D1: Explicit NEAT species fitness sharing (Stanley & Miikkulainen, 2002):
+    # weight parent sampling inversely by *real* population species size (species_id >= 0)
+    # so smaller structural species receive protected offspring slots without letting
+    # singleton pseudo-species injected archive parents (species_id < 0) hijack 80-96%
+    # of core breeding slots. Injected archive parents receive the mean real winner weight,
+    # keeping their expected primary-parent share at n_branch / (n_winners + n_branch).
+    resolved_weights: list[float] | None = None
+    if parent_weights is not None:
+        if len(parent_weights) != len(parent_indices):
+            raise ValueError(
+                f"parent_weights length ({len(parent_weights)}) must match "
+                f"parent_indices length ({len(parent_indices)})."
+            )
+        resolved_weights = [float(w) for w in parent_weights]
+    elif neat_cfg.use_species_sharing and len(by_species) > 1:
         sp_sizes: dict[int, int] = {}
         for g in population:
-            sp_sizes[g.species_id] = sp_sizes.get(g.species_id, 0) + 1
-        parent_weights = [
+            if g.species_id >= 0:
+                sp_sizes[g.species_id] = sp_sizes.get(g.species_id, 0) + 1
+        real_weights = [
             1.0 / float(max(1, sp_sizes.get(population[idx].species_id, 1)))
+            for idx in parent_indices
+            if population[idx].species_id >= 0
+        ]
+        mean_real_weight = (
+            sum(real_weights) / float(len(real_weights)) if real_weights else 1.0
+        )
+        resolved_weights = [
+            (
+                1.0 / float(max(1, sp_sizes.get(population[idx].species_id, 1)))
+                if population[idx].species_id >= 0
+                else mean_real_weight
+            )
             for idx in parent_indices
         ]
 
     # 2. Fill remaining slots
     while len(next_pop) < pop_size:
-        if parent_weights is not None:
-            i1 = rng.choices(parent_indices, weights=parent_weights, k=1)[0]
+        if resolved_weights is not None:
+            i1 = rng.choices(parent_indices, weights=resolved_weights, k=1)[0]
         else:
             i1 = rng.choice(parent_indices)
         p1 = population[i1]

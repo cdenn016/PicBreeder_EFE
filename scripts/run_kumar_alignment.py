@@ -181,10 +181,33 @@ def _train_worker(args: tuple[int, str, str, bool, str]) -> tuple[int, str, dict
     genome, renderer, _meta = load_hero_checkpoint(seed, dev)
     oracle = LayerizedCPPN(genome, renderer)
 
+    import hashlib as _hashlib
+
+    model_fp = _hashlib.sha256(
+        json.dumps(
+            {
+                "seed": int(seed),
+                "kind": str(kind),
+                "genome_id": int(genome.genome_id),
+                "layer_widths": list(oracle.layer_widths),
+                "train_steps": int(TRAIN_STEPS),
+                "train_lr": float(TRAIN_LR),
+                "render_size": int(RENDER_SIZE),
+                "target_psnr": float(TARGET_PSNR),
+                "early_stop_psnr": float(EARLY_STOP_PSNR),
+                "early_stop_mse": float(EARLY_STOP_MSE),
+                "max_restarts": int(MAX_RESTARTS),
+                "polish_steps": int(POLISH_STEPS),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+
     if reuse_models and cache_path.exists():
         payload = torch.load(cache_path, map_location="cpu", weights_only=False)
-        info = payload["info"]
-        return seed, kind, info
+        if payload.get("config_fingerprint") == model_fp:
+            info = payload["info"]
+            return seed, kind, info
 
     t0 = time.perf_counter()
     if kind == "layerized_sgd":
@@ -225,6 +248,7 @@ def _train_worker(args: tuple[int, str, str, bool, str]) -> tuple[int, str, dict
         {
             "seed": seed,
             "kind": kind,
+            "config_fingerprint": model_fp,
             "layer_widths": list(model.layer_widths),
             "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
             "info": info,

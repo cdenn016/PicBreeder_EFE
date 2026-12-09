@@ -161,8 +161,32 @@ def ensure_evolved_run(
     run_dir = runs_dir / f"full_rff_blr_hsv_seed{seed}"
     ckpt_name = matched_ckpt
     ckpt_path = run_dir / "checkpoints" / ckpt_name
+    fp_path = run_dir / "run_fingerprint.json"
 
-    if ckpt_path.exists():
+    import hashlib as _hashlib
+
+    run_fp = _hashlib.sha256(
+        json.dumps(
+            {
+                "seed": int(seed),
+                "generations": int(NEW_RUN_GENERATIONS),
+                "pop_size": 48,
+                "num_parents": 12,
+                "render_size": 112,
+                "color_mode": "hsv",
+                "config": "configs/rff_dinov2_hsv.yaml",
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    fp_ok = False
+    if fp_path.exists():
+        try:
+            fp_ok = json.loads(fp_path.read_text(encoding="utf-8")).get("config_fingerprint") == run_fp
+        except Exception:
+            fp_ok = False
+
+    if ckpt_path.exists() and fp_ok:
         print(f"  [Seed {seed}] Reusing existing checkpoint: {ckpt_path.relative_to(ROOT)}")
         return run_dir, ckpt_name
 
@@ -183,6 +207,7 @@ def ensure_evolved_run(
 
     runner = EvolutionRunner(cfg, encoder=encoder, run_dir=run_dir)
     runner.run(verbose=False)
+    fp_path.write_text(json.dumps({"config_fingerprint": run_fp}, indent=2), encoding="utf-8")
     print(f"  [Seed {seed}] Evolution complete in {time.perf_counter() - t0:.1f}s -> {ckpt_path.relative_to(ROOT)}")
     return run_dir, ckpt_name
 

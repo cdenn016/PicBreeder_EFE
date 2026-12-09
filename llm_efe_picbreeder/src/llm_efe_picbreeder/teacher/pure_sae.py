@@ -177,13 +177,19 @@ class PureTorchSAE(nn.Module):
             b_sub = self.b_enc.index_select(0, idx_dev).double()
             b_eff = b_sub - torch.matmul(self.b_dec.double(), W_sub) if self.apply_b_dec_to_input else b_sub
             W_eff = (W_sub - W_sub.mean(dim=0, keepdim=True)) if self.center_input_mean else W_sub
-            W_out = W_eff.to(device=self.W_enc.device, dtype=self.W_enc.dtype).contiguous()
-            b_out = b_eff.to(device=self.W_enc.device, dtype=self.W_enc.dtype).contiguous()
+            # Keep fused concept slice in float32 to avoid BF16 catastrophic cancellation when
+            # apply_b_dec_to_input=True and x ≈ b_dec + delta (E3).
+            W_out = W_eff.to(device=self.W_enc.device, dtype=torch.float32).contiguous()
+            b_out = b_eff.to(device=self.W_enc.device, dtype=torch.float32).contiguous()
         else:
             W_out = self.W_enc.index_select(1, idx_dev).contiguous()
             b_out = self.b_enc.index_select(0, idx_dev).contiguous()
 
-        thr_t = self.threshold.index_select(0, idx_dev).contiguous()
+        thr_t = (
+            self.threshold.index_select(0, idx_dev).to(dtype=torch.float32).contiguous()
+            if fused
+            else self.threshold.index_select(0, idx_dev).contiguous()
+        )
         packed = (W_out, b_out, thr_t)
         if len(self._slice_cache) < 32:
             self._slice_cache[cache_key] = packed
@@ -225,7 +231,7 @@ class PureTorchSAE(nn.Module):
             use_fused = self.W_enc.dtype in (torch.bfloat16, torch.float16)
             W_eff, b_eff, thr = self._get_concept_slice(idx, fused=use_fused)
             if use_fused:
-                x_in = x.to(device=self.W_enc.device, dtype=self.W_enc.dtype)
+                x_in = x.to(device=self.W_enc.device, dtype=torch.float32)
             else:
                 x_in = self.preprocess_input(x)
                 if self.apply_b_dec_to_input:

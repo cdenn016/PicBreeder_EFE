@@ -17,6 +17,7 @@ import math
 import mimetypes
 import re
 import socket
+import sys
 import threading
 import zipfile
 from collections import OrderedDict
@@ -898,7 +899,8 @@ def make_handler_class(state: ExplorerState) -> type[BaseHTTPRequestHandler]:
 class ExplorerHTTPServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that attaches its ``ExplorerState`` for clean inspection."""
 
-    allow_reuse_address = True
+    # B10: On Windows SO_REUSEADDR allows a second server to bind the same port.
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
 
     def __init__(

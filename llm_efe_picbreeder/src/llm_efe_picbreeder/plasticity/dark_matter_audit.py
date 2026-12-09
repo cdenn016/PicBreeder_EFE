@@ -75,6 +75,17 @@ from llm_efe_picbreeder.teacher.pure_sae import PureTorchSAE
 # ---------------------------------------------------------------------------
 
 
+def analytic_isotropic_null(rank: int, d_model: int) -> tuple[float, float]:
+    """Analytic isotropic random-direction null for a rank-``rank`` subspace of ``R^d_model``.
+
+    Returns ``(null_cos, null_sin2)`` with ``null_cos = sqrt(rank / d_model)`` and
+    ``null_sin2 = 1 - rank / d_model`` (AUDIT F3).
+    """
+    d = max(1, int(d_model))
+    frac = min(1.0, max(0.0, float(rank) / float(d)))
+    return float(math.sqrt(frac)), float(1.0 - frac)
+
+
 @torch.no_grad()
 def compute_orthogonal_decomposition(
     delta_h: torch.Tensor,  # (..., d_model)
@@ -90,8 +101,16 @@ def compute_orthogonal_decomposition(
       - ``sin_psi``: orthogonal amplitude fraction ``||dh_perp||_2 / ||dh||_2``
       - ``sin2_psi``: orthogonal energy fraction ``||dh_perp||_2^2 / ||dh||_2^2``
       - ``pythagorean_residual_err``: max ``|cos^2 + sin^2 - 1|``
+
+    AUDIT F3: raw ``cos``/``sin2`` have a non-trivial chance baseline. A uniformly random
+    direction in ``R^d`` against a rank-``r`` subspace has ``E[cos^2] = r/d`` and
+    ``E[sin^2] = 1 - r/d`` exactly. We therefore also return the analytic isotropic null
+    (``null_cos = sqrt(r/d)``, ``null_sin2 = 1 - r/d``) and the excess over it
+    (``excess_cos_over_null``, ``excess_sin2_over_null``) so that claims are scored on the
+    excess over chance and not on the raw value.
     """
     dh = delta_h.detach().cpu().double().reshape(-1, int(delta_h.shape[-1]))
+    d_model_dim = int(dh.shape[1])
     norms = torch.linalg.vector_norm(dh, dim=-1)
     active = norms > float(eps)
     if not bool(active.any().item()):
@@ -103,6 +122,12 @@ def compute_orthogonal_decomposition(
             "sin2_psi": 1.0,
             "pythagorean_residual_err": 0.0,
             "max_orth_inner_prod": 0.0,
+            "rank": 0.0,
+            "d_model": float(d_model_dim),
+            "null_cos": 0.0,
+            "null_sin2": 1.0,
+            "excess_cos_over_null": 0.0,
+            "excess_sin2_over_null": 0.0,
         }
 
     dh_a = dh[active]
@@ -136,14 +161,23 @@ def compute_orthogonal_decomposition(
     orth_dot = float((dh_par * dh_perp).sum(dim=-1).abs().max().item())
 
     mean_cos = float(cos_v.mean().item())
+    mean_sin2 = float(sin2_v.mean().item())
+    rank = int(q_mat.shape[1])
+    null_cos, null_sin2 = analytic_isotropic_null(rank, d_model_dim)
     return {
         "n_active": float(int(dh_a.shape[0])),
         "cos_psi": mean_cos,
         "proj_norm_deficit": float(1.0 - mean_cos),
         "sin_psi": float(sin_v.mean().item()),
-        "sin2_psi": float(sin2_v.mean().item()),
+        "sin2_psi": mean_sin2,
         "pythagorean_residual_err": pyth_err,
         "max_orth_inner_prod": orth_dot,
+        "rank": float(rank),
+        "d_model": float(d_model_dim),
+        "null_cos": null_cos,
+        "null_sin2": null_sin2,
+        "excess_cos_over_null": float(mean_cos - null_cos),
+        "excess_sin2_over_null": float(mean_sin2 - null_sin2),
     }
 
 
@@ -174,11 +208,17 @@ def compute_cross_block_coherence(
         F.normalize(b.detach().cpu().double(), p=2, dim=-1, eps=1e-12) for b in atom_blocks
     ]
     sigma_mins = [float(torch.linalg.svdvals(b)[-1].item()) for b in unit_blocks]
+    sigma_maxs = [float(torch.linalg.svdvals(b)[0].item()) for b in unit_blocks]
+    # AUDIT F9: the old flag ``op <= frob <= sqrt(m_i m_j) * mu`` holds for ANY matrix and
+    # still returned 1.0 for blocks of duplicated atoms (sigma_min = 0). The flag now also
+    # requires every block to be non-degenerate (sigma_min > 1e-6) and the cross-block operator
+    # norm to respect the independent submultiplicative bound ||D_j^T D_i||_2 <= s_max(D_j) s_max(D_i).
+    nondegenerate = all(s > 1e-6 for s in sigma_mins)
 
     mu_list: list[float] = []
     op_list: list[float] = []
     frob_list: list[float] = []
-    bound_ok = True
+    bound_ok = bool(nondegenerate)
 
     for i in range(n_blk):
         di = unit_blocks[i]  # (m_i, d)
@@ -191,7 +231,8 @@ def compute_cross_block_coherence(
             op_ij = float(torch.linalg.svdvals(gram)[0].item())
             frob_ij = float(torch.linalg.norm(gram, ord="fro").item())
             th_bound = math.sqrt(float(mi * mj)) * mu_ij + 1e-9
-            if op_ij > frob_ij + 1e-9 or frob_ij > th_bound:
+            submult = sigma_maxs[i] * sigma_maxs[j] + 1e-9
+            if op_ij > frob_ij + 1e-9 or frob_ij > th_bound or op_ij > submult:
                 bound_ok = False
             mu_list.append(mu_ij)
             op_list.append(op_ij)
@@ -207,6 +248,7 @@ def compute_cross_block_coherence(
         "max_cross_op_norm": float(max(op_list) if op_list else 0.0),
         "mean_cross_frob_norm": float(sum(frob_list) / max(1, len(frob_list))),
         "theorem1_bound_pass": 1.0 if bound_ok else 0.0,
+        "theorem1_nondegenerate_blocks": 1.0 if nondegenerate else 0.0,
     }
 
 
@@ -232,10 +274,24 @@ def compute_dark_matter_audit(
 
     m_list = [int(m) for m in m_values]
     per_m: dict[int, dict[str, list[float]]] = {
-        m: {"cos": [], "deficit": [], "sin": [], "sin2": [], "pyth_err": []} for m in m_list
+        m: {
+            "cos": [],
+            "deficit": [],
+            "sin": [],
+            "sin2": [],
+            "pyth_err": [],
+            "null_cos": [],
+            "null_sin2": [],
+            "excess_cos": [],
+            "excess_sin2": [],
+            "rank": [],
+        }
+        for m in m_list
     }
     active_supp_cos: list[float] = []
     active_supp_sin2: list[float] = []
+    active_supp_null_cos: list[float] = []
+    active_supp_null_sin2: list[float] = []
     delta_recon_ratios: list[float] = []
     dm_base_list: list[float] = []
     dm_graft_list: list[float] = []
@@ -262,6 +318,11 @@ def compute_dark_matter_audit(
                 per_m[m]["sin"].append(dec["sin_psi"])
                 per_m[m]["sin2"].append(dec["sin2_psi"])
                 per_m[m]["pyth_err"].append(dec["pythagorean_residual_err"])
+                per_m[m]["null_cos"].append(dec["null_cos"])
+                per_m[m]["null_sin2"].append(dec["null_sin2"])
+                per_m[m]["excess_cos"].append(dec["excess_cos_over_null"])
+                per_m[m]["excess_sin2"].append(dec["excess_sin2_over_null"])
+                per_m[m]["rank"].append(dec["rank"])
 
         # Engels-2024 SAE dark-matter ratio before/after edit (single chunked reconstruct pass per state!)
         bs_sae = 256
@@ -302,11 +363,15 @@ def compute_dark_matter_audit(
         )
         tok_cos: list[float] = []
         tok_sin2: list[float] = []
+        tok_null_cos: list[float] = []
+        tok_null_sin2: list[float] = []
         for j in sub_indices:
             nz = torch.nonzero(acts_b_cpu[j] > 0.0, as_tuple=False).reshape(-1)
             if int(nz.numel()) == 0:
                 tok_cos.append(0.0)
                 tok_sin2.append(1.0)
+                tok_null_cos.append(0.0)
+                tok_null_sin2.append(1.0)
                 continue
             if int(nz.numel()) > 128:
                 vals = acts_b_cpu[j].index_select(0, nz)
@@ -315,8 +380,12 @@ def compute_dark_matter_audit(
             d_tok = compute_orthogonal_decomposition(dh_act[j : j + 1], sub_d)
             tok_cos.append(d_tok["cos_psi"])
             tok_sin2.append(d_tok["sin2_psi"])
+            tok_null_cos.append(d_tok["null_cos"])
+            tok_null_sin2.append(d_tok["null_sin2"])
         active_supp_cos.append(float(sum(tok_cos) / max(1, len(tok_cos))))
         active_supp_sin2.append(float(sum(tok_sin2) / max(1, len(tok_sin2))))
+        active_supp_null_cos.append(float(sum(tok_null_cos) / max(1, len(tok_null_cos))))
+        active_supp_null_sin2.append(float(sum(tok_null_sin2) / max(1, len(tok_null_sin2))))
 
     def _avg(xs: list[float]) -> float:
         return float(sum(xs) / max(1, len(xs)))
@@ -336,6 +405,10 @@ def compute_dark_matter_audit(
         "active_sae_cos_psi": _avg(active_supp_cos),
         "active_sae_proj_deficit": float(1.0 - _avg(active_supp_cos)),
         "active_sae_sin2_psi": _avg(active_supp_sin2),
+        "active_sae_null_cos": _avg(active_supp_null_cos),
+        "active_sae_null_sin2": _avg(active_supp_null_sin2),
+        "active_sae_excess_cos_over_null": float(_avg(active_supp_cos) - _avg(active_supp_null_cos)),
+        "active_sae_excess_sin2_over_null": float(_avg(active_supp_sin2) - _avg(active_supp_null_sin2)),
         "sae_delta_recon_ratio": _avg(delta_recon_ratios),
         "engels_dm_ratio_base": dm_b_mean,
         "engels_dm_ratio_grafted": dm_g_mean,
@@ -349,6 +422,11 @@ def compute_dark_matter_audit(
             "proj_norm_deficit": _avg(per_m[m]["deficit"]),
             "sin_psi": _avg(per_m[m]["sin"]),
             "sin2_psi": _avg(per_m[m]["sin2"]),
+            "rank": _avg(per_m[m]["rank"]),
+            "null_cos": _avg(per_m[m]["null_cos"]),
+            "null_sin2": _avg(per_m[m]["null_sin2"]),
+            "excess_cos_over_null": _avg(per_m[m]["excess_cos"]),
+            "excess_sin2_over_null": _avg(per_m[m]["excess_sin2"]),
             "max_pythagorean_err": float(max(per_m[m]["pyth_err"]) if per_m[m]["pyth_err"] else 0.0),
         }
     return out
@@ -367,23 +445,71 @@ class SafeTailEvaluator:
     ``final_logit_softcapping=30.0`` identically in FP32 fallback mode!
     """
 
-    def __init__(self, runner: CachedTailRunner) -> None:
+    def __init__(
+        self,
+        runner: CachedTailRunner,
+        *,
+        continuation_force_consensus: bool = True,
+        continuation_fp32_lm_head: bool = False,
+        max_logged_events: int = 50,
+    ) -> None:
         self.runner = runner
-        self.stats: dict[str, Any] = {
+        # AUDIT F2: continuation evals (Top-1, Lift, BWT, FgtKL) must be consensus-checked by
+        # default; callers may opt in to FP32 ``lm_head`` evaluation (``eval_fp32_lm_head``).
+        self.continuation_force_consensus = bool(continuation_force_consensus)
+        self.continuation_fp32_lm_head = bool(continuation_fp32_lm_head)
+        self.max_logged_events = int(max_logged_events)
+        self.stats: dict[str, Any] = self._fresh_stats()
+
+    @staticmethod
+    def _fresh_stats() -> dict[str, Any]:
+        return {
             "total_eval_calls": 0,
             "triggered": 0,
             "bf16_consensus_resolved": 0,
             "fp32_lm_head_fallbacks": 0,
+            # AUDIT F12: every detected mismatch (anomaly or consensus disagreement) is counted.
+            "mismatches_caught": 0,
+            "mismatch_diff_ge_1e-3": 0,
+            "mismatch_diff_ge_1": 0,
+            "mismatch_diff_ge_100": 0,
+            "fp32_fallback_verified": 0,
+            "fp32_fallback_unverified": 0,
+            "events_total": 0,
             "events": [],
         }
 
+    def _record_mismatch(self, diff: float) -> None:
+        self.stats["mismatches_caught"] = int(self.stats.get("mismatches_caught", 0)) + 1
+        d = float(diff)
+        if not math.isfinite(d):
+            d = float("inf")
+        for key, thr in (("mismatch_diff_ge_1e-3", 1e-3), ("mismatch_diff_ge_1", 1.0), ("mismatch_diff_ge_100", 100.0)):
+            if d >= thr:
+                self.stats[key] = int(self.stats.get(key, 0)) + 1
+
+    def _log_event(self, event: dict[str, Any]) -> None:
+        """Count EVERY event; keep only a bounded sample of the event payloads."""
+        self.stats["events_total"] = int(self.stats.get("events_total", 0)) + 1
+        if len(self.stats["events"]) < int(getattr(self, "max_logged_events", 50)):
+            self.stats["events"].append(event)
+
     def snapshot_stats(self) -> dict[str, Any]:
+        s = self.stats
         return {
-            "total_eval_calls": int(self.stats["total_eval_calls"]),
-            "triggered": int(self.stats["triggered"]),
-            "bf16_consensus_resolved": int(self.stats["bf16_consensus_resolved"]),
-            "fp32_lm_head_fallbacks": int(self.stats["fp32_lm_head_fallbacks"]),
-            "events": list(self.stats["events"][:50]),
+            "total_eval_calls": int(s["total_eval_calls"]),
+            "triggered": int(s["triggered"]),
+            "bf16_consensus_resolved": int(s["bf16_consensus_resolved"]),
+            "fp32_lm_head_fallbacks": int(s["fp32_lm_head_fallbacks"]),
+            "mismatches_caught": int(s.get("mismatches_caught", 0)),
+            "mismatch_diff_ge_1e-3": int(s.get("mismatch_diff_ge_1e-3", 0)),
+            "mismatch_diff_ge_1": int(s.get("mismatch_diff_ge_1", 0)),
+            "mismatch_diff_ge_100": int(s.get("mismatch_diff_ge_100", 0)),
+            "fp32_fallback_verified": int(s.get("fp32_fallback_verified", 0)),
+            "fp32_fallback_unverified": int(s.get("fp32_fallback_unverified", 0)),
+            "events_total": int(s.get("events_total", len(s["events"]))),
+            "events_sample_cap": int(getattr(self, "max_logged_events", 50)),
+            "events": list(s["events"]),
         }
 
     def _project_tail_hidden(
@@ -536,46 +662,54 @@ class SafeTailEvaluator:
         position_indices: torch.Tensor | None = None,
         strict_kl_guard: bool = True,
         force_consensus: bool = False,
+        eval_fp32_lm_head: bool = False,
         base_logits: torch.Tensor | None = None,
         target_ids: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
         kl_mask: torch.Tensor | None = None,
         tag: str = "",
     ) -> TailForwardOutput:
+        """2-pass consensus guard.
+
+        ``eval_fp32_lm_head=True`` (AUDIT F2) makes the primary pass and both consensus passes run
+        the final norm + ``lm_head`` in FP32, so continuation metrics do not depend on a single
+        BF16 ``lm_head`` pass. ``force_consensus=True`` re-runs the pass and compares logits.
+        Every detected mismatch increments ``stats['mismatches_caught']`` (AUDIT F12).
+        """
         self.stats["total_eval_calls"] += 1
-        out = self._run_tail_once(
-            h_start,
-            cached_prefix,
-            layer_grafts=layer_grafts,
-            prompt_last_positions=prompt_last_positions,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            fp32_lm_head=False,
-        )
-        reason = self._check_anomaly(
-            out.logits,
-            strict_kl_guard=strict_kl_guard,
-            base_logits=base_logits,
-            target_ids=target_ids,
-            valid_mask=valid_mask,
-            kl_mask=kl_mask,
-        )
+        primary_fp32 = bool(eval_fp32_lm_head)
+
+        def _once(fp32: bool) -> TailForwardOutput:
+            return self._run_tail_once(
+                h_start,
+                cached_prefix,
+                layer_grafts=layer_grafts,
+                prompt_last_positions=prompt_last_positions,
+                last_k=last_k,
+                gather_valid_last_k=gather_valid_last_k,
+                position_indices=position_indices,
+                fp32_lm_head=fp32,
+            )
+
+        def _anomaly(lg: torch.Tensor) -> str | None:
+            return self._check_anomaly(
+                lg,
+                strict_kl_guard=strict_kl_guard,
+                base_logits=base_logits,
+                target_ids=target_ids,
+                valid_mask=valid_mask,
+                kl_mask=kl_mask,
+            )
+
+        out = _once(primary_fp32)
+        reason = _anomaly(out.logits)
         if reason is None and not force_consensus:
             return out
 
+        first_diff = float("nan")
         if reason is not None:
             self.stats["triggered"] += 1
-        p1 = self._run_tail_once(
-            h_start,
-            cached_prefix,
-            layer_grafts=layer_grafts,
-            prompt_last_positions=prompt_last_positions,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            fp32_lm_head=False,
-        )
+        p1 = _once(primary_fp32)
         if reason is None and force_consensus:
             out_fin = bool(torch.isfinite(out.logits).all().item())
             p1_fin_fc = bool(torch.isfinite(p1.logits).all().item())
@@ -584,21 +718,14 @@ class SafeTailEvaluator:
                 if (out_fin and p1_fin_fc)
                 else float("inf")
             )
+            first_diff = diff_fc
             if out_fin and p1_fin_fc and diff_fc <= 1e-3:
                 return out
             self.stats["triggered"] += 1
             reason = f"consensus_mismatch(diff={diff_fc:.3e})"
 
-        p2 = self._run_tail_once(
-            h_start,
-            cached_prefix,
-            layer_grafts=layer_grafts,
-            prompt_last_positions=prompt_last_positions,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            fp32_lm_head=False,
-        )
+        # A mismatch / anomaly has been detected: count it unconditionally (AUDIT F12).
+        p2 = _once(primary_fp32)
         p1_fin = bool(torch.isfinite(p1.logits).all().item())
         p2_fin = bool(torch.isfinite(p2.logits).all().item())
         diff_12 = (
@@ -606,38 +733,47 @@ class SafeTailEvaluator:
             if (p1_fin and p2_fin)
             else float("inf")
         )
-        r1 = self._check_anomaly(
-            p1.logits,
-            strict_kl_guard=strict_kl_guard,
-            base_logits=base_logits,
-            target_ids=target_ids,
-            valid_mask=valid_mask,
-            kl_mask=kl_mask,
-        )
+        r1 = _anomaly(p1.logits)
+        _cands = [d for d in (first_diff, diff_12) if not math.isnan(d)]
+        worst_diff = float("inf") if any(math.isinf(d) for d in _cands) else max(_cands)
+        self._record_mismatch(worst_diff)
         if p1_fin and p2_fin and diff_12 <= 1e-3 and r1 is None:
             self.stats["bf16_consensus_resolved"] += 1
-            self.stats["events"].append(
-                {"tag": tag, "reason": reason, "resolution": "bf16_2pass_consensus", "diff_12": diff_12}
+            self._log_event(
+                {
+                    "tag": tag,
+                    "reason": reason,
+                    "resolution": "bf16_2pass_consensus" if not primary_fp32 else "fp32_2pass_consensus",
+                    "diff_12": diff_12,
+                    "first_diff": first_diff if math.isfinite(first_diff) else -1.0,
+                }
             )
             return p1
 
         self.stats["fp32_lm_head_fallbacks"] += 1
-        out_fp32 = self._run_tail_once(
-            h_start,
-            cached_prefix,
-            layer_grafts=layer_grafts,
-            prompt_last_positions=prompt_last_positions,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            fp32_lm_head=True,
+        out_fp32 = _once(True)
+        # AUDIT F2/F12: the FP32 fallback is re-checked against a second FP32 pass so that
+        # "repaired" counts only include verified repairs.
+        out_fp32_b = _once(True)
+        fa_fin = bool(torch.isfinite(out_fp32.logits).all().item())
+        fb_fin = bool(torch.isfinite(out_fp32_b.logits).all().item())
+        fp32_diff = (
+            float((out_fp32.logits.float() - out_fp32_b.logits.float()).abs().max().item())
+            if (fa_fin and fb_fin)
+            else float("inf")
         )
-        self.stats["events"].append(
+        verified = bool(fa_fin and fb_fin and fp32_diff <= 1e-3 and _anomaly(out_fp32.logits) is None)
+        key = "fp32_fallback_verified" if verified else "fp32_fallback_unverified"
+        self.stats[key] = int(self.stats.get(key, 0)) + 1
+        self._log_event(
             {
                 "tag": tag,
                 "reason": reason,
                 "resolution": "fp32_lm_head_fallback",
                 "diff_12": diff_12 if math.isfinite(diff_12) else -1.0,
+                "first_diff": first_diff if math.isfinite(first_diff) else -1.0,
+                "fp32_recheck_diff": fp32_diff if math.isfinite(fp32_diff) else -1.0,
+                "fp32_verified": verified,
             }
         )
         return out_fp32

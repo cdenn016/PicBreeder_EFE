@@ -1,3 +1,5 @@
+> **Audit Remediation Notice (2026-12-09):** This report is a historical pre-remediation snapshot generated prior to commit `03d568b` and the subsequent Round-2 visual-package fixes (`D1`, `D2`, `D3`, `B1`, `B2`, `C4`, `C5`, `H1`-`H5`). On-disk summary dispersion in this snapshot used `ddof=0` prior to the `ddof=1` fix, and post-remediation evaluations supersede these historical tables; see `outputs/wave_c_p1_reverify/` and the updated Paper 1 manuscript.
+
 # Phase 10E Controlled 5-Seed Ablation Report: Isolating BALD Epistemic Value & EoT Pragmatic Hardening
 
 ## Executive Summary

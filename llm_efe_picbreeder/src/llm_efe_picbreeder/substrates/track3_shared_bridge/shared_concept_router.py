@@ -48,6 +48,7 @@ whose Phase 5B continual-edit test operated on separate text strings):
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import math
 import random
@@ -278,9 +279,32 @@ def extract_or_load_track3_corpus_cache(
     force_reextract: bool = False,
 ) -> dict[str, Any]:
     """Encode all Track-2A evolved + WikiText train/val passages ONCE via frozen Gemma-3-1B + SAE."""
+    evo_texts_check, _ = _collect_track2a_evolved_texts(phase3b_runs_dir, seeds=seeds)
+    evo_digest = hashlib.sha256(
+        json.dumps(list(evo_texts_check), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()[:24]
+    cache_config = {
+        "model_id": str(model_id),
+        "sae_repo_id": str(sae_repo_id),
+        "hook_layer": int(hook_layer),
+        "hook_site": str(hook_site),
+        "sae_width": str(sae_width),
+        "sae_l0": str(sae_l0),
+        "n_wiki_train": int(n_wiki_train),
+        "n_wiki_val": int(n_wiki_val),
+        "max_length": int(max_length),
+        "top_q": float(top_q),
+        "seeds": [int(s) for s in seeds],
+        "evo_texts_sha256": evo_digest,
+    }
     if cache_path.exists() and not force_reextract:
         cached = torch.load(cache_path, map_location="cpu", weights_only=False)
-        if isinstance(cached, dict) and "H_train" in cached and "Y_127_val" in cached:
+        if (
+            isinstance(cached, dict)
+            and cached.get("cache_config") == cache_config
+            and "H_train" in cached
+            and "Y_127_val" in cached
+        ):
             return cached
 
     t0 = time.perf_counter()
@@ -380,6 +404,7 @@ def extract_or_load_track3_corpus_cache(
         "Y_127_train": Y_127_all[:n_tr].clone(),
         "Y_127_val": Y_127_all[n_tr:].clone(),
         "extraction_wall_time_s": float(time.perf_counter() - t0),
+        "cache_config": cache_config,
     }
 
     cache_path.parent.mkdir(parents=True, exist_ok=True)

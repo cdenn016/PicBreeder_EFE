@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 from efe_picbreeder.config import load_config
@@ -14,6 +15,7 @@ from efe_picbreeder.encoder import DINOv2Encoder
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.mark.slow
 def test_cpu_bf16_dinov2_cosine_fidelity_and_unit_norm() -> None:
     """CPU BF16 autocast on DINOv2-S/14 must match FP32 with cosine > 0.999 and return float32 unit vectors."""
     enc_fp32 = DINOv2Encoder(model_name="facebook/dinov2-small", device="cpu", cpu_bf16=False)
@@ -35,6 +37,7 @@ def test_cpu_bf16_dinov2_cosine_fidelity_and_unit_norm() -> None:
     assert float(cos.min().item()) > 0.998, f"Min cosine {cos.min().item():.6f} <= 0.998"
 
 
+@pytest.mark.slow
 def test_jitter_views_1_aliasing_vs_smooth() -> None:
     """jitter_views=1 (base + 1 shifted view) must yield positive variance on aliasing/noise and ~0 on smooth."""
     enc = DINOv2Encoder(model_name="facebook/dinov2-small", device="cpu", cpu_bf16=True)

@@ -1,3 +1,11 @@
+## Pre-Audit Verbatim-Split Diagnostic (Superseded)
+
+> **Do not use this report for claims.** This diagnostic ran on the pre-fix, leaky verbatim train/eval splits, where evaluation continuations repeated training continuations verbatim. That leak is why seed 42 below shows CurT1 of about 79% to 85% (SAE 0.793, KV 0.855) and a GO recommendation, while the clean disjoint-split 5-seed runs give 37% to 41% (CurT1 0.37 to 0.41). The numbers, the Paper 3 anchors it compares against (pre-fix, unverified) and the recommendation below are kept only as a historical record.
+>
+> For the current, audited results see PLASTICITY_README.md and the clean 5-seed runs (scripts/run_p4_all_gemma3.py, scripts/run_p4_all_gemma2.py).
+
+---
+
 # Paper 4 Plasticity Frontier and SAE Dark-Matter Diagnostic Report (Gemma-3-1B, Seed 42)
 
 - **Timestamp (UTC):** `2026-12-08T17:09:02Z`

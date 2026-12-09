@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import csv
 import gc
+import hashlib
 import json
 import math
 import os
@@ -1401,9 +1402,28 @@ def _load_or_extract_teacher(
 ) -> TeacherConceptDataset:
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_path = cache_dir / f"{teacher_key}_corpus_dataset.pt"
+    cache_meta_path = cache_dir / f"{teacher_key}_corpus_dataset.meta.json"
+    cache_cfg_payload = {
+        "teacher_key": str(teacher_key),
+        "corpus": cfg.get("corpus", {}),
+        "teacher": cfg.get("teachers", {}).get(teacher_key, {}),
+        "cpu_bf16": bool(cpu_bf16),
+    }
+    cache_fp = hashlib.sha256(
+        json.dumps(cache_cfg_payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
     if cache_path.exists() and not force_extract:
-        print(f"[{teacher_key}] Loading cached TeacherConceptDataset from {_repo_rel_posix(cache_path)}")
-        return TeacherConceptDataset.load(str(cache_path))
+        meta_ok = False
+        if cache_meta_path.exists():
+            try:
+                with open(cache_meta_path, "r", encoding="utf-8") as mf:
+                    meta_ok = json.load(mf).get("cache_fingerprint") == cache_fp
+            except Exception:
+                meta_ok = False
+        if meta_ok:
+            print(f"[{teacher_key}] Loading fingerprint-matched cached TeacherConceptDataset from {_repo_rel_posix(cache_path)}")
+            return TeacherConceptDataset.load(str(cache_path))
+        print(f"[{teacher_key}] Cache fingerprint mismatch for {_repo_rel_posix(cache_path)}; rebuilding.")
 
     corpus_cfg = cfg["corpus"]
     texts, corpus_src = load_multidomain_corpus(
@@ -1473,6 +1493,8 @@ def _load_or_extract_teacher(
         seed=int(corpus_cfg["seed"]),
     )
     ds.save(str(cache_path))
+    with open(cache_meta_path, "w", encoding="utf-8") as mf:
+        json.dump({"cache_fingerprint": cache_fp, "cache_config": cache_cfg_payload}, mf, indent=2)
     print(
         f"[{t_name}] Extracted & cached ({ds.metadata['extraction_wall_s']:.1f}s): "
         f"N={ds.num_points}, M={ds.num_concepts}, mean_active={ds.metadata['mean_concept_active_frac']:.3f}"
@@ -1499,7 +1521,15 @@ def main() -> None:
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
-    out_dir = Path(args.output_dir) if args.output_dir else DEFAULT_OUT_DIR
+    if args.output_dir:
+        out_dir = Path(args.output_dir)
+    else:
+        yaml_out = cfg.get("experiment", {}).get("output_dir")
+        if yaml_out:
+            p_out = Path(str(yaml_out))
+            out_dir = p_out if p_out.is_absolute() else (PKG_ROOT / p_out)
+        else:
+            out_dir = DEFAULT_OUT_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = out_dir / "cache"
     fig_dir = out_dir / "figures"
@@ -1658,9 +1688,10 @@ def main() -> None:
     figs = _plot_figures(teacher_results, fig_dir)
     verdict = _build_h4_verdict(teacher_results)
 
-    summary_json_path = out_dir / "summary.json"
-    summary_csv_path = out_dir / "summary.csv"
-    report_md_path = out_dir / "PHASE1_TRACK1_REPORT.md"
+    mode_suffix = "" if args.mode == "full" else f"_{args.mode}"
+    summary_json_path = out_dir / f"summary{mode_suffix}.json"
+    summary_csv_path = out_dir / f"summary{mode_suffix}.csv"
+    report_md_path = out_dir / f"PHASE1_TRACK1_REPORT{mode_suffix}.md"
 
     summary = {
         "phase": "phase1_track1_weight_space_ufr",

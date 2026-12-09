@@ -37,7 +37,7 @@ from efe_picbreeder.observer.base import ObserverScores
 from efe_picbreeder.observer.rff_blr import RffBlrObserver
 from efe_picbreeder.observer.semantic_efe import zscore_1d
 
-from llm_efe_picbreeder.observer.rff_blr_batch import BatchSelectionResult
+from llm_efe_picbreeder.observer.rff_blr_batch import BatchSelectionResult, compute_raw_finite_mask
 from llm_efe_picbreeder.teacher.discrete_eot import (
     compute_aleatoric_variance,
     compute_u_eot_sd,
@@ -138,6 +138,7 @@ def _select_batch_woodbury(
     beta: float = 2.0,
     stochastic: bool = False,
     seed: int | None = None,
+    raw_finite: torch.Tensor | None = None,
 ) -> BatchSelectionResult:
     t0 = time.perf_counter()
     n_cand = int(psi.shape[0])
@@ -150,16 +151,17 @@ def _select_batch_woodbury(
         prag_t = pragmatic_scores.to(device=device, dtype=torch.float64).reshape(n_cand)
 
     gen: torch.Generator | None = None
-    if stochastic:
+    if stochastic and seed is not None:
         gen = torch.Generator(device=device)
-        if seed is not None:
-            gen.manual_seed(int(seed))
+        gen.manual_seed(int(seed))
 
     finite_mask = (
         torch.isfinite(psi).all(dim=-1)
         & torch.isfinite(alea)
         & (alea > 0.0)
     )
+    if raw_finite is not None:
+        finite_mask = finite_mask & raw_finite.to(device=device, dtype=torch.bool).reshape(n_cand)
     if prag_t is not None:
         finite_mask = finite_mask & torch.isfinite(prag_t)
 
@@ -413,6 +415,13 @@ class RawUnwhitenedRffObserver:
         alpha_nat: float = 0.0,
         **_: Any,
     ) -> ObserverScores:
+        raw_finite = compute_raw_finite_mask(
+            raw_or_normalized,
+            jitter_var=jitter_var,
+            layer_var=layer_var,
+            r_nat=r_nat,
+            device=self.device,
+        )
         _, psi, alea = self.compute_psi_and_aleatoric(
             raw_or_normalized,
             already_whitened=already_whitened,
@@ -424,6 +433,15 @@ class RawUnwhitenedRffObserver:
         )
         epi = ((psi @ self.rff.covariance) * psi).sum(dim=-1).clamp_min(0.0)
         bald = 0.5 * torch.log1p(epi / alea)
+        valid = (
+            raw_finite
+            & torch.isfinite(psi).all(dim=-1)
+            & torch.isfinite(alea)
+            & (alea > 0.0)
+            & torch.isfinite(bald)
+        )
+        bald = torch.where(valid, bald, torch.full_like(bald, float("-inf")))
+        epi = torch.where(valid, epi, torch.zeros_like(epi))
         return ObserverScores(score=bald, epistemic=epi, aleatoric=alea)
 
     @torch.no_grad()
@@ -446,6 +464,13 @@ class RawUnwhitenedRffObserver:
         seed: int | None = None,
         **_: Any,
     ) -> BatchSelectionResult:
+        raw_finite = compute_raw_finite_mask(
+            raw_or_normalized,
+            jitter_var=jitter_var,
+            layer_var=layer_var,
+            r_nat=r_nat,
+            device=self.device,
+        )
         z_mean, psi, alea = self.compute_psi_and_aleatoric(
             raw_or_normalized,
             already_whitened=already_whitened,
@@ -468,6 +493,7 @@ class RawUnwhitenedRffObserver:
             beta=beta,
             stochastic=stochastic,
             seed=seed,
+            raw_finite=raw_finite,
         )
 
     @torch.no_grad()
@@ -777,6 +803,13 @@ class OnlineWhitenedRffObserver:
         alpha_nat: float = 0.0,
         **_: Any,
     ) -> ObserverScores:
+        raw_finite = compute_raw_finite_mask(
+            raw_or_whitened,
+            jitter_var=jitter_var,
+            layer_var=layer_var,
+            r_nat=r_nat,
+            device=self.device,
+        )
         _, psi, alea = self.compute_psi_and_aleatoric(
             raw_or_whitened,
             already_whitened=already_whitened,
@@ -788,6 +821,15 @@ class OnlineWhitenedRffObserver:
         )
         epi = ((psi @ self.rff.covariance) * psi).sum(dim=-1).clamp_min(0.0)
         bald = 0.5 * torch.log1p(epi / alea)
+        valid = (
+            raw_finite
+            & torch.isfinite(psi).all(dim=-1)
+            & torch.isfinite(alea)
+            & (alea > 0.0)
+            & torch.isfinite(bald)
+        )
+        bald = torch.where(valid, bald, torch.full_like(bald, float("-inf")))
+        epi = torch.where(valid, epi, torch.zeros_like(epi))
         return ObserverScores(score=bald, epistemic=epi, aleatoric=alea)
 
     @torch.no_grad()
@@ -810,6 +852,13 @@ class OnlineWhitenedRffObserver:
         seed: int | None = None,
         **_: Any,
     ) -> BatchSelectionResult:
+        raw_finite = compute_raw_finite_mask(
+            raw_or_whitened,
+            jitter_var=jitter_var,
+            layer_var=layer_var,
+            r_nat=r_nat,
+            device=self.device,
+        )
         z_mean, psi, alea = self.compute_psi_and_aleatoric(
             raw_or_whitened,
             already_whitened=already_whitened,
@@ -832,6 +881,7 @@ class OnlineWhitenedRffObserver:
             beta=beta,
             stochastic=stochastic,
             seed=seed,
+            raw_finite=raw_finite,
         )
 
     @torch.no_grad()
@@ -988,30 +1038,43 @@ class WhitenedAsalKnnObserver:
         already_whitened: bool = False,
         **_: Any,
     ) -> ObserverScores:
+        raw_finite = compute_raw_finite_mask(raw_or_whitened, device=self.device)
         z_unit, jitter = self._to_unit_2d_and_jitter(
             raw_or_whitened, already_whitened=already_whitened
         )
         b_size = int(z_unit.shape[0])
+        z_safe = torch.where(raw_finite.unsqueeze(-1), z_unit, torch.zeros_like(z_unit))
         if self.archive_size > 0:
             arch = self._archive.to(device=self.device, dtype=torch.float32)
-            pool = torch.cat([z_unit, arch], dim=0)
+            pool = torch.cat([z_safe, arch], dim=0)
+            pool_finite = torch.cat(
+                [raw_finite, torch.ones((self.archive_size,), dtype=torch.bool, device=self.device)],
+                dim=0,
+            )
         else:
-            pool = z_unit
+            pool = z_safe
+            pool_finite = raw_finite
 
-        dists = (1.0 - (z_unit @ pool.T)).clamp_min(0.0)
+        dists = (1.0 - (z_safe @ pool.T)).clamp_min(0.0)
         diag_idx = torch.arange(b_size, device=self.device)
         dists[diag_idx, diag_idx] = float("inf")
+        if not bool(pool_finite.all().item()):
+            dists[:, ~pool_finite] = float("inf")
 
-        n_neighbors = min(self.k, int(pool.shape[0]) - 1)
+        n_valid_pool = int(pool_finite.sum().item())
+        n_neighbors = min(self.k, max(0, n_valid_pool - 1))
         if n_neighbors <= 0:
-            novelty = torch.zeros((b_size,), dtype=torch.float32, device=self.device)
+            novelty = torch.zeros((b_size,), dtype=torch.float64, device=self.device)
         else:
             knn_dists, _ = torch.topk(dists, k=n_neighbors, dim=-1, largest=False)
-            novelty = knn_dists.mean(dim=-1)
+            novelty = knn_dists.double().mean(dim=-1)
 
+        valid_nov = raw_finite & torch.isfinite(novelty)
+        score_out = torch.where(valid_nov, novelty, torch.full_like(novelty, float("-inf")))
+        epi_out = torch.where(valid_nov, novelty, torch.zeros_like(novelty))
         return ObserverScores(
-            score=novelty.double(),
-            epistemic=novelty.double(),
+            score=score_out,
+            epistemic=epi_out,
             aleatoric=jitter.double(),
         )
 
@@ -1032,25 +1095,31 @@ class WhitenedAsalKnnObserver:
     ) -> BatchSelectionResult:
         """Select ``m_parents`` distinct parents via independent ASAL k-NN ranking / Boltzmann."""
         t0 = time.perf_counter()
+        raw_finite = compute_raw_finite_mask(raw_or_whitened, device=self.device)
         z_unit, _ = self._to_unit_2d_and_jitter(
             raw_or_whitened, already_whitened=already_whitened
         )
-        obs = self.score(z_unit, already_whitened=True)
+        obs = self.score(raw_or_whitened, already_whitened=already_whitened)
         nov = obs.score.to(device=self.device, dtype=torch.float64)
         n_cand = int(nov.shape[0])
         k_pick = min(int(m_parents), n_cand)
         if k_pick <= 0:
             return BatchSelectionResult([], [], 0.0, 0.0, 0.0)
 
+        finite_cand = raw_finite & torch.isfinite(nov)
         if pragmatic_scores is not None:
             prag = pragmatic_scores.to(device=self.device, dtype=torch.float64).reshape(n_cand)
-            combined = float(lambda_epi) * zscore_1d(nov).double() + float(lambda_prag) * zscore_1d(prag).double()
+            finite_cand = finite_cand & torch.isfinite(prag)
+            combined = float(lambda_epi) * _safe_zscore_1d_f64(nov) + float(lambda_prag) * _safe_zscore_1d_f64(prag)
         else:
-            combined = zscore_1d(nov).double() if stochastic else nov
+            combined = _safe_zscore_1d_f64(nov) if stochastic else nov
+
+        combined = torch.where(finite_cand & torch.isfinite(combined), combined, torch.full_like(combined, float("-inf")))
 
         if stochastic and n_cand > 1:
-            gen = torch.Generator(device=self.device)
+            gen: torch.Generator | None = None
             if seed is not None:
+                gen = torch.Generator(device=self.device)
                 gen.manual_seed(int(seed))
             logits = float(beta) * combined
             u = torch.rand(logits.shape, generator=gen, device=self.device, dtype=torch.float64).clamp(
@@ -1388,8 +1457,9 @@ class LlmAsJudgeObserver:
             combined = zscore_1d(judge_s).double() if stochastic else judge_s
 
         if stochastic and n_cand > 1:
-            gen = torch.Generator(device=self.device)
+            gen = None
             if seed is not None:
+                gen = torch.Generator(device=self.device)
                 gen.manual_seed(int(seed))
             logits = float(beta) * combined
             u = torch.rand(logits.shape, generator=gen, device=self.device, dtype=torch.float64).clamp(

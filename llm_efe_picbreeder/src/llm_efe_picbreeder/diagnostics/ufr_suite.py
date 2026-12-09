@@ -577,6 +577,8 @@ def run_active_column_sweeps(
         fact_r, hoyer, mono, is_val = compute_fact_r(sae_traj, scored.r_nat.cpu())
         if is_val:
             valid_cnt += 1
+            hoyers.append(hoyer)
+            monos.append(mono)
 
         ranges.append(chord)
         straights.append(straight)
@@ -584,8 +586,6 @@ def run_active_column_sweeps(
         jits.append(v_jit)
         id_rets.append(min_id)
         facts.append(fact_r)
-        hoyers.append(hoyer)
-        monos.append(mono)
 
     n_act = len(facts)
     def _avg(xs: list[float]) -> float:
@@ -600,8 +600,8 @@ def run_active_column_sweeps(
         active_mid_sweep_jitter=_avg(jits),
         active_min_identity_retention=_avg(id_rets),
         active_fact_r=_avg(facts),
-        active_hoyer_sparsity=_avg(hoyers),
-        active_monotonicity=_avg(monos),
+        active_hoyer_sparsity=_avg(hoyers) if hoyers else float("nan"),
+        active_monotonicity=_avg(monos) if monos else float("nan"),
         valid_fact_fraction=float(valid_cnt / max(1, n_act)),
     )
 

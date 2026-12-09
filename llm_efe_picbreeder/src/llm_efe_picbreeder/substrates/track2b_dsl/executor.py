@@ -530,12 +530,15 @@ def render_ast_expression(
             inc = [inc[1], inc[0]]
 
         args: list[str] = []
+        role_args: dict[str, str] = {}
         all_leaf_inps = True
         for e in inc:
             if e.in_id not in inline_expr:
                 all_leaf_inps = False
             base = inline_expr.get(e.in_id) or reg_name.get(e.in_id, "0")
-            args.append(_fmt_weighted_arg(base, e.weight))
+            w_str = _fmt_weighted_arg(base, e.weight)
+            args.append(w_str)
+            role_args[e.role] = w_str
 
         if node.op == ProgramOp.OUTPUT:
             rhs = " + ".join(args) if args else "0"
@@ -562,18 +565,42 @@ def render_ast_expression(
         elif node.op == ProgramOp.ADD:
             rhs = f"{args[0]}+{args[1]}" if len(args) >= 2 else (args[0] if args else "0")
         elif node.op == ProgramOp.SUB:
-            rhs = f"{args[0]}-{args[1]}" if len(args) >= 2 else (f"-{args[0]}" if args else "0")
+            if "arg0" in role_args or "arg1" in role_args:
+                a0 = role_args.get("arg0")
+                a1 = role_args.get("arg1")
+                if a0 is not None and a1 is not None:
+                    rhs = f"{a0}-{a1}"
+                elif a0 is not None:
+                    rhs = a0
+                else:
+                    rhs = f"-{a1}"
+            elif len(args) >= 2:
+                rhs = f"{args[0]}-{args[1]}"
+            else:
+                rhs = f"-{args[0]}" if args else "0"
         elif node.op == ProgramOp.MUL:
             rhs = f"{args[0]}*{args[1]}" if len(args) >= 2 else (f"{args[0]}*{args[0]}" if args else "0")
         elif node.op == ProgramOp.MOD_SAFE:
-            rhs = f"{args[0]}%{args[1]}" if len(args) >= 2 else (f"{args[0]}%2" if args else "0")
+            if "arg0" in role_args or "arg1" in role_args:
+                a0 = role_args.get("arg0", "0")
+                a1 = role_args.get("arg1", "2")
+                rhs = f"{a0}%{a1}"
+            elif len(args) >= 2:
+                rhs = f"{args[0]}%{args[1]}"
+            else:
+                rhs = f"{args[0]}%2" if args else "0"
         elif node.op == ProgramOp.IF_GT:
-            if len(args) >= 3:
+            if "cond" in role_args or "then" in role_args or "else" in role_args:
+                c_s = role_args.get("cond", "0")
+                t_s = role_args.get("then", "0")
+                e_s = role_args.get("else", "0")
+                rhs = f"{c_s}>0?{t_s}:{e_s}"
+            elif len(args) >= 3:
                 rhs = f"{args[0]}>0?{args[1]}:{args[2]}"
             elif len(args) == 2:
                 rhs = f"{args[0]}>0?{args[1]}:0"
             else:
-                rhs = args[0] if args else "0"
+                rhs = f"{args[0]}>0?{args[0]}:0" if args else "0"
         elif node.op == ProgramOp.MACRO_CALL:
             mid = node.macro_id or "m0"
             rhs = f"{mid}({','.join(args)})"

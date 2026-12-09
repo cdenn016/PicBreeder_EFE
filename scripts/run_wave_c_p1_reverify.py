@@ -94,8 +94,28 @@ def _exact_sign_flip_p(a: list[float], b: list[float]) -> dict[str, Any]:
     bv = np.array(b, dtype=np.float64)
     diffs = av - bv
     n = int(diffs.size)
+    n_valid = int(np.isfinite(diffs).sum())
     if n == 0:
-        return {"mean_diff": 0.0, "std_diff": 0.0, "wins_gt": 0, "wins_lt": 0, "ties": 0, "p_two": 1.0}
+        return {
+            "mean_diff": 0.0,
+            "std_diff": 0.0,
+            "wins_gt": 0,
+            "wins_lt": 0,
+            "ties": 0,
+            "p_two": 1.0,
+            "n_valid": 0,
+        }
+    if n_valid < n:
+        # C5: Non-finite paired diffs must return NaN p-value, never 0.0.
+        return {
+            "mean_diff": float("nan"),
+            "std_diff": float("nan"),
+            "wins_gt": int(np.sum(diffs[np.isfinite(diffs)] > 1e-15)),
+            "wins_lt": int(np.sum(diffs[np.isfinite(diffs)] < -1e-15)),
+            "ties": int(np.sum(np.abs(diffs[np.isfinite(diffs)]) <= 1e-15)),
+            "p_two": float("nan"),
+            "n_valid": n_valid,
+        }
     t_obs = float(np.mean(diffs))
     if np.all(np.abs(diffs) <= 1e-15):
         p_two = 1.0
@@ -110,6 +130,7 @@ def _exact_sign_flip_p(a: list[float], b: list[float]) -> dict[str, Any]:
         "wins_lt": int(np.sum(diffs < -1e-15)),
         "ties": int(np.sum(np.abs(diffs) <= 1e-15)),
         "p_two": p_two,
+        "n_valid": n_valid,
     }
 
 

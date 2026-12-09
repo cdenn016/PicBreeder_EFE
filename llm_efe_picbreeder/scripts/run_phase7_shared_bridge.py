@@ -48,6 +48,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 import argparse
 import csv
 import gc
+import hashlib
 import json
 import math
 import re
@@ -1225,18 +1226,26 @@ def main() -> None:
         )
         gc.collect()
 
+    def _p7_run_fp(seed_val: int) -> str:
+        raw = json.dumps({"seed": int(seed_val), "cfg": cfg}, sort_keys=True, default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
     seed_runs: list[dict[str, Any]] = []
     for s in seeds:
         ckpt = runs_dir / f"seed{s}.json"
         if (args.resume or args.rebuild_report_only) and ckpt.exists():
-            print(f"[seed={s}] Loading cached checkpoint {to_repo_rel_posix(ckpt)}", flush=True)
             with open(ckpt, "r", encoding="utf-8") as f:
-                seed_runs.append(json.load(f))
-            continue
+                loaded_s = json.load(f)
+            if args.rebuild_report_only or loaded_s.get("config_fingerprint") == _p7_run_fp(int(s)):
+                print(f"[seed={s}] Loading cached checkpoint {to_repo_rel_posix(ckpt)}", flush=True)
+                seed_runs.append(loaded_s)
+                continue
+            print(f"[seed={s}] Checkpoint fingerprint mismatch for {to_repo_rel_posix(ckpt)}; re-running.", flush=True)
         if args.rebuild_report_only:
             raise FileNotFoundError(f"Missing checkpoint for --rebuild-report-only: {ckpt}")
         assert corpus_cache is not None
         res = run_single_seed(s, corpus_cache, cfg, phase3b_runs_dir=phase3b_runs_dir)
+        res["config_fingerprint"] = _p7_run_fp(int(s))
         atomic_write_json(ckpt, res)
         seed_runs.append(res)
         gc.collect()

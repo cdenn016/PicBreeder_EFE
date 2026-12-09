@@ -1450,12 +1450,15 @@ class LayerMapsAndPCAReport:
     empirical_novel_masks: list[torch.Tensor] = field(repr=False)
     output_raw_maps: torch.Tensor = field(repr=False)
     rgb_image: torch.Tensor = field(repr=False)
+    all_slot_total_hidden_neurons: int = 0
+    all_slot_raw_hidden_sym_energy: float = float("nan")
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "layer_widths": self.layer_widths,
             "num_hidden_layers": self.num_hidden_layers,
             "total_hidden_neurons": self.total_hidden_neurons,
+            "all_slot_total_hidden_neurons": self.all_slot_total_hidden_neurons,
             "num_active_hidden_neurons": self.num_active_hidden_neurons,
             "num_structural_novel": self.num_structural_novel,
             "num_novel_maps": self.num_novel_maps,
@@ -1463,6 +1466,7 @@ class LayerMapsAndPCAReport:
             "num_novel_pca_maps": self.num_novel_pca_maps,
             "corr_threshold": self.corr_threshold,
             "raw_hidden_sym_energy": self.raw_hidden_sym_energy,
+            "all_slot_raw_hidden_sym_energy": self.all_slot_raw_hidden_sym_energy,
             "raw_active_hidden_sym_energy": self.raw_active_hidden_sym_energy,
             "raw_novel_hidden_sym_energy": self.raw_novel_hidden_sym_energy,
             "pca_active_hidden_sym_energy": self.pca_active_hidden_sym_energy,
@@ -1596,7 +1600,17 @@ def extract_layer_maps_and_pca(
     output_raw_maps = raw_out_dev.detach().float().cpu()
     rgb_image = rgb_dev.squeeze(0).detach().float().cpu()
 
-    # Layer-wise PCA (Kumar App. F, Fig. 24)
+    # B1: Restrict hidden symmetry, PCA, and denominator cleanly to genuine structural
+    # hidden nodes (is_novel=True, excluding identity pass-through rows is_novel=False
+    # as well as early output slots), while also preserving all_slot_* aggregates.
+    struct_layer_maps = [lmap[smask] for lmap, smask in zip(raw_layer_maps, struct_masks)]
+    all_slot_raw_syms: list[float] = []
+    for lmap in raw_layer_maps:
+        for j in range(int(lmap.shape[0])):
+            all_slot_raw_syms.append(_map_bilateral_symmetry_energy(lmap[j], eps=eps))
+    all_slot_total_hidden = sum(int(m.shape[0]) for m in raw_layer_maps)
+
+    # Layer-wise PCA (Kumar App. F, Fig. 24) over genuine structural hidden nodes
     pca_layer_maps: list[torch.Tensor] = []
     per_layer_evr: list[list[float]] = []
     per_layer_raw_sym: list[float] = []
@@ -1608,7 +1622,7 @@ def extract_layer_maps_and_pca(
     pca_layer_weighted_syms: list[float] = []
 
     num_pixels = size * size
-    for lmap in raw_layer_maps:
+    for lmap in struct_layer_maps:
         w_l = int(lmap.shape[0])
         if w_l == 0:
             per_layer_raw_sym.append(float("nan"))
@@ -1671,13 +1685,21 @@ def extract_layer_maps_and_pca(
         if l_weighted_den > 0.0:
             pca_layer_weighted_syms.append(l_weighted_num / l_weighted_den)
 
-    # Novel latent feature maps via |rho| > corr_threshold clustering
-    num_novel_maps, emp_novel_masks, per_layer_novel_counts = _deduplicate_novel_maps(
-        layer_maps=raw_layer_maps,
+    # Novel latent feature maps via |rho| > corr_threshold clustering (structural nodes only)
+    num_novel_maps, struct_emp_novel_masks, per_layer_novel_counts = _deduplicate_novel_maps(
+        layer_maps=struct_layer_maps,
         seed_input_maps=input_maps,
         corr_threshold=corr_threshold,
         const_std_eps=const_std_eps,
     )
+    # Scatter empirical novel masks back to raw_layer_maps shape for alignment with structural_novel_masks
+    emp_novel_masks: list[torch.Tensor] = []
+    for smask, s_nmask in zip(struct_masks, struct_emp_novel_masks):
+        full_mask = torch.zeros_like(smask, dtype=torch.bool)
+        if int(smask.sum().item()) > 0:
+            full_mask[smask] = s_nmask
+        emp_novel_masks.append(full_mask)
+
     num_novel_pca_maps, _, _ = _deduplicate_novel_maps(
         layer_maps=pca_layer_maps,
         seed_input_maps=input_maps,
@@ -1686,13 +1708,13 @@ def extract_layer_maps_and_pca(
     )
 
     raw_novel_syms: list[float] = []
-    for lmap, nmask in zip(raw_layer_maps, emp_novel_masks):
+    for lmap, nmask in zip(struct_layer_maps, struct_emp_novel_masks):
         for j in range(int(lmap.shape[0])):
             if bool(nmask[j].item()):
                 raw_novel_syms.append(_map_bilateral_symmetry_energy(lmap[j], eps=eps))
 
     num_structural_novel = sum(int(m.sum().item()) for m in struct_masks)
-    total_hidden = sum(int(m.shape[0]) for m in raw_layer_maps)
+    total_hidden = num_structural_novel
     out_sym, out_raw_mse = _rgb_bilateral_symmetry_energy(rgb_image, eps=eps)
 
     return LayerMapsAndPCAReport(
@@ -1723,6 +1745,8 @@ def extract_layer_maps_and_pca(
         empirical_novel_masks=emp_novel_masks,
         output_raw_maps=output_raw_maps,
         rgb_image=rgb_image,
+        all_slot_total_hidden_neurons=all_slot_total_hidden,
+        all_slot_raw_hidden_sym_energy=_finite_mean(all_slot_raw_syms),
     )
 
 

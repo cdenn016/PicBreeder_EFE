@@ -1576,6 +1576,16 @@ class CascadingExaptationRunner:
                 for pos, idx in enumerate(cand_list):
                     cand_u_detail[idx] = float(u_det_t[pos].item())
 
+            # D2: Stationary within-generation BALD z-score for frontier pool ranking
+            raw_bald_t = details.raw_bald.detach().float().cpu()
+            finite_bald = raw_bald_t[torch.isfinite(raw_bald_t)]
+            if finite_bald.numel() >= 2:
+                b_mean = float(finite_bald.mean().item())
+                b_std = float(finite_bald.std(unbiased=False).item())
+                bald_z_t = (raw_bald_t - b_mean) / (b_std + 1e-8)
+            else:
+                bald_z_t = torch.zeros_like(raw_bald_t)
+
             new_concepts_this_gen = 0
             cascade_events_this_gen = 0
             for idx in cand_list:
@@ -1583,6 +1593,7 @@ class CascadingExaptationRunner:
                 c_label = details.best_concept_labels[idx]
                 c_margin = float(details.eot_margin[idx].item())
                 c_u_eot = float(details.u_eot[idx].item())
+                f_score_i = float(bald_z_t[idx].item()) if torch.isfinite(bald_z_t[idx]) else float("-inf")
                 res = self.archive.insert(
                     genome=genome,
                     concept_label=c_label,
@@ -1597,6 +1608,7 @@ class CascadingExaptationRunner:
                     ),
                     clip_embedding=details.clip_embeddings[idx],
                     u_detail_eot=cand_u_detail.get(idx),
+                    frontier_score=f_score_i,
                 )
                 if res["new_concept"]:
                     new_concepts_this_gen += 1

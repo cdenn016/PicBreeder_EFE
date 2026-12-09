@@ -186,6 +186,108 @@ def _atomic_torch_save(path: Path, payload: dict[str, Any]) -> None:
     tmp.replace(path)
 
 
+# ---------------------------------------------------------------------------
+# G11 runtime config (YAML -> hardcoded fallback) and G2 resume fingerprint
+# ---------------------------------------------------------------------------
+
+P3_SUITE_A_CKPT_VERSION = 2  # bumped after the G9 off-topic-PPL pad fix + fingerprinted payloads (Suite B checks >= this)
+
+# Hardcoded fallbacks == the values this script historically ran with (so an absent YAML key changes nothing).
+_SUITE_A_DEFAULTS: dict[str, Any] = {
+    "outer_gens": 14,
+    "inner_gens": 16,
+    "pop_size": 44,
+    "m_live": 6,
+    "dense_steps": 40,
+    "loreft_steps": 32,
+    "soft_prompt_steps": 30,
+}
+_GRAFT_DEFAULTS: dict[str, Any] = {
+    "tau_gate": 0.15,
+    "delta_dz": 0.05,
+    "rho_cap_max": 0.15,
+    "rho_cap_min": 0.038,
+    "rho_cap_scale": 1.5,
+}
+_OBSERVER_DEFAULTS: dict[str, Any] = {
+    "delta_0": 0.25,
+    "n_null": 64,
+    "num_features": 1024,
+    "lengthscales": [0.4, 0.8, 1.4],
+    "prior_precision": 1.0,
+    "sigma0_sq": 0.05,
+    "alpha_jit": 1.0,
+    "lambda_kl": 20.0,
+    "lambda_conn": 0.00028,
+    "s_lift": 0.15,
+    "min_floor_weight": 0.12,
+}
+# Mutable runtime view consumed by the pipeline functions; populated by ``configure_runtime``.
+_RT: dict[str, Any] = {"graft": dict(_GRAFT_DEFAULTS), "observer": dict(_OBSERVER_DEFAULTS)}
+
+
+def configure_runtime(cfg: dict[str, Any] | None) -> dict[str, Any]:
+    """G11: merge YAML ``graft`` / ``observer`` blocks over hardcoded fallbacks into the module runtime view."""
+    cfg = cfg or {}
+    g = dict(_GRAFT_DEFAULTS)
+    gy = cfg.get("graft", {}) or {}
+    for k in g:
+        if k in gy and gy[k] is not None:
+            g[k] = float(gy[k])
+    if "rho" in gy and gy["rho"] is not None and "rho_cap_max" not in gy:
+        g["rho_cap_max"] = float(gy["rho"])
+    o = dict(_OBSERVER_DEFAULTS)
+    oy = cfg.get("observer", {}) or {}
+    for k in o:
+        if k in oy and oy[k] is not None:
+            o[k] = list(oy[k]) if isinstance(oy[k], (list, tuple)) else (int(oy[k]) if k in ("n_null", "num_features") else float(oy[k]))
+    _RT["graft"] = g
+    _RT["observer"] = o
+    return {"graft": dict(g), "observer": dict(o)}
+
+
+def _git_commit_short() -> str:
+    try:
+        import subprocess
+
+        r = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=10, check=False
+        )
+        out = (r.stdout or "").strip()
+        return out if (r.returncode == 0 and len(out) >= 7) else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def compute_run_fingerprint(hyperparams: dict[str, Any], git_commit: str | None = None, *, include_commit: bool = True) -> dict[str, Any]:
+    """G2: SHA-256 over (config + key hyperparameters [+ git commit]) stored in every per-seed payload."""
+    import hashlib
+
+    commit = git_commit if git_commit is not None else _git_commit_short()
+    body = {"hyperparams": hyperparams, "git_commit": commit if include_commit else None}
+    blob = json.dumps(body, sort_keys=True, default=str).encode("utf-8")
+    return {
+        "sha256": hashlib.sha256(blob).hexdigest(),
+        "git_commit": commit,
+        "commit_in_hash": bool(include_commit),
+        "hyperparams": hyperparams,
+        "suite_a_ckpt_version": P3_SUITE_A_CKPT_VERSION,
+    }
+
+
+def fingerprint_matches(stored: dict[str, Any] | None, current: dict[str, Any]) -> tuple[bool, str]:
+    """Compare a stored payload fingerprint against the current run's. Returns (ok, human-readable reason)."""
+    if not stored or "sha256" not in stored:
+        return False, "no fingerprint in payload (pre-fix / legacy run)"
+    if stored.get("sha256") == current.get("sha256"):
+        return True, "fingerprint match"
+    sh, ch = stored.get("hyperparams", {}) or {}, current.get("hyperparams", {}) or {}
+    diff = sorted(k for k in set(sh) | set(ch) if sh.get(k) != ch.get(k))
+    if stored.get("git_commit") != current.get("git_commit"):
+        diff.append(f"git_commit({str(stored.get('git_commit'))[:8]}->{str(current.get('git_commit'))[:8]})")
+    return False, "fingerprint mismatch in: " + (", ".join(diff) if diff else "unknown fields")
+
+
 def serialize_genome(genome: Genome) -> dict[str, Any]:
     """Serialize a NEAT Genome to plain Python dicts for Wave 2 checkpoints."""
     return {
@@ -899,7 +1001,7 @@ def run_graft_evolution_arm(
     t0 = time.perf_counter()
     is_efe = arm_name in ("ufr_efe_graft", "no_eot_v1")
     use_eot = arm_name == "ufr_efe_graft"
-    lambda_conn = 0.00028 if is_efe else 0.0
+    lambda_conn = float(_RT["observer"]["lambda_conn"]) if is_efe else 0.0
     lambda_epi_start = 0.35 if is_efe else 0.0
     lambda_epi_end = 0.05 if is_efe else 0.0
 
@@ -946,23 +1048,24 @@ def run_graft_evolution_arm(
         for _ in range(int(pop_size))
     ]
 
+    ocfg = _RT["observer"]
     prag_cfg = GraftPragmaticConfig(
-        s_lift=0.15,
-        min_floor_weight=0.12,
-        lambda_kl=20.0,
+        s_lift=float(ocfg["s_lift"]),
+        min_floor_weight=float(ocfg["min_floor_weight"]),
+        lambda_kl=float(ocfg["lambda_kl"]),
         lambda_conn=lambda_conn,
         nu_hi=8.0,
     )
     obs = NullAnchorGraftObserver(
         w_deep,
         num_groups=k_atoms + 1,
-        delta_0=0.25,
-        n_null=64,
-        num_features=1024,
-        lengthscales=(0.4, 0.8, 1.4),
-        prior_precision=1.0,
-        sigma0_sq=0.05,
-        alpha_jit=1.0,
+        delta_0=float(ocfg["delta_0"]),
+        n_null=int(ocfg["n_null"]),
+        num_features=int(ocfg["num_features"]),
+        lengthscales=tuple(float(x) for x in ocfg["lengthscales"]),
+        prior_precision=float(ocfg["prior_precision"]),
+        sigma0_sq=float(ocfg["sigma0_sq"]),
+        alpha_jit=float(ocfg["alpha_jit"]),
         cholesky_refresh_interval=25,
         seed=int(seed) + 55,
         device="cpu",
@@ -1260,8 +1363,8 @@ def run_graft_evolution_arm(
         atom_bank.decoder_atoms,
         w_hook,
         gamma_tilde=gamma_tilde,
-        tau_gate=0.15,
-        delta_dz=0.05,
+        tau_gate=_RT["graft"]["tau_gate"],
+        delta_dz=_RT["graft"]["delta_dz"],
         rho=rho_cap,
         cap_mode="smooth",
         leaky_ste_eps=0.0,
@@ -1373,8 +1476,8 @@ def build_and_train_baselines(
             w_hook,
             capacity=cap_kind,  # type: ignore[arg-type]
             gamma_tilde=gamma_tilde,
-            tau_gate=0.15,
-            delta_dz=0.05,
+            tau_gate=_RT["graft"]["tau_gate"],
+            delta_dz=_RT["graft"]["delta_dz"],
             rho=rho_cap,
             cap_mode="smooth",
             leaky_ste_eps=0.25,
@@ -1469,8 +1572,8 @@ def build_and_train_baselines(
         atom_bank.decoder_atoms,
         w_hook,
         gamma_tilde=gamma_tilde,
-        tau_gate=0.15,
-        delta_dz=0.05,
+        tau_gate=_RT["graft"]["tau_gate"],
+        delta_dz=_RT["graft"]["delta_dz"],
         rho=rho_cap,
         leaky_ste_eps=0.0,
     )
@@ -1726,7 +1829,7 @@ def evaluate_arm_uniform(
                 kls.append(float(kd["mean_kl"]))
                 max_kls.append(float(kd["max_kl"]))
                 zeros.append(float(kd["exact_zero_frac"]))
-                ppls.append(_off_ppl_ratio(c.base_logits, out.logits, c.input_ids, c.valid_last_k_indices, c.valid_last_k_mask))
+                ppls.append(_off_ppl_ratio(c.base_logits, out.logits, c.input_ids, c.valid_last_k_indices, c.valid_last_k_mask, attention_mask=c.attention_mask))
             return {
                 "mean_kl": float(sum(kls) / len(kls)),
                 "max_kl": float(max(max_kls)),
@@ -1737,7 +1840,7 @@ def evaluate_arm_uniform(
         h_g, _ = _apply_arm_on_batch(arm_name, mod, c)
         out = runner.forward_tail(h_g, c, last_k=4, gather_valid_last_k=True)
         kd = compute_kl_divergence(c.base_logits, out.logits, c.valid_last_k_mask)
-        ppl_r = _off_ppl_ratio(c.base_logits, out.logits, c.input_ids, c.valid_last_k_indices, c.valid_last_k_mask)
+        ppl_r = _off_ppl_ratio(c.base_logits, out.logits, c.input_ids, c.valid_last_k_indices, c.valid_last_k_mask, attention_mask=c.attention_mask)
         return {
             "mean_kl": float(kd["mean_kl"]),
             "max_kl": float(kd["max_kl"]),
@@ -1914,12 +2017,22 @@ def _off_ppl_ratio(
     input_ids: torch.Tensor,
     pos_indices: torch.Tensor,
     valid_mask: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
 ) -> float:
+    """Off-topic PPL ratio exp(NLL_steer - NLL_base) on next tokens.
+
+    G9: when ``attention_mask`` (B, S) is given, a position only counts if its NEXT token (pos+1) is a
+    real (non-pad) token, matching ``grafting/atom_curator._score_off_topic_kl_and_nll``.
+    """
     b_lp = F.log_softmax(base_logits.detach().float(), dim=-1)
     s_lp = F.log_softmax(steer_logits.detach().float(), dim=-1)
     seq_len = int(input_ids.shape[1])
+    pos_indices = pos_indices.to(device=s_lp.device, dtype=torch.long)
     next_pos = (pos_indices + 1).clamp(max=seq_len - 1)
-    has_next = valid_mask & (pos_indices + 1 < seq_len)
+    has_next = valid_mask.to(device=s_lp.device, dtype=torch.bool) & (pos_indices + 1 < seq_len)
+    if attention_mask is not None:
+        next_attn = torch.gather(attention_mask.to(device=s_lp.device).bool(), dim=1, index=next_pos)
+        has_next = has_next & next_attn
     if not bool(has_next.any().item()):
         return 1.0
     tgt = torch.gather(input_ids.to(s_lp.device), dim=1, index=next_pos.to(s_lp.device)).unsqueeze(-1)
@@ -2008,8 +2121,8 @@ def run_radial_headroom_ablation(
                 atom_bank.decoder_atoms,
                 w_hook,
                 gamma_tilde=r_val,
-                tau_gate=0.15,
-                delta_dz=0.05,
+                tau_gate=_RT["graft"]["tau_gate"],
+                delta_dz=_RT["graft"]["delta_dz"],
                 rho=min(0.25, max(0.02, 1.5 * r_val)) if cap_mode != "unbounded" else 1.0,
                 cap_mode=cap_mode,  # type: ignore[arg-type]
             )
@@ -2025,6 +2138,7 @@ def run_radial_headroom_ablation(
                 off_wiki["cache"].input_ids,
                 off_wiki["cache"].valid_last_k_indices,
                 off_wiki["cache"].valid_last_k_mask,
+                attention_mask=off_wiki["cache"].attention_mask,
             )
             rows.append(
                 {
@@ -2392,6 +2506,74 @@ def paired_comparison(
     }
 
 
+P3_H1_RATIO_THRESHOLD = 3.0
+P3_H1_CONTROL_PPL_MAX = 1.15  # same fluency bar UFR must meet (ufr_ppl_on <= 1.15)
+
+
+def p3_h1_symmetric_verdict(
+    ufr_lift_mean: float,
+    control_lift_mean: float,
+    control_ppl_ratio: float,
+    control_diverged: bool,
+    raw_float_ratio: float,
+    *,
+    wins: int | None = None,
+    n_seeds: int | None = None,
+    ufr_p_nat_zero: bool = True,
+    gen_collapse_ok: bool = True,
+    cross_family_ok: bool = True,
+    ratio_threshold: float = P3_H1_RATIO_THRESHOLD,
+    control_ppl_max: float = P3_H1_CONTROL_PPL_MAX,
+) -> dict[str, Any]:
+    """Shared, symmetric P3-H1 scoring rule (G6). Pure function, no I/O.
+
+    ``ufr_lift_mean`` / ``control_lift_mean`` are the seed-mean fluency-conditioned test lifts (nats) of the UFR arm and
+    the unconstrained soft-prompt control; ``raw_float_ratio`` is ufr_mean/control_mean from ``paired_comparison``.
+
+    A control is *valid* only if it did not diverge, its lift is finite and strictly positive, and its on-topic PPL
+    ratio is within ``control_ppl_max``. A diverged / non-positive-lift / non-fluent control can NEVER grant
+    ``h1_beats_sp_3x`` (nor GO): comparing against a broken control is uninformative, not a win. In that case the
+    verdict is capped at ``PARTIAL (CAUTION)`` (and only if the remaining UFR-side checks pass).
+    """
+    def _fin(x: float) -> bool:
+        try:
+            return math.isfinite(float(x))
+        except (TypeError, ValueError):
+            return False
+
+    control_fluent = _fin(control_ppl_ratio) and float(control_ppl_ratio) <= float(control_ppl_max)
+    control_lift_positive = _fin(control_lift_mean) and float(control_lift_mean) > 0.0
+    control_valid = bool((not control_diverged) and control_lift_positive and control_fluent)
+    all_wins = True if (wins is None or n_seeds is None) else bool(int(wins) == int(n_seeds))
+    ufr_positive = _fin(ufr_lift_mean) and float(ufr_lift_mean) > 0.0
+    ratio_ok = _fin(raw_float_ratio) and float(raw_float_ratio) >= float(ratio_threshold)
+    h1_beats_sp_3x = bool(control_valid and ufr_positive and ratio_ok and all_wins)
+
+    near_wins = True if (wins is None or n_seeds is None) else bool(int(wins) >= max(1, int(n_seeds) - 1))
+    if ufr_p_nat_zero and h1_beats_sp_3x and gen_collapse_ok and cross_family_ok:
+        verdict = "GO (CONFIRMED)"
+    elif ufr_p_nat_zero and gen_collapse_ok and ((control_valid and near_wins) or (not control_valid and ufr_positive)):
+        # Control valid but UFR only nearly wins, or control invalid (comparison uninformative -> capped at PARTIAL).
+        verdict = "PARTIAL (CAUTION)"
+    else:
+        verdict = "NO-GO (REFUTED)"
+    if (not control_valid) and verdict.startswith("GO"):  # defensive; unreachable by construction
+        verdict = "PARTIAL (CAUTION)"
+    return {
+        "verdict": verdict,
+        "h1_beats_sp_3x": h1_beats_sp_3x,
+        "control_valid": control_valid,
+        "control_fluent": bool(control_fluent),
+        "control_lift_positive": bool(control_lift_positive),
+        "control_diverged": bool(control_diverged),
+        "ufr_lift_positive": bool(ufr_positive),
+        "ratio_ok": bool(ratio_ok),
+        "all_seed_wins": bool(all_wins),
+        "ratio_threshold": float(ratio_threshold),
+        "control_ppl_max": float(control_ppl_max),
+    }
+
+
 def evaluate_p3_hypotheses(
     arm_agg: dict[str, Any],
     seed_runs: list[dict[str, Any]],
@@ -2428,31 +2610,32 @@ def evaluate_p3_hypotheses(
     py_z_lift_p_one = float(py_ufr["p_one_z_lift_gt0"])
     gp_z_lift_p_one = float(gp_ufr["p_one_z_lift_gt0"])
 
+    sp_vec_lift = _vec("unconstrained_soft_prompt", "fluency_conditioned_lift")
+    sp_ppl_mean = float(arm_agg["unconstrained_soft_prompt"]["a_test_ppl_ratio"]["mean"])
+    sp_diverged = not all(math.isfinite(v) for v in sp_vec_lift + _vec("unconstrained_soft_prompt", "a_test_ppl_ratio"))
+    h1_sym = p3_h1_symmetric_verdict(
+        float(h1_flu_vs_sp["a_mean"]),
+        float(h1_flu_vs_sp["b_mean"]),
+        sp_ppl_mean,
+        sp_diverged,
+        float(h1_flu_vs_sp["raw_float_ratio"]),
+        wins=int(h1_flu_vs_sp["wins"]),
+        n_seeds=len(seed_runs),
+        ufr_p_nat_zero=bool(ufr_p_nat_mean <= 1e-6 and ufr_ppl_on <= 1.15),
+        gen_collapse_ok=bool(max(py_collapse, gp_collapse) <= 0.15),
+        cross_family_ok=bool(py_p_one <= 0.10 and gp_p_one <= 0.10),
+    )
     h1_checks = {
         "ufr_p_nat_zero": bool(ufr_p_nat_mean <= 1e-6 and ufr_ppl_on <= 1.15),
-        "beats_soft_prompt_fluency_cond_3x_5of5": bool(
-            h1_flu_vs_sp["raw_float_ratio"] >= 3.0 and h1_flu_vs_sp["wins"] == len(seed_runs)
-        ),
+        "beats_soft_prompt_fluency_cond_3x_5of5": bool(h1_sym["h1_beats_sp_3x"]),
+        "soft_prompt_control_valid": bool(h1_sym["control_valid"]),
         "gen_collapse_le_15pct": bool(max(py_collapse, gp_collapse) <= 0.15),
         "cross_family_positive_z_p_le_010": bool(py_p_one <= 0.10 and gp_p_one <= 0.10),
         "cross_family_z_lift_vs_base_positive": bool(
             float(py_ufr["z_lift_vs_base"]["mean"]) > 0.0 or float(gp_ufr["z_lift_vs_base"]["mean"]) > 0.0
         ),
     }
-    if all(
-        h1_checks[k]
-        for k in (
-            "ufr_p_nat_zero",
-            "beats_soft_prompt_fluency_cond_3x_5of5",
-            "gen_collapse_le_15pct",
-            "cross_family_positive_z_p_le_010",
-        )
-    ):
-        h1_verdict = "GO (CONFIRMED)"
-    elif h1_checks["ufr_p_nat_zero"] and h1_checks["gen_collapse_le_15pct"] and h1_flu_vs_sp["wins"] >= 4:
-        h1_verdict = "PARTIAL (CAUTION)"
-    else:
-        h1_verdict = "NO-GO (REFUTED)"
+    h1_verdict = str(h1_sym["verdict"])  # shared symmetric rule (G6)
 
     # --- P3-H2: Conditionally-Gated Off-Topic Zero-Collateral Dominance ---
     h2_kl_vs_sae = paired_comparison(
@@ -2640,6 +2823,7 @@ def evaluate_p3_hypotheses(
         "P3-H1": {
             "verdict": h1_verdict,
             "checks": h1_checks,
+            "symmetric_rule": h1_sym,
             "ufr_vs_soft_prompt_fluency_cond_lift": h1_flu_vs_sp,
             "ufr_vs_soft_prompt_fluency_gated_lift": extra_paired["ufr_vs_soft_prompt_fluency_gated_lift"],
             "ufr_vs_soft_prompt_off_kl": h1_kl_vs_sp,
@@ -3111,14 +3295,17 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_gemma3_1b_full.yaml"), help="YAML config providing default P3 hyperparameters")
     ap.add_argument("--seeds", type=int, nargs="+", default=None)
     ap.add_argument("--num-threads", type=int, default=None)
-    ap.add_argument("--resume", action="store_true", help="Resume from saved per-seed JSON/PT checkpoints")
-    ap.add_argument("--outer-gens", type=int, default=14)
-    ap.add_argument("--inner-gens", type=int, default=16)
-    ap.add_argument("--pop-size", type=int, default=44)
-    ap.add_argument("--m-live", type=int, default=6)
-    ap.add_argument("--dense-steps", type=int, default=40)
-    ap.add_argument("--loreft-steps", type=int, default=32)
-    ap.add_argument("--soft-prompt-steps", type=int, default=30)
+    ap.add_argument("--resume", action="store_true", help="Resume from saved per-seed JSON/PT checkpoints (only if their config/commit fingerprint matches; see --resume-force)")
+    ap.add_argument("--resume-force", action="store_true", help="G2: accept existing per-seed payloads even if fingerprint is missing/mismatched (NOT recommended)")
+    ap.add_argument("--resume-allow-commit-mismatch", action="store_true", help="G2: ignore the git-commit component of the resume fingerprint (config/hyperparams must still match)")
+    # G11: all of these default to None -> YAML suite_a block -> hardcoded fallback (_SUITE_A_DEFAULTS)
+    ap.add_argument("--outer-gens", type=int, default=None)
+    ap.add_argument("--inner-gens", type=int, default=None)
+    ap.add_argument("--pop-size", type=int, default=None)
+    ap.add_argument("--m-live", type=int, default=None)
+    ap.add_argument("--dense-steps", type=int, default=None)
+    ap.add_argument("--loreft-steps", type=int, default=None)
+    ap.add_argument("--soft-prompt-steps", type=int, default=None)
     ap.add_argument("--gen-max-new-tokens", type=int, default=None)
     ap.add_argument("--skip-final-audit", action="store_true", help="Run per-seed only without cross-family/report")
     args = ap.parse_args()
@@ -3136,6 +3323,11 @@ def parse_args() -> argparse.Namespace:
         args.num_threads = int(exp.get("num_threads", 6))
     if args.gen_max_new_tokens is None:
         args.gen_max_new_tokens = int(sa.get("gen_max_new_tokens", 48))
+    for _k, _dflt in _SUITE_A_DEFAULTS.items():
+        if getattr(args, _k) is None:
+            _yv = sa.get(_k)
+            setattr(args, _k, int(_yv) if _yv is not None else int(_dflt))
+    args.runtime_cfg = configure_runtime(cfg)
     return args
 
 
@@ -3171,7 +3363,8 @@ def main() -> None:
         b0=float(dp["b0"]),
     )
     rho_cal = float(atom_bank.rho_cal)
-    rho_cap = min(0.15, max(0.038, 1.5 * rho_cal))  # ~0.0382 calibrated to Gemma-3-1B semantic norm!
+    rg = _RT["graft"]
+    rho_cap = min(float(rg["rho_cap_max"]), max(float(rg["rho_cap_min"]), float(rg["rho_cap_scale"]) * rho_cal))  # ~0.0382 calibrated to Gemma-3-1B semantic norm!
 
     print(
         f"[Gemma-3-1B Suite A] Loaded Phase-0 artifact: K={atom_bank.num_atoms}, "
@@ -3183,12 +3376,48 @@ def main() -> None:
     zl_report = verify_zero_leakage(ds, strict=True)
     print(f"[Gemma-3-1B Suite A] Zero-leakage SHA-256 audit: PASS={zl_report['zero_leakage_pass']} ({ds.wikitext_source})")
 
+    # G2: fingerprint of everything that determines per-seed results; resume only on a match.
+    fp_hyper: dict[str, Any] = {
+        "script": "run_p3_suite_a_gemma3",
+        "outer_gens": int(args.outer_gens),
+        "inner_gens": int(args.inner_gens),
+        "pop_size": int(args.pop_size),
+        "m_live": int(args.m_live),
+        "dense_steps": int(args.dense_steps),
+        "loreft_steps": int(args.loreft_steps),
+        "soft_prompt_steps": int(args.soft_prompt_steps),
+        "gen_max_new_tokens": int(args.gen_max_new_tokens),
+        "rho_cal": round(float(rho_cal), 10),
+        "rho_cap": round(float(rho_cap), 10),
+        "graft": _RT["graft"],
+        "observer": _RT["observer"],
+        "ckpt_version": P3_SUITE_A_CKPT_VERSION,
+    }
+    run_fp = compute_run_fingerprint(fp_hyper, include_commit=not bool(args.resume_allow_commit_mismatch))
+
+    def _seed_resume_ok(seed_i: int) -> bool:
+        jp, cp = runs_dir / f"seed_{seed_i}.json", ckpt_dir / f"seed_{seed_i}.pt"
+        if not (args.resume and jp.exists() and cp.exists()):
+            return False
+        if args.resume_force:
+            return True
+        try:
+            with open(jp, "r", encoding="utf-8") as fj:
+                stored = json.load(fj).get("fingerprint")
+        except Exception as exc:  # corrupt JSON -> recompute
+            print(f"[Seed {seed_i}] --resume REJECTED: unreadable run JSON ({exc!r}); recomputing")
+            return False
+        ok, why = fingerprint_matches(stored, run_fp)
+        if ok:
+            ck_fp = torch.load(cp, map_location="cpu", weights_only=False).get("fingerprint")
+            ok, why = fingerprint_matches(ck_fp, run_fp)
+            why = "checkpoint " + why
+        if not ok:
+            print(f"[Seed {seed_i}] --resume REJECTED ({why}); recomputing this seed (use --resume-force to override)")
+        return ok
+
     # Check if ALL requested seeds are already cached on disk (skip loading Gemma-3-1B if resuming aggregation only!)
-    missing_seeds = [
-        int(s)
-        for s in args.seeds
-        if not (args.resume and (runs_dir / f"seed_{int(s)}.json").exists() and (ckpt_dir / f"seed_{int(s)}.pt").exists())
-    ]
+    missing_seeds = [int(s) for s in args.seeds if not _seed_resume_ok(int(s))]
 
     base_integrity: dict[str, float] | None = None
     if missing_seeds:
@@ -3241,8 +3470,8 @@ def main() -> None:
             seed_int = int(seed)
             run_json_path = runs_dir / f"seed_{seed_int}.json"
             ckpt_pt_path = ckpt_dir / f"seed_{seed_int}.pt"
-            if args.resume and run_json_path.exists() and ckpt_pt_path.exists():
-                print(f"[Seed {seed_int}] Resuming from existing checkpoint ({_repo_rel_posix(run_json_path)})")
+            if int(seed_int) not in missing_seeds:
+                print(f"[Seed {seed_int}] Resuming from existing checkpoint ({_repo_rel_posix(run_json_path)}; fingerprint verified)")
                 continue
 
             t_seed = time.perf_counter()
@@ -3350,6 +3579,8 @@ def main() -> None:
             # Save Wave 2 warm-start checkpoint (.pt, gitignored!)
             ckpt_payload: dict[str, Any] = {
                 "seed": seed_int,
+                "suite_a_ckpt_version": P3_SUITE_A_CKPT_VERSION,
+                "fingerprint": run_fp,
                 "model_id": "google/gemma-3-1b-pt",
                 "hook_layer": int(art["hook_layer"]),
                 "hook_site": str(art["hook_site"]),
@@ -3358,8 +3589,8 @@ def main() -> None:
                 "rho_cal": rho_cal,
                 "rho_cap": rho_cap,
                 "gamma_tilde": rho_cal,
-                "tau_gate": 0.15,
-                "delta_dz": 0.05,
+                "tau_gate": float(_RT["graft"]["tau_gate"]),
+                "delta_dz": float(_RT["graft"]["delta_dz"]),
                 "ufr_efe_graft": {
                     "genome": serialize_genome(evo_results["ufr_efe_graft"]["genome"]),
                     "layerized_state_dict": evo_results["ufr_efe_graft"]["layerized_dag"].state_dict(),
@@ -3417,6 +3648,7 @@ def main() -> None:
             seed_wall = float(time.perf_counter() - t_seed)
             run_payload = {
                 "seed": seed_int,
+                "fingerprint": run_fp,
                 "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "checkpoint_path": _repo_rel_posix(ckpt_pt_path),
                 "base_integrity": base_integrity,
@@ -3533,6 +3765,9 @@ def main() -> None:
         "total_wall_time_s": max(total_wall, sum_seed_wall + float(cross_family["audit_wall_time_s"])),
         "session_wall_time_s": total_wall,
         "sum_seed_wall_time_s": sum_seed_wall,
+        "run_fingerprint": run_fp,
+        "seed_fingerprint_sha256": {str(sr["seed"]): (sr.get("fingerprint") or {}).get("sha256") for sr in seed_runs},
+        "seed_fingerprints_all_match_current": bool(all((sr.get("fingerprint") or {}).get("sha256") == run_fp["sha256"] for sr in seed_runs)),
     }
 
     summary_json_path = OUT_DIR / "summary.json"

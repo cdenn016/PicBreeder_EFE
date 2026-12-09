@@ -315,17 +315,22 @@ def test_extract_layer_maps_and_pca_symmetry_and_novel_count() -> None:
 
     report = extract_layer_maps_and_pca(model, renderer, render_size=32, corr_threshold=0.98)
 
-    # Total hidden slots > 2 due to pass-throughs of y (layers 1 & 2) and h7 (layer 2)
-    assert report.total_hidden_neurons == 5  # layer1: [h7, y_pt], layer2: [h8, y_pt, h7_pt]
+    # B1: total_hidden_neurons counts only genuine structural hidden nodes (h7, h8);
+    # all_slot_total_hidden_neurons preserves the full pass-through slot count (5).
+    assert report.total_hidden_neurons == 2
+    assert report.all_slot_total_hidden_neurons == 5  # layer1: [h7, y_pt], layer2: [h8, y_pt, h7_pt]
     assert report.num_structural_novel == 2  # only h7 and h8 are real hidden nodes
     # Empirical |rho| <= 0.98 deduplication must exclude y_pt (matches input y) and h7_pt (matches h7)
     assert report.num_novel_maps == 2
     assert report.raw_novel_hidden_sym_energy == pytest.approx(0.0, abs=1e-4)
     assert report.pca_active_hidden_sym_energy == pytest.approx(0.0, abs=1e-4)
 
-    # Verify PCA total variance conservation in every hidden layer
-    for raw_l, pca_l in zip(report.raw_layer_maps, report.pca_layer_maps):
-        raw_var = float(raw_l.reshape(raw_l.shape[0], -1).var(dim=1, unbiased=False).sum().item())
+    # Verify PCA total variance conservation over genuine structural hidden nodes in every layer
+    for raw_l, smask, pca_l in zip(
+        report.raw_layer_maps, report.structural_novel_masks, report.pca_layer_maps
+    ):
+        struct_l = raw_l[smask]
+        raw_var = float(struct_l.reshape(struct_l.shape[0], -1).var(dim=1, unbiased=False).sum().item())
         pca_var = float(pca_l.reshape(pca_l.shape[0], -1).var(dim=1, unbiased=False).sum().item())
         assert pca_var == pytest.approx(raw_var, rel=1e-3, abs=1e-5)
 
@@ -381,7 +386,9 @@ def test_layerized_cppn_hero_checkpoints_exact_equivalence() -> None:
         lineage_path = run_dir / "lineage.json"
         if not ckpt_path.exists() or not lineage_path.exists():
             continue
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+        ckpt = safe_load_checkpoint(ckpt_path, map_location="cpu")
         lineage = json.loads(lineage_path.read_text(encoding="utf-8"))
         max_gen = max(int(e["gen"]) for e in lineage)
         top_id = int(

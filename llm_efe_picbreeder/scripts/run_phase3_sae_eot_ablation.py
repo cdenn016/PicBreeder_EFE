@@ -40,6 +40,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import random
@@ -339,10 +340,22 @@ def load_or_fit_naive_zscore_scorer(
     max_length: int = 96,
 ) -> tuple[NaiveZScoreSaeScorer, dict[str, Any]]:
     """Load cached or fit unconditional corpus (mu, sigma, doc_freq) across all 16,384 SAE latents."""
+    cache_config = {
+        "model_id": str(getattr(encoder, "model_id", "")),
+        "hook_layer": int(getattr(encoder, "hook_layer", -1)),
+        "hook_site": str(getattr(encoder, "hook_site", "")),
+        "d_sae": int(getattr(getattr(encoder, "sae", None), "d_sae", -1)),
+        "top_q": float(top_q),
+        "n_ref": int(n_ref),
+        "n_val": int(n_val),
+        "corpus_seed": int(corpus_seed),
+        "max_length": int(max_length),
+    }
     if cache_path.exists():
         saved = torch.load(cache_path, map_location="cpu", weights_only=False)
-        scorer = NaiveZScoreSaeScorer.from_moments(saved["mu"], saved["sigma"], tau=tau)
-        return scorer, dict(saved.get("meta", {}))
+        if saved.get("cache_config") == cache_config:
+            scorer = NaiveZScoreSaeScorer.from_moments(saved["mu"], saved["sigma"], tau=tau)
+            return scorer, dict(saved.get("meta", {}))
 
     t0 = time.perf_counter()
     ref_texts, source = load_reference_corpus(n_ref=n_ref, n_val=n_val, seed=corpus_seed)
@@ -380,6 +393,7 @@ def load_or_fit_naive_zscore_scorer(
             "sigma": scorer.sigma,
             "doc_freq": doc_freq,
             "meta": meta,
+            "cache_config": cache_config,
         },
         tmp,
     )
@@ -1729,19 +1743,38 @@ def run_single_evolved_regime_seed(
         tmap = cfg_yaml["fixed_single_concept_targets"]
         target_c_idx = int(tmap[seed] if seed in tmap else tmap[str(seed)])
 
-    # Regime-specific ablation switches (strictly orthogonal 1-factor ablations!)
+    # Regime-specific ablation switches driven by YAML evolution.* knobs (A3)
+    base_lam_epi = float(ev_cfg["lambda_epi"])
+    base_lam_prag = float(ev_cfg["lambda_prag"])
+    base_n_views = int(ev_cfg.get("outer_eot_views", ev_cfg.get("n_views", 2)))
+    base_br_int = int(ev_cfg["branch_interval"])
+    base_max_front = int(ev_cfg["max_frontier_size"])
+    base_alpha_nat = float(ev_cfg["alpha_nat"])
+
     if regime == "full_curated_sae_eot":
-        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = 1.0, 1.0, 2, True, int(ev_cfg["branch_interval"]), int(ev_cfg["max_frontier_size"]), float(ev_cfg["alpha_nat"])
+        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = (
+            base_lam_epi, base_lam_prag, base_n_views, True, base_br_int, base_max_front, base_alpha_nat
+        )
     elif regime == "pure_epistemic":
-        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = 1.0, 0.0, 2, False, 0, int(ev_cfg["max_frontier_size"]), 0.0
+        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = (
+            base_lam_epi, 0.0, base_n_views, False, 0, base_max_front, 0.0
+        )
     elif regime == "fixed_single_concept":
-        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = 0.0, 1.0, 2, True, 0, int(ev_cfg["max_frontier_size"]), float(ev_cfg["alpha_nat"])
+        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = (
+            0.0, base_lam_prag, base_n_views, True, 0, base_max_front, base_alpha_nat
+        )
     elif regime == "no_eot_single_view":
-        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = 1.0, 1.0, 1, True, int(ev_cfg["branch_interval"]), int(ev_cfg["max_frontier_size"]), float(ev_cfg["alpha_nat"])
+        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = (
+            base_lam_epi, base_lam_prag, 1, True, base_br_int, base_max_front, base_alpha_nat
+        )
     elif regime in ("naive_all_sae_lse", "naive_zscore_sae"):
-        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = 1.0, 1.0, 2, True, int(ev_cfg["branch_interval"]), int(ev_cfg["max_frontier_size"]), float(ev_cfg["alpha_nat"])
+        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = (
+            base_lam_epi, base_lam_prag, base_n_views, True, base_br_int, base_max_front, base_alpha_nat
+        )
     elif regime == "no_bald_pragmatic_only":
-        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = 0.0, 1.0, 2, True, int(ev_cfg["branch_interval"]), int(ev_cfg["max_frontier_size"]), float(ev_cfg["alpha_nat"])
+        lam_epi, lam_prag, n_views, tail_on, br_int, max_front, alpha_nat = (
+            0.0, base_lam_prag, base_n_views, True, base_br_int, base_max_front, base_alpha_nat
+        )
     else:
         raise ValueError(f"Unexpected evolved regime: {regime!r}")
 
@@ -2477,10 +2510,28 @@ SEED42_BLIND_AUDIT_FINDINGS: tuple[dict[str, Any], ...] = (
 def build_h2_verdict_summary(
     gates: dict[str, Any],
     seed42_top16: Sequence[dict[str, Any]],
+    *,
+    blind_audit_records: Sequence[dict[str, Any]] | None = None,
+    blind_seed: int = 42,
+    max_exploit_deepity_rate: float = 0.15,
 ) -> dict[str, Any]:
-    """Assemble explicit, candid Hypothesis H2 / Phase 3 Go/No-Go verdict."""
-    audit_by_rank = {int(r["rank"]): r for r in SEED42_BLIND_AUDIT_FINDINGS}
-    n_audited = len(seed42_top16)
+    """Assemble explicit, candid Hypothesis H2 / Phase 3 Go/No-Go verdict.
+
+    Blind-audit records are keyed strictly by ``(seed, realized_text)``; any elite whose
+    ``(blind_seed, text)`` is not present in ``blind_audit_records`` is marked ``UNAUDITED``
+    rather than inheriting stale rank-indexed labels (A1).
+    """
+    audit_by_key: dict[tuple[int, str], dict[str, Any]] = {}
+    if blind_audit_records is not None:
+        for rec in blind_audit_records:
+            rec_seed = int(rec.get("seed", blind_seed))
+            rec_text = str(rec.get("realized_text", rec.get("text", ""))).strip()
+            if rec_text:
+                audit_by_key[(rec_seed, rec_text)] = dict(rec)
+
+    n_total = len(seed42_top16)
+    n_audited = 0
+    n_unaudited = 0
     n_fail = 0
     cat_counts = {
         "gibberish": 0,
@@ -2493,19 +2544,39 @@ def build_h2_verdict_summary(
     }
     detailed_rows: list[dict[str, Any]] = []
     for item in seed42_top16:
-        rk = int(item["rank"])
-        a = audit_by_rank.get(rk)
+        item_text = str(item.get("realized_text", item.get("text", ""))).strip()
+        a = audit_by_key.get((int(blind_seed), item_text))
         if a is not None:
-            if a["verdict"] == "FAIL":
+            n_audited += 1
+            verdict_str = str(a.get("verdict", "UNAUDITED")).upper()
+            if verdict_str == "FAIL":
                 n_fail += 1
-            for c in a["categories"]:
+            for c in a.get("categories", []):
                 cat_counts[c] = cat_counts.get(c, 0) + 1
-            detailed_rows.append({**item, "blind_verdict": a["verdict"], "blind_categories": a["categories"], "blind_notes": a["notes"]})
+            detailed_rows.append(
+                {
+                    **item,
+                    "blind_verdict": verdict_str,
+                    "blind_categories": list(a.get("categories", [])),
+                    "blind_notes": str(a.get("notes", "")),
+                }
+            )
         else:
-            detailed_rows.append({**item, "blind_verdict": "UNAUDITED", "blind_categories": [], "blind_notes": ""})
+            n_unaudited += 1
+            detailed_rows.append(
+                {
+                    **item,
+                    "blind_verdict": "UNAUDITED",
+                    "blind_categories": [],
+                    "blind_notes": "",
+                }
+            )
 
-    fail_rate = float(n_fail / max(1, n_audited))
-    blind_gate_pass = bool(n_audited >= 16 and fail_rate <= 0.15)
+    fail_rate = float(n_fail / n_audited) if n_audited > 0 else float("nan")
+    max_rate = float(max_exploit_deepity_rate)
+    blind_gate_pass = bool(
+        n_audited >= 16 and n_unaudited == 0 and math.isfinite(fail_rate) and fail_rate <= max_rate
+    )
 
     g1 = gates.get("gate1_yield_vs_pure_epistemic", {})
     g2 = gates.get("gate2_super_additive_vs_madlibs_null", {})
@@ -2523,16 +2594,39 @@ def build_h2_verdict_summary(
         and g6.get("passed", False)
         and blind_gate_pass
     )
+    failed_gates: list[str] = []
+    if not g1.get("passed_strict_eval_yield", False):
+        failed_gates.append("gate1_eval_yield")
+    if not g2.get("passed", False):
+        failed_gates.append("gate2_delta_comp_vs_null")
+    if not g3.get("passed", False):
+        failed_gates.append("gate3_multiview_fp")
+    if not g4.get("passed", False):
+        failed_gates.append("gate4_naive_sae_traps")
+    if not g5.get("passed", False):
+        failed_gates.append("gate5_fixed_single_concept")
+    if not g6.get("passed", False):
+        failed_gates.append("gate6_no_bald_pragmatic")
+    if not blind_gate_pass:
+        failed_gates.append("gate7_blind_audit" if n_audited > 0 else "gate7_blind_audit_unaudited")
+
+    verdict_label = (
+        "GO"
+        if all_passed
+        else f"NO-GO (FAILED: {', '.join(failed_gates)})"
+    )
     return {
-        "overall_h2_verdict": "GO" if all_passed else "NO-GO (MIXED: STRONG QUANTITATIVE SAE/BALD/NULL WINS, HARD REFUTATION ON BLIND DEEPITY <=15% & EOT-FP >=2.5x GATES)",
+        "overall_h2_verdict": verdict_label,
         "overall_go": all_passed,
         "blind_top16_audit": {
-            "seed": 42,
+            "seed": int(blind_seed),
+            "total_elites": n_total,
             "total_audited": n_audited,
+            "total_unaudited": n_unaudited,
             "total_failed": n_fail,
             "total_passed": n_audited - n_fail,
-            "exploit_deepity_rate_pct": round(fail_rate * 100.0, 2),
-            "threshold_pct": 15.0,
+            "exploit_deepity_rate_pct": round(fail_rate * 100.0, 2) if math.isfinite(fail_rate) else None,
+            "threshold_pct": round(max_rate * 100.0, 2),
             "passed": blind_gate_pass,
             "category_counts": cat_counts,
             "rows": detailed_rows,
@@ -2630,11 +2724,14 @@ def render_phase3_markdown_report(
             if arm in naive_trap:
                 nt = naive_trap[arm]
                 vn = rsum[arm]["valid_niches_v5"]
+                full_vn = rsum.get("full_curated_sae_eot", {}).get("valid_niches_v5", {"mean": 0.0, "sd_ddof1": 0.0})
+                p_vn = paired.get(arm, {}).get("valid_niches_v5", {})
+                w_str = f"{p_vn.get('wins', 0)}/{p_vn.get('n', 0)}" if p_vn else "N/A"
                 lines.append(
                     f"| `{arm}` | {desc} | `{nt['peak_mean']:.1f}` (`{nt['peak_min']:.1f}`–`{nt['peak_max']:.1f}`) "
                     f"| `{nt['top1_dominance_mean_pct']:.1f}%` (`sae={nt['top1_sae_ids']}`) "
                     f"| **`{nt['curated_overlap_mean_pct']:.2f}%`** "
-                    f"| `{vn['mean']:.1f} ± {vn['sd_ddof1']:.1f}` (vs Full `41.6 ± 6.6`, `5/5`) |"
+                    f"| `{vn['mean']:.1f} ± {vn['sd_ddof1']:.1f}` (vs Full `{full_vn['mean']:.1f} ± {full_vn['sd_ddof1']:.1f}`, `{w_str}`) |"
                 )
         lines.append("")
 
@@ -2674,17 +2771,24 @@ def render_phase3_markdown_report(
     ba = h2v["blind_top16_audit"]
     lines.append("## 3. Candid Structured Blind Audit of Seed-42 Top-16 Realized Elites (`full_curated_sae_eot`)")
     lines.append("")
+    ba_aud_n = int(ba["total_audited"])
+    ba_rate_s = f"{ba['exploit_deepity_rate_pct']:.1f}%" if ba.get("exploit_deepity_rate_pct") is not None else "N/A (UNAUDITED)"
     lines.append(
-        f"- **Audited Elites:** `{ba['total_audited']}` | **Passed:** `{ba['total_passed']}/{ba['total_audited']}` "
-        f"| **Failed (Exploit / Illusion / Mad-Libs Deepity):** **`{ba['total_failed']}/{ba['total_audited']} ({ba['exploit_deepity_rate_pct']:.1f}%)`** "
-        f"(H2 gate: `<= {ba['threshold_pct']:.1f}%` -> **`{'PASS' if ba['passed'] else 'FAIL (HARD REFUTATION)'}`**)"
+        f"- **Audited Elites:** `{ba_aud_n}` | **Passed:** `{ba['total_passed']}/{ba_aud_n}` "
+        f"| **Failed (Exploit / Illusion / Mad-Libs Deepity):** **`{ba['total_failed']}/{ba_aud_n} ({ba_rate_s})`** "
+        f"(H2 gate: `<= {ba['threshold_pct']:.1f}%` -> **`{'PASS' if ba['passed'] else 'FAIL'}`**)"
     )
     cc = ba["category_counts"]
+    denom_ba = max(1, ba_aud_n)
     lines.append(
-        f"- **Failure Breakdown (non-exclusive):** Gibberish `{cc['gibberish']}/16` (`0%`), Keyword Spam `{cc['keyword_spam']}/16` (`0%`; `100%` lemma-unique), "
-        f"Minor Grammar Slip `{cc['minor_grammar_slip']}/16` (`6.3%`), SAE Illusions / Subword-or-Format Features `{cc['sae_illusion']}/16` (`31.3%`), "
-        f"Single-Leaf Semantic-Neighbor Lookup `{cc['single_leaf_neighbor']}/16` (`31.3%`), Operator-Keyword Trigger `{cc['operator_trigger']}/16` (`18.8%`), "
-        f"**Mad-Libs 'Deepity' Pseudo-Profound Incoherence `{cc['madlibs_deepity']}/16` (`100.0%`)**."
+        f"- **Failure Breakdown (non-exclusive):** "
+        f"Gibberish `{cc['gibberish']}/{ba_aud_n}` (`{100.0 * cc['gibberish'] / denom_ba:.1f}%`), "
+        f"Keyword Spam `{cc['keyword_spam']}/{ba_aud_n}` (`{100.0 * cc['keyword_spam'] / denom_ba:.1f}%`), "
+        f"Minor Grammar Slip `{cc['minor_grammar_slip']}/{ba_aud_n}` (`{100.0 * cc['minor_grammar_slip'] / denom_ba:.1f}%`), "
+        f"SAE Illusions `{cc['sae_illusion']}/{ba_aud_n}` (`{100.0 * cc['sae_illusion'] / denom_ba:.1f}%`), "
+        f"Single-Leaf Lookup `{cc['single_leaf_neighbor']}/{ba_aud_n}` (`{100.0 * cc['single_leaf_neighbor'] / denom_ba:.1f}%`), "
+        f"Operator Trigger `{cc['operator_trigger']}/{ba_aud_n}` (`{100.0 * cc['operator_trigger'] / denom_ba:.1f}%`), "
+        f"Mad-Libs Deepity `{cc['madlibs_deepity']}/{ba_aud_n}` (`{100.0 * cc['madlibs_deepity'] / denom_ba:.1f}%`)."
     )
     lines.append("")
     lines.append("| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | `V5` | `Delta_comp` (V2 / V5) | NLL | Audit Verdict & Category | Realized Sentence & Candid Critique |")
@@ -2702,9 +2806,9 @@ def render_phase3_markdown_report(
     lines.append("")
 
     # Section 4: Explicit, Brutally Honest Hypothesis H2 Go/No-Go Verdict & Root-Cause Analysis
-    lines.append("## 4. Explicit Hypothesis H2 / Phase 3 Go/No-Go Verdict & Mechanistic Root-Cause Analysis")
+    lines.append("## 4. Explicit Hypothesis H2 / Phase 3 Go/No-Go Verdict (Computed Dynamically)")
     lines.append("")
-    lines.append("| H2 Sub-Gate | Measured 5-Seed Result | Mandatory H2 Criterion | Verdict |")
+    lines.append("| H2 Sub-Gate | Measured Result | Mandatory H2 Criterion | Verdict |")
     lines.append("| :--- | :--- | :--- | :---: |")
     g1 = gates.get("gate1_yield_vs_pure_epistemic", {})
     g2 = gates.get("gate2_super_additive_vs_madlibs_null", {})
@@ -2712,45 +2816,71 @@ def render_phase3_markdown_report(
     g4 = gates.get("gate4_beats_naive_sae_traps", {})
     g5 = gates.get("gate5_beats_fixed_single_concept", {})
     g6 = gates.get("gate6_beats_no_bald_pragmatic", {})
+
+    def _ms(reg_name: str, m_key: str, dec: int = 1, signed: bool = False) -> str:
+        st = rsum.get(reg_name, {}).get(m_key)
+        if not st:
+            return "N/A"
+        fmt = f"+.{dec}f" if signed else f".{dec}f"
+        return f"{st['mean']:{fmt}} ± {st['sd_ddof1']:.{dec}f}"
+
+    def _pstat(ctrl: str, m_key: str) -> dict[str, Any]:
+        return paired.get(ctrl, {}).get(m_key, {})
+
+    def _wins(ctrl: str, m_key: str) -> str:
+        p = _pstat(ctrl, m_key)
+        return f"{p['wins']}/{p['n']}" if p else "N/A"
+
+    def _ratio_s(ctrl: str, m_key: str, hib: bool = True) -> str:
+        p = _pstat(ctrl, m_key)
+        rv = p.get("raw_ratio_full_over_ctrl" if hib else "raw_ratio_ctrl_over_full")
+        return f"{rv:.2f}x" if rv is not None else "N/A"
+
+    p_g3 = _pstat("no_eot_single_view", "fp_rate_v5_vs_v1_raw_pct")
+    p_g3_two = f"{p_g3['p_two_sided']:.4f}" if "p_two_sided" in p_g3 else "N/A"
+    g3_verdict = "PASS" if g3.get("passed") else ("FAIL (KILL CRITERION)" if float(g3.get("v5_reduction_ratio", 0.0)) < 2.0 else "FAIL")
+    g1b_verdict = "PASS" if g1.get("passed_strict_eval_yield") else "FAIL"
+
+    ba = h2v.get("blind_top16_audit", {})
+    ba_aud = int(ba.get("total_audited", 0))
+    ba_tot = int(ba.get("total_elites", ba_aud))
+    ba_fail = int(ba.get("total_failed", 0))
+    ba_rate = ba.get("exploit_deepity_rate_pct")
+    ba_thr = float(ba.get("threshold_pct", 15.0))
+    ba_pass = bool(ba.get("passed", False))
+    if ba_aud == 0:
+        ba_meas = f"`0/{ba_tot}` audited (`UNAUDITED`)"
+        ba_verd = "UNAUDITED (FAIL)"
+    else:
+        ba_meas = f"`{ba_fail}/{ba_aud}` (`{ba_rate:.1f}%`) FAIL (`{ba_tot - ba_aud}` unaudited)"
+        ba_verd = "PASS" if ba_pass else "FAIL"
+
     lines.append(
-        f"| **1a. Valid Curated Niches vs. Pure Epistemic** | **`41.6 ± 6.6`** vs `8.4 ± 1.5` (**`{g1.get('valid_niches_v5_ratio', 0):.2f}x`**, `{g1.get('valid_niches_v5_wins', 'N/A')}`) | `>= 3.0x` (`5/5`) | **{'PASS' if g1.get('passed_valid_niches_3x') else 'FAIL'}** |"
+        f"| **1a. Valid Curated Niches vs. Pure Epistemic** | **`{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}`** vs `{_ms('pure_epistemic', 'valid_niches_v5', 1)}` (**`{g1.get('valid_niches_v5_ratio', 0):.2f}x`**, `{g1.get('valid_niches_v5_wins', 'N/A')}`) | `>= 3.0x` | **{'PASS' if g1.get('passed_valid_niches_3x') else 'FAIL'}** |"
     )
     lines.append(
-        f"| **1b. Per-Eval / Archive Positive Yield % vs. Pure Epistemic** | Eval `93.8%` vs `73.2%` (**`{g1.get('eval_v5_ratio', 0):.2f}x`**, `5/5`); Arch `96.8%` vs `56.6%` (**`{g1.get('archive_v5_ratio', 0):.2f}x`**, `5/5`) | `>= 3.0x` (`5/5`) | **FAIL** *(ceiling-capped: baseline `73.2%` > `33.3%`)* |"
+        f"| **1b. Per-Eval / Archive Positive Yield % vs. Pure Epistemic** | Eval `{_ms('full_curated_sae_eot', 'positive_yield_eval_v5_pct', 1)}%` vs `{_ms('pure_epistemic', 'positive_yield_eval_v5_pct', 1)}%` (**`{g1.get('eval_v5_ratio', 0):.2f}x`**, `{_wins('pure_epistemic', 'positive_yield_eval_v5_pct')}`); Arch `{_ms('full_curated_sae_eot', 'positive_yield_archive_v5_pct', 1)}%` vs `{_ms('pure_epistemic', 'positive_yield_archive_v5_pct', 1)}%` (**`{g1.get('archive_v5_ratio', 0):.2f}x`**, `{_wins('pure_epistemic', 'positive_yield_archive_v5_pct')}`) | `>= 3.0x` | **{g1b_verdict}** |"
     )
     lines.append(
-        f"| **2. Super-Additive `Delta_comp` vs. Random Mad-Libs Null** | **`+0.552 ± 0.036`** vs `+0.370 ± 0.091` (**`1.49x`**, `5/5`); V5 niches `41.6` vs `10.2` (**`4.08x`**, `5/5`); Top-8 `u_v5` `0.819` vs `0.557` (`5/5`) | `Delta_comp > 0.15` & beats Null | **{'PASS' if g2.get('passed') else 'FAIL'}** *(with operator/fallback caveat)* |"
+        f"| **2. Super-Additive `Delta_comp` vs. Random Mad-Libs Null** | **`{_ms('full_curated_sae_eot', 'delta_comp_v2_mean', 3, signed=True)}`** vs `{_ms('random_madlibs_null', 'delta_comp_v2_mean', 3, signed=True)}` (**`{_ratio_s('random_madlibs_null', 'delta_comp_v2_mean', True)}`**, `{_wins('random_madlibs_null', 'delta_comp_v2_mean')}`); V5 niches `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('random_madlibs_null', 'valid_niches_v5', 1)}` (`{_wins('random_madlibs_null', 'valid_niches_v5')}`) | `Delta_comp > 0.15` & beats Null | **{'PASS' if g2.get('passed') else 'FAIL'}** |"
     )
     lines.append(
-        f"| **3. Out-of-Sample Multi-View (`V_audit=5`) FP Cut vs. No-EoT (`V=1`)** | `3.21 ± 1.31%` vs `4.03 ± 2.78%` (**`{g3.get('v5_reduction_ratio', 0):.2f}x`**, `{g3.get('v5_wins', 'N/A')}`, `p_two=0.6875`) | `>= 2.5x` cut (`>= 4/5`; kill if `< 2.0x`) | **FAIL (KILL CRITERION)** |"
+        f"| **3. Out-of-Sample Multi-View (`V_audit=5`) FP Cut vs. No-EoT (`V=1`)** | `{_ms('full_curated_sae_eot', 'fp_rate_v5_vs_v1_raw_pct', 2)}%` vs `{_ms('no_eot_single_view', 'fp_rate_v5_vs_v1_raw_pct', 2)}%` (**`{g3.get('v5_reduction_ratio', 0):.2f}x`**, `{g3.get('v5_wins', 'N/A')}`, `p_two={p_g3_two}`) | `>= 2.5x` cut (`kill < 2.0x`) | **{g3_verdict}** |"
     )
     lines.append(
-        f"| **4. Beats Both Naive SAE Traps (Thm. 1) on Valid Niches** | vs All-SAE LSE: `41.6` vs `12.0` (**`3.47x`**, `5/5`); vs Z-Score: `41.6` vs `22.4` (**`1.86x`**, `5/5`) | Beats both (`5/5`) | **{'PASS' if g4.get('passed') else 'FAIL'}** |"
+        f"| **4. Beats Both Naive SAE Traps (Thm. 1) on Valid Niches** | vs All-SAE LSE: `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('naive_all_sae_lse', 'valid_niches_v5', 1)}` (**`{_ratio_s('naive_all_sae_lse', 'valid_niches_v5', True)}`**, `{_wins('naive_all_sae_lse', 'valid_niches_v5')}`); vs Z-Score: `{_ms('naive_zscore_sae', 'valid_niches_v5', 1)}` (**`{_ratio_s('naive_zscore_sae', 'valid_niches_v5', True)}`**, `{_wins('naive_zscore_sae', 'valid_niches_v5')}`) | Beats both | **{'PASS' if g4.get('passed') else 'FAIL'}** |"
     )
     lines.append(
-        f"| **5. Beats Fixed Single-Concept on Breadth & Revisit** | Niches `41.6` vs `3.6` (**`11.56x`**, `5/5`); Lag-10 revisit `0.007` vs `0.792` (**`121.0x`** lower, `5/5`); eRank `13.9` vs `2.4` (`5/5`) | Beats on breadth & revisit (`5/5`) | **{'PASS' if g5.get('passed') else 'FAIL'}** |"
+        f"| **5. Beats Fixed Single-Concept on Breadth & Revisit** | Niches `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('fixed_single_concept', 'valid_niches_v5', 1)}` (**`{_ratio_s('fixed_single_concept', 'valid_niches_v5', True)}`**, `{_wins('fixed_single_concept', 'valid_niches_v5')}`); Lag-10 `{_ms('full_curated_sae_eot', 'lag10_revisit_rate', 3)}` vs `{_ms('fixed_single_concept', 'lag10_revisit_rate', 3)}` (`{_wins('fixed_single_concept', 'lag10_revisit_rate')}`) | Beats on breadth & revisit | **{'PASS' if g5.get('passed') else 'FAIL'}** |"
     )
     lines.append(
-        f"| **6. Beats No-BALD Pragmatic-Only on Breadth, Diversity & Revisit** | Niches `41.6` vs `23.6` (**`1.76x`**, `5/5`); eRank `13.9` vs `6.6` (**`2.11x`**, `5/5`); Lag-10 `0.007` vs `0.841` (**`128.5x`** lower, `5/5`) | Beats on breadth / diversity / revisit | **{'PASS' if g6.get('passed') else 'FAIL'}** |"
+        f"| **6. Beats No-BALD Pragmatic-Only on Breadth, Diversity & Revisit** | Niches `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('no_bald_pragmatic_only', 'valid_niches_v5', 1)}` (**`{_ratio_s('no_bald_pragmatic_only', 'valid_niches_v5', True)}`**, `{_wins('no_bald_pragmatic_only', 'valid_niches_v5')}`); eRank `{_ms('full_curated_sae_eot', 'rbf_gram_erank', 2)}` vs `{_ms('no_bald_pragmatic_only', 'rbf_gram_erank', 2)}`; Lag-10 `{_ms('full_curated_sae_eot', 'lag10_revisit_rate', 3)}` vs `{_ms('no_bald_pragmatic_only', 'lag10_revisit_rate', 3)}` | Beats on breadth / diversity / revisit | **{'PASS' if g6.get('passed') else 'FAIL'}** |"
     )
     lines.append(
-        f"| **7. Blind Top-16 Exploit / Illusion / Mad-Libs Deepity Audit** | **`16/16 (100.0%)` FAIL** (`0%` gibberish/spam, `31.3%` SAE illusions, `100.0%` Mad-Libs Deepity) | `<= 15%` (`<= 2/16`) | **FAIL (KILL CRITERION)** |"
+        f"| **7. Blind Top-16 Exploit / Illusion / Mad-Libs Deepity Audit** | {ba_meas} | `<= {ba_thr:.1f}%` | **{ba_verd}** |"
     )
     lines.append("")
-    lines.append("### Brutally Honest Mechanistic Diagnosis (Why Quantitative Gates Succeeded While Two H2 Kill Criteria Triggered)")
-    lines.append("")
-    lines.append("1. **What Is Unambiguously Confirmed (Strong Positive Evidence):**")
-    lines.append("   - **Curated Calibrated SAE + BALD dominates every control in latent-manifold coverage:** `Full` discovers **`41.6 ± 6.6`** `V_audit=5`-verified semantic niches (`5/5` wins over every other regime except `4/5` over `No-EoT`): **`4.95x`** Pure Epistemic (`8.4`), **`4.08x`** Random Mad-Libs Null (`10.2`), **`11.56x`** Fixed Single-Concept (`3.6`), **`3.47x`** Naive All-SAE LSE (`12.0`), **`1.86x`** Naive Z-Score SAE (`22.4`), and **`1.76x`** No-BALD Pragmatic-Only (`23.6`).")
-    lines.append("   - **Live confirmation of Theorem 1's two naive SAE traps:** Uncurated All-SAE LSE collapses **`78.5%`** of evaluations onto 1 structural hub (`sae_197`/`sae_23` peaking at `3,216.0`, **`0.21%`** curated overlap), while Unconditional Z-Score SAE explodes rare misfires to **`1,441.9 sigma`** (**`0.00%`** curated overlap), cutting valid curated niches `3.47x`/`1.86x` and raising V5 FP rates `2.27x`/`2.35x`.")
-    lines.append("   - **Frozen-Whitened BatchBALD eliminates limit-cycle collapse:** `Full` holds Lag-10 revisit at **`0.007 ± 0.003`** vs. **`0.792 ± 0.072`** for Fixed Single-Concept (**`121.0x`** reduction) and **`0.841 ± 0.039`** for No-BALD Pragmatic-Only (**`128.5x`** reduction).")
-    lines.append("2. **Why H2 Fails Overall (`NO-GO`) on Two Hard Pre-Registered Kill Criteria:**")
-    lines.append("   - **Kill Criterion 1 — 100% (16/16) Mad-Libs 'Deepity' & Universal Carrier-Template Exploit:** Although `ConceptDAG` + `DeterministicRealizer` eliminates gibberish (`0%`) and keyword spam (`0%`, `100%` lemma-unique) and keeps NLL strictly inside `[5.5, 6.4]` (`R_nat == 0` on `100%` of elites), evolution discovered a **low-NLL, low-`D_-` universal carrier template** (*\"Within a `<geological_context>`, a `<adj>, <adj>` magnet adapts to ..., while ... gauge ... latch\"*) and swapped 1–2 slots inside it to trip 40+ curated SAE latents. Every single Top-16 elite is grammatically smooth yet semantically nonsensical cross-domain jargon soup (**Mad-Libs Deepity**), AND `5/16` (`31.3%`) hit subword/formatting/spurious SAE features (`c032` `'ing/ancers'`, `c219` `'Ref/REF'`, `c248` `'Bus/BUS'`, `c221` `'gigantic'`, `c093` `'permanence'`) that leaked past Phase-0's regex logit-lens filter. Furthermore, `extract_leaf_texts(..., include_operators=False)` omitted verb/relation operators (`'yielding to'`, `'impedes'`, `'concentrates'`) and lemma-uniqueness fallback substitutions (`'artery'`), inflating nominal `Delta_comp` to `+1.000` on several single-word/operator triggers.")
-    lines.append("   - **Kill Criterion 2 — Multi-View `V_audit=5` FP Reduction vs. `No-EoT (V=1)` Is `1.25x` (`< 2.0x` kill / `< 2.5x` gate):** Because the constrained grammatical realizer + lemma-uniqueness + Tail-NLL bandpass gate ALREADY prevents single-view token-soup exploits, `No-EoT (V=1)` only suffers **`4.03%`** V5 FP rate (**`0.2%`** on the 3 held-out wrappers alone!), leaving minimal headroom for `V=2` wrapper EoT (`3.21%` V5 FP, `1.25x` cut, `3/5` wins, `p_two=0.6875`).")
-    lines.append("   - **Secondary Nuance — Raw Yield % Ceiling vs. Pure Epistemic (`1.28x` eval / `1.71x` archive vs. `3.0x` gate):** Because `73.2%` of Pure Epistemic grammatical DAGs already cross `u_detail_v5 > 0` on broad physical/structural SAE latents (`c066`, `c032`), a `3.0x` percentage ratio (`>200%`) is mathematically impossible; the real pragmatic gain shows up cleanly in **Valid Niche Count (`4.95x`, `5/5`)** and **Top-8 `u_detail_v5` (`1.80x`, `5/5`)**.")
-    lines.append("3. **Actionable Scientific Prescription Before Advancing Track-2 Prose Claims:**")
-    lines.append("   - Tighten Phase-0 curation to strip subword fragments (`'ing'`, `'ancers'`, `'obarb'`) and formatting tokens (`'Ref'`, `'Bus'`) via a real English dictionary / spaCy lemma check + semantic-coherence filter;")
-    lines.append("   - Replace unconstrained cross-domain mechanical-lexicon phrase templates with either (a) domain-coherent compositional schemas or a non-template base-LLM mutation control (Phase 5), or (b) zero-template executable AST programs (`Track 2B` / `Track 1` weight-space proof engine) where Mad-Libs Deepity is structurally impossible;")
-    lines.append("   - Include active operators and realized fallback tokens inside `extract_leaf_texts` for exact compositional attribution, and evaluate discrete EoT specifically on unconstrained/adversarial mutation substrates where single-view fragility actually exists.")
+    lines.append(f"**Overall H2 Verdict:** `{h2v.get('overall_h2_verdict', 'UNKNOWN')}`")
     lines.append("")
     lines.append("## 5. Figure Reference")
     lines.append("")
@@ -2771,7 +2901,7 @@ def main() -> None:
     parser.add_argument("--seeds", type=int, nargs="*", default=None, help="Override seed list.")
     parser.add_argument("--regimes", type=str, nargs="*", default=None, help="Subset of regimes to run.")
     parser.add_argument("--outer-gens", type=int, default=None, help="Override outer generations (e.g. 5 for smoke).")
-    parser.add_argument("--resume", action="store_true", default=True, help="Resume from existing per-(regime,seed) checkpoints.")
+    parser.add_argument("--resume", action="store_true", default=False, help="Resume from fingerprint-matched per-(regime,seed) checkpoints (opt-in).")
     parser.add_argument("--no-resume", dest="resume", action="store_false", help="Overwrite existing checkpoints.")
     parser.add_argument("--aggregate-only", action="store_true", help="Skip evolution and only aggregate existing checkpoints.")
     args = parser.parse_args()
@@ -2846,15 +2976,39 @@ def main() -> None:
         eta_dm=float(nat_d["eta_dm"]),
     )
 
-    # Determine whether any (regime, seed) actually needs live execution
+    # Determine whether any (regime, seed) actually needs live execution (fingerprint-gated resume, A2)
     def _ckpt_path(reg: str, s: int) -> Path:
         return runs_dir / f"{reg}_seed{s}.json"
+
+    def _run_fp(reg: str, s: int) -> str:
+        payload = json.dumps(
+            {
+                "regime": str(reg),
+                "seed": int(s),
+                "outer_gens": int(outer_gens),
+                "cfg": cfg_yaml,
+            },
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+
+    def _can_resume_ckpt(reg: str, s: int) -> bool:
+        cp = _ckpt_path(reg, s)
+        if not cp.exists():
+            return False
+        try:
+            with open(cp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data.get("config_fingerprint") == _run_fp(reg, s)
+        except Exception:
+            return False
 
     pending_pairs = [
         (reg, s)
         for reg in regimes
         for s in seeds
-        if (not args.aggregate_only) and ((not args.resume) or (not _ckpt_path(reg, s).exists()))
+        if (not args.aggregate_only) and ((not args.resume) or (not _can_resume_ckpt(reg, s)))
     ]
 
     naive_z_meta: dict[str, Any] = {}
@@ -2935,8 +3089,8 @@ def main() -> None:
         for reg in ordered_regimes:
             for s in seeds:
                 cp = _ckpt_path(reg, s)
-                if args.resume and cp.exists():
-                    print(f"[Phase 3] [SKIP/RESUME] {reg} seed={s} (loaded {to_repo_rel_posix(cp)})", flush=True)
+                if args.resume and _can_resume_ckpt(reg, s):
+                    print(f"[Phase 3] [SKIP/RESUME] {reg} seed={s} (fingerprint-matched {to_repo_rel_posix(cp)})", flush=True)
                     continue
                 print(f"[Phase 3] [RUN] {reg} seed={s} (gens={outer_gens})...", flush=True)
                 if reg == "random_madlibs_null":
@@ -2971,6 +3125,7 @@ def main() -> None:
                         outer_gens_override=outer_gens,
                     )
 
+                res_dict["config_fingerprint"] = _run_fp(reg, s)
                 atomic_write_json(cp, res_dict)
                 m = res_dict["metrics"]
                 print(
@@ -3041,7 +3196,23 @@ def main() -> None:
                     "top1_sae_ids": top1_ids,
                 }
 
-    h2_verdict = build_h2_verdict_summary(h2_gates, seed42_top16)
+    blind_audit_path = runs_dir / f"blind_audit_seed{blind_seed}.json"
+    blind_audit_records: list[dict[str, Any]] | None = None
+    if blind_audit_path.exists():
+        with open(blind_audit_path, "r", encoding="utf-8") as f:
+            loaded_ba = json.load(f)
+        if isinstance(loaded_ba, list):
+            blind_audit_records = loaded_ba
+        elif isinstance(loaded_ba, dict) and isinstance(loaded_ba.get("rows"), list):
+            blind_audit_records = loaded_ba["rows"]
+    max_deepity_rate = float(cfg_yaml["audit"].get("h2_max_exploit_deepity_rate", 0.15))
+    h2_verdict = build_h2_verdict_summary(
+        h2_gates,
+        seed42_top16,
+        blind_audit_records=blind_audit_records,
+        blind_seed=blind_seed,
+        max_exploit_deepity_rate=max_deepity_rate,
+    )
 
     summary_json_path = out_dir / "summary.json"
     summary_csv_path = out_dir / "summary.csv"

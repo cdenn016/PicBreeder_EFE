@@ -29,6 +29,7 @@ and the visual ``EFE_Picbreeder`` Table-6 symmetry fix:
 from __future__ import annotations
 
 import copy
+import math
 import random
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, Sequence, runtime_checkable
@@ -113,6 +114,7 @@ class ArchiveEntry:
     generation: int
     text: str = ""
     r_nat: float = 0.0
+    frontier_score: float | None = None
     source: str = "niche"  # "niche" or "frontier"
     num_nodes: int = 0
     num_edges: int = 0
@@ -255,6 +257,8 @@ class SymmetricConceptArchive:
         r_nat: float = 0.0,
         sae_scores: torch.Tensor | None = None,
         metadata: dict[str, Any] | None = None,
+        frontier_score: float | None = None,
+        allow_frontier: bool = True,
     ) -> dict[str, Any]:
         """Symmetrically consider any outer OR burst candidate for niche & frontier admission.
 
@@ -319,12 +323,21 @@ class SymmetricConceptArchive:
                 ):
                     will_add_niche = True
 
-        # 2. Epistemic frontier pool eligibility (requires R_nat >= min_r_nat so gibberish never crowds frontier)
+        # 2. Epistemic frontier pool eligibility (requires verified R_nat >= min_r_nat and allow_frontier)
+        f_score = float(b_val if frontier_score is None else frontier_score)
         will_add_frontier = False
-        if rn_val >= self.min_r_nat and all(e.genome_id != gid for e in self.frontier_pool):
-            if len(self.frontier_pool) < self.max_frontier_size or (b_val, m_val) > (
-                self.frontier_pool[-1].bald_score,
-                self.frontier_pool[-1].margin_eot,
+        if (
+            allow_frontier
+            and rn_val >= self.min_r_nat
+            and math.isfinite(f_score)
+            and all(e.genome_id != gid for e in self.frontier_pool)
+        ):
+            def _f_key(e: ArchiveEntry) -> tuple[float, float]:
+                fs = float(e.bald_score if e.frontier_score is None else e.frontier_score)
+                return (fs, float(e.margin_eot))
+
+            if len(self.frontier_pool) < self.max_frontier_size or (f_score, m_val) > _f_key(
+                self.frontier_pool[-1]
             ):
                 will_add_frontier = True
 
@@ -396,6 +409,7 @@ class SymmetricConceptArchive:
                 generation=int(generation),
                 text=str(text),
                 r_nat=rn_val,
+                frontier_score=f_score,
                 source="frontier",
                 z_white=z_unit.clone() if z_unit is not None else None,
                 sae_scores=sae_cpu,
@@ -405,7 +419,13 @@ class SymmetricConceptArchive:
                 self.frontier_pool.append(f_entry)
             else:
                 self.frontier_pool[-1] = f_entry
-            self.frontier_pool.sort(key=lambda e: (e.bald_score, e.margin_eot), reverse=True)
+            self.frontier_pool.sort(
+                key=lambda e: (
+                    float(e.bald_score if e.frontier_score is None else e.frontier_score),
+                    float(e.margin_eot),
+                ),
+                reverse=True,
+            )
             frontier_added = True
 
         return {
@@ -415,6 +435,37 @@ class SymmetricConceptArchive:
             "replaced_duplicate": replaced_duplicate,
             "rank_position": rank_position,
         }
+
+    def rescore_frontier(self, observer: Any) -> int:
+        """Re-score stored frontier entries under the current observer to prevent stale-BALD freeze (E2)."""
+        if not self.frontier_pool:
+            return 0
+        valid_entries = [e for e in self.frontier_pool if e.z_white is not None]
+        if not valid_entries:
+            return 0
+        score_fn = getattr(observer, "score", None)
+        if not callable(score_fn):
+            return 0
+        try:
+            z_stack = torch.stack([e.z_white for e in valid_entries], dim=0)
+            obs = score_fn(z_stack, already_whitened=True)
+            new_scores = obs.score.detach().cpu().float().reshape(-1)
+        except Exception:
+            return 0
+        if int(new_scores.shape[0]) != len(valid_entries):
+            return 0
+        for e, sc in zip(valid_entries, new_scores.tolist()):
+            if math.isfinite(sc):
+                e.bald_score = float(sc)
+                e.frontier_score = float(sc)
+        self.frontier_pool.sort(
+            key=lambda e: (
+                float(e.bald_score if e.frontier_score is None else e.frontier_score),
+                float(e.margin_eot),
+            ),
+            reverse=True,
+        )
+        return len(valid_entries)
 
     def sample_branch_parents(
         self,

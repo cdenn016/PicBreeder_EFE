@@ -167,7 +167,7 @@ class RunLogger:
         return path
 
     def load_metrics(self) -> list[dict[str, Any]]:
-        """Read all valid logged generation records from ``metrics.jsonl`` (VE-17)."""
+        """Read all valid logged generation records from ``metrics.jsonl`` (VE-17 / B2)."""
         if not self.metrics_path.exists():
             return []
         records: list[dict[str, Any]] = []
@@ -184,19 +184,37 @@ class RunLogger:
                         RuntimeWarning,
                         stacklevel=2,
                     )
-                    break
+                    continue
         return records
 
     def truncate_from_gen(self, start_gen: int) -> int:
         """Remove any rows in ``metrics.jsonl`` with ``gen >= start_gen`` atomically.
 
         Called during ``--resume`` so resumed generations never duplicate existing
-        JSONL entries. Returns the number of rows removed.
+        JSONL entries, and repairs any torn/malformed lines or missing trailing
+        newline (B2). Returns the number of valid rows removed.
         """
         if not self.metrics_path.exists():
             return 0
         cutoff = int(start_gen)
-        records = self.load_metrics()
+        raw_text = self.metrics_path.read_text(encoding="utf-8")
+        missing_trailing_nl = bool(raw_text) and not raw_text.endswith("\n")
+        saw_malformed = False
+        records: list[dict[str, Any]] = []
+        for line_no, line in enumerate(raw_text.splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                records.append(json.loads(stripped))
+            except json.JSONDecodeError:
+                saw_malformed = True
+                warnings.warn(
+                    f"Removing malformed JSONL line {line_no} in {self.metrics_path}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+                continue
         kept: list[dict[str, Any]] = []
         for rec in records:
             gen_val = rec.get("gen", rec.get("generation", None))
@@ -207,7 +225,7 @@ class RunLogger:
                 pass
             kept.append(rec)
         removed = len(records) - len(kept)
-        if removed > 0:
+        if removed > 0 or saw_malformed or missing_trailing_nl:
             lines = "".join(json.dumps(rec, default=str) + "\n" for rec in kept)
             _atomic_write_text(self.metrics_path, lines)
         return removed

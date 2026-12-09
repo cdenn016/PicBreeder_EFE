@@ -326,7 +326,10 @@ class DeterministicRealizer:
     ) -> _PhraseUnit:
         # If this node_id inside a macro template is an external arg placeholder, evaluate the bound outer node
         if arg_bindings is not None and node_id in arg_bindings:
-            ext_nid, ext_nodes, ext_in_adj, ext_scope, ext_bindings = arg_bindings[node_id]
+            bound = arg_bindings[node_id]
+            if isinstance(bound, _PhraseUnit):
+                return bound
+            ext_nid, ext_nodes, ext_in_adj, ext_scope, ext_bindings = bound
             return self._eval_node(
                 node_id=ext_nid,
                 nodes=ext_nodes,
@@ -336,6 +339,12 @@ class DeterministicRealizer:
                 macro_depth=macro_depth,
                 state=state,
             )
+
+        if node_id not in nodes:
+            # Deterministic fallback for any unbound negative placeholder or missing node
+            ent = state.resolve_entry(None, LexiconSlot.ENTITIES)
+            surf = ent.surface if ent else "structure"
+            return _PhraseUnit(text=add_indefinite_article(surf), kind="NP", bare_np=surf)
 
         node = nodes[node_id]
         kind = node.kind
@@ -509,6 +518,16 @@ class DeterministicRealizer:
                     scope_prefix,
                     arg_bindings,
                 )
+            else:
+                # Deterministic fallback for any unbound macro placeholder (prevents KeyError: -1)
+                if slot.expected_kind == ConceptNodeKind.LEAF_PROP:
+                    child_bindings[slot.placeholder_id] = _PhraseUnit(text="", kind="ADJ")
+                else:
+                    ent = state.resolve_entry(None, LexiconSlot.ENTITIES)
+                    surf = ent.surface if ent else "structure"
+                    child_bindings[slot.placeholder_id] = _PhraseUnit(
+                        text=add_indefinite_article(surf), kind="NP", bare_np=surf
+                    )
 
         # Use precomputed macro template adjacency for fast lossless recursive expansion
         mac_scope = scope_prefix + ("mac", node.node_id, macro.macro_id)

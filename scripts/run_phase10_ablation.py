@@ -1152,11 +1152,16 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
 
 
 def _exact_paired_sign_flip_pvalue(deltas: np.ndarray) -> float:
-    """Exact two-sided paired sign-flip permutation p-value over all 2^n sign flips."""
+    """Exact two-sided paired sign-flip permutation p-value over all 2^n sign flips.
+
+    C5: Returns ``float('nan')`` if any input is non-finite (never silently p=0.0).
+    """
     d = np.asarray(deltas, dtype=np.float64).reshape(-1)
     n = int(d.size)
     if n == 0:
         return 1.0
+    if not np.all(np.isfinite(d)):
+        return float("nan")
     obs = abs(float(d.sum()))
     tol = 1e-12 * max(1.0, obs)
     if n <= 20:
@@ -1229,6 +1234,8 @@ def aggregate_results(
                 "std_ddof0": float(arr.std(ddof=0)) if arr.size else 0.0,
                 "min": float(arr.min()) if arr.size else float("nan"),
                 "max": float(arr.max()) if arr.size else float("nan"),
+                "n_valid": int(arr.size),
+                "n_total": int(len(vals)),
                 "values": [float(v) for v in vals],
                 "per_seed": {str(s): float(v) for s, v in zip(seeds, vals)},
             }
@@ -1986,6 +1993,21 @@ def main() -> None:
                         device=device,
                     )
 
+                    # C4: Never resume from a stale checkpoint whose config_fingerprint mismatches
+                    # run_fp, and never stamp run_fp onto stale results.
+                    fp_mismatch = False
+                    _summary_path = run_dir / "summary.json"
+                    if _summary_path.exists():
+                        try:
+                            _old_fp = json.loads(_summary_path.read_text(encoding="utf-8")).get(
+                                "config_fingerprint"
+                            )
+                            if _old_fp != run_fp:
+                                fp_mismatch = True
+                        except Exception:
+                            fp_mismatch = True
+                    effective_resume = bool(args.resume) and not fp_mismatch
+
                     runner = BranchingEvolutionRunner(
                         cfg=cfg,
                         output_dir=rel_run_dir if (REPO_ROOT / rel_run_dir).resolve() == run_dir.resolve() and Path.cwd().resolve() == REPO_ROOT.resolve() else run_dir,
@@ -2000,7 +2022,8 @@ def main() -> None:
                         branch_children_per_parent=cfg.branching.branch_children_per_parent,
                         encoder=shared_encoder,
                         observer=observer,
-                        resume=bool(args.resume),
+                        resume=effective_resume,
+                        config_fingerprint=run_fp,
                     )
                     runner.run(
                         verbose=True,

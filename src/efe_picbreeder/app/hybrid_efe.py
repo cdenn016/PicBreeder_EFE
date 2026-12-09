@@ -117,7 +117,20 @@ def compute_hybrid_scores(
             raise ValueError(f"Unsupported pragmatic aggregation {agg!r}; expected 'max' or 'mean'.")
         prag_z = _zscore_1d(prag_raw, eps=eps)
 
-    hybrid = bald_z + lam * prag_z
+    # H3: Guard 0.0 * -inf = NaN and propagate non-finite entries cleanly to -inf.
+    if lam == 0.0:
+        hybrid = torch.where(
+            torch.isfinite(bald_z),
+            bald_z,
+            torch.full_like(bald_z, float("-inf")),
+        )
+    else:
+        both_finite = torch.isfinite(bald_z) & torch.isfinite(prag_z)
+        hybrid = torch.where(
+            both_finite,
+            bald_z + lam * prag_z,
+            torch.full_like(bald_z, float("-inf")),
+        )
     return HybridScoreBreakdown(
         bald_raw=bald,
         bald_z=bald_z,
@@ -287,9 +300,11 @@ class HybridEfeSession:
                 cpu_bf16=self.encoder_cfg.cpu_bf16,
             )
         elif self.encoder_backend == "pixel":
+            # H2: RFF-BLR expects L2-normalized unit-sphere embeddings.
             self.encoder = PixelEncoder(
                 target_size=16,
                 device=self.device,
+                normalize=True,
             )
         else:
             raise ValueError(
@@ -522,19 +537,26 @@ class HybridEfeSession:
             self._preference_genome_ids.add(gid)
             self._preference_embs.append(emb)
 
+        def _finite_stat(t: torch.Tensor, fn: str) -> float | None:
+            fin = t[torch.isfinite(t)]
+            if fin.numel() == 0:
+                return None
+            val = float(fin.mean().item() if fn == "mean" else fin.max().item())
+            return val if math.isfinite(val) else None
+
         self.history.append(
             {
                 "gen": self.generation,
-                "bald_mean": float(breakdown.bald_raw.mean().item()),
-                "bald_max": float(breakdown.bald_raw.max().item()),
-                "pragmatic_mean": float(breakdown.pragmatic_raw.mean().item()),
-                "pragmatic_max": float(breakdown.pragmatic_raw.max().item()),
-                "hybrid_mean": float(breakdown.hybrid_score.mean().item()),
-                "hybrid_max": float(breakdown.hybrid_score.max().item()),
+                "bald_mean": _finite_stat(breakdown.bald_raw, "mean"),
+                "bald_max": _finite_stat(breakdown.bald_raw, "max"),
+                "pragmatic_mean": _finite_stat(breakdown.pragmatic_raw, "mean"),
+                "pragmatic_max": _finite_stat(breakdown.pragmatic_raw, "max"),
+                "hybrid_mean": _finite_stat(breakdown.hybrid_score, "mean"),
+                "hybrid_max": _finite_stat(breakdown.hybrid_score, "max"),
                 "lambda_prag": self.lambda_prag,
                 "preference_count": len(self._preference_embs),
                 "starred_count": len(effective_stars),
-                "n_eff": float(sel.n_eff),
+                "n_eff": float(sel.n_eff) if math.isfinite(float(sel.n_eff)) else None,
             }
         )
 
@@ -573,6 +595,16 @@ class HybridEfeSession:
         epi = self._current_obs_scores.epistemic.detach().float().cpu()
         alea = self._current_obs_scores.aleatoric.detach().float().cpu()
 
+        def _clean_f(v: float) -> float | None:
+            return v if math.isfinite(v) else None
+
+        def _clean_stat(t: torch.Tensor, fn: str) -> float | None:
+            fin = t[torch.isfinite(t)]
+            if fin.numel() == 0:
+                return None
+            val = float(fin.mean().item() if fn == "mean" else fin.max().item())
+            return val if math.isfinite(val) else None
+
         candidates: list[dict[str, Any]] = []
         for idx, genome in enumerate(self.population):
             candidates.append(
@@ -581,13 +613,13 @@ class HybridEfeSession:
                     "genome_id": int(genome.genome_id),
                     "num_nodes": len(genome.nodes),
                     "num_conns": len(genome.enabled_connections()),
-                    "bald": float(breakdown.bald_raw[idx].item()),
-                    "bald_z": float(breakdown.bald_z[idx].item()),
-                    "epistemic": float(epi[idx].item()),
-                    "aleatoric": float(alea[idx].item()),
-                    "pragmatic": float(breakdown.pragmatic_raw[idx].item()),
-                    "pragmatic_z": float(breakdown.pragmatic_z[idx].item()),
-                    "hybrid_score": float(breakdown.hybrid_score[idx].item()),
+                    "bald": _clean_f(float(breakdown.bald_raw[idx].item())),
+                    "bald_z": _clean_f(float(breakdown.bald_z[idx].item())),
+                    "epistemic": _clean_f(float(epi[idx].item())),
+                    "aleatoric": _clean_f(float(alea[idx].item())),
+                    "pragmatic": _clean_f(float(breakdown.pragmatic_raw[idx].item())),
+                    "pragmatic_z": _clean_f(float(breakdown.pragmatic_z[idx].item())),
+                    "hybrid_score": _clean_f(float(breakdown.hybrid_score[idx].item())),
                     "starred": idx in self.starred_indices,
                 }
             )
@@ -607,14 +639,14 @@ class HybridEfeSession:
             "starred_indices": sorted(self.starred_indices),
             "observer_updates": int(self.observer.num_updates),
             "stats": {
-                "bald_mean": float(breakdown.bald_raw.mean().item()),
-                "bald_max": float(breakdown.bald_raw.max().item()),
-                "epistemic_mean": float(epi.mean().item()),
-                "aleatoric_mean": float(alea.mean().item()),
-                "pragmatic_mean": float(breakdown.pragmatic_raw.mean().item()),
-                "pragmatic_max": float(breakdown.pragmatic_raw.max().item()),
-                "hybrid_mean": float(breakdown.hybrid_score.mean().item()),
-                "hybrid_max": float(breakdown.hybrid_score.max().item()),
+                "bald_mean": _clean_stat(breakdown.bald_raw, "mean"),
+                "bald_max": _clean_stat(breakdown.bald_raw, "max"),
+                "epistemic_mean": _clean_stat(epi, "mean"),
+                "aleatoric_mean": _clean_stat(alea, "mean"),
+                "pragmatic_mean": _clean_stat(breakdown.pragmatic_raw, "mean"),
+                "pragmatic_max": _clean_stat(breakdown.pragmatic_raw, "max"),
+                "hybrid_mean": _clean_stat(breakdown.hybrid_score, "mean"),
+                "hybrid_max": _clean_stat(breakdown.hybrid_score, "max"),
             },
             "candidates": candidates,
             "history": list(self.history[-50:]),

@@ -1682,11 +1682,17 @@ class Track2CascadingRunner:
             best_c = scored["best_concept_idx"]
 
             # 1. Symmetric archive admission for ALL population candidates (exact same insert!)
+            # Re-score frontier pool under current observer so stale insertion-time BALD never freezes it (E2),
+            # and gate frontier admission on verified Tail-NLL whenever the tail-NLL gate is active.
+            self.archive.rescore_frontier(self.observer)
+            nll_gate_active = bool(self.cfg.tail_nll_gate_enabled and batch_eval.tail_nll_fn is not None)
+            nll_eval_mask = scored["nll_evaluated_mask"]
             gen_new_concepts = 0
             gen_outer_cascades = 0
             for i in range(n_pop):
                 c_idx = int(best_c[i].item())
                 c_lbl = str(batch_eval.concept_labels[c_idx])
+                allow_f = (not nll_gate_active) or bool(nll_eval_mask[i].item())
                 ins = self.archive.insert(
                     population[i],
                     concept_idx=c_idx,
@@ -1700,6 +1706,7 @@ class Track2CascadingRunner:
                     text=str(batch_eval.texts[i]),
                     r_nat=float(r_nat[i].item()),
                     sae_scores=batch_eval.s_pos[i].mean(dim=0).detach().cpu().float(),
+                    allow_frontier=allow_f,
                 )
                 if ins["new_concept"]:
                     gen_new_concepts += 1

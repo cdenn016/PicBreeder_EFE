@@ -138,10 +138,17 @@ def build_encoder(cfg: ExperimentConfig, device: torch.device) -> BaseEncoder:
             cpu_bf16=cfg.encoder.cpu_bf16,
         )
     if backend == "pixel":
+        # H2: RFF-BLR assumes unit-sphere embeddings; keep normalize=False strictly for
+        # PixelSurprisalObserver (VC-01) and non-RFF pixel observers.
+        pixel_norm = (
+            True
+            if cfg.observer.kind.lower() == "rff_blr"
+            else cfg.encoder.pixel_normalize
+        )
         return PixelEncoder(
             target_size=cfg.encoder.pixel_downsample_size,
             device=device,
-            normalize=cfg.encoder.pixel_normalize,
+            normalize=pixel_norm,
         )
     raise ValueError(f"Unknown encoder backend: {cfg.encoder.backend!r}")
 

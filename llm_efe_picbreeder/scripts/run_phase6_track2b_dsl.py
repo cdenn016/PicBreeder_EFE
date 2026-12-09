@@ -35,6 +35,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import random
@@ -1951,21 +1952,32 @@ def write_phase6_report(
                 )
             lines.append("")
 
+    arm_stats = summary.get("arm_summary", {})
+    verdict_info = summary.get("verdict", {})
+    def _p6m(arm_k: str, m_k: str, dec: int = 2) -> str:
+        st = arm_stats.get(arm_k, {}).get(m_k)
+        if not isinstance(st, dict) or "mean" not in st:
+            return "N/A"
+        return f"{st['mean']:.{dec}f} ± {st.get('sd_ddof1', 0.0):.{dec}f}"
+
     lines.extend(
         [
             "---",
             "",
-            "## 6. Scientific Diagnosis & Honest Interpretation of the Phase 6 Verdict",
+            "## 6. Scientific Diagnosis (Computed Dynamically)",
             "",
-            "1. **Zero-Template Emergence & Anti-Hacking Succeed Cleanly (`4/6` Gates PASS):**",
-            "   - With **zero** English words, string literals, or comments (`100%` verified), `cascading_ast_stitch` discovers **`9.60 ± 0.89`** `V_audit=5` valid niches vs. `4.60 ± 1.82` for Random AST Null (`5/5` seeds, `p_one = 0.0312`) and `1.00 ± 0.00` for Direct-Goal AST (`5/5` seeds, `p_one = 0.0312`), retaining **`100%`** (`9.60/9.60`) of valid niches even in `trace_only` mode (AST expression stripped completely).",
-            "   - Multi-phase execution validity `R_exec` drives archive degenerate-loop rate to **`0.00%`** and final-population degeneracy to **`3.75%`** (vs. `11.9%` Random Null), passing the `< 10%` gate cleanly with **`0.00%`** `V_audit=5` false positives and **`98.2%`** 5-step decoder-grounded ISTA verification (`cos = 1.000`).",
-            "   - `Stitch` extracts **`11.40 ± 0.89`** lossless sub-AST macros/seed, achieving **`2.41`** live macro calls/elite (`1.92×` live / `2.31×` compressed, `975.8` MDL bits saved/seed) and **`2.80 ± 1.10`** true outer-only final `#1` cross-concept cascades (`0.40` in-burst shifts, `0.60` multi-hop chains).",
-            "   - Held-out cross-family probes trained strictly on natural-language WikiText-2 yield statistically significant positive transfer on `openai-community/gpt2` (`z = +0.515`, `AUROC = 0.624`, `p_one = 0.0087`) and positive mean transfer on `EleutherAI/pythia-160m` (`z = +0.146`, `AUROC = 0.526`).",
-            "2. **Why Phase 6 Receives an Honest `NO_GO` Verdict (Two Falsified Sub-Claims):**",
-            "   - **Continuous $\\theta_{\\text{const}}$ Sweep Sparsity `Fact(r)` (`0.1496` Cascading vs. `0.2216` Flat vs. `0.2712` Direct-Goal vs. `0.2910` Random Null):** As shown in the Seed-42 trajectory above, sweeping a continuous AST constant varies the executed numeric sequence smoothly and monotonically (`[-1,-4,-6,-7] -> [0,0,0,0]`), **yet** Gemma-3's discrete BPE/SentencePiece tokenization of rendered decimals introduces sharp non-monotonic SAE activation cliffs (`Mono = 0.196`). Deeper, multi-branch 24-node Cascading+Stitch DAGs compound nonlinear/conditional (`IF_GT`, `MOD_SAFE`, `SIN`) interactions across sweep steps (`valid_frac = 0.810`, `Straightness = 0.104`), reducing single-axis `Fact(r)` relative to shallower Direct-Goal (`0.271`) and Random (`0.291`) ASTs.",
-            "   - **Prose-Curated SAE Bank Domain Shift & Burst Ceiling:** Reusing the read-only Wikipedia-curated `whitening_and_concepts.pt` bank places all math+grid programs inside a compact off-prose cone (`Lag-10 Revisit = 0.874` at `cos = 0.95` in Wikipedia-whitened space) and mixes genuinely mathematical SAE latents (`c231_arithmetic`, `c095_zero`, `c062_error`) with proper-name latents (`c221_Sommers`, `c061_Dublin`, `c144_Holl`) triggered by symbolic/ASCII patterns. On the `2,176`-eval budget, `cascading_ast_stitch` matched/edged `flat_ast_branching` on niches (`9.60` vs. `9.40`), Vendi (`1.40` vs. `1.36`), and pop degeneracy (`3.75%` vs. `8.75%`), but trailed slightly on `v5_top8_u_detail` (`0.734` vs. `0.786`) with `65.0%` Burst `#1` retention.",
-            "   - **Architectural Takeaway:** These results empirically validate the Master Research Plan's dual-track positioning: pure zero-template symbolic AST-DAGs are viable for open-ended non-linguistic discovery and lossless `Stitch` macro reuse, whereas formal smooth-sweep `Fact(r)` and `LayerizedDAG` weight-space UFR claims require continuous neural circuits (Track 1) and/or code-native SAE dictionaries rather than Wikipedia-prose SAEs over BPE-serialized numbers.",
+            f"- **Overall Phase 6 Verdict:** `{verdict_info.get('overall_verdict', 'UNKNOWN')}` "
+            f"(`{verdict_info.get('gates_passed', 0)}/{verdict_info.get('gates_total', 0)}` gates passed).",
+            f"- **Zero-Template Niche Discovery (`V_audit=5`):** `cascading_ast_stitch` = `{_p6m('cascading_ast_stitch', 'valid_occupied_niches_v5', 2)}` "
+            f"vs. `flat_ast_branching` = `{_p6m('flat_ast_branching', 'valid_occupied_niches_v5', 2)}`, "
+            f"`direct_goal_ast` = `{_p6m('direct_goal_ast', 'valid_occupied_niches_v5', 2)}`, "
+            f"`random_ast_null` = `{_p6m('random_ast_null', 'valid_occupied_niches_v5', 2)}`.",
+            f"- **Continuous `theta_const` Sweep `Fact(r)`:** `cascading_ast_stitch` = `{_p6m('cascading_ast_stitch', 'theta_sweep_fact_r', 4)}`, "
+            f"`flat_ast_branching` = `{_p6m('flat_ast_branching', 'theta_sweep_fact_r', 4)}`, "
+            f"`direct_goal_ast` = `{_p6m('direct_goal_ast', 'theta_sweep_fact_r', 4)}`, "
+            f"`random_ast_null` = `{_p6m('random_ast_null', 'theta_sweep_fact_r', 4)}`.",
+            f"- **Top-8 `u_detail_eot` (`V_audit=5`):** `cascading_ast_stitch` = `{_p6m('cascading_ast_stitch', 'v5_top8_u_detail_eot', 3)}` "
+            f"vs. `flat_ast_branching` = `{_p6m('flat_ast_branching', 'v5_top8_u_detail_eot', 3)}`.",
             "",
         ]
     )
@@ -2091,38 +2103,72 @@ def main() -> None:
     if len(fallback_targets) < len(seeds):
         fallback_targets.extend(list(range(len(seeds))))
 
-    for s_idx, seed in enumerate(seeds):
-        # Track paired parity budget & target concept from cascading_ast_stitch on this exact seed
+    def _p6_run_fp(arm_name: str, seed_val: int) -> str:
+        raw = json.dumps({"arm": str(arm_name), "seed": int(seed_val), "cfg": cfg}, sort_keys=True, default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+    # Always run cascading_ast_stitch before dependent arms regardless of --arms CLI order (A6)
+    ordered_arms = (["cascading_ast_stitch"] if "cascading_ast_stitch" in arms else []) + [
+        a for a in arms if a != "cascading_ast_stitch"
+    ]
+    any_run_executed = False
+
+    for seed in seeds:
+        # Key direct target strictly on seed (NOT enumerate position, A6) and pre-load cascading pairing from disk if available
         paired_matched_gens = int(ev_c["flat_matched_gens"])
-        paired_target_idx = int(fallback_targets[s_idx % len(fallback_targets)])
+        paired_target_idx = int(fallback_targets[abs(int(seed)) % len(fallback_targets)])
         paired_mean_nodes = 13
 
-        for arm in arms:
+        casc_cp = runs_dir / f"cascading_ast_stitch_seed{seed}.json"
+        if "cascading_ast_stitch" not in ordered_arms and casc_cp.exists():
+            try:
+                with open(casc_cp, "r", encoding="utf-8") as f:
+                    casc_loaded = json.load(f)
+                paired_matched_gens = compute_matched_flat_generations(
+                    int(ev_c["cascading_outer_gens"]),
+                    int(ev_c["outer_pop"]),
+                    int(casc_loaded.get("num_bursts", int(ev_c["max_bursts"]))),
+                    int(ev_c["burst_gens"]),
+                    int(ev_c["burst_pop"]),
+                )
+                if casc_loaded.get("bursts"):
+                    b_list = casc_loaded["bursts"]
+                    paired_target_idx = int(b_list[abs(int(seed)) % len(b_list)]["target_concept_idx"])
+                elif casc_loaded.get("top1_elites"):
+                    paired_target_idx = int(casc_loaded["top1_elites"][0]["concept_idx"])
+                paired_mean_nodes = max(10, int(round(casc_loaded["metrics"].get("mean_active_nodes", 13))))
+            except Exception:
+                pass
+
+        for arm in ordered_arms:
             ckpt_path = runs_dir / f"{arm}_seed{seed}.json"
+            expected_fp = _p6_run_fp(arm, int(seed))
             if args.resume and ckpt_path.exists():
                 with open(ckpt_path, "r", encoding="utf-8") as f:
                     loaded = json.load(f)
-                all_runs[arm].append(loaded)
-                if arm == "cascading_ast_stitch":
-                    paired_matched_gens = compute_matched_flat_generations(
-                        int(ev_c["cascading_outer_gens"]),
-                        int(ev_c["outer_pop"]),
-                        int(loaded.get("num_bursts", int(ev_c["max_bursts"]))),
-                        int(ev_c["burst_gens"]),
-                        int(ev_c["burst_pop"]),
+                if loaded.get("config_fingerprint") == expected_fp:
+                    all_runs[arm].append(loaded)
+                    if arm == "cascading_ast_stitch":
+                        paired_matched_gens = compute_matched_flat_generations(
+                            int(ev_c["cascading_outer_gens"]),
+                            int(ev_c["outer_pop"]),
+                            int(loaded.get("num_bursts", int(ev_c["max_bursts"]))),
+                            int(ev_c["burst_gens"]),
+                            int(ev_c["burst_pop"]),
+                        )
+                        if loaded.get("bursts"):
+                            b_list = loaded["bursts"]
+                            paired_target_idx = int(b_list[abs(int(seed)) % len(b_list)]["target_concept_idx"])
+                        elif loaded.get("top1_elites"):
+                            paired_target_idx = int(loaded["top1_elites"][0]["concept_idx"])
+                        paired_mean_nodes = max(10, int(round(loaded["metrics"].get("mean_active_nodes", 13))))
+                    print(
+                        f"  [RESUME] {arm:22s} seed={seed:4d} | valid_niches={loaded['metrics']['valid_occupied_niches_v5']} | "
+                        f"v5_top8={loaded['metrics']['v5_top8_u_detail_eot']:.3f} | fact_r={loaded['metrics']['theta_sweep_fact_r']:.4f}",
+                        flush=True,
                     )
-                    if loaded.get("bursts"):
-                        b_list = loaded["bursts"]
-                        paired_target_idx = int(b_list[s_idx % len(b_list)]["target_concept_idx"])
-                    elif loaded.get("top1_elites"):
-                        paired_target_idx = int(loaded["top1_elites"][0]["concept_idx"])
-                    paired_mean_nodes = max(10, int(round(loaded["metrics"].get("mean_active_nodes", 13))))
-                print(
-                    f"  [RESUME] {arm:22s} seed={seed:4d} | valid_niches={loaded['metrics']['valid_occupied_niches_v5']} | "
-                    f"v5_top8={loaded['metrics']['v5_top8_u_detail_eot']:.3f} | fact_r={loaded['metrics']['theta_sweep_fact_r']:.4f}",
-                    flush=True,
-                )
-                continue
+                    continue
+                print(f"  [STALE-CKPT] {arm:22s} seed={seed:4d} fingerprint mismatch; re-running.", flush=True)
 
             evaluator.clear_caches()
             evaluator.macro_library = None
@@ -2361,12 +2407,14 @@ def main() -> None:
                     )
                     if res.burst_records:
                         paired_target_idx = int(
-                            res.burst_records[s_idx % len(res.burst_records)].target_concept_idx
+                            res.burst_records[abs(int(seed)) % len(res.burst_records)].target_concept_idx
                         )
                     elif payload["top1_elites"]:
                         paired_target_idx = int(payload["top1_elites"][0]["concept_idx"])
                     paired_mean_nodes = max(10, int(round(payload["metrics"]["mean_active_nodes"])))
 
+            payload["config_fingerprint"] = expected_fp
+            any_run_executed = True
             atomic_write_json(ckpt_path, payload)
             all_runs[arm].append(payload)
             m = payload["metrics"]
@@ -2382,15 +2430,23 @@ def main() -> None:
 
     # Cross-family held-out transfer audit (Pythia-160M + GPT-2)
     cf_path = out_dir / "cross_family_audit.json"
-    if args.resume and cf_path.exists():
+    cf_fp = hashlib.sha256(
+        json.dumps({"seeds": seeds, "arms": ordered_arms, "cfg": cfg}, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+    cf_resumed = False
+    if args.resume and (not any_run_executed) and cf_path.exists():
         with open(cf_path, "r", encoding="utf-8") as f:
-            cross_family = json.load(f)
-        print("[Phase 6] Resumed cached cross_family_audit.json", flush=True)
-    else:
+            cf_cand = json.load(f)
+        if cf_cand.get("config_fingerprint") == cf_fp:
+            cross_family = cf_cand
+            cf_resumed = True
+            print("[Phase 6] Resumed fingerprint-matched cached cross_family_audit.json", flush=True)
+    if not cf_resumed:
         print("[Phase 6] Running held-out cross-family transfer audit (Pythia-160M & GPT-2) ...", flush=True)
         cross_family = run_cross_family_transfer_audits(
             all_runs, encoder, clean_bank, concept_labels, cfg
         )
+        cross_family["config_fingerprint"] = cf_fp
         atomic_write_json(cf_path, cross_family)
 
     run_wall_sum = sum(

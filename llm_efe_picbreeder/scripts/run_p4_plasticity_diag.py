@@ -1,19 +1,28 @@
-"""Paper 4 — 1-Seed (Seed 42) Plasticity Frontier & SAE Dark-Matter Diagnostic Study.
+"""Paper 4 - 1-Seed (Seed 42) Plasticity Frontier & SAE Dark-Matter Diagnostic Study.
+
+SUPERSEDED (Pre-Audit Verbatim-Split Diagnostic). This diagnostic was run on the pre-fix,
+leaky verbatim train/eval splits, where evaluation continuations repeated training
+continuations verbatim. That leak is why seed 42 showed CurT1 of about 79% to 85% (SAE 0.793,
+KV 0.855, recommending GO) while the clean disjoint-split 5-seed runs give 37% to 41%
+(0.37 to 0.41). Do not use any output of this script for claims. See PLASTICITY_README.md and
+the clean 5-seed runs (scripts/run_p4_all_gemma3.py, scripts/run_p4_all_gemma2.py). The Paper 3
+Suite B reference JSON it used for anchors is pre-fix, unverified and not used for claims, so
+the script refuses to read it unless --allow-pre-fix-p3-reference is passed explicitly.
 
 Disentangles the exact physical cause of Paper 3's 25.5% bounded-span plasticity ceiling
 on ``google/gemma-3-1b-pt`` across the exact Paper 3 Suite B2 6-task sequential continual
 benchmark (T_0 -> T_1 -> ... -> T_6), testing three orthogonal levers head-to-head:
 
-  Block 0 (Reference Anchors — loaded read-only from Paper 3 runs/seed_42.json):
+  Block 0 (Reference Anchors - loaded read-only from Paper 3 runs/seed_42.json):
     p3_ufr_adam, p3_random_sparse_mask, p3_dense_mlp_1216, p3_dense_mlp_9220,
     p3_loreft_r1, p3_loreft_r4, p3_continual_olora_qv, p3_continual_lora_qv
 
-  Block 1 (Lever 1 — Trigger-Gated Radius Headroom, Fixed K=8, Single Layer L17):
+  Block 1 (Lever 1 - Trigger-Gated Radius Headroom, Fixed K=8, Single Layer L17):
     Sweep rho_cap in {0.15, 0.40, 1.00, 2.00} on BOTH Sparse-DAG UFR and Dense MLP (1216)
     with proportional gain scaling (gamma_tilde = rho_cap / 1.5), L_dorm, and a sharp
     off-topic dormancy gate.
 
-  Block 2 (Lever 2 — Dynamic Task-Adaptive SAE Atom Recruitment, Single Layer L17):
+  Block 2 (Lever 2 - Dynamic Task-Adaptive SAE Atom Recruitment, Single Layer L17):
     2a. Per-task trigger-gated modular SAE-atom grafts recruiting top-m differential
         Gemma Scope 2 L17 atoms per task (m in {16, 64, 256} at rho_cap in {0.40, 1.00},
         plus matched K=8 full-residual-read bridge m=8 at rho_cap=1.00).
@@ -22,7 +31,7 @@ benchmark (T_0 -> T_1 -> ... -> T_6), testing three orthogonal levers head-to-he
         exact edge-count-matched Random Sparse-Mask vs. Dense MLP inside the exact same
         expanded 384-atom SAE bank.
 
-  Block 3 (Lever 3 — Multi-Layer Grafting L13+L17+L22 & SAE Dark-Matter Write Control):
+  Block 3 (Lever 3 - Multi-Layer Grafting L13+L17+L22 & SAE Dark-Matter Write Control):
     3a. Multi-layer task-adaptive sparse SAE graft (L13 + L17 + L22, m=64, rho=0.50/layer).
     3b. Trigger-gated Key-Value free-residual write controls (L17 rank-1 & rank-4 at
         rho=1.00; L13+L17+L22 rank-1 & rank-4 at rho=0.50/layer), plus exact SAE
@@ -102,6 +111,10 @@ from llm_efe_picbreeder.grafting import (
     compute_me_ppl_and_repetition,
     verify_zero_leakage,
 )
+from llm_efe_picbreeder.plasticity.dark_matter_audit import (
+    SafeTailEvaluator,
+    compute_dark_matter_audit as _shared_compute_dark_matter_audit,
+)
 from llm_efe_picbreeder.teacher.pure_sae import PureTorchSAE, load_gemma_scope2_sae
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
@@ -150,6 +163,55 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 def _norm_hash(text: str) -> str:
     cleaned = _WS_RE.sub(" ", str(text).strip().lower())
     return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
+
+
+def _pair_hash(prompt: str, continuation: str) -> str:
+    """Joint hash of a (prompt, continuation) pair: catches verbatim repeated items."""
+    return _norm_hash(_norm_hash(prompt) + "||" + _norm_hash(continuation))
+
+
+SUPERSEDED_TITLE = "Pre-Audit Verbatim-Split Diagnostic (Superseded)"
+SUPERSEDED_BODY = (
+    "This diagnostic ran on pre-fix leaky verbatim train/eval splits, where evaluation continuations "
+    "repeated training continuations verbatim. That is why seed 42 showed CurT1 of about 79% to 85% "
+    "(SAE 0.793, KV 0.855, recommending GO) while the clean disjoint-split 5-seed runs give 37% to 41% "
+    "(0.37 to 0.41). Do not use it for claims. See PLASTICITY_README.md and the clean 5-seed runs."
+)
+PRE_FIX_P3_LABEL = "pre-fix, unverified, not used for claims"
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# Resume fingerprints (AUDIT F7): same scheme as p4_runner_core, sha256 over config + seed + version.
+DIAG_FINGERPRINT_VERSION = "p4_plasticity_diag_v2_fp"
+
+
+def compute_run_fingerprint(config: dict[str, Any], seed: int, version: str = DIAG_FINGERPRINT_VERSION) -> str:
+    payload = json.dumps({"config": config, "seed": seed, "version": version}, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def fingerprint_matches(record: Any, expected: str) -> bool:
+    """True only when a cached JSON record carries exactly the expected ``run_fingerprint``."""
+    return isinstance(record, dict) and record.get("run_fingerprint") == expected
+
+
+def load_pre_fix_p3_reference(path: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Read the pre-fix Paper 3 Suite B seed-42 JSON (opt-in only; labelled, not used for claims)."""
+    with open(path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    anchors: dict[str, dict[str, Any]] = {}
+    for alias, raw_key, _ in P3_ANCHOR_ARMS:
+        rec = dict(raw["suite_b2"]["arms"][raw_key]["summary"])
+        rec["provenance"] = PRE_FIX_P3_LABEL
+        anchors[alias] = rec
+    return raw, anchors
 
 
 def _unit_norm_h(h: torch.Tensor) -> torch.Tensor:
@@ -225,9 +287,26 @@ def verify_extended_zero_leakage(
     b2_tr = {_norm_hash(it.prompt) for t in b2.tasks for it in t.train}
     b2_te = {_norm_hash(it.prompt) for t in b2.tasks for it in t.test}
 
+    # Continuation-aware hashes (AUDIT F6): prompts alone miss verbatim repeated continuations.
+    b2_tr_items = [it for t in b2.tasks for it in t.train]
+    b2_te_items = [it for t in b2.tasks for it in t.test]
+    a_evo_items = [it for s in SKILL_NAMES for it in (ds.evo_v0[s] + ds.evo_v1[s])]
+    a_test_items = [it for s in SKILL_NAMES for it in (ds.test_std[s] + ds.test_para[s])]
+
+    def _cont_set(items: Sequence[Any]) -> set[str]:
+        return {_norm_hash(it.continuation) for it in items}
+
+    def _pair_set(items: Sequence[Any]) -> set[str]:
+        return {_pair_hash(it.prompt, it.continuation) for it in items}
+
     checks = [
         ("B2_train_vs_A_test_all", b2_tr & a_test_all),
         ("B2_train_vs_B2_test", b2_tr & b2_te),
+        ("B2_train_vs_B2_test_continuation", _cont_set(b2_tr_items) & _cont_set(b2_te_items)),
+        ("B2_train_vs_B2_test_pair", _pair_set(b2_tr_items) & _pair_set(b2_te_items)),
+        ("B2_train_vs_A_test_continuation", _cont_set(b2_tr_items) & _cont_set(a_test_items)),
+        ("A_evo_vs_A_test_continuation", _cont_set(a_evo_items) & _cont_set(a_test_items)),
+        ("A_evo_vs_A_test_pair", _pair_set(a_evo_items) & _pair_set(a_test_items)),
         ("Wiki_train_vs_Wiki_valtest", wiki_tr & wiki_vt),
         ("B2_dorm_vs_Wiki_valtest", {_norm_hash(t) for t in b2.dormancy_train_texts} & wiki_vt),
     ]
@@ -247,253 +326,10 @@ def verify_extended_zero_leakage(
 
 
 # ---------------------------------------------------------------------------
-# 1. Transient Windows oneDNN / BF16 lm_head Sanity-Retry Guard (Single & Multi-Layer)
+# 1. BF16 lm_head sanity guard: ``SafeTailEvaluator`` is imported from
+#    llm_efe_picbreeder.plasticity.dark_matter_audit (single shared implementation,
+#    no private copy here; supports force_consensus).
 # ---------------------------------------------------------------------------
-
-
-class SafeTailEvaluator:
-    """Wraps single-layer (L17) and multi-layer (L13+L17+L22) tail evals with 2-pass BF16 retry."""
-
-    def __init__(self, runner: CachedTailRunner) -> None:
-        self.runner = runner
-        self.stats: dict[str, Any] = {
-            "total_eval_calls": 0,
-            "triggered": 0,
-            "bf16_consensus_resolved": 0,
-            "fp32_lm_head_fallbacks": 0,
-            "events": [],
-        }
-
-    def snapshot_stats(self) -> dict[str, Any]:
-        return {
-            "total_eval_calls": int(self.stats["total_eval_calls"]),
-            "triggered": int(self.stats["triggered"]),
-            "bf16_consensus_resolved": int(self.stats["bf16_consensus_resolved"]),
-            "fp32_lm_head_fallbacks": int(self.stats["fp32_lm_head_fallbacks"]),
-            "events": list(self.stats["events"][:50]),
-        }
-
-    def _project_tail_hidden(
-        self,
-        tail_hidden: torch.Tensor,
-        cached_prefix: CachedPrefixBatch,
-        *,
-        last_k: int | None = None,
-        gather_valid_last_k: bool = False,
-        position_indices: torch.Tensor | None = None,
-        fp32_lm_head: bool = False,
-    ) -> TailForwardOutput:
-        r = self.runner
-        seq_len = int(tail_hidden.shape[1])
-        sliced_pos: torch.Tensor | None = None
-        sliced_mask: torch.Tensor | None = None
-        if position_indices is not None:
-            pos = position_indices.to(device=r.device, dtype=torch.long)
-            gather_idx = pos.unsqueeze(-1).expand(-1, -1, r.d_model)
-            h_for_head = torch.gather(tail_hidden, dim=1, index=gather_idx)
-            sliced_pos = pos
-        elif last_k is not None:
-            k = min(int(last_k), seq_len)
-            if gather_valid_last_k:
-                sliced_pos, sliced_mask = r._compute_valid_last_k_indices(cached_prefix, k)
-                gather_idx = sliced_pos.unsqueeze(-1).expand(-1, -1, r.d_model)
-                h_for_head = torch.gather(tail_hidden, dim=1, index=gather_idx)
-            else:
-                h_for_head = tail_hidden[:, -k:, :]
-        else:
-            h_for_head = tail_hidden
-
-        if fp32_lm_head:
-            normed = r._final_norm(h_for_head).float()
-            w_head = r.model.lm_head.weight.detach().float()
-            b_head = r.model.lm_head.bias.detach().float() if r.model.lm_head.bias is not None else None
-            logits = F.linear(normed, w_head, b_head)
-            if r.final_logit_softcapping is not None and float(r.final_logit_softcapping) > 0.0:
-                sc = float(r.final_logit_softcapping)
-                logits = torch.tanh(logits / sc) * sc
-        else:
-            logits = r.project_logits(h_for_head)
-
-        return TailForwardOutput(
-            logits=logits,
-            deeper_hidden=None,
-            sliced_positions=sliced_pos,
-            sliced_mask=sliced_mask,
-        )
-
-    def _run_tail_once(
-        self,
-        h_start: torch.Tensor,
-        cached_prefix: CachedPrefixBatch,
-        *,
-        layer_grafts: dict[int, nn.Module] | None = None,
-        last_k: int | None = None,
-        gather_valid_last_k: bool = False,
-        position_indices: torch.Tensor | None = None,
-        fp32_lm_head: bool = False,
-    ) -> TailForwardOutput:
-        r = self.runner
-        if layer_grafts is None:
-            h_in = h_start.to(device=r.device, dtype=r.dtype)
-            tail_hidden, _ = r._run_layers(
-                h_in, r.num_prefix_layers, r.num_layers, cached_prefix.tail_ctx
-            )
-            return self._project_tail_hidden(
-                tail_hidden,
-                cached_prefix,
-                last_k=last_k,
-                gather_valid_last_k=gather_valid_last_k,
-                position_indices=position_indices,
-                fp32_lm_head=fp32_lm_head,
-            )
-
-        # Multi-layer piecewise execution starting from resid_post of L13
-        cm = cached_prefix.content_mask
-        h = h_start.to(device=r.device, dtype=r.dtype)
-        if 13 in layer_grafts:
-            h = layer_grafts[13](h, cm)
-        h, _ = r._run_layers(h, 14, 18, cached_prefix.tail_ctx)
-        if 17 in layer_grafts:
-            h = layer_grafts[17](h, cm)
-        h, _ = r._run_layers(h, 18, 23, cached_prefix.tail_ctx)
-        if 22 in layer_grafts:
-            h = layer_grafts[22](h, cm)
-        tail_hidden, _ = r._run_layers(h, 23, r.num_layers, cached_prefix.tail_ctx)
-        return self._project_tail_hidden(
-            tail_hidden,
-            cached_prefix,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            fp32_lm_head=fp32_lm_head,
-        )
-
-    def _check_anomaly(
-        self,
-        logits: torch.Tensor,
-        *,
-        strict_kl_guard: bool,
-        base_logits: torch.Tensor | None,
-        target_ids: torch.Tensor | None,
-        valid_mask: torch.Tensor | None,
-        kl_mask: torch.Tensor | None,
-    ) -> str | None:
-        lg = logits.detach().float()
-        if not bool(torch.isfinite(lg).all().item()):
-            return "non_finite_logits"
-        if base_logits is not None and target_ids is not None and valid_mask is not None:
-            cm = compute_continuation_metrics(base_logits, lg, target_ids, valid_mask)
-            max_abs_lift = float(cm["per_prompt_lift"].abs().max().item())
-            mean_abs_lift = abs(float(cm["mean_logprob_lift"]))
-            thresh = 25.0
-            if max_abs_lift > thresh or mean_abs_lift > thresh:
-                return f"lift_outlier(mean={mean_abs_lift:.3f},max={max_abs_lift:.3f})"
-        elif base_logits is not None and kl_mask is not None:
-            kd = compute_kl_divergence(base_logits, lg, kl_mask)
-            kl_thresh = 2.0 if strict_kl_guard else 25.0
-            max_kl_thresh = 10.0 if strict_kl_guard else 50.0
-            if float(kd["mean_kl"]) > kl_thresh or float(kd["max_kl"]) > max_kl_thresh:
-                return f"kl_outlier(mean={kd['mean_kl']:.3f},max={kd['max_kl']:.3f})"
-        return None
-
-    @torch.no_grad()
-    def forward_tail_safe(
-        self,
-        h_start: torch.Tensor,
-        cached_prefix: CachedPrefixBatch,
-        *,
-        layer_grafts: dict[int, nn.Module] | None = None,
-        last_k: int | None = None,
-        gather_valid_last_k: bool = False,
-        position_indices: torch.Tensor | None = None,
-        strict_kl_guard: bool = True,
-        base_logits: torch.Tensor | None = None,
-        target_ids: torch.Tensor | None = None,
-        valid_mask: torch.Tensor | None = None,
-        kl_mask: torch.Tensor | None = None,
-        tag: str = "",
-    ) -> TailForwardOutput:
-        self.stats["total_eval_calls"] += 1
-        out = self._run_tail_once(
-            h_start,
-            cached_prefix,
-            layer_grafts=layer_grafts,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            fp32_lm_head=False,
-        )
-        reason = self._check_anomaly(
-            out.logits,
-            strict_kl_guard=strict_kl_guard,
-            base_logits=base_logits,
-            target_ids=target_ids,
-            valid_mask=valid_mask,
-            kl_mask=kl_mask,
-        )
-        if reason is None:
-            return out
-
-        self.stats["triggered"] += 1
-        p1 = self._run_tail_once(
-            h_start,
-            cached_prefix,
-            layer_grafts=layer_grafts,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            fp32_lm_head=False,
-        )
-        p2 = self._run_tail_once(
-            h_start,
-            cached_prefix,
-            layer_grafts=layer_grafts,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            fp32_lm_head=False,
-        )
-        p1_fin = bool(torch.isfinite(p1.logits).all().item())
-        p2_fin = bool(torch.isfinite(p2.logits).all().item())
-        diff_12 = (
-            float((p1.logits.float() - p2.logits.float()).abs().max().item())
-            if (p1_fin and p2_fin)
-            else float("inf")
-        )
-        r1 = self._check_anomaly(
-            p1.logits,
-            strict_kl_guard=strict_kl_guard,
-            base_logits=base_logits,
-            target_ids=target_ids,
-            valid_mask=valid_mask,
-            kl_mask=kl_mask,
-        )
-        if p1_fin and p2_fin and diff_12 <= 1e-3 and r1 is None:
-            self.stats["bf16_consensus_resolved"] += 1
-            self.stats["events"].append(
-                {"tag": tag, "reason": reason, "resolution": "bf16_2pass_consensus", "diff_12": diff_12}
-            )
-            return p1
-
-        self.stats["fp32_lm_head_fallbacks"] += 1
-        out_fp32 = self._run_tail_once(
-            h_start,
-            cached_prefix,
-            layer_grafts=layer_grafts,
-            last_k=last_k,
-            gather_valid_last_k=gather_valid_last_k,
-            position_indices=position_indices,
-            fp32_lm_head=True,
-        )
-        self.stats["events"].append(
-            {
-                "tag": tag,
-                "reason": reason,
-                "resolution": "fp32_lm_head_fallback",
-                "diff_12": diff_12 if math.isfinite(diff_12) else -1.0,
-            }
-        )
-        return out_fp32
 
 
 # ---------------------------------------------------------------------------
@@ -1170,7 +1006,7 @@ class SharedBankPlasticityRouter(nn.Module):
         self.d_out = self.n_tasks * self.atoms_per_task
 
         self.register_buffer("mu_off", bg.mu_off.detach().clone())
-        # Dynamic slot buffers (populated sequentially as tasks T_1..T_6 arrive — ZERO future leak!)
+        # Dynamic slot buffers (populated sequentially as tasks T_1..T_6 arrive - ZERO future leak!)
         self.register_buffer("slot_populated", torch.zeros((self.n_tasks,), dtype=torch.bool))
         self.register_buffer("slot_keys", torch.zeros((self.n_tasks, self.d_model), dtype=torch.float32))
         self.register_buffer("slot_taus", torch.ones((self.n_tasks,), dtype=torch.float32) * 1e6)
@@ -1374,6 +1210,40 @@ class SharedBankPlasticityRouter(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+_DM_M_VALUES: tuple[int, ...] = (8, 16, 64, 256)
+
+
+def _legacy_dark_matter_stats(shared: dict[str, Any]) -> dict[str, Any]:
+    """Map the shared audit output onto the key schema this script's report/synthesis use."""
+    by_m = shared["by_m"]
+    cos = {m: float(by_m[str(m)]["cos_psi"]) for m in _DM_M_VALUES}
+    active_cos = float(shared["active_sae_cos_psi"])
+    st: dict[str, Any] = {
+        "mean_rel_edit_norm": float(shared["mean_rel_edit_norm"]),
+        "proj_frac_m8": cos[8],
+        "proj_frac_m16": cos[16],
+        "proj_frac_m64": cos[64],
+        "proj_frac_m256": cos[256],
+        "dark_matter_outside_m64": float(1.0 - cos[64]),
+        "dark_matter_outside_m256": float(1.0 - cos[256]),
+        "proj_frac_active_sae_support": active_cos,
+        "dark_matter_outside_active_sae": float(1.0 - active_cos),
+        "sae_delta_recon_ratio": float(shared["sae_delta_recon_ratio"]),
+        "sae_dark_matter_ratio_base": float(shared["engels_dm_ratio_base"]),
+        "sae_dark_matter_ratio_grafted": float(shared["engels_dm_ratio_grafted"]),
+        "sae_dark_matter_delta": float(shared["engels_dm_ratio_delta"]),
+    }
+    # Pass through any null-baseline / excess-over-null fields the shared audit provides (AUDIT F3).
+    for m in _DM_M_VALUES:
+        for k, v in by_m[str(m)].items():
+            if k.startswith(("null_", "excess_")):
+                st[f"m{m}_{k}"] = v
+    for k, v in shared.items():
+        if k.startswith(("null_", "excess_", "active_sae_null", "active_sae_excess")):
+            st[k] = v
+    return st
+
+
 @torch.no_grad()
 def compute_dark_matter_audit(
     sae_by_layer: dict[int, PureTorchSAE],
@@ -1381,101 +1251,40 @@ def compute_dark_matter_audit(
     banks_by_layer: dict[int, ModularTriggerGraftBank],
     task_test_packs: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Measure exact SAE projection fractions & Engels-2024 dark-matter shift on winning edits."""
+    """Adapter over the SHARED ``plasticity.dark_matter_audit.compute_dark_matter_audit``.
+
+    Collects, per layer, the prediction-position residuals and the bank edit deltas for each task
+    test pack, then delegates the SVD rank-revealing decomposition, the active-SAE-support
+    projection and the Engels dark-matter ratios to the shared implementation (no private QR copy).
+    """
     per_layer_stats: dict[str, Any] = {}
     for l_idx, bank in banks_by_layer.items():
-        sae = sae_by_layer[l_idx]
-        assert sae.W_dec is not None
-        w_dec_unit = F.normalize(sae.W_dec.detach().cpu().float(), p=2, dim=-1, eps=1e-12)
-
-        m_fracs: dict[int, list[float]] = {8: [], 16: [], 64: [], 256: []}
-        active_supp_fracs: list[float] = []
-        delta_recon_fracs: list[float] = []
-        dm_base_list: list[float] = []
-        dm_graft_list: list[float] = []
-        rel_norm_list: list[float] = []
-
+        h_by_task: list[torch.Tensor] = []
+        dh_by_task: list[torch.Tensor] = []
+        atoms_by_task: list[dict[int, torch.Tensor]] = []
         for t_i, pack in enumerate(task_test_packs):
             c: CachedPrefixBatch = pack["cache"]
             h_l = pack["h_layers"][l_idx]
             dh = bank.forward_delta(h_l, c.content_mask).float()
-            # Focus on prediction positions pp where pv is True (where the edit drives target logits!)
+            # Prediction positions pp where pv is True (where the edit drives target logits).
             pp, pv = pack["pp"], pack["pv"]
             d = int(h_l.shape[-1])
-            h_pp = torch.gather(h_l.float(), 1, pp.unsqueeze(-1).expand(-1, -1, d))[pv]
-            dh_pp = torch.gather(dh, 1, pp.unsqueeze(-1).expand(-1, -1, d))[pv]
+            gather_idx = pp.unsqueeze(-1).expand(-1, -1, d)
+            h_pp = torch.gather(h_l.float(), 1, gather_idx)[pv]
+            dh_pp = torch.gather(dh, 1, gather_idx)[pv]
+            h_by_task.append(h_pp.detach().cpu())
+            dh_by_task.append(dh_pp.detach().cpu())
+            atoms_by_task.append({int(m): recruited_atoms_by_layer[l_idx][t_i][m] for m in _DM_M_VALUES})
+        shared = _shared_compute_dark_matter_audit(
+            sae_by_layer[l_idx],
+            atoms_by_task,
+            h_by_task,
+            dh_by_task,
+            m_values=_DM_M_VALUES,
+        )
+        per_layer_stats[f"L{l_idx}"] = _legacy_dark_matter_stats(shared)
 
-            norms = dh_pp.norm(dim=-1)
-            active = norms > 1e-6
-            if not bool(active.any().item()):
-                continue
-            h_act = h_pp[active]
-            dh_act = dh_pp[active]
-            n_act = norms[active]
-            rel_norm_list.append(float((n_act / (h_act.norm(dim=-1) + 1e-8)).mean().item()))
-
-            # 1. Exact orthogonal projection onto top-m task-recruited SAE atoms (m in 8, 16, 64, 256)
-            for m_val in (8, 16, 64, 256):
-                atoms_m = recruited_atoms_by_layer[l_idx][t_i][m_val]  # (m, d)
-                q_m, _ = torch.linalg.qr(atoms_m.float().T, mode="reduced")  # (d, r_m)
-                proj_m = (dh_act @ q_m) @ q_m.T
-                frac_m = float((proj_m.norm(dim=-1) / n_act).mean().item())
-                m_fracs[m_val].append(frac_m)
-
-            # 2. Projection onto the locally active 16k SAE feature support firing on h_act (2 SAE passes total!)
-            acts_base, h_hat_base = sae.reconstruct(h_act)
-            acts_base = acts_base.float().cpu()
-            h_hat_base_cpu = h_hat_base.float().cpu()
-            _, h_hat_graft = sae.reconstruct(h_act + dh_act)
-            h_hat_graft_cpu = h_hat_graft.float().cpu()
-            d_recon = (h_hat_graft_cpu - h_hat_base_cpu).norm(dim=-1)
-            delta_recon_fracs.append(float((d_recon / n_act).mean().item()))
-
-            h_in_b = sae.preprocess_input(h_act).float().cpu()
-            h_in_g = sae.preprocess_input(h_act + dh_act).float().cpu()
-            dm_b = (h_in_b - h_hat_base_cpu).norm(dim=-1) / h_in_b.norm(dim=-1).clamp_min(1e-8)
-            dm_g = (h_in_g - h_hat_graft_cpu).norm(dim=-1) / h_in_g.norm(dim=-1).clamp_min(1e-8)
-            dm_base_list.append(float(dm_b.mean().item()))
-            dm_graft_list.append(float(dm_g.mean().item()))
-
-            # Per-token active SAE support projection (sample up to 32 tokens per task for fast QR)
-            n_sub = min(32, int(h_act.shape[0]))
-            tok_supp_f: list[float] = []
-            for j in range(n_sub):
-                nz = torch.nonzero(acts_base[j] > 0.0, as_tuple=False).reshape(-1)
-                if int(nz.numel()) == 0:
-                    tok_supp_f.append(0.0)
-                    continue
-                if int(nz.numel()) > 128:
-                    vals = acts_base[j].index_select(0, nz)
-                    nz = nz[torch.topk(vals, k=128).indices]
-                sub_d = w_dec_unit.index_select(0, nz)
-                q_s, _ = torch.linalg.qr(sub_d.T, mode="reduced")
-                dv = dh_act[j]
-                p_s = q_s @ (q_s.T @ dv)
-                tok_supp_f.append(float(p_s.norm().item() / max(1e-8, float(dv.norm().item()))))
-            active_supp_fracs.append(float(sum(tok_supp_f) / max(1, len(tok_supp_f))))
-
-        def _avg(xs: list[float]) -> float:
-            return float(sum(xs) / max(1, len(xs)))
-
-        per_layer_stats[f"L{l_idx}"] = {
-            "mean_rel_edit_norm": _avg(rel_norm_list),
-            "proj_frac_m8": _avg(m_fracs[8]),
-            "proj_frac_m16": _avg(m_fracs[16]),
-            "proj_frac_m64": _avg(m_fracs[64]),
-            "proj_frac_m256": _avg(m_fracs[256]),
-            "dark_matter_outside_m64": float(1.0 - _avg(m_fracs[64])),
-            "dark_matter_outside_m256": float(1.0 - _avg(m_fracs[256])),
-            "proj_frac_active_sae_support": _avg(active_supp_fracs),
-            "dark_matter_outside_active_sae": float(1.0 - _avg(active_supp_fracs)),
-            "sae_delta_recon_ratio": _avg(delta_recon_fracs),
-            "sae_dark_matter_ratio_base": _avg(dm_base_list),
-            "sae_dark_matter_ratio_grafted": _avg(dm_graft_list),
-            "sae_dark_matter_delta": float(_avg(dm_graft_list) - _avg(dm_base_list)),
-        }
-
-    # Summarize primary layer (L17 if present, else mean across layers)
+    # Summarize primary layer (L17 if present, else first layer)
     primary = per_layer_stats["L17"] if "L17" in per_layer_stats else next(iter(per_layer_stats.values()))
     return {"primary": primary, "by_layer": per_layer_stats}
 
@@ -2431,7 +2240,7 @@ def make_diagnostic_figure(
 
     ax_a.plot(rhos, [100 * x for x in ufr_t1], "o-", color="#1b9e77", lw=2.2, ms=6.5, label="Sparse-DAG UFR (K=8, L17)")
     ax_a.plot(rhos, [100 * x for x in mlp_t1], "s-", color="#d95f02", lw=2.2, ms=6.5, label="Dense MLP 1216 (K=8, L17)")
-    ax_a.axhline(100 * anchors["p3_loreft_r4"]["avg_current_top1_t1_t6"], color="#7570b3", ls="--", lw=1.4, label="P3 LoReFT-r4 (54.4%)")
+    ax_a.axhline(100 * anchors["p3_loreft_r4"]["avg_current_top1_t1_t6"], color="#7570b3", ls="--", lw=1.4, label=f"P3 LoReFT-r4 ({100 * anchors['p3_loreft_r4']['avg_current_top1_t1_t6']:.1f}%, {PRE_FIX_P3_LABEL})")
     ax_a.axhline(70.0, color="#444444", ls=":", lw=1.4, label="Target Plasticity Floor (70%)")
     ax_a.set_xscale("log")
     ax_a.set_xticks(rhos)
@@ -2465,8 +2274,8 @@ def make_diagnostic_figure(
     w = 0.38
     bars1 = ax_b.bar(x_pos - w / 2, cur_vals, width=w, color=cols, edgecolor="#222222", lw=0.7, label="Cur Top-1 (T1..T6)")
     bars2 = ax_b.bar(x_pos + w / 2, fin_vals, width=w, color=cols, alpha=0.50, edgecolor="#222222", lw=0.7, hatch="//", label="Final Step-T6 Top-1")
-    ax_b.axhline(100 * anchors["p3_continual_olora_qv"]["avg_current_top1_t1_t6"], color="#386cb0", ls="--", lw=1.2, label="O-LoRA CurT1 (80.5%)")
-    ax_b.axhline(100 * anchors["p3_continual_lora_qv"]["final_avg_top1_t1_t6"], color="#e41a1c", ls=":", lw=1.3, label="LoRA FinalT1 (51.7%)")
+    ax_b.axhline(100 * anchors["p3_continual_olora_qv"]["avg_current_top1_t1_t6"], color="#386cb0", ls="--", lw=1.2, label=f"O-LoRA CurT1 ({100 * anchors['p3_continual_olora_qv']['avg_current_top1_t1_t6']:.1f}%, pre-fix ref)")
+    ax_b.axhline(100 * anchors["p3_continual_lora_qv"]["final_avg_top1_t1_t6"], color="#e41a1c", ls=":", lw=1.3, label=f"LoRA FinalT1 ({100 * anchors['p3_continual_lora_qv']['final_avg_top1_t1_t6']:.1f}%, pre-fix ref)")
     ax_b.set_xticks(x_pos)
     ax_b.set_xticklabels([lbl for lbl, _, _ in b_entries], fontsize=7.8)
     ax_b.set_ylim(0, 108)
@@ -2652,6 +2461,12 @@ def write_markdown_report(
     synth = summary["synthesis"]
 
     lines: list[str] = [
+        f"## {SUPERSEDED_TITLE}",
+        "",
+        f"> **{SUPERSEDED_TITLE}.** {SUPERSEDED_BODY}",
+        "",
+        "---",
+        "",
         "# Paper 4 Plasticity Frontier and SAE Dark-Matter Diagnostic Report (Gemma-3-1B, Seed 42)",
         "",
         f"- **Timestamp (UTC):** `{summary['timestamp_utc']}`",
@@ -2670,7 +2485,7 @@ def write_markdown_report(
         f"- **Best Trigger-Gated Free-Residual Arm:** `{synth['best_free_arm']}` (`CurT1={synth['best_free_cur_top1']:.3f}`, `FinalT1={synth['best_free_final_top1']:.3f}`, `BWT={synth['best_free_bwt']:+.4f}`, `FgtKL={synth['best_free_fgt_kl']:.5f}`, `WikiKL={synth['best_free_wiki_kl']:.5f}`, `maxPPL={synth['best_free_max_ppl']:.4f}x`)",
         f"- **High-Plasticity UFR Modularity Test (Lever 2b):** {synth['ufr_separation_summary']}",
         "",
-        "## Table 1. Full 3-Lever Continual Diagnostic Results vs. Paper 3 Seed-42 Anchors (`T1..T6`)",
+        f"## Table 1. Full 3-Lever Continual Diagnostic Results vs. Paper 3 Seed-42 Anchors (`T1..T6`; `P3_ref` rows are {PRE_FIX_P3_LABEL})",
         "",
         "| Block | Arm | Active Params | Cur Top-1 | Final Top-1 | Cur Lift | `BWT` Top-1 | Forget KL | `T6` `WikiKL` | Max `Wiki` PPL | `T6` Int-32 | Orth Leak | Rel `||dh||/||h||` |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -2679,7 +2494,7 @@ def write_markdown_report(
     for k, _, _ in P3_ANCHOR_ARMS:
         s = anchors[k]
         lines.append(
-            f"| `P3_ref` | `{k}` | `{int(s['active_params'])}` | `{s['avg_current_top1_t1_t6']:.3f}` | "
+            f"| `P3_ref` (pre-fix, unverified) | `{k}` | `{int(s['active_params'])}` | `{s['avg_current_top1_t1_t6']:.3f}` | "
             f"`{s['final_avg_top1_t1_t6']:.3f}` | `{s['avg_current_lift_t1_t6']:+.3f}` | "
             f"`{s['final_bwt_top1_t0_t5']:+.4f}` | `{s['final_forget_kl_t0_t5']:.5f}` | "
             f"`{s['t6_wiki_kl']:.5f}` | `{s['max_wiki_ppl_ratio']:.4f}x` | `{s['t6_integrity_acc']:.3f}` | "
@@ -2789,13 +2604,23 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--num-threads", type=int, default=8)
     ap.add_argument("--steps-per-task", type=int, default=50)
     ap.add_argument("--gen-max-new-tokens", type=int, default=48)
-    ap.add_argument("--resume", action="store_true", help="Reuse cached per-arm JSON checkpoints")
+    ap.add_argument("--resume", action="store_true", help="Reuse cached per-arm JSON checkpoints (fingerprint-verified)")
+    ap.add_argument(
+        "--allow-pre-fix-p3-reference",
+        action="store_true",
+        help=f"Required to read the Paper 3 Suite B seed-42 JSON ({PRE_FIX_P3_LABEL}).",
+    )
     return ap.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     t_grand = time.perf_counter()
+    if not args.allow_pre_fix_p3_reference:
+        raise SystemExit(
+            f"{SUPERSEDED_TITLE}: {SUPERSEDED_BODY} This script reads the Paper 3 Suite B seed-42 JSON "
+            f"({PRE_FIX_P3_LABEL}); pass --allow-pre-fix-p3-reference to run it anyway."
+        )
 
     torch.set_num_threads(int(args.num_threads))
     try:
@@ -2818,11 +2643,17 @@ def main() -> None:
     ufr_genome = deserialize_genome(ck42["ufr_efe_graft"]["genome"])
     rho_cal = float(ck42["rho_cal"])
 
-    with open(P3_SEED42_RUN_PATH, "r", encoding="utf-8") as f:
-        p3_s42 = json.load(f)
-    anchors: dict[str, dict[str, Any]] = {}
-    for alias, raw_key, _ in P3_ANCHOR_ARMS:
-        anchors[alias] = dict(p3_s42["suite_b2"]["arms"][raw_key]["summary"])
+    p3_s42, anchors = load_pre_fix_p3_reference(P3_SEED42_RUN_PATH)
+    run_fp = compute_run_fingerprint(
+        {
+            "steps_per_task": int(args.steps_per_task),
+            "gen_max_new_tokens": int(args.gen_max_new_tokens),
+            "multilayer_sites": list(MULTILAYER_SITES),
+            "script_sha256": _file_sha256(Path(__file__)),
+            "p3_reference_sha256": _file_sha256(P3_SEED42_RUN_PATH),
+        },
+        SEED,
+    )
 
     # 2. Build exact Paper 3 datasets and verify SHA-256 zero-leakage
     ds = build_suite_a_dataset(seed=SEED, use_wikitext=True)
@@ -3046,6 +2877,9 @@ def main() -> None:
             return None
         with open(p, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if not fingerprint_matches(data, run_fp):
+            print(f"  [RESUME] Recomputing {arm_name} (config/seed fingerprint mismatch or missing in {_repo_rel_posix(p)})")
+            return None
         if arm_name in selected_gen_set and "generation_samples" not in data:
             print(f"  [RESUME] Recomputing {arm_name} (missing cached generation_samples in {_repo_rel_posix(p)})")
             return None
@@ -3066,6 +2900,7 @@ def main() -> None:
             t_ga = time.perf_counter()
             data["generation_samples"] = _generate_for_arm(single_m, ml_m)
             print(f"  [Gen-T6] {arm_name:<28s} generated 16x48 tokens in {time.perf_counter()-t_ga:.1f}s")
+        data["run_fingerprint"] = run_fp
         _atomic_write_json(arms_dir / f"{arm_name}.json", data)
         diag_arms[arm_name] = data
 
@@ -3476,7 +3311,29 @@ def main() -> None:
     del runner, safe_eval, sae_by_layer, live_gen_handles
     gc.collect()
 
-    cross_family = run_step6_cross_family_audit(gen_record, ds, num_threads=int(args.num_threads))
+    audit_fp = compute_run_fingerprint(
+        {
+            "run": run_fp,
+            "on_prompts": gen_on_prompts,
+            "off_prompts": gen_off_prompts,
+            "samples": gen_samples,
+        },
+        SEED,
+        version=DIAG_FINGERPRINT_VERSION + "_blind_audit",
+    )
+    blind_audit_path = OUT_DIR / "cross_family_blind_audit.json"
+    cross_family: dict[str, Any] | None = None
+    if args.resume and blind_audit_path.exists():
+        with open(blind_audit_path, "r", encoding="utf-8") as f:
+            cached_audit = json.load(f)
+        if fingerprint_matches(cached_audit, audit_fp):
+            cross_family = cached_audit["audit"]
+            print(f"  [RESUME] Loaded cached blind audit from {_repo_rel_posix(blind_audit_path)}")
+        else:
+            print("  [RESUME] Recomputing blind audit (generation/config fingerprint mismatch or missing)")
+    if cross_family is None:
+        cross_family = run_step6_cross_family_audit(gen_record, ds, num_threads=int(args.num_threads))
+        _atomic_write_json(blind_audit_path, {"run_fingerprint": audit_fp, "audit": cross_family})
     print(f"[P4 Diag] Cross-family Pythia-160M & GPT-2 audit done in {cross_family['audit_wall_time_s']:.1f}s")
 
     # =========================================================================
@@ -3535,7 +3392,7 @@ def main() -> None:
     ml_kv_r4 = diag_arms["l3b_multilayer_kv_r4"]["summary"]["avg_current_top1_t1_t6"]
 
     synthesis = {
-        "recommendation": recommendation,
+        "recommendation": f"{recommendation} [{SUPERSEDED_TITLE}: do not use for claims]",
         "sae_clears_target_frontier": bool(sae_hits_70),
         "free_clears_target_frontier": bool(free_hits_70),
         "best_sae_arm": best_sae_arm,
@@ -3563,7 +3420,7 @@ def main() -> None:
             f"lying outside the top-256 task SAE atoms ({dm_r4['dark_matter_outside_active_sae']:.1%} outside active SAE support)."
         ),
         "lever1_finding": (
-            f"Fixed K=8 atoms with 16D whitening saturate well below LoReFT-r4 (0.544) even at rho=2.0 "
+            f"Fixed K=8 atoms with 16D whitening saturate below LoReFT-r4 ({anchors['p3_loreft_r4']['avg_current_top1_t1_t6']:.3f}, {PRE_FIX_P3_LABEL}) even at rho=2.0 "
             f"(peak CurT1 = {l1_best_ufr:.3f} for Sparse-DAG UFR, {l1_best_mlp:.3f} for Dense MLP 1216). "
             f"Thus Paper 3's 25.5% ceiling was not merely a tight 0.0382 radius cap; fixed K=8 atoms and 16D read bottleneck both bind tightly."
         ),
@@ -3586,7 +3443,8 @@ def main() -> None:
             f"At matched trigger dormancy, unconstrained residual writes reached CurT1={kv_r1:.3f} (L17 r1), {kv_r4:.3f} (L17 r4), "
             f"{ml_kv_r1:.3f} (L13+L17+L22 r1), and {ml_kv_r4:.3f} (L13+L17+L22 r4), demonstrating both a quantifiable SAE dark-matter efficiency gap "
             f"({dm_r4['proj_frac_m64']:.1%} of L17 r4 edit norm lies in top-64 SAE atoms, {dm_r4['proj_frac_m256']:.1%} in top-256) "
-            f"and a Pareto-dominant continual frontier over 8-layer LoRA (CurT1=0.858, FinalT1=0.517, FgtKL=2.573) and O-LoRA (CurT1=0.805, FinalT1=0.447, FgtKL=1.805)."
+            f"and a frontier relative to 8-layer LoRA (CurT1={anchors['p3_continual_lora_qv']['avg_current_top1_t1_t6']:.3f}, FinalT1={anchors['p3_continual_lora_qv']['final_avg_top1_t1_t6']:.3f}, FgtKL={anchors['p3_continual_lora_qv']['final_forget_kl_t0_t5']:.3f}) "
+            f"and O-LoRA (CurT1={anchors['p3_continual_olora_qv']['avg_current_top1_t1_t6']:.3f}, FinalT1={anchors['p3_continual_olora_qv']['final_avg_top1_t1_t6']:.3f}, FgtKL={anchors['p3_continual_olora_qv']['final_forget_kl_t0_t5']:.3f}); these baselines are {PRE_FIX_P3_LABEL}."
         ),
     }
 
@@ -3599,6 +3457,9 @@ def main() -> None:
     total_wall = float(time.perf_counter() - t_grand)
     summary_payload: dict[str, Any] = {
         "experiment": "p4_plasticity_diag_gemma3_1b_seed42",
+        "status": SUPERSEDED_TITLE,
+        "status_note": SUPERSEDED_BODY,
+        "run_fingerprint": run_fp,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "model_id": "google/gemma-3-1b-pt",
         "seed": SEED,
@@ -3626,7 +3487,7 @@ def main() -> None:
     _atomic_write_json(summary_json_path, summary_payload)
     write_markdown_report(summary_payload, report_md_path)
 
-    scan_paths = [summary_json_path, csv_path, report_md_path] + list(arms_dir.glob("*.json"))
+    scan_paths = [summary_json_path, csv_path, report_md_path, blind_audit_path] + list(arms_dir.glob("*.json"))
     leak_audit = audit_zero_leaks(scan_paths)
     summary_payload["privacy_zero_leak_audit"] = leak_audit
     _atomic_write_json(summary_json_path, summary_payload)

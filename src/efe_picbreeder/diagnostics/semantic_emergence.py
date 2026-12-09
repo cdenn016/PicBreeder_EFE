@@ -245,7 +245,7 @@ class SemanticScoreBatch:
         return {
             "count": n,
             "mean_margin": float(margin.mean().item()),
-            "median_margin": float(margin.median().item()),
+            "median_margin": float(margin.quantile(0.5).item()),
             "max_margin": float(margin.max().item()),
             "positive_margin_frac": float(pos_mask.float().mean().item()),
             "mean_skull_sim": float(skull.mean().item()),
