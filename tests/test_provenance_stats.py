@@ -165,3 +165,21 @@ def test_lift_over_base_flags_an_arm_that_did_not_move() -> None:
     moved = st.lift_over_base([0.40, 0.38, 0.41, 0.39, 0.42], [0.22, 0.23, 0.22, 0.24, 0.22])
     assert moved["seeds_above_base"] == 5 and moved["p_two_sided"] == pytest.approx(0.0625)
     assert moved["ci_low"] > 0.0
+
+
+def test_late_revisit_rate_single_space_counts_only_old_near_duplicates() -> None:
+    import torch
+
+    from efe_picbreeder.diagnostics.metrics import late_revisit_rate_single_space
+
+    e = torch.eye(6)
+    # gen 0: e0, e1. gen 5: e0 again (revisit of a gen-0 winner) and e2 (new). gen 6: e2 (gap 1 only), e3.
+    embs = torch.stack([e[0], e[1], e[0], e[2], e[2], e[3]])
+    gens = [0, 0, 5, 5, 6, 6]
+    # start_gen=5, gap=5: gen 5 -> 1 of 2 revisits; gen 6 -> archive older than gen 1 is {e0, e1}, 0 of 2.
+    assert late_revisit_rate_single_space(embs, gens, start_gen=5, min_gen_gap=5) == pytest.approx(0.25)
+    # gap=1: gen 6 now sees gen-5 e2, so 1 of 2 there as well.
+    assert late_revisit_rate_single_space(embs, gens, start_gen=5, min_gen_gap=1) == pytest.approx(0.5)
+    assert late_revisit_rate_single_space(embs, gens, start_gen=50, min_gen_gap=5) == 0.0
+    with pytest.raises(ValueError):
+        late_revisit_rate_single_space(embs, gens[:-1])

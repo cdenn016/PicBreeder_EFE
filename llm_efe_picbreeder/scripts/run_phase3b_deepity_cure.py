@@ -65,6 +65,7 @@ from llm_efe_picbreeder.diagnostics.compositional_ufr import (
 )
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     compute_diversity_suite,
+    count_distinct_text_clusters,
     exact_sign_flip_pvalue,
     lag_revisit_rate,
     multi_view_fp_report,
@@ -1062,6 +1063,15 @@ class UniformPhase3BAuditor:
             "num_archive_elites_raw": int(run_res.archive.total_niche_elites),
             "valid_niches_v2_tight42": len(niches_v2_t) if used_archive else 0,
             "valid_niches_v5_tight42": len(niches_v5_t) if used_archive else 0,
+            # Distinct texts among the valid elites (near-duplicates merged at word-Jaccard >= 0.7):
+            # the label-based niche count above counts one sentence filed under several concepts repeatedly.
+            "valid_text_clusters_v5_tight42": (
+                count_distinct_text_clusters(
+                    [eval_texts[i] for i in range(n_el) if bool(valid_v5_t[i].item())]
+                )
+                if used_archive
+                else 0
+            ),
             "valid_niches_v5_loose65": len(niches_v5_l),
             "archive_yield_v5_tight42_pct": float(valid_v5_t.float().mean().item() * 100.0) if (used_archive and n_el) else 0.0,
             "eval_yield_v5_tight42_pct": eval_yield_v5_tight_pct,

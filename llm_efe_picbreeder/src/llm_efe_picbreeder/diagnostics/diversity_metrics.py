@@ -262,6 +262,27 @@ def semantic_entropy(
 # ---------------------------------------------------------------------------
 
 
+def count_distinct_text_clusters(texts: Sequence[str], *, jaccard_threshold: float = 0.7) -> int:
+    r"""Number of distinct texts after merging near-duplicates by word-set Jaccard similarity.
+
+    Texts are lower-cased and reduced to their sets of alphanumeric words. A text joins the first
+    existing cluster whose representative $A$ satisfies $|A \cap B| / |A \cup B| \ge$
+    ``jaccard_threshold``; otherwise it starts a new cluster (greedy, in input order). Counting
+    archive niches by SAE concept label alone reports near-identical sentences filed under
+    different labels as different niches; this count does not.
+    """
+    reps: list[frozenset[str]] = []
+    for t in texts:
+        words = frozenset(w for w in "".join(c.lower() if c.isalnum() else " " for c in str(t)).split())
+        for r in reps:
+            union = len(r | words)
+            if (len(r & words) / union if union else 1.0) >= float(jaccard_threshold):
+                break
+        else:
+            reps.append(words)
+    return len(reps)
+
+
 @torch.no_grad()
 def lag_revisit_rate(
     history_embeddings: Sequence[torch.Tensor] | torch.Tensor,

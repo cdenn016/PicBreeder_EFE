@@ -97,6 +97,7 @@ from efe_picbreeder.stats import sign_flip_pvalues
 from efe_picbreeder.diagnostics.metrics import (
     effective_rank,
     koleo_entropy,
+    late_revisit_rate_single_space,
     mean_pairwise_cosine_distance,
 )
 from efe_picbreeder.diagnostics.semantic_emergence import (
@@ -760,8 +761,13 @@ def run_single_regime(
         "clip_archive_koleo": koleo_entropy(all_clip),
         "dinov2_pairwise_cos_dist": mean_pairwise_cosine_distance(all_dino),
         "clip_pairwise_cos_dist": mean_pairwise_cosine_distance(all_clip),
+        # Native rate: measured in this regime's own observer space, so NOT comparable across regimes.
         "mean_revisit_rate_late": float(
             sum(c["revisit_rate"] for c in gen_curves[20:]) / max(1, len(gen_curves[20:]))
+        ),
+        # C7: the same quantity in one common space (DINOv2) for every regime; use this for comparisons.
+        "uniform_dinov2_revisit_rate_late": late_revisit_rate_single_space(
+            all_dino, winner_gens, start_gen=20, min_gen_gap=20, cos_threshold=0.95
         ),
         "final_pop_mean_nodes": last_curve["pop_mean_nodes"],
         "final_pop_max_nodes": last_curve["pop_max_nodes"],
@@ -1136,6 +1142,9 @@ def _extract_regime_metrics(rec: dict[str, Any]) -> dict[str, float]:
         "dinov2_pairwise_cos_dist": float(s["dinov2_pairwise_cos_dist"]),
         "clip_pairwise_cos_dist": float(s["clip_pairwise_cos_dist"]),
         "mean_revisit_rate_late": float(s["mean_revisit_rate_late"]),
+        "uniform_dinov2_revisit_rate_late": float(
+            s.get("uniform_dinov2_revisit_rate_late", float("nan"))
+        ),
         # NEAT Complexity
         "final_pop_mean_nodes": float(s["final_pop_mean_nodes"]),
         "final_pop_max_nodes": float(s["final_pop_max_nodes"]),
@@ -1206,7 +1215,8 @@ METRIC_SPECS: list[tuple[str, str, bool | None]] = [
     ("clip_archive_koleo", "CLIP Archive KoLeo Entropy", True),
     ("dinov2_pairwise_cos_dist", "DINOv2 Mean Pairwise Cosine Dist", True),
     ("clip_pairwise_cos_dist", "CLIP Mean Pairwise Cosine Dist", True),
-    ("mean_revisit_rate_late", "Late Revisit Rate (Gens 20-99)", False),
+    ("mean_revisit_rate_late", "Late Revisit Rate, native observer space (Gens 20-99)", False),
+    ("uniform_dinov2_revisit_rate_late", "Late Revisit Rate, uniform DINOv2 space (Gens 20-99)", False),
     ("final_pop_mean_nodes", "Final Pop Mean Nodes", True),
     ("final_pop_max_nodes", "Final Pop Max Nodes", True),
     ("final_pop_mean_conns", "Final Pop Mean Connections", True),
