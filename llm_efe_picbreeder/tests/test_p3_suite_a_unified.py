@@ -148,6 +148,11 @@ def test_score_p3_h1_pass_partial_kill() -> None:
     # Both gated to zero on a seed: the soft prompt "matches", and UFR does not win that seed
     z = _h1([0.0, 0.0, 0.0, 0.5, 0.5], [0.0, 0.0, 0.0, 0.1, 0.1])
     assert z["verdict"] == P.VERDICT_NOGO and z["checks"]["soft_prompt_gate_zero_seeds"] == 3
+    # A non-fluent soft prompt (gated to 0) makes the seed "control invalid": no UFR win, no SP match, no GO
+    inv = P.score_p3_h1([0.6] * 5, [0.0, 0.1, 0.1, 0.1, 0.1], sp_fluent=[False, True, True, True, True],
+                        cross_family_p_one={"pythia_160m": 0.03, "gpt2": 0.03}, pooled_collapse_rate={"pythia_160m": 0.0, "gpt2": 0.0})
+    assert inv["verdict"] == P.VERDICT_PARTIAL and inv["n_control_valid_seeds"] == 4
+    assert inv["per_seed_ufr_wins_3x"][0] is False and inv["per_seed_soft_prompt_matches_or_beats"][0] is False
 
 
 def _sweep(scale: float) -> list[dict[str, Any]]:
