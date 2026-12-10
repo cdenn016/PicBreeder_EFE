@@ -477,7 +477,7 @@ def test_device_helper_defaults_to_cpu() -> None:
 
 TEN_SEED_P1_STEPS: tuple[str, ...] = (
     "p1_ablations", "p1_phase10_ablation", "p1_cascading", "p1_semantic_emergence", "p1_phase5",
-    "p1_ufr_forgetting", "p1_kumar", "p1_rff_vs_exact_gp",
+    "p1_ufr_forgetting", "p1_kumar", "p1_weight_space", "p1_rff_vs_exact_gp",
 )
 SUPPLEMENTARY_STEPS: tuple[str, ...] = (
     *TEN_SEED_P1_STEPS, "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched", "p1_sanity_checks", "p2_phase1",
@@ -554,11 +554,63 @@ def test_ten_seed_kumar_reads_the_ten_seed_ufr_runs_and_five_seed_commands_are_u
     assert "--seed" in rar.build_command(steps["p1_phase5"], reg)
 
 
-def test_weight_space_refuses_a_ten_seed_preset() -> None:
+def test_ten_seed_weight_space_command_outputs_and_needs() -> None:
     steps = {s.id: s for s in rar.default_steps()}
-    with pytest.raises(ValueError, match="weight"):
-        rar.build_command(steps["p1_weight_space"], rar.RunConfig(seed_preset="dev5_plus_fresh5"))
-    rar.build_command(steps["p1_weight_space"], rar.RunConfig())
+    ws = steps["p1_weight_space"]
+    ten = rar.RunConfig(seed_preset="dev5_plus_fresh5", with_controls=True, threads=8)
+    cmd = rar.build_command(ws, ten)
+    assert cmd[1] == "scripts/run_weight_space_experiment.py"
+    assert cmd[cmd.index("--output-dir") + 1] == "outputs/weight_space_10seed"
+    assert cmd[cmd.index("--ufr-runs-dir") + 1] == "outputs/ufr_forgetting_10seed/runs"
+    assert cmd[cmd.index("--ablation-runs-dir") + 1] == "outputs/ablations_10seed/runs"
+    assert cmd[cmd.index("--seed-preset") + 1] == "dev5_plus_fresh5"
+    assert rar.step_outputs(ws, ten) == ("outputs/weight_space_10seed",)
+    assert set(rar.step_needs(ws, ten)) == {"p1_ufr_forgetting", "p1_ablations"}
+    # fresh10 reads and writes its own tree.
+    fresh = rar.build_command(ws, rar.RunConfig(seed_preset="fresh10"))
+    assert fresh[fresh.index("--output-dir") + 1] == "outputs/weight_space_fresh10"
+    assert fresh[fresh.index("--ufr-runs-dir") + 1] == "outputs/ufr_forgetting_fresh10/runs"
+    assert fresh[fresh.index("--ablation-runs-dir") + 1] == "outputs/ablations_fresh10/runs"
+    # The ten-seed producers precede the step, so the scheduler can order them.
+    order = [s.id for s in rar.default_steps()]
+    assert order.index("p1_ufr_forgetting") < order.index("p1_weight_space")
+    assert order.index("p1_ablations") < order.index("p1_weight_space")
+
+
+def test_five_seed_weight_space_command_is_unchanged() -> None:
+    ws = {s.id: s for s in rar.default_steps()}["p1_weight_space"]
+    for cfg in (rar.RunConfig(), rar.RunConfig(seed_preset="dev5"), rar.RunConfig(with_controls=True)):
+        cmd = rar.build_command(ws, cfg)
+        assert cmd[1:] == ["scripts/run_weight_space_experiment.py", "--device", "cpu"], cmd
+        assert rar.step_outputs(ws, cfg) == ("outputs/weight_space",)
+        assert rar.step_needs(ws, cfg) == ("p1_hero_run", "p1_ablations_legacy")
+
+
+def test_paper4_campaign_runs_its_own_preflight_over_a_failed_one_in_the_main_state(tmp_path: Path) -> None:
+    """A dependency selected in --only runs here even when the other state lists it as failed; a
+    dependency completed in this campaign's state wins over the other state; the rest come from there."""
+    ok = (sys.executable, "-c", "print(1)")
+    steps = [rar.Step("phase0", "shared", "p3 phase 0", raw_command=ok, estimate_h=0.1),
+             rar.Step("preflight", "shared", "p4 preflight", raw_command=ok, estimate_h=0.1),
+             rar.Step("suite_b", "p3", "suite b", raw_command=ok, needs=("phase0",), estimate_h=0.1),
+             rar.Step("p4", "p4", "paper 4", raw_command=ok, needs=("phase0", "preflight", "suite_b"), estimate_h=0.1)]
+    main = tmp_path / "main" / "state.json"
+    main.parent.mkdir(parents=True)
+    main.write_text(json.dumps({"git_commit": "b" * 40, "steps": {
+        "phase0": {"status": "completed"}, "suite_b": {"status": "completed"}, "preflight": {"status": "failed"},
+        "p4": {"status": "skipped"}}}), encoding="utf-8")
+    argv = ["--only", "preflight", "p4", "--deps-from-state", str(main), "--keep-going"]
+    assert _run(tmp_path, argv, steps=steps) == 0
+    st = _state(tmp_path)
+    assert st["steps"]["preflight"]["status"] == "completed" and st["steps"]["p4"]["status"] == "completed"
+    assert "phase0" not in st["steps"] and "suite_b" not in st["steps"]
+    assert st["external_dependencies"][-1]["steps"] == ["phase0", "suite_b"]
+    # Only --only p4 now: the preflight is completed in this campaign's state, so the main state's
+    # failed record is never consulted for it (it is not listed among the external dependencies).
+    assert _run(tmp_path, ["--only", "p4", "--rerun", "p4", "--deps-from-state", str(main)], steps=steps) == 0
+    st = _state(tmp_path)
+    assert st["external_dependencies"][-1]["steps"] == ["phase0", "suite_b"]
+    assert st["steps"]["p4"]["attempts"] == 2
 
 
 def test_new_paper1_steps_have_their_own_folders() -> None:

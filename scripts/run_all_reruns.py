@@ -81,6 +81,9 @@ TEN_SEED_PRESETS_FOR_LLM: tuple[str, ...] = ("dev5_plus_fresh5",)
 # ten-seed presets never share a folder with each other or with the five-seed (registered) runs.
 TEN_SEED_SUFFIX_FOR_P1: dict[str, str] = {"dev5_plus_fresh5": "_10seed", "fresh10": "_fresh10"}
 PRESET_SEED_MODES: tuple[str, ...] = ("preset", "preset_replaces_seeds")
+# Seed mode of a step whose registered run takes no seeds and whose ten-seed run takes ``--seed-preset``:
+# the preset reaches the command only under a Paper 1 ten-seed preset, so ``dev5`` keeps the registered command.
+PRESET_TEN_SEED_ONLY = "preset_ten_seed_only"
 EXIT_REFUSED = 2
 EXIT_STEP_FAILED = 1
 EXIT_PROVENANCE = 3
@@ -105,7 +108,8 @@ class Step:
 
     ``seed_mode`` says how ``--seed-preset`` reaches the script: ``"none"`` (fixed seeds),
     ``"preset"`` (the script takes ``--seed-preset``), ``"preset_replaces_seeds"`` (as ``"preset"``,
-    and the explicit ``DEV5_ARGS`` in ``args`` are dropped) or ``"config10"`` (LLM scripts: a 10-seed
+    and the explicit ``DEV5_ARGS`` in ``args`` are dropped), ``"preset_ten_seed_only"`` (as ``"preset"``
+    under a Paper 1 ten-seed preset, as ``"none"`` otherwise) or ``"config10"`` (LLM scripts: a 10-seed
     preset selects ``config_10seed`` through ``--config``).
 
     ``threads_pin`` is the CPU thread count the script uses when the command does not set one (its
@@ -116,7 +120,9 @@ class Step:
     ``args_10seed`` (flags with their values) replaces the same flags in ``args``, so a ten-seed run
     reads and writes its own tree. A Paper 1 step with a preset seed mode and no ``outputs_10seed``
     refuses a ten-seed preset, as does any step with ``ten_seed_refusal`` set (the message says why).
-    ``estimate_10seed_h`` is the ten-seed wall-time estimate shown in the plan.
+    ``estimate_10seed_h`` is the ten-seed wall-time estimate shown in the plan. ``needs_10seed``, when
+    set, replaces ``needs`` in a Paper 1 ten-seed run (:func:`step_needs`), for a step whose ten-seed run
+    reads other steps' ten-seed outputs.
     """
 
     id: str
@@ -144,6 +150,7 @@ class Step:
     args_10seed: tuple[str, ...] = ()
     ten_seed_refusal: str | None = None
     estimate_10seed_h: float | None = None
+    needs_10seed: tuple[str, ...] | None = None
 
 
 def default_steps() -> list[Step]:
@@ -249,9 +256,15 @@ def default_steps() -> list[Step]:
              needs=("p1_exaptation_bursts",), outputs=("outputs/phase12_object_ufr",), estimate_h=0.03, **p1),
         Step("p1_weight_space", title="Table A3, weight space", script=f"{P1}/run_weight_space_experiment.py",
              needs=("p1_hero_run", "p1_ablations_legacy"), outputs=("outputs/weight_space",), estimate_h=0.03,
-             ten_seed_refusal=("run_weight_space_experiment.py probes one hard-coded hero (outputs/hero_run gen 199) and "
-                               "the seed-42 legacy ablation genomes; it has no seed or output-folder option, so a "
-                               "ten-hero weight-space run needs a script change first"), **p1),
+             seed_mode="preset_ten_seed_only", needs_10seed=("p1_ufr_forgetting", "p1_ablations"),
+             outputs_10seed=("outputs/weight_space_10seed",),
+             args_10seed=("--output-dir", "outputs/weight_space_10seed",
+                          "--ufr-runs-dir", "outputs/ufr_forgetting_10seed/runs",
+                          "--ablation-runs-dir", "outputs/ablations_10seed/runs"), estimate_10seed_h=0.6,
+             notes="registered: one hero (outputs/hero_run gen 199) and the seed-42 legacy ablation genomes; a ten-seed "
+                   "preset runs the multi-seed mode on the ten p1_ufr_forgetting heroes at gen_0149 and the Table 1 "
+                   "ablation winners, twins toward 40 dB; ten-seed estimate: 0.058 h recorded for one hero, times ten",
+             **p1),
         Step("p1_phase5", title="Lens and jitter ablation", script=f"{P1}/run_phase5_experiments.py",
              args=("--seed", "42", "--pop-size", "48", "--num-parents", "12", "--generations", "100"),
              outputs=("outputs/phase5",), estimate_h=0.25, resume_args=("--resume",), seed_mode="preset_replaces_seeds",
@@ -413,7 +426,7 @@ def validate_dag(steps: Sequence[Step]) -> None:
         raise ValueError(f"duplicate step ids: {dupes}")
     known = set(ids)
     for s in steps:
-        for d in s.needs:
+        for d in (*s.needs, *(s.needs_10seed or ())):
             if d not in known:
                 raise ValueError(f"step {s.id} needs unknown step {d}")
             if d not in seen:
@@ -492,6 +505,13 @@ def p1_ten_seed_suffix(step: Step, cfg: RunConfig) -> str | None:
     return None
 
 
+def step_needs(step: Step, cfg: RunConfig) -> tuple[str, ...]:
+    """Dependencies of ``step`` under ``cfg``: ``needs_10seed`` in a Paper 1 ten-seed run, else ``needs``."""
+    if step.needs_10seed is not None and p1_ten_seed_suffix(step, cfg) is not None:
+        return step.needs_10seed
+    return step.needs
+
+
 def _ten_seed_paths(items: Iterable[str], suffix: str) -> tuple[str, ...]:
     return tuple(x.replace("_10seed", suffix) for x in items)
 
@@ -519,7 +539,10 @@ def build_command(step: Step, cfg: RunConfig, *, resume: bool = False) -> list[s
             args = _drop_flag_with_values(args, flag)
         args += replacement
     if preset != "registered":
-        if step.seed_mode in PRESET_SEED_MODES:
+        if step.seed_mode == PRESET_TEN_SEED_ONLY:
+            if ten_suffix is not None:
+                args += ["--seed-preset", preset]
+        elif step.seed_mode in PRESET_SEED_MODES:
             if step.seed_mode == "preset_replaces_seeds":
                 args = _drop_flag_with_values(_drop_flag_with_values(args, "--seeds"), "--seed")
             args += ["--seed-preset", preset]
@@ -660,7 +683,8 @@ def format_plan(steps: Sequence[Step], cfg: RunConfig, state: Mapping[str, Any] 
         thr, thr_src = step_threads(s, cfg)
         lines.append(f"    estimate {est_txt} | device {effective_device(s, cfg)} | threads {thr} ({thr_src}) | status {status}"
                      + (f" | {', '.join(flags)}" if flags else ""))
-        lines.append(f"    needs: {', '.join(s.needs) if s.needs else '-'}")
+        s_needs = step_needs(s, cfg)
+        lines.append(f"    needs: {', '.join(s_needs) if s_needs else '-'}")
         lines.append(f"    outputs: {', '.join(step_outputs(s, cfg)) or '-'}")
         if s.notes:
             lines.append(f"    note: {s.notes}")
@@ -1284,19 +1308,22 @@ def run(
         pending = [s for s in selected if recs.get(s.id, {}).get("status") != "completed"]
         completed = {sid for sid, r in recs.items() if r.get("status") == "completed"}
         selected_ids = {s.id for s in selected}
+        needs_of = {s.id: step_needs(s, cfg) for s in selected}
         if args.deps_from_state is not None:
             ext_state = load_state(args.deps_from_state)
             if ext_state is None:
                 return refuse(f"--deps-from-state {args.deps_from_state} does not exist")
             ext_done = {sid for sid, r in (ext_state.get("steps") or {}).items() if r.get("status") == "completed"}
-            used = sorted({d for s in pending for d in s.needs
+            # Precedence: completed in this campaign's state, then selected here (run in this campaign even
+            # when the other state lists it as failed), then completed in the other state.
+            used = sorted({d for s in pending for d in needs_of[s.id]
                            if d not in completed and d not in selected_ids and d in ext_done})
             completed |= set(used)
             state.setdefault("external_dependencies", []).append({
                 "at": _now(), "state_file": str(args.deps_from_state), "git_commit": ext_state.get("git_commit"),
                 "settings": ext_state.get("settings"), "steps": used})
             save_state(state_path, state)
-        missing_deps = sorted({f"{s.id} needs {d}" for s in pending for d in s.needs
+        missing_deps = sorted({f"{s.id} needs {d}" for s in pending for d in needs_of[s.id]
                                if d not in completed and d not in selected_ids})
         if missing_deps:
             return refuse("dependencies neither selected nor completed in this campaign: " + "; ".join(missing_deps))
@@ -1425,13 +1452,13 @@ def run(
                 while queue or running:
                     started = finished = False
                     for s in list(queue):
-                        blocked = [d for d in s.needs if d in failed or (d not in completed and d not in selected_ids)]
+                        blocked = [d for d in needs_of[s.id] if d in failed or (d not in completed and d not in selected_ids)]
                         if blocked:
                             print(f"[skip] {s.id}: dependency failed {blocked}", flush=True)
                             failed.add(s.id)
                             queue.remove(s)
                             continue
-                        if stop_starting or len(running) >= args.jobs or any(d not in completed for d in s.needs):
+                        if stop_starting or len(running) >= args.jobs or any(d not in completed for d in needs_of[s.id]):
                             continue
                         if budget is not None and used_threads() + step_thr[s.id][0] > budget:
                             continue
