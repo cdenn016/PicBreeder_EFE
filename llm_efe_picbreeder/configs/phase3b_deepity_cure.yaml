@@ -146,6 +146,16 @@ audit:
   revisit_lag: 10
   revisit_cos_threshold: 0.95
   semantic_cos_threshold: 0.80
+  # Stage 2 control 4: blinded human audit export (also --export-blind-audit).
+  blind_export:
+    enabled: false
+    top_k: 16
+    shuffle_seed: 20261209
+
+# Stage 2 controls 3 and 6 (also --with-factorial / --with-no-eot). Both off by default.
+stage2:
+  factorial: false
+  no_eot_retest: false
 
 phase5_validation:
   ista_n_steps: 5

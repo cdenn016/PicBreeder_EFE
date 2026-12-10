@@ -93,8 +93,11 @@ from efe_picbreeder.config import (
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import effective_rank, koleo_entropy
 from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
-from efe_picbreeder.provenance import json_sha256
-from efe_picbreeder.stats import paired_t_interval, sign_flip_pvalues
+from efe_picbreeder.provenance import build_provenance, json_sha256, write_provenance
+from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds
+from efe_picbreeder.stats import holm_adjust, paired_comparison, paired_t_interval, sign_flip_pvalues
+from efe_picbreeder.diagnostics.heldout_critic import HeldOutDetailCritic, evaluate_archive_heldout
+from efe_picbreeder.engine.matched_injection import MatchedInjectionFlatRunner
 from efe_picbreeder.diagnostics.semantic_emergence import (
     audit_genome_kumar_ufr,
     summarize_ufr_audits,
@@ -1687,6 +1690,15 @@ def _compute_seed_fingerprint(args: argparse.Namespace, seed: int) -> str:
         "archive_rank_by": str(args.archive_rank_by),
         "archive_dedup_cos": float(args.archive_dedup_cos),
     }
+    # Stage 2 controls enter the fingerprint only when enabled, so existing caches keep their value.
+    if getattr(args, "flat_matched_injection", False):
+        payload["flat_matched_injection"] = True
+    if getattr(args, "heldout_critic_model", None):
+        payload["heldout_critic"] = {
+            "model": str(args.heldout_critic_model),
+            "views": int(args.heldout_critic_views),
+            "view_seed": int(args.heldout_critic_view_seed),
+        }
     return json_sha256(payload, compact=True)
 
 
@@ -1722,8 +1734,15 @@ def run_single_seed(
     abs_text_embeds: torch.Tensor,
     critics_cache: dict[str, DetailAwareEoTCritic],
     detail_scorer: MultiConceptDetailScorer | None = None,
+    heldout_critic: HeldOutDetailCritic | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
-    """Run (or resume) BOTH arms for a single seed, uniformly evaluate, UFR-audit, and save seed_summary.json."""
+    """Run (or resume) BOTH arms for a single seed, uniformly evaluate, UFR-audit, and save seed_summary.json.
+
+    Stage 2 controls (``seed_summary["stage2_controls"]``): with ``args.flat_matched_injection`` a
+    third arm (:class:`MatchedInjectionFlatRunner`) gets the flat arm's generations and the cascading
+    arm's injection events without refinement; with ``heldout_critic`` every arm's archive is also
+    scored by a critic that no burst optimizes.
+    """
     seed_dir = out_dir / f"seed_{seed}"
     seed_dir.mkdir(parents=True, exist_ok=True)
     casc_dir = seed_dir / "cascading_efe"
@@ -2036,6 +2055,111 @@ def run_single_seed(
         arm_seed_offset=200,
     )
 
+    # 5. Stage 2 controls: matched-injection flat arm and held-out critic
+    stage2: dict[str, Any] = {}
+    archives_for_heldout: dict[str, Any] = {"flat_branching": flat_archive, "cascading_efe": casc_archive}
+    evals_for_heldout: dict[str, dict[str, Any]] = {"flat_branching": flat_eval, "cascading_efe": casc_eval}
+    if getattr(args, "flat_matched_injection", False):
+        inj_dir = seed_dir / "flat_matched_injection"
+        schedule = [int(ev["outer_gen"]) for ev in casc_summary.get("burst_events", [])]
+        print(
+            f"[Seed {seed}] === Stage 2: flat_matched_injection ({matched_flat_gens} gens, "
+            f"injections at {schedule}, no refinement) ===",
+            flush=True,
+        )
+        inj_exp_cfg = _build_experiment_config(
+            generations=matched_flat_gens,
+            pop_size=args.pop_size,
+            num_parents=args.num_parents,
+            seed=seed,
+            output_dir=_to_repo_rel_posix(seed_dir) or str(seed_dir),
+            exp_name="flat_matched_injection",
+            grid_interval=50,
+            checkpoint_interval=min(100, matched_flat_gens),
+            device=str(device),
+        )
+        inj_casc_cfg = CascadingConfig(
+            burst_threshold=args.burst_threshold,
+            burst_trigger_metric="eot_margin",
+            max_bursts=max(1, len(schedule)),
+            min_burst_gen=0,
+            burst_cooldown=0,
+            burst_generations=args.burst_gens,
+            burst_pop_size=args.burst_pop,
+            burst_num_parents=args.burst_parents,
+            burst_elitism=2,
+            burst_inject_exact=True,
+            burst_inject_children=5,
+            burst_inject_crossovers=2,
+        )
+        inj_dedup = (
+            float(args.archive_dedup_cos)
+            if args.archive_dedup_cos is not None and float(args.archive_dedup_cos) > 0.0
+            else None
+        )
+        inj_runner = MatchedInjectionFlatRunner(
+            cfg=inj_exp_cfg,
+            output_dir=inj_dir,
+            cascading_cfg=inj_casc_cfg,
+            encoder=encoder,
+            observer=_make_fresh_outer_observer(
+                obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=seed, device=device
+            ),
+            text_cache=text_cache,
+            detail_scorer=detail_scorer,
+            archive_rank_by=args.archive_rank_by,
+            archive_dedup_cos_threshold=inj_dedup,
+            injection_schedule=schedule,
+        )
+        inj_summary = inj_runner.run(verbose=True, render_showcase=False)
+        _sanitize_sub_run_files(inj_dir)
+        inj_eval = evaluate_archive_uniformly(
+            archive=inj_runner.archive,
+            renderer=eval_renderer,
+            encoder=encoder,
+            broad_observer=eval_broad_obs,
+            text_cache=text_cache,
+            critics_cache=critics_cache,
+            lineage_map=None,
+            eval_seed=999,
+            device=device,
+        )
+        archives_for_heldout["flat_matched_injection"] = inj_runner.archive
+        evals_for_heldout["flat_matched_injection"] = inj_eval
+        stage2["flat_matched_injection"] = {
+            "injection_schedule": schedule,
+            "num_injection_events": int(inj_summary["eval_budget"]["num_bursts_triggered"]),
+            "injected_pop_counts": [int(e["injected_pop_count"]) for e in inj_summary.get("burst_events", [])],
+            "cascading_injected_pop_counts": [
+                int(e["injected_pop_count"]) for e in casc_summary.get("burst_events", [])
+            ],
+            "total_evals": int(inj_summary["eval_budget"]["total_evals"]),
+            "head": {k: inj_eval[k] for k in STAGE2_HEAD_KEYS},
+            "uniform_eval_top8_by_detail": inj_eval["top8_by_detail"],
+        }
+        write_provenance(
+            inj_dir,
+            build_provenance(
+                {"fingerprint": expected_fp, "schedule": schedule, "cfg": inj_exp_cfg.to_dict()},
+                repo_root=REPO_ROOT,
+            ),
+        )
+    if heldout_critic is not None:
+        print(f"[Seed {seed}] Scoring archives with held-out critic {heldout_critic.model_name}...", flush=True)
+        ho: dict[str, Any] = {}
+        for arm_name, arch in archives_for_heldout.items():
+            ev = evals_for_heldout[arm_name]
+            ho[arm_name] = evaluate_archive_heldout(
+                arch,
+                eval_renderer,
+                heldout_critic,
+                treatment_ranking={
+                    "top8_by_detail": ev["top8_by_detail"],
+                    "top16_by_detail": ev["top16_by_detail"],
+                },
+            )
+        stage2["heldout_critic"] = ho
+
     flat_total_evals = int(matched_flat_gens * int(args.pop_size))
     seed_wall_s = float(time.perf_counter() - t_seed)
 
@@ -2134,6 +2258,7 @@ def run_single_seed(
         "config_fingerprint": expected_fp,
         "seed": int(seed),
         "seed_wall_time_s": seed_wall_s,
+        "stage2_controls": stage2,
         "matched_eval_budget": {
             "flat_branching_evals": flat_total_evals,
             "flat_branching_outer_gens": int(matched_flat_gens),
@@ -2563,12 +2688,102 @@ def aggregate_5seed_results(
 # ---------------------------------------------------------------------------
 
 
+STAGE2_HEAD_KEYS: tuple[str, ...] = (
+    "archive_max_u_detail_eot",
+    "top8_by_detail_mean_u_detail_eot",
+    "top16_by_detail_mean_u_detail_eot",
+    "archive_max_eot_margin",
+    "num_niches_raw",
+    "num_niches_2v_positive",
+    "eot_2v_survival_all_elites_frac",
+    "niche_dino_erank",
+    "niche_clip_erank",
+)
+HELDOUT_HEAD_KEYS: tuple[str, ...] = (
+    "archive_mean_heldout_margin",
+    "archive_max_heldout_margin",
+    "top8_by_heldout_mean_heldout_margin",
+    "top8_by_detail_mean_heldout_margin",
+    "top16_by_detail_mean_heldout_margin",
+    "num_niches_heldout_positive",
+)
+
+
+def aggregate_stage2_controls(seeds: Sequence[int], seed_summaries: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    """Paired seed-level comparisons for the stage 2 cascading controls (via :mod:`efe_picbreeder.stats`).
+
+    Arms: ``cascading_efe``, ``flat_branching`` and, when run, ``flat_matched_injection``. Each
+    comparison family (one arm pair, one metric group) gets Holm-adjusted p-values across its metrics.
+    """
+    s2 = {s: seed_summaries[s].get("stage2_controls") or {} for s in seeds}
+    values: dict[str, dict[str, list[float]]] = {}
+
+    def _put(arm: str, key: str, val: float) -> None:
+        values.setdefault(arm, {}).setdefault(key, []).append(float(val))
+
+    for s in seeds:
+        for arm in ("cascading_efe", "flat_branching"):
+            ue = seed_summaries[s]["uniform_eval"][arm]
+            for k in STAGE2_HEAD_KEYS:
+                if k in ue:
+                    _put(arm, k, ue[k])
+        inj = s2[s].get("flat_matched_injection")
+        if inj:
+            for k in STAGE2_HEAD_KEYS:
+                _put("flat_matched_injection", k, inj["head"][k])
+        for arm, ho in (s2[s].get("heldout_critic") or {}).items():
+            for k in HELDOUT_HEAD_KEYS:
+                if k in ho:
+                    _put(arm, k, ho[k])
+
+    n = len(seeds)
+    complete = {arm: {k: v for k, v in kv.items() if len(v) == n} for arm, kv in values.items()}
+    pairs = (
+        ("cascading_efe", "flat_branching"),
+        ("cascading_efe", "flat_matched_injection"),
+        ("flat_matched_injection", "flat_branching"),
+    )
+    out: dict[str, Any] = {"seeds": [int(s) for s in seeds], "comparisons": {}}
+    for a, b in pairs:
+        if a not in complete or b not in complete:
+            continue
+        for group, keys in (("archive_metrics", STAGE2_HEAD_KEYS), ("heldout_critic", HELDOUT_HEAD_KEYS)):
+            fam: dict[str, Any] = {}
+            for k in keys:
+                if k in complete[a] and k in complete[b]:
+                    fam[k] = paired_comparison(complete[a][k], complete[b][k], higher_is_better=True)
+            if not fam:
+                continue
+            for k, p_h in holm_adjust({k: v["p_two_sided"] for k, v in fam.items()}).items():
+                fam[k]["p_holm"] = p_h
+            out["comparisons"][f"{a}_vs_{b}__{group}"] = fam
+    out["notes"] = {
+        "u_detail_eot": "treatment objective: scored by the critic the bursts optimize",
+        "heldout": "critic, templates, negatives and views never used by any burst",
+    }
+    return out
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Phase 12C 5-Seed Matched-Budget Cascading Exaptation vs. Flat Branching Experiment"
     )
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--seeds", type=int, nargs="+", default=None)
+    add_seed_preset_argument(parser)
+    parser.add_argument(
+        "--flat-matched-injection",
+        action="store_true",
+        help="Stage 2: add a flat arm that receives the cascading arm's injection events without refinement.",
+    )
+    parser.add_argument(
+        "--heldout-critic-model",
+        type=str,
+        default=None,
+        help="Stage 2: CLIP checkpoint for a held-out detail critic (must differ from the burst critic's).",
+    )
+    parser.add_argument("--heldout-critic-views", type=int, default=4)
+    parser.add_argument("--heldout-critic-view-seed", type=int, default=8819)
     parser.add_argument("--seed", type=int, default=None, help="Backward-compatible single-seed flag.")
     parser.add_argument("--outer-gens", type=int, default=250)
     parser.add_argument("--pop-size", type=int, default=48)
@@ -2603,12 +2818,18 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="Ignore cached per-seed results and re-run.")
     args = parser.parse_args()
 
-    if args.seeds is not None:
+    if args.seed_preset:
+        seeds = resolve_seeds(args.seeds, args.seed_preset, DEFAULT_SEEDS)
+    elif args.seeds is not None:
         seeds = [int(s) for s in args.seeds]
     elif args.seed is not None:
         seeds = [int(args.seed)]
     else:
         seeds = list(DEFAULT_SEEDS)
+    if args.heldout_critic_model and str(args.heldout_critic_model) == CLIP_MODEL:
+        raise ValueError(
+            f"--heldout-critic-model must differ from the burst critic checkpoint {CLIP_MODEL!r}"
+        )
 
     # Validate matched-evaluation-budget divisibility BEFORE running expensive evolution
     per_burst_evals = int(args.burst_gens) * int(args.burst_pop)
@@ -2698,6 +2919,14 @@ def main() -> None:
                 min_contrast=0.05,
             )
         critics_cache: dict[str, DetailAwareEoTCritic] = {}
+        heldout_critic: HeldOutDetailCritic | None = None
+        if args.heldout_critic_model:
+            heldout_critic = HeldOutDetailCritic.from_clip(
+                str(args.heldout_critic_model),
+                device=device,
+                num_views=int(args.heldout_critic_views),
+                view_seed=int(args.heldout_critic_view_seed),
+            )
 
         for seed in seeds:
             s_res, s_traj = run_single_seed(
@@ -2711,6 +2940,7 @@ def main() -> None:
                 abs_text_embeds=abs_text_embeds,
                 critics_cache=critics_cache,
                 detail_scorer=detail_scorer,
+                heldout_critic=heldout_critic,
             )
             seed_summaries[seed] = s_res
             trajectories[seed] = s_traj
@@ -2860,6 +3090,20 @@ def main() -> None:
 
     summary_out = out_dir / "summary.json"
     summary_out.write_text(json.dumps(combined_summary, indent=2), encoding="utf-8")
+
+    if any(seed_summaries[s].get("stage2_controls") for s in seeds):
+        stage2_path = out_dir / "stage2_controls_summary.json"
+        stage2_path.write_text(
+            json.dumps(aggregate_stage2_controls(seeds, seed_summaries), indent=2), encoding="utf-8"
+        )
+        write_provenance(
+            stage2_path,
+            build_provenance(
+                {"seed_fingerprints": {str(s): _compute_seed_fingerprint(args, s) for s in seeds}},
+                repo_root=REPO_ROOT,
+            ),
+        )
+        print(f"  Saved: {_to_repo_rel_posix(stage2_path)}")
 
     # Crisp final scoreboard (sample ddof=1 SD when n_seeds > 1)
     ps = agg["paired_stats"]

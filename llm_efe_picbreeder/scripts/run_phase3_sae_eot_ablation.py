@@ -60,9 +60,11 @@ import torch
 import torch.nn.functional as F
 import yaml
 from efe_picbreeder.stats import paired_t_interval
+from llm_efe_picbreeder.diagnostics.stage2_controls import export_blinded_audit
 
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     compute_diversity_suite,
+    count_distinct_text_clusters,
     exact_sign_flip_pvalue,
     lag_revisit_rate,
     multi_view_fp_report,
@@ -1606,6 +1608,11 @@ class UniformPhase3Auditor:
             "valid_niches_v2": len(niches_v2),
             "valid_niches_ho3": len(niches_ho3),
             "valid_niches_v5": len(niches_v5),
+            # Distinct texts among the valid V5 elites (near-duplicates merged at word-Jaccard >= 0.7);
+            # the label-based count above counts one sentence filed under several concepts repeatedly.
+            "valid_text_clusters_v5": count_distinct_text_clusters(
+                [str(archive_texts[i]) for i in range(n_arch) if bool(valid_v5[i].item())]
+            ),
             "valid_niches_v5_strict": len(niches_v5_strict),
             "delta_comp_v2_mean": _mean(dc_v2_vals),
             "delta_comp_v5_mean": _mean(dc_v5_vals),
@@ -1929,6 +1936,8 @@ def run_single_evolved_regime_seed(
     }
 
     rec_k = int(aud_cfg["blind_audit_top_k"]) if seed == int(aud_cfg["blind_audit_seed"]) else 8
+    if aud_cfg.get("record_top_k_every_seed") is not None:  # stage 2: Top-k of every seed for the blinded audit
+        rec_k = int(aud_cfg["record_top_k_every_seed"])
     audited = auditor.audit_regime_run(
         regime=regime,
         seed=seed,
@@ -2015,6 +2024,8 @@ def run_random_madlibs_null_seed(
         traj_texts.append(txt)
 
     rec_k = int(aud_cfg["blind_audit_top_k"]) if seed == int(aud_cfg["blind_audit_seed"]) else 8
+    if aud_cfg.get("record_top_k_every_seed") is not None:  # stage 2: Top-k of every seed for the blinded audit
+        rec_k = int(aud_cfg["record_top_k_every_seed"])
     audited = auditor.audit_regime_run(
         regime="random_madlibs_null",
         seed=seed,
@@ -2047,6 +2058,7 @@ PRIMARY_METRICS: tuple[tuple[str, bool], ...] = (
     ("positive_yield_archive_v5_pct", True),
     ("positive_yield_archive_v2_pct", True),
     ("valid_niches_v5", True),
+    ("valid_text_clusters_v5", True),
     ("valid_niches_v2", True),
     ("delta_comp_v2_mean", True),
     ("delta_comp_v5_mean", True),
@@ -2729,9 +2741,9 @@ def render_phase3_markdown_report(
     lines.append("## 1. Table 3 — 5-Seed Uniform Post-Hoc Comparison (`mean ± SD, ddof=1`)")
     lines.append("")
     lines.append(
-        "| Regime | Eval Yield V5 (%) | Archive Yield V5 (%) | Valid Niches V5 | Valid Niches V2 | Top-16 Delta_comp (V2 / V5) | V5 FP Rate (%) | HO-3 FP Rate (%) | Max / Top-8 u_det (V5) | Mean NLL | Dark Matter | Gram eRank | Vendi | KoLeo | Lag-10 Revisit |"
+        "| Regime | Eval Yield V5 (%) | Archive Yield V5 (%) | Valid Niches V5 | Distinct Text Clusters V5 (Jaccard 0.7) | Valid Niches V2 | Top-16 Delta_comp (V2 / V5) | V5 FP Rate (%) | HO-3 FP Rate (%) | Max / Top-8 u_det (V5) | Mean NLL | Dark Matter | Gram eRank | Vendi | KoLeo | Lag-10 Revisit |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
 
     def _pm(reg: str, m: str, dec: int = 2) -> str:
         s = rsum[reg][m]
@@ -2751,6 +2763,7 @@ def render_phase3_markdown_report(
             f"| {_pm(reg, 'positive_yield_eval_v5_pct', 1)} "
             f"| {_pm(reg, 'positive_yield_archive_v5_pct', 1)} "
             f"| {_pm(reg, 'valid_niches_v5', 1)} "
+            f"| {_pm(reg, 'valid_text_clusters_v5', 1) if 'valid_text_clusters_v5' in s else '`n/a (run predates stage 2)`'} "
             f"| {_pm(reg, 'valid_niches_v2', 1)} "
             f"| `{dc2['mean']:+.3f} ± {dc2['sd_ddof1']:.3f}` / `{dc5['mean']:+.3f} ± {dc5['sd_ddof1']:.3f}` "
             f"| {_pm(reg, 'fp_rate_v5_vs_v1_raw_pct', 1)} "
@@ -2796,6 +2809,7 @@ def render_phase3_markdown_report(
     lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     key_comp_metrics = [
         ("valid_niches_v5", "Valid Niches (V5)", 2),
+        ("valid_text_clusters_v5", "Distinct Text Clusters (V5)", 2),
         ("positive_yield_eval_v5_pct", "Eval Yield V5 (%)", 2),
         ("positive_yield_archive_v5_pct", "Archive Yield V5 (%)", 2),
         ("delta_comp_v2_mean", "Top-16 Delta_comp (V2)", 3),
@@ -2958,6 +2972,13 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true", default=False, help="Resume from fingerprint-matched per-(regime,seed) checkpoints (opt-in).")
     parser.add_argument("--no-resume", dest="resume", action="store_false", help="Overwrite existing checkpoints.")
     parser.add_argument("--aggregate-only", action="store_true", help="Skip evolution and only aggregate existing checkpoints.")
+    parser.add_argument(
+        "--export-blind-audit",
+        nargs="?",
+        const="",
+        default=None,
+        help="Write the blinded Top-k elite audit files for every arm and seed (default dir: <out-dir>/blind_audit).",
+    )
     args = parser.parse_args()
 
     t_start_all = time.perf_counter()
@@ -3214,6 +3235,25 @@ def main() -> None:
             runs_by_regime[reg] = smap
 
     regime_summaries, paired_vs_full = compute_5seed_summary(runs_by_regime, seeds)
+
+    # Stage 2 control 4: blinded human audit export (labels removed; key and rubric written separately).
+    be_cfg = dict((cfg_yaml["audit"].get("blind_export") or {}))
+    if args.export_blind_audit is not None or bool(be_cfg.get("enabled", False)):
+        b_dir = Path(args.export_blind_audit) if args.export_blind_audit else (out_dir / "blind_audit")
+        if not b_dir.is_absolute():
+            b_dir = (REPO_ROOT / b_dir).resolve()
+        b_info = export_blinded_audit(
+            {a: {s: runs_by_regime[a][s].get("top_elites", []) for s in seeds if s in runs_by_regime[a]} for a in runs_by_regime},
+            b_dir,
+            shuffle_seed=int(be_cfg.get("shuffle_seed", 20261209)),
+            top_k=int(be_cfg.get("top_k", cfg_yaml["audit"]["blind_audit_top_k"])),
+            extra={
+                "script": Path(__file__).name,
+                "seeds": seeds,
+                "elites_recorded": {a: {str(s): len(m.get("top_elites", [])) for s, m in sm.items()} for a, sm in runs_by_regime.items()},
+            },
+        )
+        print(f"[blind export] {b_info['num_items']} items -> {b_dir.as_posix()}", flush=True)
     h2_gates = evaluate_h2_quantitative_gates(regime_summaries, paired_vs_full, cfg_yaml)
 
     # Extract Seed-42 Top-16 realized elites for full_curated_sae_eot (and Top-8 controls)

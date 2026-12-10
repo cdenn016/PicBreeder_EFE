@@ -94,3 +94,21 @@ audit:
   forgetting_lr_adam: 0.005
   forgetting_lr_sgd: 0.08
   bootstrap_resamples: 10000
+  # Stage 2 control 1: a port enters novel-map and forgetting averages only if every listed twin
+  # reaches both thresholds (per port, not on means).
+  parity_exclusion:
+    r2_min: 0.99
+    psnr_min: 38.0
+    required_twins: [sgd, relu]
+  # Stage 2 control 2: learning-rate x step-count sweep for forgetting at matched target adaptation
+  # (off by default; --matched-adaptation turns it on). Cost per port is about
+  # len(lrs) x max(steps) / forgetting_steps times the fixed-lr forgetting suite.
+  matched_adaptation:
+    enabled: false
+    lrs_adam: [0.0005, 0.001, 0.002, 0.005, 0.01, 0.02]
+    lrs_sgd: [0.01, 0.02, 0.04, 0.08, 0.16, 0.32]
+    steps: [5, 10, 20, 40, 80, 120, 240]
+    edit_kinds: [compat_concept, incompat_xor]
+    levels: [0.25, 0.5, 0.75]
+    common_level_fraction: 0.9
+    include_origin: true

@@ -20,8 +20,15 @@ Runs:
 5. 256x256 2x2 Animated Weight-Articulation GIFs (``refined_1_articulation.gif``
    and ``refined_2_articulation.gif``) for the top 2 refined objects.
 
+6. Optional budget-matched controls (``--budget-matched-controls``, stage 2): for every exaptation
+   spec and every seed in ``--control-seeds`` / ``--seed-preset`` (at least 5 recommended), the
+   treatment burst and a from-scratch control are run with the SAME seed; the control gets the
+   upstream evaluation budget that produced the stepping stone plus the burst budget. Results go to
+   ``<output-dir>/budget_matched/summary.json`` with provenance and paired statistics.
+
 Usage:
     python scripts/run_exaptation_bursts.py
+    python scripts/run_exaptation_bursts.py --budget-matched-controls --seed-preset dev5
 """
 
 from __future__ import annotations
@@ -50,6 +57,9 @@ from efe_picbreeder.diagnostics.semantic_emergence import (
     summarize_ufr_audits,
 )
 from efe_picbreeder.encoder import MultiBackboneEncoder
+from efe_picbreeder.provenance import build_provenance, file_sha256, run_is_reusable, write_provenance
+from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds
+from efe_picbreeder.stats import holm_adjust, paired_comparison
 from efe_picbreeder.engine.exaptation import (
     CLIPTextEncoderCache,
     DetailAwareEoTCritic,
@@ -64,6 +74,7 @@ ACTIVATION_ID_TO_NAME = {v: k for k, v in ACTIVATION_NAME_TO_ID.items()}
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CHECKPOINT = REPO_ROOT / "outputs" / "phase10_branching_vitb16_2000" / "checkpoints" / "gen_1999.pt"
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "phase11_exaptation"
+DEFAULT_CONTROL_SEEDS: tuple[int, ...] = (42, 137, 256, 512, 1024)
 
 
 def _cppn_cfg_from_dict(cfg_dict: Any, **overrides: Any) -> CPPNConfig:
@@ -408,6 +419,198 @@ def render_progression_poster(
     return save_path
 
 
+def upstream_evals_for_stone(stone_generation: int, upstream_pop_size: int) -> int:
+    r"""Evaluations the upstream run spent up to and including the stone's generation, $(g + 1) P$.
+
+    The Phase 10 branching runner evaluates exactly ``pop_size`` genomes per generation (branch
+    offspring replace population slots), so this is the budget that produced the stepping stone.
+    """
+    if stone_generation < 0 or upstream_pop_size <= 0:
+        raise ValueError(f"invalid upstream budget inputs: gen={stone_generation}, pop={upstream_pop_size}")
+    return int((int(stone_generation) + 1) * int(upstream_pop_size))
+
+
+def budget_matched_control_generations(upstream_evals: int, burst_generations: int, pop_size: int) -> int:
+    r"""Generations a from-scratch control needs to receive upstream plus burst evaluations.
+
+    $G_{\mathrm{ctrl}} = G_{\mathrm{burst}} + \lceil E_{\mathrm{up}} / P \rceil$, so the control's budget
+    $G_{\mathrm{ctrl}} P$ is at least $E_{\mathrm{up}} + G_{\mathrm{burst}} P$ and exceeds it by less than $P$.
+    """
+    if pop_size <= 0 or burst_generations < 0 or upstream_evals < 0:
+        raise ValueError("pop_size must be positive and budgets non-negative")
+    return int(burst_generations) + int(math.ceil(int(upstream_evals) / int(pop_size)))
+
+
+def run_budget_matched_controls(
+    args: argparse.Namespace,
+    encoder: MultiBackboneEncoder,
+    device: torch.device,
+    ckpt_cppn_cfg: CPPNConfig,
+) -> dict[str, Any]:
+    """Treatment bursts and budget-matched from-scratch controls on shared seeds (stage 2 control 6)."""
+    seeds = resolve_seeds(args.control_seeds, args.seed_preset, DEFAULT_CONTROL_SEEDS)
+    if len(seeds) < 5:
+        print(f"[budget-matched] WARNING: {len(seeds)} seeds per concept; the review asks for at least 5.", flush=True)
+    specs = [s for s in BURST_SPECS if s.source_concept is not None]
+    if args.control_specs:
+        wanted = set(args.control_specs)
+        specs = [s for s in specs if s.run_name in wanted]
+    if not specs:
+        raise ValueError("no exaptation specs selected for --budget-matched-controls")
+
+    out_dir: Path = args.output_dir / "budget_matched"
+    runs_dir = out_dir / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_meta = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    upstream_pop = int(((ckpt_meta.get("config") or {}).get("evolution") or {}).get("pop_size", 0))
+    del ckpt_meta
+    ckpt_sha = file_sha256(args.checkpoint)
+
+    text_cache = CLIPTextEncoderCache(model_name="openai/clip-vit-base-patch16", device=device)
+    critics: dict[str, DetailAwareEoTCritic] = {}
+    for spec in specs:
+        if spec.target_concept not in critics:
+            critics[spec.target_concept] = DetailAwareEoTCritic.from_clip(
+                target_concept=spec.target_concept,
+                model_name="openai/clip-vit-base-patch16",
+                device=device,
+                text_cache=text_cache,
+                gamma_amb=50.0,
+                brightness_reg_weight=0.15,
+                min_brightness=0.08,
+                min_contrast=0.05,
+            )
+    burst_cfg_fields = {f.name for f in dataclasses.fields(ExaptationBurstConfig)}
+
+    def _cfg(spec: BurstSpec, seed: int, generations: int, scratch: bool) -> ExaptationBurstConfig:
+        kw: dict[str, Any] = dict(
+            target_concept=spec.target_concept,
+            source_concept="from_scratch" if scratch else str(spec.source_concept),
+            pop_size=args.pop_size,
+            num_parents=args.num_parents,
+            elitism=args.elitism,
+            generations=int(generations),
+            render_size=args.render_size,
+            color_mode=ckpt_cppn_cfg.color_mode,
+            jitter_views=1,
+            jitter_max_shift_px=1.0,
+            lambda_prag=3.0,
+            lambda_epi=0.4,
+            gamma_amb=50.0,
+            brightness_reg_weight=0.15,
+            min_brightness=0.08,
+            min_contrast=0.05,
+            snapshot_gens=_compute_milestone_gens(int(generations)),
+            cpu_bf16=True,
+            device=str(device),
+            seed=int(seed),
+        )
+        if "activation_preset" in burst_cfg_fields:
+            kw["activation_preset"] = ckpt_cppn_cfg.activation_preset
+        if "radial_scale" in burst_cfg_fields:
+            kw["radial_scale"] = float(ckpt_cppn_cfg.radial_scale)
+        if "activations" in burst_cfg_fields:
+            kw["activations"] = list(ckpt_cppn_cfg.activations)
+        return ExaptationBurstConfig(**kw)
+
+    def _run(name: str, cfg: ExaptationBurstConfig, stone: Genome | None, upstream: dict[str, Any]) -> ExaptationBurstResult:
+        save_pt = runs_dir / f"{name}.pt"
+        prov = build_provenance(
+            {"burst_cfg": dataclasses.asdict(cfg), "stone_from": upstream},
+            repo_root=REPO_ROOT,
+            upstream={"checkpoint_sha256": ckpt_sha},
+        )
+        if save_pt.exists() and not args.no_resume and run_is_reusable(save_pt, prov)[0]:
+            print(f"[budget-matched] reuse {name}", flush=True)
+            return torch.load(save_pt, map_location="cpu", weights_only=False)
+        print(f"[budget-matched] run {name} ({cfg.generations} gens x {cfg.pop_size})", flush=True)
+        runner = ExaptationBurstRunner(config=cfg, encoder=encoder, critic=critics[cfg.target_concept])
+        res = runner.run(stepping_stone=stone, run_name=name)
+        torch.save(res, save_pt)
+        write_provenance(save_pt, prov)
+        return res
+
+    rows: list[dict[str, Any]] = []
+    for spec in specs:
+        stone, meta = load_niche_stepping_stone(args.checkpoint, spec.source_concept, rank=0)
+        stone_gen = int(meta.get("generation", 0))
+        if args.upstream_evals is not None:
+            upstream_evals = int(args.upstream_evals)
+        else:
+            if upstream_pop <= 0:
+                raise ValueError("checkpoint config has no evolution.pop_size; pass --upstream-evals")
+            upstream_evals = upstream_evals_for_stone(stone_gen, upstream_pop)
+        ctrl_gens = budget_matched_control_generations(upstream_evals, args.generations, args.pop_size)
+        for seed in seeds:
+            up = {"spec": spec.run_name, "source": spec.source_concept, "stone_generation": stone_gen}
+            treat = _run(f"{spec.run_name}_seed{seed}", _cfg(spec, seed, args.generations, False), stone, up)
+            ctrl = _run(
+                f"{spec.run_name}_scratch_matched_seed{seed}",
+                _cfg(spec, seed, ctrl_gens, True),
+                None,
+                {**up, "upstream_evals": upstream_evals},
+            )
+            rows.append(
+                {
+                    "spec": spec.run_name,
+                    "target_concept": spec.target_concept,
+                    "seed": int(seed),
+                    "stone_generation": stone_gen,
+                    "upstream_evals": upstream_evals,
+                    "treatment_burst_evals": int(args.generations) * int(args.pop_size),
+                    "treatment_total_evals": upstream_evals + int(args.generations) * int(args.pop_size),
+                    "control_generations": ctrl_gens,
+                    "control_total_evals": ctrl_gens * int(args.pop_size),
+                    "treatment_before_u_detail_eot": float(treat.before_snapshot.u_detail_eot),
+                    "treatment_final_u_detail_eot": float(treat.final_snapshot.u_detail_eot),
+                    "control_final_u_detail_eot": float(ctrl.final_snapshot.u_detail_eot),
+                    "treatment_gain": float(treat.u_detail_eot_gain),
+                    "control_gain": float(ctrl.u_detail_eot_gain),
+                }
+            )
+
+    per_spec: dict[str, Any] = {}
+    p_vals: dict[str, float] = {}
+    for spec in specs:
+        r = sorted((x for x in rows if x["spec"] == spec.run_name), key=lambda x: x["seed"])
+        cmp_final = paired_comparison(
+            [x["treatment_final_u_detail_eot"] for x in r],
+            [x["control_final_u_detail_eot"] for x in r],
+            higher_is_better=True,
+        )
+        cmp_gain = paired_comparison([x["treatment_gain"] for x in r], [x["control_gain"] for x in r], higher_is_better=True)
+        per_spec[spec.run_name] = {"final_u_detail_eot": cmp_final, "gain": cmp_gain}
+        p_vals[spec.run_name] = cmp_final["p_two_sided"]
+    for name, p in holm_adjust(p_vals).items():
+        per_spec[name]["final_u_detail_eot"]["p_holm"] = p
+    pooled_t = [float(np.mean([x["treatment_final_u_detail_eot"] for x in rows if x["seed"] == s])) for s in seeds]
+    pooled_c = [float(np.mean([x["control_final_u_detail_eot"] for x in rows if x["seed"] == s])) for s in seeds]
+    summary = {
+        "experiment": "phase11_budget_matched_controls",
+        "checkpoint": str(args.checkpoint),
+        "checkpoint_sha256": ckpt_sha,
+        "seeds": [int(s) for s in seeds],
+        "burst_generations": int(args.generations),
+        "pop_size": int(args.pop_size),
+        "budget_rule": "control gens = burst gens + ceil(upstream evals / pop); upstream evals = (stone gen + 1) * upstream pop",
+        "rows": rows,
+        "per_spec": per_spec,
+        "pooled_over_specs_by_seed": paired_comparison(pooled_t, pooled_c, higher_is_better=True),
+    }
+    summary_path = out_dir / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    write_provenance(
+        summary_path,
+        build_provenance(
+            {"seeds": summary["seeds"], "specs": [s.run_name for s in specs], "rows": rows},
+            repo_root=REPO_ROOT,
+            upstream={"checkpoint_sha256": ckpt_sha},
+        ),
+    )
+    print(f"[budget-matched] wrote {summary_path}", flush=True)
+    return summary
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Phase 11 Exaptation Bursts Experiment")
     parser.add_argument("--checkpoint", type=Path, default=DEFAULT_CHECKPOINT)
@@ -426,6 +629,31 @@ def main() -> None:
         nargs=2,
         default=None,
         help="Optional two run_names to render as refined_1_articulation.gif and refined_2_articulation.gif",
+    )
+    parser.add_argument(
+        "--budget-matched-controls",
+        action="store_true",
+        help="Stage 2: run treatment bursts and upstream-plus-burst budget-matched from-scratch controls on shared seeds.",
+    )
+    parser.add_argument(
+        "--control-seeds",
+        type=int,
+        nargs="+",
+        default=list(DEFAULT_CONTROL_SEEDS),
+        help="Seeds shared by treatment and control in --budget-matched-controls (default 5 seeds).",
+    )
+    add_seed_preset_argument(parser)
+    parser.add_argument(
+        "--control-specs",
+        nargs="+",
+        default=None,
+        help="Subset of exaptation run_names for --budget-matched-controls (default: all six).",
+    )
+    parser.add_argument(
+        "--upstream-evals",
+        type=int,
+        default=None,
+        help="Override the upstream evaluation budget (default: (stone generation + 1) * checkpoint pop_size).",
     )
     args = parser.parse_args()
 
@@ -453,6 +681,9 @@ def main() -> None:
         device=device,
         cpu_bf16=True,
     )
+    if args.budget_matched_controls:
+        run_budget_matched_controls(args, encoder, device, ckpt_cppn_cfg)
+        return
 
     # Determine which bursts actually need to run before instantiating CLIP text critics
     specs_to_run = (

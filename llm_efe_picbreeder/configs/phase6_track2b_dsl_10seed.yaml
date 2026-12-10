@@ -1,0 +1,113 @@
+# 10-seed preset of phase6_track2b_dsl.yaml: identical except experiment.seeds (five added seeds) and the output
+# directory (suffix _10seed).
+# Phase 6 / Track 2B (Substrate B2): Zero-Template Executable Program AST-DAG Benchmark
+# Frozen Teacher: Gemma-3-1B (L17, Trunc 18L, BF16, 6 physical CPU cores) + Gemma Scope 2 (16k JumpReLU)
+
+experiment:
+  name: phase6_track2b_dsl
+  output_dir: outputs/phase6_track2b_dsl_10seed
+  phase0_artifact: outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
+  seeds: [42, 137, 256, 512, 1024, 2048, 3141, 4096, 5555, 7777]
+  num_threads: 6
+  num_interop_threads: 1
+  cpu_bf16: true
+  local_files_only: true
+
+teacher:
+  model_id: google/gemma-3-1b-pt
+  sae_repo_id: google/gemma-scope-2-1b-pt
+  sae_layer: 17
+  sae_width: 16k
+  sae_l0: medium
+  sae_site: resid_post
+  hook_layer: 17
+  hook_site: resid_post
+  tau: 15.0
+  top_q: 0.20
+  max_length: 128
+  filter_subword_concepts: true
+  use_neg_diffmean: false
+
+substrate:
+  render_mode: ast_and_trace
+  include_grid: true
+  max_nodes: 24
+  max_depth: 6
+  const_mutate_rate: 0.65
+  const_sigma: 0.45
+  weight_mutate_rate: 0.08
+  weight_sigma: 0.20
+  op_mutate_rate: 0.45
+  split_edge_rate: 0.25
+  add_branch_rate: 0.30
+  insert_macro_rate: 0.30
+  toggle_or_prune_rate: 0.18
+  crossover_rate: 0.50
+  target_species: 5
+
+# Exact eval & V=2 forward-pass parity across Cascading, Flat, and Direct-Goal:
+# Cascading: 48 outer gens * 32 pop (1,536) + 4 bursts * 10 gens * 16 pop (640) = 2,176 evals (4,352 V=2 passes)
+# Flat:      68 outer gens * 32 pop = 2,176 evals (4,352 V=2 passes) -> 100% exact parity!
+# Direct:    68 outer gens * 32 pop = 2,176 evals (4,352 V=2 passes) -> 100% exact parity!
+evolution:
+  outer_pop: 32
+  outer_parents: 8
+  outer_elitism: 2
+  outer_eot_views: 2
+  burst_eot_views: 2
+  cascading_outer_gens: 48
+  flat_matched_gens: 68
+  lambda_epi: 1.0
+  lambda_prag: 1.0
+  boltzmann_beta: 2.0
+  stochastic_selection: true
+  alpha_nat: 0.25
+  branch_interval: 5
+  branch_inject_count: 3
+  slots_per_niche: 3
+  margin_threshold: 0.0
+  max_frontier_size: 64
+  rank_by: u_detail_eot
+  tau_dup: 0.995
+  clone_cos_threshold: 0.9995
+  clone_deadband: 0.0005
+  min_r_nat: -0.000001
+  max_bursts: 4
+  min_burst_gen: 5
+  burst_cooldown: 8
+  burst_trigger_threshold: 0.08
+  burst_trigger_metric: margin_eot
+  burst_gens: 10
+  burst_pop: 16
+  burst_parents: 4
+  burst_elitism: 2
+  burst_lambda_prag: 3.0
+  burst_lambda_epi: 0.4
+  burst_boltzmann_beta: 2.5
+  burst_inject_exact: true
+  burst_inject_children: 4
+  burst_inject_crossovers: 2
+  stitch_max_new_macros_per_burst: 3
+  stitch_min_support: 2
+  stitch_min_nodes: 2
+  stitch_max_macro_nodes: 8
+  random_null_samples_per_seed: 384
+
+audits:
+  v_audit: 5
+  sweep_top_k_elites_per_seed: 3
+  sweep_max_params_per_elite: 2
+  sweep_steps: 11
+  sweep_delta_radius: 1.5
+  ista_n_steps: 5
+  ista_lr: 0.2
+  cross_family_models:
+    - name: EleutherAI/pythia-160m
+      hook_layer: 8
+      hook_site: resid_post
+    - name: openai-community/gpt2
+      hook_layer: 8
+      hook_site: resid_pre
+  cross_family_ref_docs: 320
+  cross_family_top_k_ref: 8
+  go_nogo_max_degenerate_rate: 0.10

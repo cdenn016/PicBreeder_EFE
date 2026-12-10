@@ -265,6 +265,160 @@ class KVFreeResidualGraft(nn.Module):
         return int(val_p + self.router.num_key_parameters())
 
 
+def match_edit_norm(dh_free: torch.Tensor, dh_ref: torch.Tensor, *, eps: float = 1e-6) -> torch.Tensor:
+    r"""Rescale each free-residual edit to the norm of the reference edit at the same token.
+
+    Returns $\Delta h_{\mathrm{nm}} = \Delta h_{\mathrm{free}} \, \lVert \Delta h_{\mathrm{ref}} \rVert /
+    \sqrt{\lVert \Delta h_{\mathrm{free}} \rVert^2 + \epsilon^2}$ per token, so the direction is the free
+    module's and the magnitude is the reference (SAE-span) arm's. Tokens where either edit is zero stay zero.
+    Shapes: ``dh_free``, ``dh_ref`` ``(..., d_model)`` float32; output ``(..., d_model)``.
+    """
+    n_free = torch.sqrt((dh_free * dh_free).sum(dim=-1, keepdim=True) + float(eps) ** 2)  # (..., 1)
+    n_ref = torch.linalg.vector_norm(dh_ref.detach().float(), dim=-1, keepdim=True)  # (..., 1)
+    return dh_free * (n_ref / n_free)
+
+
+class NormMatchedFreeResidualGraft(KVFreeResidualGraft):
+    r"""Free-residual control whose per-token edit norm equals the SAE-span arm's edit norm.
+
+    The write direction comes from a trainable rank-``r`` free-residual module (as in
+    ``KVFreeResidualGraft``); the magnitude at every token is copied from the frozen task module of a
+    trained reference ``DynamicModularSAEGraft`` evaluated with THIS graft's router and gate, via
+    ``match_edit_norm``. Because the router here is constructed and registered identically to the
+    reference arm's router, the reference magnitude at step ``t`` equals the SAE-span arm's own edit
+    norm at step ``t`` (prior SAE modules are frozen after their task). This separates span containment
+    from edit magnitude. Gradients flow only through the free direction; the reference is ``no_grad``.
+    """
+
+    def __init__(
+        self,
+        router: BaseTriggerGate,
+        mu_off: torch.Tensor,
+        reference: nn.Module,
+        *,
+        layer_idx: int = 17,
+        rank: int = 4,
+        rho_cap: float = 1.0,
+        token_decay: TokenDecayGate | None = None,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__(router, mu_off, layer_idx=layer_idx, rank=rank, rho_cap=rho_cap, token_decay=token_decay)
+        if not hasattr(reference, "modules_list") or not hasattr(reference, "with_router"):
+            raise TypeError("reference must be a trained DynamicModularSAEGraft (needs modules_list and with_router).")
+        if int(getattr(reference, "d_model", -1)) != self.d_model:
+            raise ValueError("reference graft d_model does not match the router d_model.")
+        # Plain list so the reference is neither a registered submodule nor counted as a parameter.
+        self._reference: list[nn.Module] = [reference]
+        self.norm_eps = float(norm_eps)
+
+    @property
+    def reference(self) -> nn.Module:
+        return self._reference[0]
+
+    def _reference_view(self) -> nn.Module:
+        view = self.reference.with_router(self.router)  # type: ignore[operator]
+        view.set_token_decay(None)  # type: ignore[operator]
+        view.set_autoregressive_context(None)  # type: ignore[operator]
+        return view
+
+    def _clone_view(self, router: BaseTriggerGate, decay_gate: TokenDecayGate | None) -> "NormMatchedFreeResidualGraft":
+        view = NormMatchedFreeResidualGraft(
+            router,
+            self.mu_off,
+            self.reference,
+            layer_idx=self.layer_idx,
+            rank=self.rank,
+            rho_cap=self.rho_cap,
+            token_decay=decay_gate,
+            norm_eps=self.norm_eps,
+        )
+        view.modules_list = self.modules_list
+        return view
+
+    def with_router(self, new_router: BaseTriggerGate) -> "NormMatchedFreeResidualGraft":  # type: ignore[override]
+        if int(new_router.d_model) != self.d_model:
+            raise ValueError(f"new_router.d_model={new_router.d_model} != self.d_model={self.d_model}.")
+        return self._clone_view(new_router, self.token_decay)
+
+    def with_token_decay(self, decay_gate: TokenDecayGate | None) -> "NormMatchedFreeResidualGraft":  # type: ignore[override]
+        return self._clone_view(self.router, decay_gate)
+
+    def forward_active_task_train(
+        self,
+        h_at_hook: torch.Tensor,
+        content_mask: torch.Tensor | None,
+        task_slot: int,
+        *,
+        min_train_gate: float = 0.25,
+    ) -> torch.Tensor:
+        """Differentiable training forward of module ``task_slot`` with the reference module's edit norm."""
+        orig_dtype = h_at_hook.dtype
+        orig_dev = h_at_hook.device
+        slot = int(task_slot)
+        mod: FreeResidualTaskValueModule = self.modules_list[slot]  # type: ignore[assignment]
+        ref = self.reference
+        if slot >= len(ref.modules_list):  # type: ignore[arg-type]
+            raise RuntimeError(f"reference graft has no trained module for task slot {slot}.")
+        ref_mod = ref.modules_list[slot]  # type: ignore[index]
+        xn = unit_norm_h(h_at_hook) - self.mu_off.to(orig_dev)  # (B, S, d)
+        hn = torch.linalg.vector_norm(h_at_hook.detach().float(), dim=-1, keepdim=True)  # (B, S, 1)
+
+        with torch.no_grad():
+            if hasattr(self.router, "score_single_task"):
+                z_k = self.router.score_single_task(h_at_hook, slot)  # type: ignore[operator]
+                beta = float(getattr(self.router, "beta_soft", 2.0))
+                gate = torch.tanh(F.relu(z_k) * beta).clamp(min=float(min_train_gate)).unsqueeze(-1)
+            else:
+                rout = self.router.route(h_at_hook, top1_only=False)
+                if rout.gate_weights.shape[-1] > slot:
+                    gate = rout.gate_weights[..., slot].clamp(min=float(min_train_gate)).unsqueeze(-1)
+                else:
+                    gate = torch.ones(h_at_hook.shape[:-1] + (1,), dtype=torch.float32, device=orig_dev)
+            xn_ref = unit_norm_h(h_at_hook) - ref.mu_off.to(orig_dev)  # type: ignore[union-attr]
+            dh_ref = ref.cap.apply_radial_cap(gate * ref_mod.compute_v_tilde(xn_ref), hn)  # type: ignore[union-attr]
+
+        dh_free = self.cap.apply_radial_cap(gate * mod.compute_v_tilde(xn), hn)  # (B, S, d)
+        dh = match_edit_norm(dh_free, dh_ref, eps=self.norm_eps)
+        if content_mask is not None:
+            dh = dh * content_mask.to(device=orig_dev, dtype=torch.float32).unsqueeze(-1)
+        return h_at_hook + dh.to(device=orig_dev, dtype=orig_dtype)
+
+    def forward_delta(
+        self,
+        h_at_hook: torch.Tensor,
+        content_mask: torch.Tensor | None = None,
+        *,
+        token_offsets: torch.Tensor | None = None,
+        prompt_last_positions: torch.Tensor | None = None,
+        step_offset: int | None = None,
+        advance_ar_context: bool = True,
+    ) -> torch.Tensor:
+        """Routed edit with the free direction and the reference (SAE-span) per-token norm."""
+        if self._ar_decay_ctx is not None and advance_ar_context and h_at_hook.ndim >= 2:
+            self._ar_decay_ctx.advance_for_seq_len(int(h_at_hook.shape[1]))
+        saved_decay, saved_ctx = self.token_decay, self._ar_decay_ctx
+        self.token_decay, self._ar_decay_ctx = None, None
+        try:
+            dh_free = super().forward_delta(h_at_hook, None, advance_ar_context=False)  # (B, S, d)
+        finally:
+            self.token_decay, self._ar_decay_ctx = saved_decay, saved_ctx
+        with torch.no_grad():
+            dh_ref = self._reference_view().forward_delta(h_at_hook, None, advance_ar_context=False)  # type: ignore[operator]
+        dh = match_edit_norm(dh_free, dh_ref.to(device=dh_free.device, dtype=torch.float32), eps=self.norm_eps)
+        if self._ar_decay_ctx is not None:
+            dh = self._ar_decay_ctx.step_and_scale(dh, advance=False)
+        elif self.token_decay is not None:
+            dh = self.token_decay.apply(
+                dh,
+                token_offsets=token_offsets,
+                prompt_last_positions=prompt_last_positions,
+                step_offset=step_offset,
+            )
+        if content_mask is not None:
+            dh = dh * content_mask.to(device=h_at_hook.device, dtype=torch.float32).unsqueeze(-1)
+        return dh
+
+
 # ---------------------------------------------------------------------------
 # Multi-Layer Graft Ensemble (e.g. L13 + L17 + L22 on Gemma-3-1B)
 # ---------------------------------------------------------------------------
@@ -466,4 +620,6 @@ __all__ = [
     "FreeResidualTaskValueModule",
     "KVFreeResidualGraft",
     "MultiLayerGraftEnsemble",
+    "NormMatchedFreeResidualGraft",
+    "match_edit_norm",
 ]

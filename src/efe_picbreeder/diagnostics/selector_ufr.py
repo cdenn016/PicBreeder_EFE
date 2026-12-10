@@ -1,0 +1,482 @@
+r"""Selector-ablated structural UFR audit: evolved CPPN against K independently trained SGD twins.
+
+The UFR comparison in Paper 1 contrasts EFE-evolved CPPNs with dense SGD twins only, so a difference
+cannot be attributed to the selector rather than to NEAT. This module supplies the pieces that the
+selector-ablated script (``scripts/run_selector_ablated_ufr.py``) applies to every selector arm:
+
+* :func:`match_genomes_by_size` picks, from each arm's pool of late winners, the genomes whose hidden
+  node count is closest to a common target, so arms are compared at matched genome size;
+* :func:`audit_genome_against_twins` runs the structural-only layerized audit (novel maps, hidden
+  symmetry, column sweeps) and masked dense and sparse forgetting on the evolved genome and on
+  ``num_twins`` SGD twins trained from independent seeds, and reports the across-twin spread;
+* :func:`aggregate_selector_ufr` reduces genome records to seed-level values and reports paired
+  statistics through :mod:`efe_picbreeder.stats`.
+
+For metric $m$, genome $g$ and twins $t = 1, \dots, K$, the per-genome effect is
+$\Delta_g = m(g) - \bar m_{\mathrm{twin}}(g)$ with $\bar m_{\mathrm{twin}} = K^{-1} \sum_t m(t)$, and the
+twin spread is the sample standard deviation $s_{\mathrm{twin}}(g)$ over the $K$ twins. A seed-level
+value averages over that seed's genomes; tests use seeds as the unit, because genomes within one
+seed share an evolutionary run and are not independent.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import torch
+
+from efe_picbreeder.cppn import CPPNRenderer, Genome
+from efe_picbreeder.encoder.base import BaseEncoder
+from efe_picbreeder.stats import holm_adjust, paired_comparison, sample_sd
+
+
+@dataclass(frozen=True)
+class SelectorArm:
+    """One selector arm: a config whose observer/encoder block replaces the EFE arm's."""
+
+    name: str
+    config: str
+    label: str
+    selection_mode: str | None = None  # overrides selection.mode when set (uniform arm)
+
+
+SELECTOR_ARMS: tuple[SelectorArm, ...] = (
+    SelectorArm("efe_rff_blr", "configs/default_rff_dinov2.yaml", "EFE RFF-BLR"),
+    SelectorArm("uniform_random", "configs/uniform_random_dinov2.yaml", "Uniform random", selection_mode="uniform"),
+    SelectorArm("knn_novelty", "configs/baseline_b_asal_knn.yaml", "k-NN novelty (ASAL)"),
+    SelectorArm("rnd", "configs/ensemble_rnd_dinov2.yaml", "RND ensemble + replay"),
+    SelectorArm("pixel_surprisal", "configs/baseline_a_pixel_surprisal.yaml", "Pixel surprisal"),
+)
+SELECTOR_ARM_BY_NAME: dict[str, SelectorArm] = {a.name: a for a in SELECTOR_ARMS}
+REFERENCE_ARM = "efe_rff_blr"
+
+# Metrics compared between the evolved genome and its twins.
+UFR_METRICS: tuple[str, ...] = (
+    "num_novel_maps",
+    "novel_map_fraction",
+    "num_structural_novel",
+    "raw_hidden_sym_energy",
+    "pca_active_hidden_sym_energy",
+    "col_sweep_straightness",
+    "col_sweep_mid_jitter",
+    "col_sweep_min_id_retention",
+    "col_sweep_sym_preservation",
+    "dense_forget_held_out_mse",
+    "dense_forget_dinov2_drift",
+    "sparse_forget_held_out_mse",
+    "sparse_forget_dinov2_drift",
+)
+
+
+def canonicalize_for_renderer(genome: Genome) -> Genome:
+    """Merge duplicate enabled ``(in_id, out_id)`` edges additively, as the renderer does."""
+    g = genome.clone()
+    sum_w: dict[tuple[int, int], float] = {}
+    last: dict[tuple[int, int], int] = {}
+    for innov, conn in g.connections.items():
+        if conn.enabled:
+            pair = (conn.in_id, conn.out_id)
+            sum_w[pair] = sum_w.get(pair, 0.0) + float(conn.weight)
+            last[pair] = innov
+    for innov, conn in g.connections.items():
+        if conn.enabled:
+            pair = (conn.in_id, conn.out_id)
+            if last.get(pair) == innov:
+                conn.weight = sum_w[pair]
+            else:
+                conn.enabled = False
+    return g
+
+
+def genome_signature(genome: Genome) -> tuple[Any, ...]:
+    """Genotype identity ignoring ``genome_id`` (catches elitism clones)."""
+    nodes = tuple(sorted((int(nid), int(n.kind), int(n.activation_id), round(float(n.bias), 6)) for nid, n in genome.nodes.items()))
+    conns = tuple(
+        sorted(
+            (int(c.in_id), int(c.out_id), round(float(c.weight), 6))
+            for c in genome.connections.values()
+            if c.enabled
+        )
+    )
+    return (nodes, conns)
+
+
+def match_genomes_by_size(
+    pools: Mapping[str, Sequence[tuple[Genome, float]]],
+    n_per_arm: int,
+    *,
+    target_hidden: float | None = None,
+    min_hidden: int = 1,
+) -> tuple[dict[str, list[Genome]], dict[str, Any]]:
+    """Select ``n_per_arm`` distinct genomes per arm with hidden-node count closest to a common target.
+
+    The target defaults to the median hidden-node count over the union of all arms' eligible pools
+    (genomes with at least ``min_hidden`` hidden nodes, which the layerized audit needs). Ties are
+    broken by higher selector score, then lower ``genome_id``. The report lists the selected sizes
+    and the largest deviation from the target per arm, so the quality of the match is visible.
+    """
+    eligible: dict[str, list[tuple[Genome, float]]] = {}
+    for arm, pool in pools.items():
+        seen: set[tuple[Any, ...]] = set()
+        uniq: list[tuple[Genome, float]] = []
+        for g, sc in pool:
+            if len(g.hidden_ids()) < min_hidden:
+                continue
+            sig = genome_signature(g)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            uniq.append((g, float(sc) if math.isfinite(float(sc)) else -math.inf))
+        eligible[arm] = uniq
+    all_sizes = [len(g.hidden_ids()) for pool in eligible.values() for g, _ in pool]
+    if target_hidden is None:
+        target = float(np.median(all_sizes)) if all_sizes else float(min_hidden)
+    else:
+        target = float(target_hidden)
+
+    selected: dict[str, list[Genome]] = {}
+    report: dict[str, Any] = {"target_hidden": target, "min_hidden": int(min_hidden), "arms": {}}
+    for arm, pool in eligible.items():
+        ranked = sorted(pool, key=lambda gs: (abs(len(gs[0].hidden_ids()) - target), -gs[1], int(gs[0].genome_id)))
+        pick = [g for g, _ in ranked[: max(0, int(n_per_arm))]]
+        selected[arm] = pick
+        sizes = [len(g.hidden_ids()) for g in pick]
+        report["arms"][arm] = {
+            "pool_size": len(pools.get(arm, ())),
+            "eligible_distinct": len(pool),
+            "selected": len(pick),
+            "selected_hidden_nodes": sizes,
+            "mean_hidden_nodes": float(np.mean(sizes)) if sizes else math.nan,
+            "max_abs_deviation_from_target": float(max(abs(s - target) for s in sizes)) if sizes else math.nan,
+            "short_of_request": len(pick) < int(n_per_arm),
+        }
+    return selected, report
+
+
+def twin_spread_summary(evolved: float, twins: Sequence[float]) -> dict[str, float]:
+    r"""Evolved value against $K$ twins: mean, sample SD, range, $\Delta$ and $|\Delta| / s_{\mathrm{twin}}$."""
+    t = np.asarray([float(v) for v in twins], dtype=np.float64)
+    t = t[np.isfinite(t)]
+    out: dict[str, float] = {"evolved": float(evolved), "num_twins": float(t.size)}
+    if t.size == 0:
+        out.update(twin_mean=math.nan, twin_sd=math.nan, twin_min=math.nan, twin_max=math.nan,
+                   diff=math.nan, abs_diff_over_twin_sd=math.nan)
+        return out
+    mean = float(t.mean())
+    sd = sample_sd(t) if t.size > 1 else math.nan
+    diff = float(evolved) - mean
+    out.update(
+        twin_mean=mean,
+        twin_sd=sd,
+        twin_min=float(t.min()),
+        twin_max=float(t.max()),
+        diff=diff,
+        abs_diff_over_twin_sd=(abs(diff) / sd) if (sd == sd and sd > 0.0) else math.nan,
+    )
+    return out
+
+
+def _structural_metrics(
+    model: Any,
+    renderer: CPPNRenderer,
+    encoder: BaseEncoder,
+    specs: list[tuple[int, int, torch.Tensor]],
+    *,
+    render_size: int,
+    num_sweeps: int,
+    sweep_deltas: torch.Tensor,
+    sweep_seed: int,
+    forget_steps: int,
+    forget_lr: float,
+    mask_type: str,
+    edit_type: str,
+) -> dict[str, float]:
+    from efe_picbreeder.diagnostics.layerize import (
+        extract_layer_maps_and_pca,
+        run_layer_column_sweeps,
+        run_layerized_masked_forgetting,
+    )
+
+    maps = extract_layer_maps_and_pca(model, renderer, render_size=render_size, corr_threshold=0.98)
+    sweeps = run_layer_column_sweeps(
+        model=model,
+        renderer=renderer,
+        encoder=encoder,
+        num_sweeps=num_sweeps,
+        deltas=sweep_deltas,
+        render_size=render_size,
+        seed=sweep_seed,
+        specs=specs,
+    )
+    fg = run_layerized_masked_forgetting(
+        model=model,
+        renderer=renderer,
+        encoder=encoder,
+        mask_type=mask_type,
+        edit_type=edit_type,
+        steps=forget_steps,
+        lr=forget_lr,
+        render_size=render_size,
+    )
+    return {
+        "num_novel_maps": float(maps.num_novel_maps),
+        "novel_map_fraction": float(maps.novel_map_fraction),
+        "num_structural_novel": float(maps.num_structural_novel),
+        "total_hidden_neurons": float(maps.total_hidden_neurons),
+        "raw_hidden_sym_energy": float(maps.raw_hidden_sym_energy),
+        "pca_active_hidden_sym_energy": float(maps.pca_active_hidden_sym_energy),
+        "col_sweep_straightness": float(sweeps.mean_path_straightness),
+        "col_sweep_mid_jitter": float(sweeps.mean_mid_sweep_jitter),
+        "col_sweep_min_id_retention": float(sweeps.mean_min_identity_retention),
+        "col_sweep_sym_preservation": float(sweeps.mean_sym_preservation),
+        "dense_forget_held_out_mse": float(fg.held_out_mse),
+        "dense_forget_dinov2_drift": float(fg.dinov2_cosine_drift),
+        "dense_forget_in_mask_mse_final": float(fg.in_mask_mse_final),
+    }
+
+
+def _sparse_forgetting(
+    genome: Genome,
+    renderer: CPPNRenderer,
+    encoder: BaseEncoder,
+    *,
+    render_size: int,
+    forget_steps: int,
+    forget_lr: float,
+    mask_type: str,
+    edit_type: str,
+) -> dict[str, float]:
+    from efe_picbreeder.diagnostics.ufr_tests import run_masked_finetuning_forgetting
+
+    rep = run_masked_finetuning_forgetting(
+        genome=genome,
+        renderer=renderer,
+        encoder=encoder,
+        mask_type=mask_type,
+        edit_type=edit_type,
+        steps=forget_steps,
+        lr=forget_lr,
+        render_size=render_size,
+    )
+    return {
+        "sparse_forget_held_out_mse": float(rep.held_out_mse),
+        "sparse_forget_dinov2_drift": float(rep.dinov2_cosine_drift),
+        "sparse_forget_in_mask_mse_final": float(rep.in_mask_mse_final),
+    }
+
+
+def audit_genome_against_twins(
+    genome: Genome,
+    renderer: CPPNRenderer,
+    encoder: BaseEncoder,
+    *,
+    num_twins: int = 3,
+    twin_seed_base: int = 0,
+    render_size: int = 112,
+    num_sweeps: int = 16,
+    sweep_steps: int = 17,
+    sweep_delta_max: float = 1.5,
+    sweep_seed: int = 1000,
+    forget_steps: int = 150,
+    forget_lr: float = 3e-3,
+    mask_type: str = "right_half",
+    edit_type: str = "warm_shift",
+    dense_twin_steps: int = 6000,
+    dense_twin_lr: float = 3e-3,
+    dense_twin_target_psnr: float = 38.0,
+    dense_twin_max_restarts: int = 3,
+    dense_twin_polish_steps: int = 0,
+    include_sparse: bool = True,
+    sparse_twin_steps: int = 1500,
+    sparse_twin_lr: float = 0.02,
+    sparse_twin_target_psnr: float = 35.0,
+    sparse_twin_max_restarts: int = 2,
+) -> dict[str, Any]:
+    """Structural-only UFR audit of ``genome`` against ``num_twins`` independently seeded SGD twins.
+
+    Dense twins are LeCun-initialized copies of the layerized architecture trained to the evolved
+    image (:func:`train_layerized_sgd_twin`); sparse twins keep the NEAT topology with fresh weights
+    (:func:`train_sgd_twin`). Twin ``k`` uses seed ``twin_seed_base + 7919 k``. Every twin is
+    reported with its reconstruction PSNR; a twin below its target is kept and flagged, because
+    dropping under-fit twins would bias the spread.
+    """
+    from efe_picbreeder.diagnostics.layerize import (
+        LayerizedCPPN,
+        sample_layer_column_specs,
+        train_layerized_sgd_twin,
+    )
+    from efe_picbreeder.diagnostics.weight_space import train_sgd_twin
+
+    g = canonicalize_for_renderer(genome)
+    oracle = LayerizedCPPN(g, renderer)
+    max_diff = float(oracle.verify_equivalence(g, render_size=render_size, atol=1e-4, strict=True))
+    specs = sample_layer_column_specs(oracle.layer_widths, num_sweeps=num_sweeps, seed=sweep_seed)
+    deltas = torch.linspace(-float(sweep_delta_max), float(sweep_delta_max), steps=int(sweep_steps))
+    common = dict(
+        render_size=render_size,
+        num_sweeps=num_sweeps,
+        sweep_deltas=deltas,
+        sweep_seed=sweep_seed,
+        forget_steps=forget_steps,
+        forget_lr=forget_lr,
+        mask_type=mask_type,
+        edit_type=edit_type,
+    )
+    sparse_kw = dict(render_size=render_size, forget_steps=forget_steps, forget_lr=forget_lr,
+                     mask_type=mask_type, edit_type=edit_type)
+
+    evolved = _structural_metrics(oracle, renderer, encoder, specs, **common)
+    if include_sparse:
+        evolved.update(_sparse_forgetting(g, renderer, encoder, **sparse_kw))
+
+    twins: list[dict[str, Any]] = []
+    for k in range(max(0, int(num_twins))):
+        t_seed = int(twin_seed_base) + 7919 * k
+        dense_model, dense_info = train_layerized_sgd_twin(
+            genome=g,
+            renderer=renderer,
+            steps=dense_twin_steps,
+            lr=dense_twin_lr,
+            render_size=render_size,
+            seed=t_seed,
+            target_psnr=dense_twin_target_psnr,
+            early_stop_psnr=dense_twin_target_psnr + 4.0,
+            max_restarts=dense_twin_max_restarts,
+            polish_steps=dense_twin_polish_steps,
+        )
+        rec: dict[str, Any] = {
+            "twin_index": k,
+            "twin_seed": t_seed,
+            "dense_twin_psnr": float(dense_info["psnr"]),
+            "dense_twin_below_target": bool(float(dense_info["psnr"]) < dense_twin_target_psnr),
+        }
+        rec.update(_structural_metrics(dense_model, renderer, encoder, specs, **common))
+        if include_sparse:
+            sparse_genome, sparse_info = train_sgd_twin(
+                target_genome=g,
+                renderer=renderer,
+                steps=sparse_twin_steps,
+                lr=sparse_twin_lr,
+                render_size=render_size,
+                seed=t_seed,
+                target_psnr=sparse_twin_target_psnr,
+                max_restarts=sparse_twin_max_restarts,
+            )
+            rec["sparse_twin_psnr"] = float(sparse_info["psnr"])
+            rec["sparse_twin_below_target"] = bool(float(sparse_info["psnr"]) < sparse_twin_target_psnr)
+            rec.update(_sparse_forgetting(sparse_genome, renderer, encoder, **sparse_kw))
+        twins.append(rec)
+
+    spread = {
+        m: twin_spread_summary(evolved[m], [t[m] for t in twins])
+        for m in UFR_METRICS
+        if m in evolved
+    }
+    return {
+        "genome_id": int(genome.genome_id),
+        "num_nodes": int(len(g.nodes)),
+        "num_hidden_nodes": int(len(g.hidden_ids())),
+        "num_enabled_conns": int(len(g.enabled_connections())),
+        "layer_widths": list(oracle.layer_widths),
+        "layerize_max_abs_diff": max_diff,
+        "evolved": evolved,
+        "twins": twins,
+        "twin_spread": spread,
+    }
+
+
+def _seed_level(
+    records: Sequence[Mapping[str, Any]],
+    seeds: Sequence[int],
+    metric: str,
+    field: str,
+) -> list[float] | None:
+    """Average ``twin_spread[metric][field]`` over genomes per seed; None if a seed has no finite value."""
+    out: list[float] = []
+    for s in seeds:
+        vals = [
+            float(r["audit"]["twin_spread"][metric][field])
+            for r in records
+            if int(r["seed"]) == int(s) and metric in r["audit"]["twin_spread"]
+        ]
+        vals = [v for v in vals if math.isfinite(v)]
+        if not vals:
+            return None
+        out.append(float(np.mean(vals)))
+    return out
+
+
+def aggregate_selector_ufr(
+    records_by_arm: Mapping[str, Sequence[Mapping[str, Any]]],
+    seeds: Sequence[int],
+    *,
+    reference_arm: str = REFERENCE_ARM,
+) -> dict[str, Any]:
+    """Seed-level statistics per arm and between the reference arm and each other arm.
+
+    ``records_by_arm[arm]`` holds ``{"seed": s, "audit": audit_genome_against_twins(...)}`` dicts.
+    Per arm and metric: the evolved-versus-twin paired comparison over seeds, and the mean twin SD
+    beside the mean absolute effect, so that an effect smaller than twin-retraining variance shows.
+    Between arms: paired comparisons over seeds of the evolved value and of the evolved-minus-twin
+    effect, with Holm adjustment across the non-reference arms for each metric.
+    """
+    per_arm: dict[str, Any] = {}
+    for arm, recs in records_by_arm.items():
+        arm_out: dict[str, Any] = {"num_genomes": len(recs)}
+        for m in UFR_METRICS:
+            ev = _seed_level(recs, seeds, m, "evolved")
+            tw = _seed_level(recs, seeds, m, "twin_mean")
+            if ev is None or tw is None:
+                continue
+            g_abs = [abs(float(r["audit"]["twin_spread"][m]["diff"])) for r in recs if m in r["audit"]["twin_spread"]]
+            g_sd = [float(r["audit"]["twin_spread"][m]["twin_sd"]) for r in recs if m in r["audit"]["twin_spread"]]
+            g_abs = [v for v in g_abs if math.isfinite(v)]
+            g_sd = [v for v in g_sd if math.isfinite(v)]
+            entry: dict[str, Any] = {
+                "evolved_vs_twin": paired_comparison(ev, tw, higher_is_better=True),
+                "mean_abs_effect_per_genome": float(np.mean(g_abs)) if g_abs else math.nan,
+                "mean_twin_sd_per_genome": float(np.mean(g_sd)) if g_sd else math.nan,
+            }
+            entry["effect_exceeds_twin_sd"] = bool(
+                g_abs and g_sd and entry["mean_abs_effect_per_genome"] > entry["mean_twin_sd_per_genome"]
+            )
+            arm_out[m] = entry
+        per_arm[arm] = arm_out
+
+    between: dict[str, Any] = {}
+    others = [a for a in records_by_arm if a != reference_arm]
+    if reference_arm in records_by_arm:
+        ref = records_by_arm[reference_arm]
+        for m in UFR_METRICS:
+            m_out: dict[str, Any] = {}
+            p_raw: dict[str, float] = {}
+            p_eff: dict[str, float] = {}
+            for arm in others:
+                recs = records_by_arm[arm]
+                ev_r, ev_a = _seed_level(ref, seeds, m, "evolved"), _seed_level(recs, seeds, m, "evolved")
+                d_r, d_a = _seed_level(ref, seeds, m, "diff"), _seed_level(recs, seeds, m, "diff")
+                if ev_r is None or ev_a is None:
+                    continue
+                cmp_raw = paired_comparison(ev_r, ev_a, higher_is_better=True)
+                m_out[arm] = {"evolved": cmp_raw}
+                p_raw[arm] = cmp_raw["p_two_sided"]
+                if d_r is not None and d_a is not None:
+                    cmp_eff = paired_comparison(d_r, d_a, higher_is_better=True)
+                    m_out[arm]["effect_vs_twin"] = cmp_eff
+                    p_eff[arm] = cmp_eff["p_two_sided"]
+            for arm, p in holm_adjust(p_raw).items():
+                m_out[arm]["evolved"]["p_holm"] = p
+            for arm, p in holm_adjust(p_eff).items():
+                m_out[arm]["effect_vs_twin"]["p_holm"] = p
+            if m_out:
+                between[m] = m_out
+    return {
+        "unit_of_analysis": "seed (genome values averaged within seed)",
+        "seeds": [int(s) for s in seeds],
+        "reference_arm": reference_arm,
+        "per_arm": per_arm,
+        "reference_vs_arm": between,
+    }

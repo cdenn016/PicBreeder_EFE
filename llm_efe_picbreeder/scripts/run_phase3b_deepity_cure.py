@@ -37,6 +37,7 @@ import argparse
 import copy
 import csv
 import hashlib
+import itertools
 import json
 import math
 import random
@@ -56,6 +57,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from efe_picbreeder.provenance import build_provenance
 from efe_picbreeder.stats import paired_t_interval
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
@@ -72,6 +74,15 @@ from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     multi_view_fp_report,
     paired_seed_stats,
     summarize_seeds,
+)
+from llm_efe_picbreeder.diagnostics.stage2_controls import (
+    FACTOR_LEVELS,
+    all_factorial_arm_names,
+    export_blinded_audit,
+    factorial_arm_name,
+    factorial_effects,
+    import_blinded_ratings,
+    parse_factorial_arm_name,
 )
 from llm_efe_picbreeder.engine.cascading_exaptation import (
     Track2BatchEval,
@@ -127,18 +138,53 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = PKG_ROOT / "configs" / "phase3b_deepity_cure.yaml"
 
-ALL_ARMS: tuple[str, ...] = (
+BASE_ARMS: tuple[str, ...] = (
     "madlibs_loose_ref",
     "madlibs_tight_nll",
     "llm_mut_flat_efe",
     "llm_mut_cascading_efe",
 )
 
+# Stage 2 control 6: EoT re-test. Identical to llm_mut_cascading_efe (LLM mutator, tight band,
+# scrubbed bank, cascading search) except that selection sees one wrapper view (V=1) instead of two.
+NO_EOT_ARM = "llm_mut_cascading_efe_no_eot"
+
+# Stage 2 control 3: cure factorial. Arm names encode the factor levels (see
+# ``diagnostics.stage2_controls.factorial_arm_name``); every factorial arm uses flat branching at the
+# matched evaluation budget, like the existing Mad-Libs and flat-LLM arms. Three cells are the same
+# configuration as existing arms, which the analysis uses when the factorial name was not run.
+FACTORIAL_ARMS: tuple[str, ...] = tuple(all_factorial_arm_names(include_llm=True))
+FACTORIAL_ALIASES: dict[str, str] = {
+    factorial_arm_name("madlibs", "tight", "clean", "clean"): "madlibs_tight_nll",
+    factorial_arm_name("madlibs", "loose", "raw", "raw"): "madlibs_loose_ref",
+    factorial_arm_name("llm", "tight", "clean"): "llm_mut_flat_efe",
+}
+
+ALL_ARMS: tuple[str, ...] = (*BASE_ARMS, NO_EOT_ARM, *FACTORIAL_ARMS)
+
+
+def arm_run_spec(arm: str) -> dict[str, Any]:
+    """Factor levels and search settings of an arm: generator, band, bank, lexicon, mode, EoT views."""
+    fixed: dict[str, dict[str, Any]] = {
+        "madlibs_loose_ref": {"gen": "madlibs", "band": "loose", "bank": "raw", "lex": "raw", "cascading": False, "eot_views": 2},
+        "madlibs_tight_nll": {"gen": "madlibs", "band": "tight", "bank": "clean", "lex": "clean", "cascading": False, "eot_views": 2},
+        "llm_mut_flat_efe": {"gen": "llm", "band": "tight", "bank": "clean", "lex": None, "cascading": False, "eot_views": 2},
+        "llm_mut_cascading_efe": {"gen": "llm", "band": "tight", "bank": "clean", "lex": None, "cascading": True, "eot_views": 2},
+        NO_EOT_ARM: {"gen": "llm", "band": "tight", "bank": "clean", "lex": None, "cascading": True, "eot_views": 1},
+    }
+    if arm in fixed:
+        return dict(fixed[arm])
+    lv = parse_factorial_arm_name(arm)
+    if lv is None:
+        raise ValueError(f"unknown phase 3b arm {arm!r}; known: {sorted(ALL_ARMS)}")
+    return {"gen": lv["gen"], "band": lv["band"], "bank": lv["bank"], "lex": lv.get("lex"), "cascading": False, "eot_views": 2}
+
 ARM_DISPLAY_NAMES: dict[str, str] = {
     "madlibs_loose_ref": "Mad-Libs Ref (nu_hi=6.5, M=256)",
     "madlibs_tight_nll": "Mad-Libs Tight (nu_hi=4.2, M_clean=127)",
     "llm_mut_flat_efe": "LLM-Mut Flat EFE (nu_hi=4.2, M_clean=127)",
     "llm_mut_cascading_efe": "LLM-Mut Cascading EFE (nu_hi=4.2, M_clean=127)",
+    NO_EOT_ARM: "LLM-Mut Cascading EFE, No EoT (V=1; nu_hi=4.2, M_clean=127)",
 }
 
 ARM_SHORT_LABELS: dict[str, str] = {
@@ -364,8 +410,9 @@ class SharedBankTeacherCache:
         eot_views: int = 2,
         target_concept_idx: int | None = None,
     ) -> Track2BatchEval:
-        if int(eot_views) != 2:
-            raise ValueError(f"Expected strict V=2 EoT parity, got eot_views={eot_views}")
+        if int(eot_views) not in (1, 2):
+            raise ValueError(f"Expected eot_views in (1, 2), got eot_views={eot_views}")
+        n_v = int(eot_views)
         text_list = [str(t) for t in texts]
         missing_order: list[str] = []
         missing_set: set[str] = set()
@@ -430,13 +477,15 @@ class SharedBankTeacherCache:
                 )
 
         items = [self._enc_cache[t] for t in text_list]
-        raw_res = torch.stack([it["raw_residuals"] for it in items], dim=0)
-        z_white = torch.stack([it["z_white"] for it in items], dim=0)
-        s_pos = torch.stack([it["s_pos"] for it in items], dim=0)
-        s_neg = torch.stack([it["s_neg"] for it in items], dim=0)
-        u_broad = torch.stack([it["u_broad"] for it in items], dim=0)
-        margin = torch.stack([it["margin"] for it in items], dim=0)
-        u_detail = torch.stack([it["u_detail"] for it in items], dim=0)
+        # Every entry holds both wrapper views; V=1 (the No-EoT arm) keeps view 0 only, which is
+        # bit-identical to view 0 of the V=2 arms. Per-view tensors are (B, V, ...).
+        raw_res = torch.stack([it["raw_residuals"] for it in items], dim=0)[:, :n_v]
+        z_white = torch.stack([it["z_white"] for it in items], dim=0)[:, :n_v]
+        s_pos = torch.stack([it["s_pos"] for it in items], dim=0)[:, :n_v]
+        s_neg = torch.stack([it["s_neg"] for it in items], dim=0)[:, :n_v]
+        u_broad = torch.stack([it["u_broad"] for it in items], dim=0)[:, :n_v]
+        margin = torch.stack([it["margin"] for it in items], dim=0)[:, :n_v]
+        u_detail = torch.stack([it["u_detail"] for it in items], dim=0)[:, :n_v]
         dm = torch.tensor([it["dark_matter"] for it in items], dtype=torch.float32)
         clens_t = torch.tensor([it["content_length"] for it in items], dtype=torch.long)
         best_c = s_pos.mean(dim=1).argmax(dim=-1)
@@ -502,7 +551,7 @@ class SharedBankTeacherCache:
             best_concept_idx=best_c,
             concept_labels=self.concept_labels,
             r_nat_pre_nll=r_nat_pre,
-            num_views=2,
+            num_views=n_v,
             content_lengths=clens_t,
             dark_matter=dm,
             tail_nll_fn=_tail_nll,
@@ -1775,6 +1824,7 @@ def compute_5seed_statistics(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     metrics_spec: list[tuple[str, bool]] = [
         ("valid_niches_v5_tight42", True),
+        ("valid_text_clusters_v5_tight42", True),
         ("valid_niches_v2_tight42", True),
         ("valid_niches_v5_loose65", True),
         ("archive_yield_v5_tight42_pct", True),
@@ -1824,6 +1874,8 @@ def compute_5seed_statistics(
         ("llm_mut_cascading_efe", "madlibs_tight_nll"),
         ("llm_mut_cascading_efe", "llm_mut_flat_efe"),
         ("llm_mut_flat_efe", "madlibs_tight_nll"),
+        # Stage 2 control 6: EoT re-test (two views against one, all else equal).
+        ("llm_mut_cascading_efe", NO_EOT_ARM),
     ]
     for arm_a, arm_b in comparisons:
         if arm_a not in runs_by_arm or arm_b not in runs_by_arm:
@@ -1845,6 +1897,102 @@ def compute_5seed_statistics(
         paired[comp_key] = comp_dict
 
     return arm_summaries, paired
+
+
+FACTORIAL_METRICS: tuple[str, ...] = (
+    "valid_niches_v5_tight42",
+    "valid_text_clusters_v5_tight42",
+    "top8_u_detail_v5_tight42",
+    "mean_nll",
+    "eval_r_nat_tight42_zero_pct",
+)
+
+
+def _factorial_cell_runs(runs_by_arm: dict[str, dict[int, dict[str, Any]]], name: str) -> dict[int, dict[str, Any]] | None:
+    if name in runs_by_arm:
+        return runs_by_arm[name]
+    alias = FACTORIAL_ALIASES.get(name)
+    return runs_by_arm.get(alias) if alias else None
+
+
+def compute_factorial_analysis(
+    runs_by_arm: dict[str, dict[int, dict[str, Any]]],
+    seeds: Sequence[int],
+    *,
+    extra_values: dict[str, dict[str, dict[int, float]]] | None = None,
+) -> dict[str, Any]:
+    r"""Main effects and interactions of the cure factors, per seed, for every complete factorial.
+
+    Three designs: Mad-Libs $2^3$ over (band, bank, lexicon); LLM mutator $2^2$ over (band, bank);
+    and generator $2^3$ over (generator, band, bank) with the Mad-Libs cells at the clean lexicon.
+    Level 0 is the cured level (tight band, scrubbed bank, clean lexicon, Mad-Libs generator), so a
+    positive effect means the uncured level raises the metric. ``extra_values`` adds per-(arm, seed)
+    metrics such as blinded-audit pass rates (``metric -> arm -> seed -> value``).
+    """
+    designs: dict[str, tuple[list[str], Any]] = {
+        "madlibs_band_bank_lex": (
+            ["band", "bank", "lex"],
+            lambda c: factorial_arm_name("madlibs", FACTOR_LEVELS["band"][c[0]], FACTOR_LEVELS["bank"][c[1]], FACTOR_LEVELS["lex"][c[2]]),
+        ),
+        "llm_band_bank": (
+            ["band", "bank"],
+            lambda c: factorial_arm_name("llm", FACTOR_LEVELS["band"][c[0]], FACTOR_LEVELS["bank"][c[1]]),
+        ),
+        "generator_band_bank": (
+            ["gen", "band", "bank"],
+            lambda c: (
+                factorial_arm_name("madlibs", FACTOR_LEVELS["band"][c[1]], FACTOR_LEVELS["bank"][c[2]], "clean")
+                if c[0] == 0
+                else factorial_arm_name("llm", FACTOR_LEVELS["band"][c[1]], FACTOR_LEVELS["bank"][c[2]])
+            ),
+        ),
+    }
+    metric_getters: dict[str, Any] = {
+        m: (lambda arm_name, runs, s, mm=m: float(runs[s]["metrics"][mm]) if (s in runs and mm in runs[s]["metrics"]) else float("nan"))
+        for m in FACTORIAL_METRICS
+    }
+    for m, by_arm in (extra_values or {}).items():
+        metric_getters[m] = lambda arm_name, runs, s, bm=by_arm: float(
+            bm.get(arm_name, bm.get(FACTORIAL_ALIASES.get(arm_name, ""), {})).get(s, float("nan"))
+        )
+    out: dict[str, Any] = {}
+    for d_name, (factors, namer) in designs.items():
+        cells = list(itertools.product((0, 1), repeat=len(factors)))
+        names = {c: namer(c) for c in cells}
+        runs = {c: _factorial_cell_runs(runs_by_arm, n) for c, n in names.items()}
+        missing = [names[c] for c in cells if runs[c] is None]
+        d_out: dict[str, Any] = {"factors": factors, "cells": {str(list(c)): names[c] for c in cells}, "missing_arms": missing, "metrics": {}}
+        if not missing:
+            for m, getter in metric_getters.items():
+                cell_vals = {c: [getter(names[c], runs[c], int(s)) for s in seeds] for c in cells}
+                d_out["metrics"][m] = factorial_effects(cell_vals, factors, seeds=[int(s) for s in seeds])
+        out[d_name] = d_out
+    return out
+
+
+def render_factorial_markdown(fact: dict[str, Any]) -> list[str]:
+    """Report section for :func:`compute_factorial_analysis`."""
+    lines = ["## Stage 2: Cure Factorial (main effects and interactions, uncured level minus cured level)", ""]
+    for d_name, d in fact.items():
+        lines.append(f"### Design `{d_name}` (factors `{d['factors']}`)")
+        lines.append("")
+        if d["missing_arms"]:
+            lines.append(f"Not analyzed; arms not run: `{d['missing_arms']}`.")
+            lines.append("")
+            continue
+        lines.append("| Metric | Effect | Mean | 95% paired t CI | + / - seeds | p two-sided | p Holm |")
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
+        for m, res in d["metrics"].items():
+            for eff_name, e in res["effects"].items():
+                if e.get("status") != "ok":
+                    lines.append(f"| `{m}` | `{eff_name}` | n/a | n/a | n/a | n/a | n/a |")
+                    continue
+                lines.append(
+                    f"| `{m}` | `{eff_name}` | `{e['mean']:+.4g}` | `[{e['ci_low']:+.4g}, {e['ci_high']:+.4g}]` "
+                    f"| `{e['positive']}/{e['negative']}` | `{e['p_two_sided']:.4f}` | `{e.get('p_two_sided_holm', float('nan')):.4f}` |"
+                )
+        lines.append("")
+    return lines
 
 
 def plot_phase3b_figure(
@@ -2137,9 +2285,9 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append(f"## 1. 4-Arm 5-Seed Comparison (`mean ± SD, ddof=1`; Uniform Scrubbed `M_clean={scrub['clean_m']}` + Tight `nu_hi=4.2` Audit)")
     lines.append("")
     lines.append(
-        "| Arm | Valid Niches V5 (Tight 4.2) | Valid Niches V5 (Loose 6.5) | Eval R_nat==0 (%) | Mean NLL | Max / Top-8 u_det V5 (Tight 4.2) | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. | Total Evals (V=2 Fwds) |"
+        "| Arm | Valid Niches V5 (Tight 4.2) | Distinct Text Clusters V5 (Tight 4.2, Jaccard 0.7) | Valid Niches V5 (Loose 6.5) | Eval R_nat==0 (%) | Mean NLL | Max / Top-8 u_det V5 (Tight 4.2) | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. | Total Evals (V=2 Fwds) |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for a in arms:
         if a not in asum:
             continue
@@ -2154,6 +2302,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         lines.append(
             f"| **{ARM_DISPLAY_NAMES.get(a, a)}** "
             f"| {_pm(a, 'valid_niches_v5_tight42', 1)} "
+            f"| {_pm(a, 'valid_text_clusters_v5_tight42', 1)} "
             f"| {_pm(a, 'valid_niches_v5_loose65', 1)} "
             f"| {_pm(a, 'eval_r_nat_tight42_zero_pct', 1)} "
             f"| {_pm(a, 'mean_nll', 2)} "
@@ -2174,6 +2323,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     pair_metrics = [
         ("mean_nll", "Mean NLL (lower better)", 2),
         ("valid_niches_v5_tight42", "Valid Niches V5 (Tight 4.2)", 2),
+        ("valid_text_clusters_v5_tight42", "Distinct Text Clusters V5 (Tight 4.2)", 2),
         ("eval_r_nat_tight42_zero_pct", "Eval Tight R_nat==0 (%)", 1),
         ("max_u_detail_v5_tight42", "Max u_detail_v5 (Tight 4.2)", 3),
         ("top8_u_detail_v5_tight42", "Top-8 u_detail_v5 (Tight 4.2)", 3),
@@ -2313,6 +2463,39 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
                 )
         lines.append("")
 
+    s2 = summary.get("stage2") or {}
+    if s2.get("factorial"):
+        lines.extend(render_factorial_markdown(s2["factorial"]))
+    lines.append("## Stage 2: Blinded Audit")
+    lines.append("")
+    if s2.get("blind_export"):
+        be = s2["blind_export"]
+        lines.append(f"Exported `{be['num_items']}` items (arm, seed, rank and concept hidden): `{be['items_csv']}`; key `{be['key_json']}`; rubric `{be['rubric_csv']}`; concept sheet `{be['concept_sheet_csv']}`.")
+    else:
+        lines.append("No blinded export in this invocation (`--export-blind-audit` or `audit.blind_export.enabled`).")
+    br = s2.get("blind_ratings")
+    if br:
+        lines.append("")
+        lines.append(f"Raters: `{br['raters']}`.")
+        lines.append("")
+        lines.append("| Arm | Items rated by all raters | Fluency rate | Concept-match rate | Pass rate (mean over raters) | Pass by every rater |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: |")
+        for a_k, d in br["rater_mean_per_arm"].items():
+            lines.append(
+                f"| `{a_k}` | `{d['n_items_all_raters']}` | `{d['fluency_rate']:.3f}` | `{d['concept_match_rate']:.3f}` "
+                f"| `{d['pass_rate']:.3f}` | `{d['pass_all_raters_rate']:.3f}` |"
+            )
+        lines.append("")
+        for pair, d in br["inter_rater"].items():
+            lines.append(
+                f"- `{pair}`: n=`{d['n_common']}`, Cohen's kappa fluency `{d['kappa_fluency']:.3f}`, "
+                f"concept match `{d['kappa_concept_match']:.3f}`, pass `{d['kappa_pass']:.3f}`."
+            )
+    else:
+        lines.append("")
+        lines.append("No human ratings imported (`--import-blind-ratings RATER=CSV ...`); no audit rates are reported.")
+    lines.append("")
+
     lines.append("## 7. Figure & Artifacts")
     lines.append("")
     lines.append(f"- Publication figure (visually verified): `{summary['output_files']['figure_png']}`")
@@ -2403,6 +2586,32 @@ def main() -> None:
     parser.add_argument("--aggregate-only", action="store_true")
     parser.add_argument("--skip-phase5", action="store_true")
     parser.add_argument("--blind-audit-json", type=str, default=None)
+    parser.add_argument(
+        "--with-factorial",
+        action="store_true",
+        help="Add the cure-factorial arms (fx_*) to the arm list (also YAML stage2.factorial).",
+    )
+    parser.add_argument(
+        "--with-no-eot",
+        action="store_true",
+        help=f"Add the EoT re-test arm {NO_EOT_ARM} (also YAML stage2.no_eot_retest).",
+    )
+    parser.add_argument(
+        "--export-blind-audit",
+        nargs="?",
+        const="",
+        default=None,
+        help="Write the blinded Top-k elite audit files (default dir: <out-dir>/blind_audit).",
+    )
+    parser.add_argument(
+        "--import-blind-ratings",
+        type=str,
+        nargs="+",
+        default=None,
+        metavar="RATER=CSV",
+        help="Filled rubric CSVs, one per rater, to score against the blinded key.",
+    )
+    parser.add_argument("--blind-key", type=str, default=None, help="Blinded key JSON (default: <out-dir>/blind_audit/blinded_key.json).")
     args = parser.parse_args()
 
     t_all = time.perf_counter()
@@ -2431,6 +2640,13 @@ def main() -> None:
 
     seeds = [int(s) for s in (args.seeds if args.seeds else exp_cfg["seeds"])]
     arms = [str(a) for a in (args.arms if args.arms else cfg["arms"])]
+    s2_cfg = dict(cfg.get("stage2", {}) or {})
+    if args.with_no_eot or bool(s2_cfg.get("no_eot_retest", False)):
+        arms += [NO_EOT_ARM] if NO_EOT_ARM not in arms else []
+    if args.with_factorial or bool(s2_cfg.get("factorial", False)):
+        arms += [a for a in FACTORIAL_ARMS if a not in arms and FACTORIAL_ALIASES.get(a) not in arms]
+    for a in arms:
+        arm_run_spec(a)  # raises on an unknown arm name
     evo = cfg["evolution"]
     outer_gens_casc = int(args.outer_gens_cascading) if args.outer_gens_cascading is not None else int(evo["outer_gens_cascading"])
 
@@ -2535,7 +2751,7 @@ def main() -> None:
         leak_chk = verify_zero_prompt_trigger_leakage(clean_triggers)
         print(f"[Phase 3B] Mutator prompt trigger-leak check: {leak_chk}", flush=True)
 
-        if any(a.startswith("llm_mut_") for a, _ in pending_runs) or need_phase5:
+        if any(arm_run_spec(a)["gen"] == "llm" for a, _ in pending_runs) or need_phase5:
             m_cfg = cfg["mutator"]
             t_m = time.perf_counter()
             mutator = BaseLLMMutator.from_pretrained(
@@ -2641,12 +2857,14 @@ def main() -> None:
                         print(f"[Phase 3B] [RESUME/SKIP] {arm:22s} seed={s}", flush=True)
                         continue
 
-                    is_casc = arm == "llm_mut_cascading_efe"
-                    is_llm = arm.startswith("llm_mut_")
-                    use_loose = arm == "madlibs_loose_ref"
+                    spec = arm_run_spec(arm)
+                    is_ref_casc = arm == "llm_mut_cascading_efe"
+                    is_casc = bool(spec["cascading"])
+                    is_llm = spec["gen"] == "llm"
                     run_gens = outer_gens_casc if is_casc else matched_flat_gens
-                    run_nat = nat_loose if use_loose else nat_tight
-                    run_cache = cache_raw if use_loose else cache_clean
+                    run_nat = nat_loose if spec["band"] == "loose" else nat_tight
+                    run_cache = cache_raw if spec["bank"] == "raw" else cache_clean
+                    run_views = int(spec["eot_views"])
 
                     print(
                         f"[Phase 3B] [RUN] {arm:22s} seed={s:4d} (gens={run_gens}, pop={evo['outer_pop']}, "
@@ -2668,8 +2886,8 @@ def main() -> None:
                         alpha_nat=float(evo["alpha_nat"]),
                         branch_interval=int(evo["branch_interval"]),
                         branch_inject_count=int(evo["branch_inject_count"]),
-                        outer_eot_views=2,
-                        burst_eot_views=2,
+                        outer_eot_views=run_views,
+                        burst_eot_views=run_views,
                         enforce_eot_view_parity=True,
                         tail_nll_top_k=int(evo["tail_nll_top_k"]),
                         tail_nll_gate_enabled=True,
@@ -2713,7 +2931,7 @@ def main() -> None:
                     if is_llm:
                         assert mutator is not None
                         hooks, _ = build_llm_mutator_hooks(mutator)
-                    elif use_loose:
+                    elif spec["lex"] == "raw":
                         hooks = build_concept_dag_hooks(lex_raw, realizer_raw, dag_cfg)
                     else:
                         hooks = build_concept_dag_hooks(lex_clean, realizer_clean, dag_cfg)
@@ -2742,7 +2960,7 @@ def main() -> None:
                     runner = Track2CascadingRunner(run_cfg, hooks, _eval_with_capture, observer)
                     run_res = runner.run()
 
-                    if is_casc:
+                    if is_ref_casc:
                         b_act = len(run_res.burst_records)
                         matched_flat_gens = compute_matched_flat_generations(
                             outer_gens=outer_gens_casc,
@@ -2843,7 +3061,7 @@ def main() -> None:
                 "cascading_evals": int(c_m["total_evals"]),
                 "cascading_fwds": int(c_m["total_view_forward_passes"]),
             }
-            for other in ("llm_mut_flat_efe", "madlibs_tight_nll", "madlibs_loose_ref"):
+            for other in ("llm_mut_flat_efe", "madlibs_tight_nll", "madlibs_loose_ref", *FACTORIAL_ARMS):
                 if other in runs_by_arm and s in runs_by_arm[other]:
                     om = runs_by_arm[other][s]["metrics"]
                     em = int(om["total_evals"]) == int(c_m["total_evals"])
@@ -2894,6 +3112,48 @@ def main() -> None:
                 blind_audit = {**loaded_blind, "arms": valid_arms}
 
     arm_summaries, paired_comps = compute_5seed_statistics(runs_by_arm, seeds)
+
+    # Stage 2 control 4: blinded human audit of the Top-k elites of every arm and seed.
+    be_cfg = dict((cfg["audit"].get("blind_export") or {}))
+    blind_dir_default = out_dir / "blind_audit"
+    blind_export_info: dict[str, Any] | None = None
+    if args.export_blind_audit is not None or bool(be_cfg.get("enabled", False)):
+        b_dir = Path(args.export_blind_audit) if args.export_blind_audit else blind_dir_default
+        if not b_dir.is_absolute():
+            b_dir = (REPO_ROOT / b_dir).resolve()
+        blind_export_info = export_blinded_audit(
+            {a: {s: runs_by_arm[a][s].get("top_elites", []) for s in seeds if s in runs_by_arm[a]} for a in runs_by_arm},
+            b_dir,
+            shuffle_seed=int(be_cfg.get("shuffle_seed", 20261209)),
+            top_k=int(be_cfg.get("top_k", cfg["audit"]["blind_audit_top_k"])),
+            extra={"phase": "phase3b_deepity_cure", "seeds": seeds},
+        )
+        blind_export_info = {k: (to_repo_rel_posix(Path(v)) if k != "num_items" else v) for k, v in blind_export_info.items()}
+        print(f"[Phase 3B] Blinded audit export: {blind_export_info}", flush=True)
+    blind_ratings: dict[str, Any] | None = None
+    if args.import_blind_ratings:
+        key_path = Path(args.blind_key) if args.blind_key else (blind_dir_default / "blinded_key.json")
+        rater_paths: dict[str, str] = {}
+        for item in args.import_blind_ratings:
+            if "=" not in item:
+                raise ValueError(f"--import-blind-ratings expects RATER=CSV, got {item!r}")
+            r_name, r_path = item.split("=", 1)
+            rater_paths[r_name] = r_path
+        blind_ratings = import_blinded_ratings(key_path, rater_paths)
+        atomic_write_json(out_dir / "blind_audit_ratings.json", blind_ratings)
+
+    # Stage 2 control 3: cure factorial (runs only when every cell of a design is present).
+    fact_extra: dict[str, dict[str, dict[int, float]]] = {}
+    if blind_ratings and blind_ratings.get("raters"):
+        for col in ("fluency_rate", "concept_match_rate", "pass_rate"):
+            per: dict[str, dict[int, list[float]]] = {}
+            for r_name in blind_ratings["raters"]:
+                for a_k, by_s in blind_ratings["per_rater"][r_name]["per_arm_seed"].items():
+                    for s_k, d in by_s.items():
+                        per.setdefault(a_k, {}).setdefault(int(s_k), []).append(float(d[col]))
+            fact_extra[f"blind_{col}"] = {a_k: {s_k: float(np.mean(v)) for s_k, v in by_s.items()} for a_k, by_s in per.items()}
+    factorial = compute_factorial_analysis(runs_by_arm, seeds, extra_values=fact_extra)
+
     max_deepity_pct = float(cfg["audit"].get("h2_max_deepity_rate_pct", 15.0))
     verdicts = evaluate_verdicts(
         arm_summaries,
@@ -2910,7 +3170,9 @@ def main() -> None:
     fig_png_path = figs_dir / "phase3b_deepity_cure.png"
 
     present_arms = [a for a in ALL_ARMS if a in arm_summaries]
-    plot_phase3b_figure(fig_png_path, present_arms, arm_summaries, phase5_audits, blind_audit)
+    plot_phase3b_figure(
+        fig_png_path, [a for a in present_arms if a not in FACTORIAL_ARMS], arm_summaries, phase5_audits, blind_audit
+    )
     write_summary_csv(summary_csv_path, present_arms, arm_summaries)
 
     total_wall = round(time.perf_counter() - t_all, 2)
@@ -2948,6 +3210,12 @@ def main() -> None:
         "seed42_top16": seed42_top16,
         "blind_top16_audit": blind_audit,
         "phase5_audits": phase5_audits,
+        "stage2": {
+            "factorial": factorial,
+            "blind_export": blind_export_info,
+            "blind_ratings": blind_ratings,
+        },
+        "provenance": build_provenance({"cfg": cfg, "seeds": seeds, "arms": arms, "outer_gens_casc": outer_gens_casc}, repo_root=REPO_ROOT),
     }
 
     atomic_write_json(summary_json_path, summary_payload)

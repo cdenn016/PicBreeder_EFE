@@ -66,7 +66,19 @@ import torch
 import torch.nn.functional as F
 import yaml
 
+from efe_picbreeder.provenance import build_provenance
 from llm_efe_picbreeder.diagnostics.layerize_dag import LayerizedDAG
+from llm_efe_picbreeder.diagnostics.stage2_controls import (
+    PARITY_PSNR_MIN_DB,
+    PARITY_R2_MIN,
+    build_control_comparison_block,
+    common_adaptation_level,
+    matched_adaptation_comparison,
+    port_parity_record,
+    render_control_comparison_markdown,
+    render_matched_adaptation_markdown,
+    summarize_port_parity,
+)
 from llm_efe_picbreeder.diagnostics.ufr_suite import paired_seed_stats
 from llm_efe_picbreeder.substrates.track1_circuit.concept_routing_dag import (
     Track1CircuitEvaluator,
@@ -78,6 +90,7 @@ from llm_efe_picbreeder.substrates.track3_shared_bridge import (
     build_seed_bridge_dataset,
     compute_per_concept_r2,
     extract_or_load_track3_corpus_cache,
+    run_shared_bridge_adaptation_sweep,
     run_shared_bridge_forgetting_suite,
     run_shared_router_evolution,
 )
@@ -325,6 +338,36 @@ def run_single_seed(
     )
     fg_time = time.perf_counter() - t_fg
 
+    # Stage 2 control 1: parity record of this seed's port (one EFE port, twins B and C).
+    par_cfg = dict(a_cfg.get("parity_exclusion", {}) or {})
+    port_parity = port_parity_record(
+        {"sgd": twins["sgd_twin_parity"], "lora": twins["lora_twin_parity"]},
+        r2_key=str(par_cfg.get("r2_key", "mean_concept_r2")),
+        psnr_key="psnr",
+        r2_min=float(par_cfg.get("r2_min", PARITY_R2_MIN)),
+        psnr_min=float(par_cfg.get("psnr_min", PARITY_PSNR_MIN_DB)),
+        required_twins=list(par_cfg.get("required_twins", ["sgd", "lora"])),
+    )
+
+    # Stage 2 control 2: learning-rate x step-count sweep for matched-adaptation forgetting (opt-in).
+    ma_cfg = dict(a_cfg.get("matched_adaptation", {}) or {})
+    adaptation_sweep: dict[str, Any] | None = None
+    if bool(ma_cfg.get("enabled", False)):
+        adaptation_sweep = run_shared_bridge_adaptation_sweep(
+            res_efe.best_genome,
+            res_dir.best_genome,
+            lay_efe,
+            sgd_twin,
+            lora_twin,
+            ds,
+            lrs_adam=[float(x) for x in ma_cfg["lrs_adam"]],
+            lrs_sgd=[float(x) for x in ma_cfg["lrs_sgd"]],
+            step_grid=[int(x) for x in ma_cfg["steps"]],
+            lora_rank=int(a_cfg.get("lora_rank", 4)),
+            lora_alpha=float(a_cfg.get("lora_alpha", 8.0)),
+            seed=seed,
+        )
+
     fg_r = forgetting["results"]
     print(
         f"  [seed={seed}] Ports max|d|={max(twins['max_port_diff'], dir_port_max_diff):.2e} | "
@@ -360,6 +403,7 @@ def run_single_seed(
             "direct_layerize_max_diff": float(dir_port_max_diff),
             "sgd_twin_parity": twins["sgd_twin_parity"],
             "lora_twin_parity": twins["lora_twin_parity"],
+            "port_parity": port_parity,
         },
         "real_generalization": real_generalization,
         "modularity_and_maps": {
@@ -369,8 +413,176 @@ def run_single_seed(
             "dense_lora_twin": mod_lora.to_dict(),
         },
         "forgetting": forgetting,
+        "adaptation_sweep": adaptation_sweep,
         "wall_time_s": float(time.perf_counter() - t0),
     }
+
+
+TRACK3_REFERENCE = "efe_modular_router"
+TRACK3_CONTROLS: tuple[str, ...] = ("direct_multitask_neat", "dense_ufr_plus_x", "dense_sgd_twin", "dense_lora_twin")
+# Label of each arm in the forgetting suite and sweep.
+TRACK3_FG_MODEL: dict[str, str] = {
+    "efe_modular_router": "efe_sparse_dag",
+    "direct_multitask_neat": "direct_neat_sparse",
+    "dense_ufr_plus_x": "dense_ufr_plus_x",
+    "dense_sgd_twin": "dense_sgd_twin",
+    "dense_lora_twin": "dense_lora_twin",
+}
+
+
+def build_stage2_track3(seed_runs: list[dict[str, Any]], audit_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    r"""Stage 2 controls for Track 3: EFE against Direct NEAT and every twin on every metric.
+
+    Each seed has one EFE port. When a required twin of that port misses parity (both
+    $R^2 \ge 0.99$ and PSNR $\ge 38$ dB by default), the seed's novel-map and forgetting values
+    are set to NaN for every arm, so the seed is dropped from those paired tests and listed.
+    """
+    a_cfg = dict(audit_cfg or {})
+    par_cfg = dict(a_cfg.get("parity_exclusion", {}) or {})
+    seeds = [int(r["seed"]) for r in seed_runs]
+    ports: list[dict[str, Any]] = []
+    port_ok: list[bool] = []
+    for r in seed_runs:
+        rec = r["ports_and_parity"].get("port_parity")
+        if rec is None:  # checkpoint written before stage 2: rebuild from the stored twin parity
+            rec = port_parity_record(
+                {"sgd": r["ports_and_parity"]["sgd_twin_parity"], "lora": r["ports_and_parity"]["lora_twin_parity"]},
+                r2_key=str(par_cfg.get("r2_key", "mean_concept_r2")),
+                r2_min=float(par_cfg.get("r2_min", PARITY_R2_MIN)),
+                psnr_min=float(par_cfg.get("psnr_min", PARITY_PSNR_MIN_DB)),
+                required_twins=list(par_cfg.get("required_twins", ["sgd", "lora"])),
+            )
+        ports.append({"seed": int(r["seed"]), **rec})
+        port_ok.append(bool(rec["port_ok"]))
+
+    nan = float("nan")
+    metric_values: dict[str, dict[str, list[float]]] = {}
+    hib: dict[str, bool] = {}
+    filtered: dict[str, bool] = {}
+
+    def _add(metric: str, higher: bool, par_f: bool, getter: Any, arms: Sequence[str]) -> None:
+        hib[metric] = higher
+        filtered[metric] = par_f
+        metric_values[metric] = {
+            arm: [
+                (nan if (par_f and not ok) else float(getter(r, arm)))
+                for r, ok in zip(seed_runs, port_ok)
+            ]
+            for arm in arms
+        }
+
+    mod_arms = ("efe_modular_router", "direct_multitask_neat", "dense_sgd_twin", "dense_lora_twin")
+    _add("novel_map_fraction", False, True, lambda r, a: r["modularity_and_maps"][a]["novel_map_fraction"], mod_arms)
+    for key, higher in (("q_reach", True), ("q_func", True), ("specialized_1_2_frac", True), ("func_concept_specificity", True)):
+        _add(key, higher, False, lambda r, a, k=key: r["modularity_and_maps"][a][k], mod_arms)
+    all_arms = (TRACK3_REFERENCE, *TRACK3_CONTROLS)
+    _add("val_r2_mean", True, False, lambda r, a: r["real_generalization"][a]["val_r2_mean"], all_arms)
+    for proto in ("compat_single", "compat_seq3", "incompat_entangled"):
+        for opt in ("adam", "sgd"):
+            base = f"{proto}_{opt}"
+            fields = [("other_channels_forgetting_mse", False), ("other_channels_val_forgetting_mse", False), ("target_adapt_ratio", False)]
+            if proto == "compat_seq3":
+                fields += [("cumulative_untouched5_mse", False), ("prev_edited_forgetting_mse", False)]
+            for fld, higher in fields:
+                _add(
+                    f"{base}_{fld}",
+                    higher,
+                    True,
+                    lambda r, a, b=base, f=fld: r["forgetting"]["results"][f"{b}_{TRACK3_FG_MODEL[a]}"][f],
+                    all_arms,
+                )
+
+    out: dict[str, Any] = {
+        "parity_criterion": {
+            "r2_key": str(par_cfg.get("r2_key", "mean_concept_r2")),
+            "r2_min": float(par_cfg.get("r2_min", PARITY_R2_MIN)),
+            "psnr_min_db": float(par_cfg.get("psnr_min", PARITY_PSNR_MIN_DB)),
+            "required_twins": list(par_cfg.get("required_twins", ["sgd", "lora"])),
+            "applies_to": sorted(m for m, f in filtered.items() if f),
+        },
+        "port_parity": ports,
+        "port_parity_summary": summarize_port_parity(ports),
+        "seed_metric_values": metric_values,
+        "efe_vs_controls": build_control_comparison_block(
+            metric_values, hib, reference=TRACK3_REFERENCE, controls=list(TRACK3_CONTROLS), seeds=seeds, parity_filtered=filtered
+        ),
+        "matched_adaptation": None,
+    }
+
+    ma_cfg = dict(a_cfg.get("matched_adaptation", {}) or {})
+    sweeps = [(r, ok) for r, ok in zip(seed_runs, port_ok) if r.get("adaptation_sweep")]
+    if sweeps:
+        include_origin = bool(ma_cfg.get("include_origin", True))
+        inv = {v: k for k, v in TRACK3_FG_MODEL.items()}
+        ma_out: dict[str, Any] = {"include_origin": include_origin, "conditions": {}}
+        for interf_key in ("interference", "interference_val"):
+            curves: dict[str, dict[str, dict[int, list[list[tuple[float, float]]]]]] = {}
+            for r, ok in sweeps:
+                if not ok:
+                    continue
+                per_cond: dict[str, dict[str, list[tuple[float, float]]]] = {}
+                for p in r["adaptation_sweep"]["points"]:
+                    per_cond.setdefault(f"{p['edit']}_{p['optimizer']}", {}).setdefault(inv[p["model_kind"]], []).append(
+                        (float(p["adaptation"]), float(p[interf_key]))
+                    )
+                for cond, by_arm in per_cond.items():
+                    for arm, pts in by_arm.items():
+                        curves.setdefault(cond, {}).setdefault(arm, {}).setdefault(int(r["seed"]), []).append(pts)
+            for cond, cset in curves.items():
+                if TRACK3_REFERENCE not in cset:
+                    continue
+                levels = [float(x) for x in ma_cfg.get("levels", [0.25, 0.5, 0.75])]
+                common = common_adaptation_level(cset, fraction=float(ma_cfg.get("common_level_fraction", 0.9)))
+                if math.isfinite(common) and common > 0.0:
+                    levels.append(common)
+                ma_out["conditions"][f"{cond}:{interf_key}"] = {
+                    "common_level": common,
+                    "comparison": matched_adaptation_comparison(
+                        cset,
+                        reference=TRACK3_REFERENCE,
+                        controls=[c for c in TRACK3_CONTROLS if c in cset],
+                        levels=levels,
+                        seeds=seeds,
+                        include_origin=include_origin,
+                    ),
+                    "curves": {arm: {str(s): c for s, c in by_s.items()} for arm, by_s in cset.items()},
+                }
+        out["matched_adaptation"] = ma_out
+    return out
+
+
+def render_stage2_track3_markdown(s2: dict[str, Any]) -> list[str]:
+    """Report section for :func:`build_stage2_track3`."""
+    pc = s2["parity_criterion"]
+    pps = s2["port_parity_summary"]
+    lines = [
+        "",
+        "## Stage 2 Controls: EFE Against Every Control Arm, Twin Parity per Port, Matched Adaptation",
+        "",
+        f"Twin parity criterion: `{pc['r2_key']}` ≥ `{pc['r2_min']}` and PSNR ≥ `{pc['psnr_min_db']}` dB for twins `{pc['required_twins']}`. "
+        f"Ports `{pps['num_ports']}`, included `{pps['num_ports_included']}`, excluded `{pps['num_ports_excluded']}` "
+        "from novel-map and forgetting comparisons.",
+        "",
+        "| Seed | Twin R² / PSNR (per twin) | Included |",
+        "| :---: | :--- | :---: |",
+    ]
+    for port in s2["port_parity"]:
+        tw_s = "; ".join(f"{n}: {t['r2']:.4f} / {t['psnr']:.1f} dB" for n, t in port["twins"].items())
+        lines.append(f"| `{port['seed']}` | {tw_s} | `{port['port_ok']}` |")
+    lines.append("")
+    lines.extend(render_control_comparison_markdown(s2["efe_vs_controls"], title="EFE modular router against Direct Multi-Task NEAT and every twin"))
+    ma = s2.get("matched_adaptation")
+    if ma:
+        for cond, cd in ma["conditions"].items():
+            lines.extend(
+                render_matched_adaptation_markdown(
+                    cd["comparison"], title=f"`{cond}`: interference at matched target adaptation (common level `{cd['common_level']:.4g}`)"
+                )
+            )
+    else:
+        lines.append("Matched-adaptation sweep not run (`audit.matched_adaptation.enabled` false and `--matched-adaptation` not given).")
+        lines.append("")
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -1143,6 +1355,8 @@ def write_markdown_report(
             f"- Report: `{to_repo_rel_posix(report_path)}`",
         ]
     )
+    if agg.get("stage2_controls"):
+        lines.extend(render_stage2_track3_markdown(agg["stage2_controls"]))
 
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1160,6 +1374,11 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true", help="Resume from existing per-seed checkpoints.")
     parser.add_argument("--force-reextract", action="store_true", help="Re-encode frozen Gemma-3-1B corpus cache.")
     parser.add_argument("--rebuild-report-only", action="store_true", help="Skip evolution; re-aggregate saved runs.")
+    parser.add_argument(
+        "--matched-adaptation",
+        action="store_true",
+        help="Run the learning-rate x step-count forgetting sweep (sets audit.matched_adaptation.enabled).",
+    )
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
@@ -1169,6 +1388,13 @@ def main() -> None:
     exp_cfg = cfg["experiment"]
     t_cfg = cfg["teacher"]
     a_cfg = cfg["audit"]
+    if args.matched_adaptation:
+        a_cfg.setdefault("matched_adaptation", {})["enabled"] = True
+    ma_chk = a_cfg.get("matched_adaptation", {}) or {}
+    if bool(ma_chk.get("enabled", False)):
+        missing_ma = [k for k in ("lrs_adam", "lrs_sgd", "steps") if not ma_chk.get(k)]
+        if missing_ma:
+            raise ValueError(f"audit.matched_adaptation is enabled but {missing_ma} are not set in {cfg_path}")
 
     num_threads = int(exp_cfg.get("num_threads", 6))
     num_interop = int(exp_cfg.get("num_interop_threads", 1))
@@ -1266,6 +1492,7 @@ def main() -> None:
         seed_runs,
         n_bootstrap=int(a_cfg.get("bootstrap_resamples", 10_000)),
     )
+    agg["stage2_controls"] = build_stage2_track3(seed_runs, a_cfg)
 
     summary_payload = {
         "experiment": exp_cfg["name"],
@@ -1273,6 +1500,7 @@ def main() -> None:
         "config_path": to_repo_rel_posix(cfg_path),
         "total_wall_time_s": total_wall,
         "extraction_wall_time_s": extraction_wall,
+        "provenance": build_provenance({"cfg": cfg, "seeds": seeds}, repo_root=REPO_ROOT),
         "aggregated": agg,
         "per_seed_overview": [
             {

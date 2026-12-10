@@ -153,6 +153,71 @@ class KnnNoveltyObserver(BaseObserver):
         self.archive.load_state_dict(state["archive"])
 
 
+class JitterMatchedKnnObserver(KnnNoveltyObserver):
+    r"""k-NN novelty divided by the aleatoric jitter term the EFE score uses.
+
+    The EFE observers score $\tfrac12 \log(1 + \sigma^2_{\mathrm{epi}} / \sigma^2_{\mathrm{alea}})$ with
+    $\sigma^2_{\mathrm{alea}}(o) = \sigma_0^2 + \alpha_{\mathrm{jit}}\, \mathrm{jitter}(o)$. This control
+    keeps the ASAL k-NN novelty $n_k(z)$ as the numerator and applies the same divisor,
+
+    .. math::
+
+        s(o) = \frac{n_k(z)}{\sigma_0^2 + \alpha_{\mathrm{jit}}\, \mathrm{jitter}(o)},
+
+    so a jitter comparison against the EFE selector no longer favors EFE by construction. The
+    archive and neighbor search are those of :class:`KnnNoveltyObserver`. Without ``jitter_var``
+    (jitter views disabled) the divisor is the constant $\sigma_0^2$ and the ranking equals plain k-NN.
+    """
+
+    def __init__(
+        self,
+        k: int = 15,
+        metric: str = "cosine",
+        max_archive_size: int = 10_000,
+        seed: int = 0,
+        sigma0_sq: float = 0.05,
+        alpha_jit: float = 2.0,
+    ) -> None:
+        super().__init__(k=k, metric=metric, max_archive_size=max_archive_size, seed=seed)
+        if sigma0_sq <= 0.0:
+            raise ValueError(f"sigma0_sq must be positive, got {sigma0_sq}")
+        self.sigma0_sq = float(sigma0_sq)
+        self.alpha_jit = float(alpha_jit)
+
+    def compute_aleatoric(self, batch: EncodedBatch) -> torch.Tensor:
+        """Aleatoric divisor in float64, shape ``(B,)``; non-finite jitter maps to 1.0 as in RFF-BLR."""
+        b_size = batch.embeddings.shape[0]
+        alea = torch.full((b_size,), self.sigma0_sq, dtype=torch.float64, device=batch.embeddings.device)
+        if self.alpha_jit > 0.0 and batch.jitter_var is not None:
+            jv = torch.nan_to_num(
+                batch.jitter_var.to(device=alea.device, dtype=torch.float64), nan=1.0, posinf=1.0, neginf=1.0
+            ).clamp_min(0.0)
+            alea = alea + self.alpha_jit * jv
+        return alea.clamp_min(1e-8)
+
+    @torch.no_grad()
+    def score(self, batch: EncodedBatch) -> ObserverScores:
+        base = super().score(batch)
+        alea = self.compute_aleatoric(batch)  # (B,)
+        novelty = base.epistemic.to(dtype=torch.float64)  # (B,)
+        score = novelty / alea
+        finite_in = torch.isfinite(base.score.to(dtype=torch.float64))
+        score = torch.where(finite_in, score, torch.full_like(score, float("-inf")))
+        dtype = base.score.dtype
+        return ObserverScores(score=score.to(dtype=dtype), epistemic=base.epistemic, aleatoric=alea.to(dtype=dtype))
+
+    def state_dict(self) -> dict[str, Any]:
+        out = super().state_dict()
+        out["sigma0_sq"] = self.sigma0_sq
+        out["alpha_jit"] = self.alpha_jit
+        return out
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        super().load_state_dict(state)
+        self.sigma0_sq = float(state.get("sigma0_sq", self.sigma0_sq))
+        self.alpha_jit = float(state.get("alpha_jit", self.alpha_jit))
+
+
 def _infer_spatial_side(embed_dim: int) -> int | None:
     """Return spatial side ``S`` if ``embed_dim == 3 * S * S`` with ``S >= 4``, else ``None``."""
     if embed_dim <= 0 or embed_dim % 3 != 0:

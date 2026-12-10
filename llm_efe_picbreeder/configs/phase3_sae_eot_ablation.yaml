@@ -120,3 +120,10 @@ audit:
   revisit_lag: 10
   revisit_cos_threshold: 0.95
   semantic_cos_threshold: 0.80
+  # Stage 2: record the Top-k elites of every seed (null keeps Top-16 for blind_audit_seed, Top-8 otherwise).
+  record_top_k_every_seed: null
+  # Stage 2 control 4: blinded human audit export (also --export-blind-audit).
+  blind_export:
+    enabled: false
+    top_k: 16
+    shuffle_seed: 20261209

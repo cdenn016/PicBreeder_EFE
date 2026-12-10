@@ -235,6 +235,27 @@ def recruit_nested_sae_atoms(
     return idx_by_m, atoms_by_m, stats_by_m
 
 
+@torch.no_grad()
+def random_orthonormal_atom_basis(m: int, d_model: int, *, seed: int) -> torch.Tensor:
+    r"""Random-subspace control basis: ``m`` orthonormal rows spanning a Haar-random subspace of ``R^d``.
+
+    Draws $G \in \mathbb{R}^{d \times m}$ with i.i.d. $\mathcal{N}(0, 1)$ entries from a fixed-seed
+    generator and returns $Q^\top$ from the reduced QR factorization $G = QR$ (sign-fixed so
+    $\operatorname{diag}(R) > 0$), so $Q^\top Q = I_m$ and $\operatorname{col}(Q)$ is uniformly distributed
+    on the Grassmannian $\mathrm{Gr}(m, d)$. Used by the ``dyn_randsub_m{m}`` arms, which keep the dynamic
+    SAE graft's parameterization, rank, router and cap but replace the SAE decoder atoms with this basis.
+    Returns a float32 tensor of shape ``(m, d_model)``.
+    """
+    m_i, d_i = int(m), int(d_model)
+    if not (1 <= m_i <= d_i):
+        raise ValueError(f"random subspace rank m={m_i} must lie in [1, d_model={d_i}].")
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    g = torch.randn((d_i, m_i), generator=gen, dtype=torch.float64)  # (d, m)
+    q, r_tri = torch.linalg.qr(g, mode="reduced")  # q: (d, m)
+    signs = torch.where(torch.diagonal(r_tri) >= 0, 1.0, -1.0).to(q.dtype)
+    return (q * signs.unsqueeze(0)).T.contiguous().float()  # (m, d)
+
+
 # ---------------------------------------------------------------------------
 # 3. Modular Trigger-Gated SAE-Span Graft (Lever 2a / 3a)
 # ---------------------------------------------------------------------------
@@ -971,6 +992,7 @@ __all__ = [
     "compute_shared_bank_w2_grad_overlap",
     "load_cached_sae",
     "make_shared_bank_optimizer",
+    "random_orthonormal_atom_basis",
     "recruit_differential_sae_atoms",
     "recruit_nested_sae_atoms",
 ]

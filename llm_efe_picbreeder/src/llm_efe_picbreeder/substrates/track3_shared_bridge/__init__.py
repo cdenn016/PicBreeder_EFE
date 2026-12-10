@@ -18,6 +18,7 @@ from llm_efe_picbreeder.substrates.track3_shared_bridge.shared_concept_router im
     extract_or_load_track3_corpus_cache,
     make_synthetic_bridge_dataset,
     mutate_shared_router_genome,
+    run_shared_bridge_adaptation_sweep,
     run_shared_bridge_forgetting_suite,
     run_shared_router_evolution,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "extract_or_load_track3_corpus_cache",
     "make_synthetic_bridge_dataset",
     "mutate_shared_router_genome",
+    "run_shared_bridge_adaptation_sweep",
     "run_shared_bridge_forgetting_suite",
     "run_shared_router_evolution",
 ]

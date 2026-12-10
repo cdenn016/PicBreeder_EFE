@@ -2712,6 +2712,114 @@ def run_shared_bridge_forgetting_suite(
     }
 
 
+def run_shared_bridge_adaptation_sweep(
+    efe_genome: Genome,
+    direct_genome: Genome,
+    lay_efe: LayerizedDAG,
+    dense_sgd_twin: LayerizedDAG,
+    dense_lora_twin: SharedDenseMLPTwin,
+    dataset: Track3SeedDataset,
+    *,
+    lrs_adam: Sequence[float],
+    lrs_sgd: Sequence[float],
+    step_grid: Sequence[int],
+    lora_rank: int = 4,
+    lora_alpha: float = 8.0,
+    seed: int = 42,
+    grad_clip_norm: float = 5.0,
+) -> dict[str, Any]:
+    r"""Learning-rate by step-count sweep of the single-concept shared-weight edit for all five models.
+
+    The edit, its mask and target, and the five models are those of
+    :func:`run_shared_bridge_forgetting_suite` (``compat_single`` protocol; the LoRA twin trains only
+    its adapters). Every model gets the same learning-rate grid per optimizer, including LoRA, so
+    arms can be compared at matched target adaptation. One run per learning rate is recorded at
+    every step count in ``step_grid``; with a constant learning rate this equals separate runs.
+    Recorded per point: $a = 1 - \mathrm{MSE}_{c_1}(t)/\mathrm{MSE}_{c_1}(0)$ on the edit mask, and
+    the mean squared change of the other $C - 1$ output channels on train (``interference``) and on
+    held-out validation (``interference_val``).
+    """
+    dev = lay_efe.device
+    x_tr = dataset.x_train.to(dev).float()
+    x_va = dataset.x_val.to(dev).float()
+    with torch.no_grad():
+        base_efe_tr = lay_efe(x_tr).detach().cpu()
+        base_dir_tr = DifferentiableDAG(direct_genome, output_mode="sigmoid", device=dev)(x_tr).detach().cpu()
+    # Same first edit slot as run_shared_bridge_forgetting_suite: burst-refined concepts first.
+    burst_slots = [c.slot for c in dataset.concepts if c.is_burst_refined]
+    c1 = int((burst_slots + [c.slot for c in dataset.concepts])[0])
+    mask, y_efe = _build_concept_edit_mask_and_target(
+        dataset.x_train, dataset.y_train, base_efe_tr, dataset.is_evolved_train, c1
+    )
+    y_dir = (0.78 * base_dir_tr[:, c1] + 0.19).clamp(0.02, 0.98)
+    m_dev = mask.to(dev).float()
+    m_den = max(1.0, float(m_dev.sum().item()))
+    rec_steps = sorted({int(s) for s in step_grid if int(s) >= 1})
+    other = torch.tensor([j for j in range(dataset.num_concepts) if j != c1], dtype=torch.long, device=dev)
+
+    points: list[dict[str, Any]] = []
+    for opt_kind, lrs in (("adam", lrs_adam), ("sgd", lrs_sgd)):
+        for lr in lrs:
+            efe_sp = DifferentiableDAG(efe_genome, output_mode="sigmoid", device=dev)
+            ufr_x = lay_efe.clone_model()
+            sgd_tw = dense_sgd_twin.clone_model()
+            lora_tw, lora_params = dense_lora_twin.wrap_with_lora(rank=lora_rank, alpha=lora_alpha, seed=seed + 77)
+            dir_sp = DifferentiableDAG(direct_genome, output_mode="sigmoid", device=dev)
+            models: list[tuple[str, nn.Module, list[nn.Parameter]]] = [
+                ("efe_sparse_dag", efe_sp, list(efe_sp.parameters())),
+                ("dense_ufr_plus_x", ufr_x, list(ufr_x.parameters())),
+                ("dense_sgd_twin", sgd_tw, list(sgd_tw.parameters())),
+                ("dense_lora_twin", lora_tw, lora_params),
+                ("direct_neat_sparse", dir_sp, list(dir_sp.parameters())),
+            ]
+            for m_kind, model, params in models:
+                y_tgt = (y_dir if m_kind == "direct_neat_sparse" else y_efe).to(dev).float()
+                with torch.no_grad():
+                    p_tr0 = model(x_tr).detach().clone()  # (N_tr, C)
+                    p_va0 = model(x_va).detach().clone()  # (N_va, C)
+                    mse0 = float((((p_tr0[:, c1] - y_tgt) ** 2) * m_dev).sum().item() / m_den)
+                opt: torch.optim.Optimizer = (
+                    torch.optim.Adam(params, lr=float(lr)) if opt_kind == "adam" else torch.optim.SGD(params, lr=float(lr))
+                )
+                for step in range(1, (rec_steps[-1] if rec_steps else 0) + 1):
+                    opt.zero_grad(set_to_none=True)
+                    loss = (((model(x_tr)[:, c1] - y_tgt) ** 2) * m_dev).sum() / m_den
+                    loss.backward()
+                    if grad_clip_norm > 0.0:
+                        torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip_norm)
+                    opt.step()
+                    if step in rec_steps:
+                        with torch.no_grad():
+                            p_tr = model(x_tr)
+                            p_va = model(x_va)
+                            mse_t = float((((p_tr[:, c1] - y_tgt) ** 2) * m_dev).sum().item() / m_den)
+                            points.append(
+                                {
+                                    "edit": "compat_single",
+                                    "optimizer": opt_kind,
+                                    "model_kind": m_kind,
+                                    "lr": float(lr),
+                                    "steps": int(step),
+                                    "target_mse_initial": mse0,
+                                    "target_mse": mse_t,
+                                    "adaptation": float(1.0 - mse_t / max(mse0, 1e-12)),
+                                    "interference": float(
+                                        (p_tr.index_select(1, other) - p_tr0.index_select(1, other)).pow(2).mean().item()
+                                    ),
+                                    "interference_val": float(
+                                        (p_va.index_select(1, other) - p_va0.index_select(1, other)).pow(2).mean().item()
+                                    ),
+                                }
+                            )
+    return {
+        "single_edit_slot": c1,
+        "lrs_adam": [float(x) for x in lrs_adam],
+        "lrs_sgd": [float(x) for x in lrs_sgd],
+        "step_grid": rec_steps,
+        "points": points,
+    }
+
+
 __all__ = [
     "RouterModularityReport",
     "SharedDenseMLPTwin",
@@ -2730,6 +2838,7 @@ __all__ = [
     "extract_or_load_track3_corpus_cache",
     "make_synthetic_bridge_dataset",
     "mutate_shared_router_genome",
+    "run_shared_bridge_adaptation_sweep",
     "run_shared_bridge_forgetting_suite",
     "run_shared_router_evolution",
 ]

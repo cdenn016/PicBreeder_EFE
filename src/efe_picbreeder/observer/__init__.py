@@ -2,10 +2,12 @@
 
 from efe_picbreeder.observer.base import BaseObserver, ObserverScores, slice_encoded_batch
 from efe_picbreeder.observer.baselines import (
+    JitterMatchedKnnObserver,
     KnnNoveltyObserver,
     PixelSurprisalObserver,
     RandomObserver,
 )
+from efe_picbreeder.observer.exact_gp import ExactGpObserver
 from efe_picbreeder.observer.replay import StratifiedReplayBuffer
 from efe_picbreeder.observer.rff_blr import RffBlrObserver
 from efe_picbreeder.observer.rnd_ensemble import RndEnsembleObserver
@@ -28,6 +30,8 @@ __all__ = [
     "CONCRETE_CONCEPT_PROMPTS_64",
     "EoTSemanticBatchDetails",
     "EoTSemanticEfeObserver",
+    "ExactGpObserver",
+    "JitterMatchedKnnObserver",
     "KnnNoveltyObserver",
     "ObserverScores",
     "PixelSurprisalObserver",

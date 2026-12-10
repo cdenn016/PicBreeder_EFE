@@ -1,0 +1,138 @@
+# Paper 4 10-seed preset (stage 2, peer review M7): identical to p4_gemma3_1b.yaml except experiment.name,
+# experiment.seeds (the five registered seeds first, then five more) and experiment.output_root.
+# Stage-2 controls stay OFF here; enable them with --controls or a 'controls:' block (see
+# P4_CONTROL_DEFAULTS in plasticity/p4_runner_core.py). Every compared arm must run on one commit.
+# Paper 4 Primary Model Configuration:
+# google/gemma-3-1b-pt (L17 primary + L13/L17/L22 multi-layer) +
+# Gemma Scope 2 16k l0_medium (apply_b_dec_to_input=false, center_input_mean=false)
+# Aligned to 02_math_and_benchmark_plan.md (Suites C1, C2, C3 & Hypotheses P4-H1..H5).
+
+experiment:
+  name: p4_gemma3_1b_10seed
+  seeds: [42, 137, 256, 512, 1024, 2048, 3001, 4093, 5003, 6007]
+  output_root: llm_efe_picbreeder/outputs/p4_gemma3_1b_10seed
+  preflight_dir: llm_efe_picbreeder/outputs/p4_phase0_preflight
+  p3_phase0_artifacts: llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma3_1b_artifacts.pt
+  p3_suite_b_runs_dir: llm_efe_picbreeder/outputs/p3_suite_b_gemma3_1b/runs
+  num_threads: 6
+  num_interop_threads: 1
+  cpu_bf16: true
+  local_files_only: true
+  use_wikitext: true
+
+model:
+  model_id: google/gemma-3-1b-pt
+  hook_layer: 17
+  hook_site: resid_post
+  deeper_layer: 22
+  multilayer_sites: [13, 17, 22]
+  final_logit_softcapping: null
+  primary_sae:
+    sae_loader: gemma_scope2
+    repo_id: google/gemma-scope-2-1b-pt
+    layers: [13, 17, 22]
+    width: "16k"
+    l0: medium
+    site: resid_post
+    apply_b_dec_to_input: false
+    center_input_mean: false
+  control_saes: []
+  auditors:
+    - key: pythia_160m
+      model_id: EleutherAI/pythia-160m
+      hook_layer: 8
+    - key: gpt2
+      model_id: openai-community/gpt2
+      hook_layer: 8
+
+routing:
+  shrinkage: 1.0
+  sae_weight: 0.35
+  key_atoms_per_task: 64
+  lambda_bg: 2.0
+  std_margin: 0.60
+  pos_blend: 0.25
+  beta_soft: 2.0
+  t0_anchor_gamma: 0.85
+  use_union_bound: false
+  alpha_fp: 0.01
+  grace_tight_quantile: 0.15
+  grace_loose_std_margin: 0.60
+
+token_decay:
+  mode: exponential
+  s0: 3
+  decay_lambda: 0.50
+  min_alpha_cutoff: 0.0
+
+suite_c1:
+  batch_size: 12
+  steps_per_task: 35
+  max_length: 32
+  max_target_tokens: 4
+  rho_cap: 1.0
+  multilayer_rho_cap: 0.50
+  read_rank: 4
+  m_grid: [16, 64, 256]
+  multilayer_m: 64
+  kv_ranks: [1, 4]
+  lr_modular: 0.010
+  lr_multilayer: 0.008
+  lr_grace: 0.015
+  lr_wise: 0.008
+  wise_d_side: 64
+  wise_shard_density: 0.25
+  wise_merge_mode: ties
+  gen_max_new_tokens: 48
+  gen_batch_size: 8
+
+suite_c2:
+  batch_size: 12
+  steps_per_task: 28
+  max_length: 40
+  max_target_tokens: 4
+  rho_cap: 1.0
+  read_rank: 4
+  m_atoms: 256
+  kv_rank: 4
+  lr_modular: 0.010
+  lr_grace: 0.015
+  grace_num_subkeys: 1
+  lr_wise: 0.008
+  wise_d_side: 64
+  wise_shard_density: 0.25
+  wise_merge_mode: ties
+  lr_loreft: 0.002
+  lr_lora: 0.001
+  lora_rank: 4
+  lora_alpha: 8.0
+  lambda_off_kl: 1.0
+  lambda_olora_orth: 0.5
+  gen_max_new_tokens: 48
+  gen_batch_size: 8
+
+suite_c3:
+  batch_size: 12
+  steps_per_task: 35
+  max_length: 32
+  max_target_tokens: 4
+  n_tasks: 6
+  in_per_task: 16
+  hid_per_task: 8
+  atoms_per_task: 64
+  rho_cap: 1.0
+  tau_gate: 0.15
+  delta_dz: 0.05
+  tau_margin: 0.10
+  leaky_ste_eps: 0.05
+  input_scale: 6.0
+  bridge_frac_ablation: 0.05
+  lr_adam: 0.015
+  lr_sgd: 0.080
+  sgd_momentum: 0.90
+  lambda_dorm: 1.0
+
+stats:
+  bootstrap_resamples: 10000
+  seed_ddof: 1
+  alpha: 0.05

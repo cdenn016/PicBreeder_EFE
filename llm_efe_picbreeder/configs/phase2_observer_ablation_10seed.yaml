@@ -1,0 +1,120 @@
+# 10-seed preset of phase2_observer_ablation.yaml: identical except experiment.seeds (five added seeds) and the output
+# directory (suffix _10seed).
+# Phase 2 (Track 2 — Table 2 / Hypothesis H1):
+# Epistemic Observer & Anisotropy Ablation on Tier-1 Gemma-3-1B + Gemma Scope 2
+# Exact specification from 00_MASTER_RESEARCH_PLAN.md (§4, §5.2 Phase 2, §5.3 H1).
+
+experiment:
+  name: phase2_observer_ablation
+  seeds: [42, 137, 256, 512, 1024, 2048, 3141, 4096, 5555, 7777]
+  regimes:
+    - full_frozen_batchbald
+    - raw_unwhitened_rff
+    - online_whitened_rff
+    - whitened_asal_knn
+    - llm_as_judge
+  output_dir: llm_efe_picbreeder/outputs/phase2_observer_10seed
+  num_threads: 6
+  num_interop_threads: 1
+  cpu_bf16: true
+
+teacher:
+  tier_name: "Tier 1 (Gemma-3-1B L17 + Gemma Scope 2 16k)"
+  model_id: google/gemma-3-1b-pt
+  sae_repo_id: google/gemma-scope-2-1b-pt
+  hook_layer: 17
+  hook_site: resid_post
+  width: "16k"
+  l0: medium
+  apply_b_dec_to_input: false
+  center_input_mean: false
+  artifact_pt: llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
+  tau: 15.0
+  top_q: 0.20
+  max_length: 96
+  eot_views: 2
+
+naturalness:
+  nu_lo: 1.5
+  nu_hi: 6.5
+  eta_hi: 0.25
+  eta_lo: 0.35
+  r_0: 0.15
+  eta_rep: 1.50
+  len_min: 6
+  len_max: 128
+  eta_len: 0.05
+  tau_dm: 0.65
+  eta_dm: 1.00
+
+substrate:
+  kind: track2_concept_dag
+  lexicon_screen_disjoint: true
+  min_prefix_len: 4
+  salience_threshold: 0.25
+  max_words: 44
+  max_nodes: 24
+  max_depth: 6
+  neutral_weight: 0.05
+  swap_primitive_rate: 0.65
+  salience_mutate_rate: 0.35
+  salience_sigma: 0.20
+  split_edge_rate: 0.25
+  add_branch_rate: 0.30
+  toggle_or_prune_rate: 0.20
+  crossover_rate: 0.50
+  target_species: 5
+
+evolution:
+  mode: flat_branching
+  outer_gens: 150
+  outer_pop: 48
+  outer_parents: 12
+  outer_elitism: 2
+  lambda_epi: 1.0
+  lambda_prag: 1.0
+  boltzmann_beta: 2.0
+  stochastic_selection: true
+  alpha_nat: 0.25
+  branch_interval: 5
+  branch_inject_count: 3
+  outer_eot_views: 2
+  burst_eot_views: 2
+  enforce_eot_view_parity: true
+  tail_nll_top_k: 16
+  tail_nll_gate_enabled: true
+  strict_nll_parent_mask: true
+  nll_gate_block_penalty: 5.0
+  slots_per_niche: 3
+  margin_threshold: 0.0
+  max_frontier_size: 64
+  rank_by: u_detail_eot
+  tau_dup: 0.995
+  clone_cos_threshold: 0.9995
+  clone_deadband: 0.0005
+  min_r_nat: -1.0e-6
+
+observers:
+  rff_num_features: 1024
+  rff_prior_precision: 1.0
+  rff_sigma0_sq: 0.05
+  rff_alpha_jit: 2.0
+  rff_cholesky_refresh_interval: 50
+  online_refit_every: 15
+  online_max_archive_residuals: 4096
+  asal_knn_k: 5
+  asal_knn_max_archive: 10000
+  llm_judge_max_history_items: 16
+  llm_judge_max_history_tokens: 384
+  llm_judge_max_candidate_tokens: 64
+
+diagnostics:
+  lag_revisit: 10
+  cos_threshold_revisit: 0.95
+  cos_threshold_semantic: 0.80
+  vendi_q: 1.0
+  vendi_kernel: cosine
+  trajectory_stride: 10
+  bootstrap_resamples: 10000
+  bootstrap_seed: 42
+  sample_elites_top_k: 5

@@ -27,6 +27,7 @@ import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import Sequence
 
 import torch
 import torch.nn.functional as F
@@ -172,6 +173,68 @@ def _jitter_offsets(num_views: int, max_shift_px: float) -> list[tuple[float, fl
         angle = 2.0 * math.pi * (k / num_views)
         offsets.append((float(s * math.cos(angle)), float(s * math.sin(angle))))
     return offsets
+
+
+def heldout_jitter_offsets(
+    num_views: int,
+    max_shift_px: float,
+    offset_seed: int,
+    *,
+    exclude: Sequence[tuple[float, float]] | None = None,
+    min_separation_px: float = 0.1,
+    max_tries: int = 10_000,
+) -> list[tuple[float, float]]:
+    r"""Deterministic sub-pixel offsets disjoint from the offsets used for selection.
+
+    Offsets are drawn uniformly from $[-m, m]^2$ ($m$ = ``max_shift_px``) with a generator seeded by
+    ``offset_seed`` and rejected when closer than ``min_separation_px`` (Euclidean, in pixels) to any
+    excluded offset or to an offset already drawn. By default every canonical offset of
+    :func:`_jitter_offsets` (including the unperturbed view ``(0, 0)``) is excluded, so the held-out
+    views share no view with admission (``(0,0)``, ``(m/2, m/2)``) or with the 5-view stress test.
+    """
+    if num_views <= 0:
+        raise ValueError(f"num_views must be positive, got {num_views}")
+    if max_shift_px <= 0.0:
+        raise ValueError(f"max_shift_px must be positive, got {max_shift_px}")
+    excl = list(exclude) if exclude is not None else _jitter_offsets(9, max_shift_px)
+    gen = torch.Generator().manual_seed(int(offset_seed))
+    out: list[tuple[float, float]] = []
+    tries = 0
+    while len(out) < num_views:
+        tries += 1
+        if tries > max_tries:
+            raise RuntimeError("Could not place held-out offsets; lower min_separation_px or num_views")
+        dx, dy = ((torch.rand(2, generator=gen, dtype=torch.float64) * 2.0 - 1.0) * float(max_shift_px)).tolist()
+        if all(math.hypot(dx - ex, dy - ey) >= min_separation_px for ex, ey in excl + out):
+            out.append((float(dx), float(dy)))
+    return out
+
+
+@torch.no_grad()
+def encode_views_at_offsets(
+    encoder: "BaseEncoder",
+    images: torch.Tensor,
+    offsets: Sequence[tuple[float, float]],
+) -> EncodedBatch:
+    """Encode ``images`` at explicit sub-pixel ``offsets`` (no implicit unperturbed view).
+
+    Returns ``embeddings`` = the first listed view, ``view_embeddings`` of shape ``(B, V, d)`` and the
+    same dispersion ``jitter_var`` as :meth:`BaseEncoder.encode_with_jitter`.
+    """
+    if len(offsets) == 0:
+        raise ValueError("offsets must be non-empty")
+    b = images.shape[0]
+    views = [_subpixel_shift(images, float(dx), float(dy)) for dx, dy in offsets]
+    z_all = encoder.encode(torch.cat(views, dim=0))  # (V * B, d)
+    d = z_all.shape[-1]
+    view_embeddings = z_all.view(len(offsets), b, d).permute(1, 0, 2).contiguous()  # (B, V, d)
+    z_mean = view_embeddings.mean(dim=1, keepdim=True)
+    jitter_var = (view_embeddings - z_mean).pow(2).sum(dim=-1).mean(dim=1).clamp(min=0.0)  # (B,)
+    return EncodedBatch(
+        embeddings=view_embeddings[:, 0, :].contiguous(),
+        jitter_var=jitter_var,
+        view_embeddings=view_embeddings,
+    )
 
 
 class BaseEncoder(ABC):

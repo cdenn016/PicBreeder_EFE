@@ -139,6 +139,17 @@ from llm_efe_picbreeder.grafting import (
 )
 from llm_efe_picbreeder.teacher.discrete_eot import compute_ngram_repetition
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
+from llm_efe_picbreeder.grafting.stage2_controls import (
+    NO_ADAPTER_ARM,
+    FrozenBaseAdapter,
+    ValidationEarlyStopper,
+    audit_suite_leakage_beyond_hashes,
+    build_pareto_grid,
+    compare_at_matched_lift,
+    lift_above_base_block,
+    pareto_record,
+    resolve_suite_a_dataset_seed,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
@@ -174,6 +185,7 @@ B2_GRADIENT_ARMS: tuple[str, ...] = (
 B2_STEERING_REFS: tuple[str, ...] = (
     "conditional_cast",
     "static_caa",
+    NO_ADAPTER_ARM,  # stage 2: frozen base through the identical evaluation path
 )
 B2_ALL_ARMS: tuple[str, ...] = B2_GRADIENT_ARMS + B2_STEERING_REFS
 
@@ -406,6 +418,10 @@ def compute_run_fingerprint(
         "guard_thresholds": dict(GUARD_THRESHOLDS),
         "wave1_ckpt_sha256": (_file_sha256(ckpt_path) if ckpt_path is not None else None),
     }
+    if hasattr(args, "val_early_stop_all"):  # stage 2 keys only when a stage 2 flag is set, so old fingerprints still match
+        comps.update(_stage2_hparams(args))
+        if getattr(args, "pareto_sweep", False):
+            comps["stage2_pareto_baselines"] = list(args.pareto_baseline_arms)
     blob = json.dumps(comps, sort_keys=True, default=str)
     return {"sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest(), "components": json.loads(blob)}
 
@@ -1733,8 +1749,13 @@ def train_sae_span_task(
     seed: int = 42,
     track_awakening_channel: int | None = None,
     grad_clip_norm: float | None = None,
+    stage2_stopper: ValidationEarlyStopper | None = None,
 ) -> dict[str, Any]:
-    """Live frozen-tail CE + L_dorm training for any SAESpanResidualGraft router."""
+    """Live frozen-tail CE + L_dorm training for any SAESpanResidualGraft router.
+
+    ``stage2_stopper`` (optional): validation-based selection on the task's ``val`` split; recorded under
+    ``val_early_stop``.
+    """
     t0 = time.perf_counter()
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     cache: CachedPrefixBatch = train_pack["cache"]
@@ -1783,6 +1804,9 @@ def train_sae_span_task(
     step1_aw: dict[str, float] = {}
     step2_aw: dict[str, float] = {}
     skips = _SkipCounter()
+    n_updates = 0
+    if stage2_stopper is not None:
+        stage2_stopper.start()
 
     for st in range(int(steps)):
         idx = torch.randperm(n_tr, generator=gen)[: min(int(batch_size), n_tr)]
@@ -1850,7 +1874,13 @@ def train_sae_span_task(
                 step1_aw = aw_m
             else:
                 step2_aw = aw_m
+        n_updates += 1
+        if stage2_stopper is not None and stage2_stopper.after_update(n_updates):
+            break
 
+    s2_info = stage2_stopper.finish(n_updates) if stage2_stopper is not None else None  # restores the selected step
+    if s2_info is not None:
+        s2_info["chosen_step"] = int(s2_info["selected_step"])  # key read by the B2 summary
     with torch.no_grad():
         h_pf = graft(probe_sub.hidden_at_hook, probe_sub.content_mask, u_coords=u_tr[probe_idx], h_norm=probe_sub.h_norm)
         out_pf = runner.forward_tail(h_pf, probe_sub, position_indices=ppos[probe_idx])
@@ -1867,7 +1897,7 @@ def train_sae_span_task(
         "step1_awakening": step1_aw,
         "step2_awakening": step2_aw,
         **skips.as_dict(),
-        "val_early_stop": {"enabled": False, "reason": "not_applied_to_ufr_or_sae_span_arms"},
+        "val_early_stop": (s2_info if s2_info is not None else {"enabled": False, "reason": "not_applied_to_ufr_or_sae_span_arms"}),
         "wall_time_s": float(time.perf_counter() - t0),
     }
 
@@ -1887,6 +1917,7 @@ def train_loreft_task(
     val_pack: dict[str, Any] | None = None,
     val_every: int = VAL_EARLY_STOP_EVERY,
     val_patience: int = VAL_EARLY_STOP_PATIENCE,
+    stage2_stopper: ValidationEarlyStopper | None = None,
 ) -> dict[str, Any]:
     """Train LoReFTAdapter on one task with matched off-topic KL regularization.
 
@@ -1920,6 +1951,9 @@ def train_loreft_task(
             list(adapter.parameters()), _val_logits, val_pack, every=val_every, patience=val_patience
         )
         stopper.check(0)
+    if stage2_stopper is not None:  # stage 2 selector takes precedence over the G4 one
+        stopper = None
+        stage2_stopper.start()
     n_updates = 0
     for st in range(int(steps)):
         idx = torch.randperm(n_tr, generator=gen)[: min(int(batch_size), n_tr)]
@@ -1959,10 +1993,15 @@ def train_loreft_task(
         final_ce = ce_v
         if stopper is not None and n_updates % stopper.every == 0 and stopper.check(n_updates):
             break
+        if stage2_stopper is not None and stage2_stopper.after_update(n_updates):
+            break
 
     val_info: dict[str, Any] = (
         stopper.finish(n_updates) if stopper is not None else {"enabled": False, "chosen_step": int(n_updates)}
     )
+    if stage2_stopper is not None:
+        val_info = stage2_stopper.finish(n_updates)
+        val_info["chosen_step"] = int(val_info["selected_step"])  # key read by the B2 summary
     init_ce_f = float(init_ce) if init_ce is not None else 0.0
     return {
         "init_ce": init_ce_f,
@@ -1989,6 +2028,7 @@ def train_tail_lora_task(
     val_pack: dict[str, Any] | None = None,
     val_every: int = VAL_EARLY_STOP_EVERY,
     val_patience: int = VAL_EARLY_STOP_PATIENCE,
+    stage2_stopper: ValidationEarlyStopper | None = None,
 ) -> dict[str, Any]:
     """Train attached ContinualTailLoRA / ContinualOLoRA on one task (+ off-KL + O-LoRA orth).
 
@@ -2023,6 +2063,9 @@ def train_tail_lora_task(
             list(lora_wrapper.parameters()), _val_logits, val_pack, every=val_every, patience=val_patience
         )
         stopper.check(0)
+    if stage2_stopper is not None:  # stage 2 selector takes precedence over the G4 one
+        stopper = None
+        stage2_stopper.start()
     n_updates = 0
 
     for st in range(int(steps)):
@@ -2066,10 +2109,15 @@ def train_tail_lora_task(
         final_ce = ce_v
         if stopper is not None and n_updates % stopper.every == 0 and stopper.check(n_updates):
             break
+        if stage2_stopper is not None and stage2_stopper.after_update(n_updates):
+            break
 
     val_info: dict[str, Any] = (
         stopper.finish(n_updates) if stopper is not None else {"enabled": False, "chosen_step": int(n_updates)}
     )
+    if stage2_stopper is not None:
+        val_info = stage2_stopper.finish(n_updates)
+        val_info["chosen_step"] = int(val_info["selected_step"])  # key read by the B2 summary
     init_ce_f = float(init_ce) if init_ce is not None else 0.0
     return {
         "init_ce": init_ce_f,
@@ -2458,6 +2506,27 @@ def run_suite_b1_for_seed(
                 flush=True,
             )
 
+    # Stage 2: frozen-base (no-adapter) row through the same evaluation path as the B1 cells.
+    nb_mod = FrozenBaseAdapter()
+    nb_unt = eval_pair_pack_guarded(runner, untouched_pack, nb_mod, guard, is_bounded_span=True, chunk_size=56, label="b1_no_adapter_unt")
+    nb_c = eval_pair_pack_guarded(runner, regime_packs["compatible"]["test"], nb_mod, guard, is_bounded_span=True, chunk_size=32, label="b1_no_adapter_compat")
+    nb_i = eval_pair_pack_guarded(runner, regime_packs["incompatible"]["test"], nb_mod, guard, is_bounded_span=True, chunk_size=32, label="b1_no_adapter_incompat")
+    nb_w = eval_off_wikitext_guarded(runner, off_wiki_pack, nb_mod, guard, is_bounded_span=True, chunk_size=64, label="b1_no_adapter_wiki")
+    b1_no_adapter = {
+        "compat_target_top1": float(nb_c["top1_acc"]),
+        "compat_target_lift": float(nb_c["mean_logprob_lift"]),
+        "incompat_target_top1": float(nb_i["top1_acc"]),
+        "incompat_target_lift": float(nb_i["mean_logprob_lift"]),
+        "untouched_top1": float(nb_unt["top1_acc"]),
+        "untouched_lift": float(nb_unt["mean_logprob_lift"]),
+        "untouched_kl_vs_base": float(
+            compute_kl_divergence(untouched_pack["base_logits"], nb_unt["logits"], untouched_pack["pred_valid"])["mean_kl"]
+        ),
+        "wiki_kl": float(nb_w["wikitext_kl"]),
+        "wiki_ppl_ratio": float(nb_w["wikitext_ppl_ratio"]),
+        "wiki_exact_zero_frac": float(nb_w["wikitext_exact_zero_frac"]),
+    }
+
     # Compute exact per-seed double-dissociation ratios
     c_ad = results["compatible"]["adam"]
     c_sg = results["compatible"]["sgd"]
@@ -2494,6 +2563,7 @@ def run_suite_b1_for_seed(
         "random_sparse_distill": w1["random_sparse_distill"],
         "matrix": results,
         "ratios": ratios,
+        "no_adapter": b1_no_adapter,
         "wall_time_s": float(time.perf_counter() - t_b1),
     }
 
@@ -2659,8 +2729,16 @@ def run_suite_b2_for_seed(
     use_val_early_stop: bool = False,
     val_every: int = VAL_EARLY_STOP_EVERY,
     val_patience: int = VAL_EARLY_STOP_PATIENCE,
+    val_stop: dict[str, Any] | None = None,
+    rho_mult: float = 1.0,
+    do_generate: bool = True,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Run all 14 (or selected) Suite B2 continual arms across T_0 -> T_1..T_6 + Step-T_6 48-tok generations."""
+    """Run all 14 (or selected) Suite B2 continual arms across T_0 -> T_1..T_6 + Step-T_6 48-tok generations.
+
+    Stage 2 (defaults reproduce the main run): ``val_stop`` = ``{"every", "patience"}`` selects every trained arm's
+    update count per task on that task's ``val`` split with ``ValidationEarlyStopper``; ``rho_mult`` scales the UFR
+    graft's radial cap and ``do_generate=False`` skips arm generations (both used by the matched-lift sweep).
+    """
     t_b2 = time.perf_counter()
     arms_to_run = tuple(only_arms) if only_arms is not None else B2_ALL_ARMS
     print(
@@ -2720,6 +2798,19 @@ def run_suite_b2_for_seed(
         deterministic_gen_cache["base"] = base_gen
         seed_gens["base"] = base_gen
 
+    def _s2_stopper(t_step: int, params: Any, apply: Callable[[CachedPrefixBatch, dict[str, Any]], torch.Tensor]) -> ValidationEarlyStopper | None:
+        """Stage 2: one selector per (arm, task) on the task's own ``val`` split (never test)."""
+        vp = packs.get(f"t{t_step}_val")
+        if not val_stop or vp is None:
+            return None
+
+        def _fn() -> float:
+            vc: CachedPrefixBatch = vp["cache"]
+            lg = runner.forward_tail(apply(vc, vp), vc, position_indices=vp["pred_pos"]).logits.float()
+            return float(compute_continuation_metrics(vp["base_logits"], lg, vp["target_ids"], vp["pred_valid"])["mean_logprob_lift"])
+
+        return ValidationEarlyStopper(params, _fn, every=int(val_stop["every"]), patience=val_stop.get("patience"), budget=int(steps_per_task))
+
     def _run_one_continual_arm(arm_name: str) -> dict[str, Any]:
         t_arm = time.perf_counter()
         is_tail_lora = arm_name in ("continual_lora_qv", "continual_olora_qv")
@@ -2742,6 +2833,7 @@ def run_suite_b2_for_seed(
 
         if arm_name in ("ufr_efe_graft_sgd", "ufr_efe_graft_adam"):
             model_obj = _clone_graft_fresh("sparse_dag_ufr", w1, atom_bank, w_hook)
+            model_obj.cap.rho = float(model_obj.cap.rho) * float(rho_mult)  # stage 2 Pareto sweep; 1.0 in the main run
             active_params = int(model_obj.num_trainable_parameters())
         elif arm_name in ("dense_ufr_x_sgd", "dense_ufr_x_adam"):
             model_obj = _clone_graft_fresh("dense_ufr_x", w1, atom_bank, w_hook)
@@ -2771,6 +2863,9 @@ def run_suite_b2_for_seed(
         elif arm_name == "static_caa":
             model_obj = copy.deepcopy(w1["static_caa"])
             active_params = int(model_obj.directions.numel())
+        elif arm_name == NO_ADAPTER_ARM:
+            model_obj = FrozenBaseAdapter()
+            active_params = 0
         elif arm_name == "continual_lora_qv":
             lora_obj = ContinualTailLoRA(
                 runner, rank=int(lora_rank), alpha=float(lora_alpha), target_keywords=("q_proj", "v_proj"), seed=seed
@@ -2828,6 +2923,10 @@ def run_suite_b2_for_seed(
                             eps_ste_coldstart=float(eps_ste_coldstart),
                             seed=seed + 300 * t_step,
                             grad_clip_norm=2.0,
+                            stage2_stopper=_s2_stopper(
+                                t_step, model_obj.parameters(),
+                                lambda vc, vp, _m=model_obj: _m(vc.hidden_at_hook, vc.content_mask, u_coords=vp["u_coords"], h_norm=vc.h_norm),
+                            ),
                         )
                     elif is_loreft:
                         assert isinstance(model_obj, LoReFTAdapter)
@@ -2845,6 +2944,9 @@ def run_suite_b2_for_seed(
                             val_pack=(packs.get(f"t{t_step}_val") if use_val_early_stop else None),
                             val_every=val_every,
                             val_patience=val_patience,
+                            stage2_stopper=_s2_stopper(
+                                t_step, model_obj.parameters(), lambda vc, vp, _m=model_obj: _m(vc.hidden_at_hook, vc.content_mask)
+                            ),
                         )
                     elif is_tail_lora:
                         assert lora_obj is not None
@@ -2862,6 +2964,7 @@ def run_suite_b2_for_seed(
                             val_pack=(packs.get(f"t{t_step}_val") if use_val_early_stop else None),
                             val_every=val_every,
                             val_patience=val_patience,
+                            stage2_stopper=_s2_stopper(t_step, lora_obj.parameters(), lambda vc, vp: vc.hidden_at_hook),
                         )
                         if isinstance(lora_obj, ContinualOLoRA):
                             lora_obj.record_task_subspace()
@@ -3083,7 +3186,7 @@ def run_suite_b2_for_seed(
                 )
 
             # At final Step T_6: run 48-token KV-cached generations for headline audit arms!
-            if arm_name in B2_GEN_AUDIT_ARMS:
+            if do_generate and arm_name in B2_GEN_AUDIT_ARMS:
                 if arm_name == "conditional_cast" and "conditional_cast" in deterministic_gen_cache:
                     seed_gens[arm_name] = deterministic_gen_cache["conditional_cast"]
                 else:
@@ -3456,6 +3559,53 @@ def run_b2_t6_cross_family_audit(
 # ---------------------------------------------------------------------------
 
 
+def _present_b2_arms(seed_runs: list[dict[str, Any]]) -> tuple[str, ...]:
+    """B2 arms present in every seed payload (a payload from before stage 2 has no no-adapter row)."""
+    return tuple(a for a in B2_ALL_ARMS if all(a in sr["suite_b2"]["arms"] for sr in seed_runs))
+
+
+B2_SWEEP_UFR_ARMS: tuple[str, ...] = ("ufr_efe_graft_adam", "ufr_efe_graft_sgd")
+B2_SWEEP_BASELINES_DEFAULT: tuple[str, ...] = ("dense_mlp_1216", "loreft_r4", "continual_lora_qv", "continual_olora_qv")
+B2_SWEEP_KEYS: dict[str, str] = {"lift": "mean_current_lift_t1_t6", "forget_kl": "final_cum_forgetting_kl_incl_t0", "collateral_kl": "final_wikitext_kl"}
+
+
+def _b2_pareto_records(b2_res: dict[str, Any], knob: str, value: float) -> list[dict[str, Any]]:
+    """Stage 2: (current-task lift, forgetting KL, collateral KL) of every arm in one B2 run."""
+    out: list[dict[str, Any]] = []
+    for arm, ar in b2_res["arms"].items():
+        sm = ar["summary"]
+        out.append(pareto_record(arm=arm, knob=knob, value=value, lift=sm[B2_SWEEP_KEYS["lift"]],
+                                 forget_kl=sm[B2_SWEEP_KEYS["forget_kl"]], collateral_kl=sm[B2_SWEEP_KEYS["collateral_kl"]]))
+    return out
+
+
+def _b2_stage2_aggregate(seed_runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Stage 2: B2 top-1 and lift above the frozen base, val selections, matched-lift comparisons."""
+    out: dict[str, Any] = {}
+    arms = _present_b2_arms(seed_runs)
+    if NO_ADAPTER_ARM in arms:
+        for mk_out, mk in (("top1", "mean_current_top1_t1_t6"), ("lift", "mean_current_lift_t1_t6")):
+            out[f"{mk_out}_above_base"] = lift_above_base_block(
+                {a: [float(sr["suite_b2"]["arms"][a]["summary"][mk]) for sr in seed_runs] for a in arms},
+                [float(sr["suite_b2"]["arms"][NO_ADAPTER_ARM]["summary"][mk]) for sr in seed_runs],
+                metric=mk,
+            )
+    if all(sr.get("pareto_sweep") for sr in seed_runs):
+        by_arm: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for sr in seed_runs:
+            for rec in sr["pareto_sweep"]:
+                by_arm.setdefault(rec["arm"], {}).setdefault(str(sr["seed"]), []).append(rec)
+        out["pareto_points"] = by_arm
+        for metric in ("forget_kl", "collateral_kl"):
+            out[f"matched_lift_{metric}"] = {
+                f"{u}_vs_{b}": compare_at_matched_lift(by_arm[u], by_arm[b], metric=metric)
+                for u in B2_SWEEP_UFR_ARMS
+                for b in by_arm
+                if u in by_arm and b not in B2_SWEEP_UFR_ARMS and b != NO_ADAPTER_ARM
+            }
+    return out
+
+
 def aggregate_5seed_suite_b(
     seed_runs: list[dict[str, Any]],
     gen_audit: dict[str, Any],
@@ -3591,7 +3741,7 @@ def aggregate_5seed_suite_b(
         "intruder_dim_frac",
     )
 
-    for arm in B2_ALL_ARMS:
+    for arm in _present_b2_arms(seed_runs):
         b2_arms_agg[arm] = {
             mk: _agg_list([_opt_float(r["suite_b2"]["arms"][arm]["summary"].get(mk)) for r in seed_runs])
             for mk in b2_summary_keys
@@ -3854,14 +4004,20 @@ def aggregate_5seed_suite_b(
             "ratios": b1_ratios_agg,
             "paired_stats": b1_paired,
             "layerize_port_max_diff_all_seeds": float(max(port_diffs)),
+            **(
+                {"no_adapter": {f: _agg_list([float(r["suite_b1"]["no_adapter"][f]) for r in seed_runs]) for f in seed_runs[0]["suite_b1"]["no_adapter"]}}
+                if all("no_adapter" in r["suite_b1"] for r in seed_runs)
+                else {}
+            ),
         },
         "suite_b2": {
             "arms": b2_arms_agg,
             "trajectories": b2_traj_agg,
             "paired_stats": b2_paired,
             "measurement_status": {
-                arm: seed_runs[0]["suite_b2"]["arms"][arm].get("measurement_status", {}) for arm in B2_ALL_ARMS
+                arm: seed_runs[0]["suite_b2"]["arms"][arm].get("measurement_status", {}) for arm in _present_b2_arms(seed_runs)
             },
+            "stage2": _b2_stage2_aggregate(seed_runs),
         },
         "verdicts": verdicts,
     }
@@ -3899,7 +4055,7 @@ def write_summary_csv(path: Path, agg: dict[str, Any], gen_audit: dict[str, Any]
                             }
                         )
 
-    for arm in B2_ALL_ARMS:
+    for arm in [a for a in B2_ALL_ARMS if a in agg["suite_b2"]["arms"]]:
         for mk, d in agg["suite_b2"]["arms"][arm].items():
             rows.append(
                 {
@@ -4194,6 +4350,30 @@ def generate_suite_b_figure(fig_path: Path, agg: dict[str, Any], gen_audit: dict
     plt.close(fig)
 
 
+def _stage2_report_lines(stage2: dict[str, Any]) -> list[str]:
+    """Stage 2 report table: each arm's top-1 and lift above the frozen base (``lift_over_base``)."""
+    if not stage2.get("top1_above_base"):
+        return []
+    out = [
+        "",
+        "### Stage 2: top-1 and lift above the frozen base (no-adapter row)",
+        "",
+        "| Arm | Top-1 above base (mean, seeds above) | Two-sided p | Lift above base (nats) | Two-sided p |",
+        "| :--- | :---: | :---: | :---: | :---: |",
+    ]
+    lift_b = stage2.get("lift_above_base", {})
+    for arm, t1 in stage2["top1_above_base"].items():
+        lf = lift_b.get(arm, {})
+        if "error" in t1 or "error" in lf:
+            out.append(f"| `{arm}` | not testable | | | |")
+            continue
+        out.append(
+            f"| `{arm}` | `{t1['mean_lift']:+.4f}` ({t1['seeds_above_base']}/{t1['n']}) | `{t1['p_two_sided']:.4f}` | "
+            f"`{lf['mean_lift']:+.4f}` ({lf['seeds_above_base']}/{lf['n']}) | `{lf['p_two_sided']:.4f}` |"
+        )
+    return out
+
+
 def write_markdown_report(
     report_path: Path,
     agg: dict[str, Any],
@@ -4369,7 +4549,7 @@ def write_markdown_report(
         "| Continual Arm (Matched `T_0` Warm-Start) | Params | Cur `T_1..T_6` Top-1 (base floor) | Cur `T_1..T_6` Lift (base floor = 0) | `T_5` Overlap Lift | Final `BWT_top1` (`T_0..T_5`) | Final Forg. KL (`T_0..T_5`) | Forg. KL per nat of lift | Final `WikiKL` (`max PPL`) | Final `Int-32` | Orth Leak FP32 / BF16-realized / Intruder (`n/m` = not measured) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
-    for arm in B2_ALL_ARMS:
+    for arm in [a for a in B2_ALL_ARMS if a in b2a]:
         d = b2a[arm]
         lines.append(
             f"| `{arm}` | `{d['active_params']['mean']:.0f}` | "
@@ -4443,6 +4623,7 @@ def write_markdown_report(
         "- **6-Panel Publication Figure:** `llm_efe_picbreeder/outputs/p3_suite_b_gemma2_2b/figures/p3_suite_b_gemma2.png`",
         "",
     ]
+    lines.extend(_stage2_report_lines(agg["suite_b2"].get("stage2") or {}))
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -4450,6 +4631,42 @@ def write_markdown_report(
 # ---------------------------------------------------------------------------
 # Main Entrypoint
 # ---------------------------------------------------------------------------
+
+
+def _add_stage2_args(parser: argparse.ArgumentParser) -> None:
+    """Stage 2 control flags shared verbatim by the four P3 Suite A / Suite B scripts (all default off)."""
+    parser.add_argument("--val-early-stop-all", action="store_true", help="Stage 2: validation-based step selection for every gradient-trained arm (same cadence/patience for all); selected step recorded")
+    parser.add_argument("--val-stop-every", type=int, default=5, help="Stage 2: evaluate the val split every N optimizer updates")
+    parser.add_argument("--val-stop-patience", type=int, default=3, help="Stage 2: stop after N non-improving val evaluations (0 = train the full budget, keep best)")
+    parser.add_argument("--pareto-sweep", action="store_true", help="Stage 2: matched-lift sweep of the UFR radial cap rho and the baselines' steps / learning rates")
+    parser.add_argument("--pareto-rho-mults", type=float, nargs="+", default=[0.25, 0.5, 2.0, 4.0])
+    parser.add_argument("--pareto-step-mults", type=float, nargs="+", default=[0.25, 0.5, 2.0])
+    parser.add_argument("--pareto-lr-mults", type=float, nargs="+", default=[0.25, 0.5, 2.0])
+    parser.add_argument("--dataset-seed-follows-run-seed", action="store_true", help="Stage 2: build the Suite A dataset with the run seed instead of the fixed seed 42 (changes only the WikiText off-topic pools)")
+
+
+def _stage2_val_stop_cfg(args: argparse.Namespace) -> dict[str, Any] | None:
+    if not bool(args.val_early_stop_all):
+        return None
+    return {"every": int(args.val_stop_every), "patience": (int(args.val_stop_patience) if int(args.val_stop_patience) > 0 else None)}
+
+
+def _stage2_pareto_grid(args: argparse.Namespace) -> list[Any] | None:
+    if not bool(args.pareto_sweep):
+        return None
+    return build_pareto_grid(rho_mults=args.pareto_rho_mults, step_mults=args.pareto_step_mults, lr_mults=args.pareto_lr_mults)
+
+
+def _stage2_hparams(args: argparse.Namespace) -> dict[str, Any]:
+    """Stage 2 settings that change results; empty when every stage 2 flag is off (fingerprints unchanged)."""
+    out: dict[str, Any] = {}
+    if args.val_early_stop_all:
+        out["stage2_val_stop"] = _stage2_val_stop_cfg(args)
+    if args.pareto_sweep:
+        out["stage2_pareto"] = {"rho": list(args.pareto_rho_mults), "steps": list(args.pareto_step_mults), "lr": list(args.pareto_lr_mults)}
+    if args.dataset_seed_follows_run_seed:
+        out["stage2_dataset_seed_follows_run_seed"] = True
+    return out
 
 
 def parse_args() -> argparse.Namespace:
@@ -4513,6 +4730,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lambda-olora-orth", type=float, default=None)
     p.add_argument("--gen-max-new-tokens", type=int, default=None)
     p.add_argument("--num-threads", type=int, default=None)
+    _add_stage2_args(p)
+    p.add_argument("--pareto-baseline-arms", type=str, nargs="+", default=list(B2_SWEEP_BASELINES_DEFAULT), help="Stage 2: B2 baseline arms swept over steps / learning rate")
     args = p.parse_args()
     cfg_p = Path(args.config)
     cfg: dict[str, Any] = {}
@@ -4667,6 +4886,10 @@ def main() -> None:
     suite_b1 = build_suite_b1_dataset(suite_a)
     suite_b2 = build_suite_b2_stream(suite_a)
     zero_leak = verify_zero_leakage(suite_a, suite_b1=suite_b1, suite_b2=suite_b2, strict=True)
+    # Stage 2: near-duplicate leakage diagnostics beyond SHA-256 (report only; splits unchanged)
+    zero_leak["beyond_hashes"] = audit_suite_leakage_beyond_hashes(suite_a, suite_b1, suite_b2)
+    val_stop_cfg = _stage2_val_stop_cfg(args)
+    pareto_grid = _stage2_pareto_grid(args)
     print(
         f"[Dataset] Zero-Leakage SHA-256 Audit: total_overlap={zero_leak['total_overlap']} PASS={zero_leak['zero_leakage_pass']} | "
         f"WikiText={suite_a.wikitext_source}",
@@ -4905,7 +5128,7 @@ def main() -> None:
                     packs[f"t{i_t}_test"] = _build_pair_pack(
                         runner, w_hook, task.test, guard, max_length=44, compute_base_tail=True, label=f"t{i_t}_te"
                     )
-                    if args.use_val_early_stop:
+                    if args.use_val_early_stop or val_stop_cfg:  # G4 / stage 2: the task's own val split (never test)
                         packs[f"t{i_t}_val"] = _build_pair_pack(
                             runner, w_hook, task.val, guard, max_length=44, compute_base_tail=True, label=f"t{i_t}_va"
                         )
@@ -4929,6 +5152,23 @@ def main() -> None:
             u_distill = torch.cat([u_tr_cm[:1024], u_off_cm[:512]], dim=0)
 
             w1_cache: dict[int, dict[str, Any]] = {}
+            packs_by_ds_seed: dict[int, dict[str, dict[str, Any]]] = {42: packs}
+
+            def _packs_for_seed(seed_i: int) -> dict[str, dict[str, Any]]:
+                """Stage 2: the dataset seed only changes the WikiText off-topic pools; re-cache those packs."""
+                ds_seed = resolve_suite_a_dataset_seed(seed_i, follow_run_seed=bool(args.dataset_seed_follows_run_seed))
+                if ds_seed not in packs_by_ds_seed:
+                    sa_s = build_suite_a_dataset(seed=ds_seed, n_whitening_ref=256, use_wikitext=True)
+                    b2_s = build_suite_b2_stream(sa_s)
+                    verify_zero_leakage(sa_s, suite_b1=build_suite_b1_dataset(sa_s), suite_b2=b2_s, strict=True)
+                    assert [it.prompt for it in b2_s.tasks[0].test] == [it.prompt for it in suite_b2.tasks[0].test], (
+                        "skill items must not depend on the dataset seed"
+                    )
+                    pk = dict(packs)
+                    pk["off_dorm"] = _build_off_pack(runner, w_hook, b2_s.dormancy_train_texts, guard, max_length=40, last_k=4, compute_base_tail=True, label="off_dorm")
+                    pk["off_wiki"] = _build_off_pack(runner, w_hook, b2_s.off_test_texts, guard, max_length=44, last_k=4, compute_base_tail=True, label="off_wiki")
+                    packs_by_ds_seed[ds_seed] = pk
+                return packs_by_ds_seed[ds_seed]
 
             # --- STAGE B1: Run all pending Suite B1 seeds first ---
             for s in b1_pending:
@@ -4948,7 +5188,7 @@ def main() -> None:
                     atom_bank,
                     w_hook,
                     w1,
-                    packs,
+                    _packs_for_seed(int(s)),
                     q_sae_basis,
                     guard,
                     steps=int(args.b1_steps),
@@ -5012,7 +5252,7 @@ def main() -> None:
                         w_hook,
                         w1,
                         suite_b2,
-                        packs,
+                        _packs_for_seed(int(s)),
                         q_sae_basis,
                         gen_spec,
                         det_gen_cache,
@@ -5029,9 +5269,32 @@ def main() -> None:
                         lambda_off_kl=float(args.lambda_off_kl),
                         lambda_olora_orth=float(args.lambda_olora_orth),
                         gen_max_new_tokens=int(args.gen_max_new_tokens),
+                        val_stop=val_stop_cfg,
                         **_b2_extra_kwargs(args),
                     )
                     b2_guard_delta = _guard_delta(guard, g_before)
+                    pareto_points: list[dict[str, Any]] | None = None
+                    if pareto_grid:  # Stage 2: matched-lift sweep, one knob at a time; the main run is the 1.0 point
+                        pareto_points = _b2_pareto_records(b2_res, "main", 1.0)
+                        for pt in pareto_grid:
+                            is_rho = pt.knob == "rho_mult"
+                            st_m = float(pt.value) if pt.knob == "steps_mult" else 1.0
+                            lr_m = float(pt.value) if pt.knob == "lr_mult" else 1.0
+                            sw_res, _ = run_suite_b2_for_seed(
+                                s, runner, atom_bank, w_hook, w1, suite_b2, _packs_for_seed(int(s)), q_sae_basis, gen_spec,
+                                det_gen_cache, guard,
+                                t0_lora_steps=int(args.t0_lora_steps),
+                                steps_per_task=max(1, int(round(int(args.b2_steps) * st_m))),
+                                batch_size=int(args.batch_size), off_batch_size=int(args.off_batch_size),
+                                lr_adam=float(args.lr_adam) * lr_m, lr_sgd=float(args.lr_sgd) * lr_m,
+                                lr_loreft=float(args.lr_loreft) * lr_m, lr_lora=float(args.lr_lora) * lr_m,
+                                lambda_dorm=float(args.lambda_dorm), lambda_off_kl=float(args.lambda_off_kl),
+                                lambda_olora_orth=float(args.lambda_olora_orth), gen_max_new_tokens=int(args.gen_max_new_tokens),
+                                only_arms=(B2_SWEEP_UFR_ARMS if is_rho else tuple(args.pareto_baseline_arms)),
+                                rho_mult=(float(pt.value) if is_rho else 1.0), do_generate=False,
+                                **_b2_extra_kwargs(args),
+                            )
+                            pareto_points.extend(_b2_pareto_records(sw_res, pt.knob, pt.value))
                     seed_guard = SanityGuardStats()
                     _merge_guard_stats(seed_guard, b1_guard)
                     _merge_guard_stats(seed_guard, b2_guard_delta)
@@ -5054,6 +5317,8 @@ def main() -> None:
                         "run_fingerprint": compute_run_fingerprint(
                             "b2", int(s), args, cfg_dict, WAVE1_CKPT_DIR / f"seed_{int(s)}.pt"
                         ),
+                        "suite_a_dataset_seed": resolve_suite_a_dataset_seed(int(s), follow_run_seed=bool(args.dataset_seed_follows_run_seed)),
+                        **({"pareto_sweep": pareto_points} if pareto_points is not None else {}),
                     }
                     seed_path = runs_dir / f"seed_{int(s)}.json"
                     atomic_write_json(seed_path, seed_payload)
@@ -5065,7 +5330,7 @@ def main() -> None:
                     w1_cache.pop(int(s), None)
                     gc.collect()
 
-            del runner, packs
+            del runner, packs, packs_by_ds_seed
             clear_fp32_head_cache()
             gc.collect()
 

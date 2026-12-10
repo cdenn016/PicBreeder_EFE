@@ -37,6 +37,7 @@ from efe_picbreeder.diagnostics import (
     save_summary_dashboard,
 )
 from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
+from efe_picbreeder.diagnostics.rank_fidelity import RankFidelityProbe
 from efe_picbreeder.encoder import (
     BaseEncoder,
     CLIPEncoder,
@@ -47,6 +48,8 @@ from efe_picbreeder.encoder import (
 )
 from efe_picbreeder.observer import (
     BaseObserver,
+    ExactGpObserver,
+    JitterMatchedKnnObserver,
     KnnNoveltyObserver,
     PixelSurprisalObserver,
     RandomObserver,
@@ -142,7 +145,7 @@ def build_encoder(cfg: ExperimentConfig, device: torch.device) -> BaseEncoder:
         # PixelSurprisalObserver (VC-01) and non-RFF pixel observers.
         pixel_norm = (
             True
-            if cfg.observer.kind.lower() == "rff_blr"
+            if cfg.observer.kind.lower() in ("rff_blr", "exact_gp")
             else cfg.encoder.pixel_normalize
         )
         return PixelEncoder(
@@ -171,6 +174,15 @@ def build_observer(
             alpha_jit=cfg.encoder.alpha_jit,
             cholesky_refresh_interval=cfg.observer.cholesky_refresh_interval,
             seed=cfg.evolution.seed,
+            device=device,
+        )
+    if kind == "exact_gp":
+        return ExactGpObserver(
+            embed_dim=embed_dim,
+            lengthscales=cfg.observer.rff_lengthscales,
+            prior_precision=cfg.observer.prior_precision,
+            sigma0_sq=cfg.observer.sigma0_sq,
+            alpha_jit=cfg.encoder.alpha_jit,
             device=device,
         )
     if kind == "rnd_ensemble":
@@ -239,6 +251,15 @@ def build_observer(
             max_archive_size=cfg.observer.max_archive_size,
             seed=cfg.evolution.seed,
         )
+    if kind == "knn_novelty_jitter":
+        return JitterMatchedKnnObserver(
+            k=cfg.observer.knn_k,
+            metric=cfg.observer.knn_metric,
+            max_archive_size=cfg.observer.max_archive_size,
+            seed=cfg.evolution.seed,
+            sigma0_sq=cfg.observer.sigma0_sq,
+            alpha_jit=cfg.encoder.alpha_jit,
+        )
     if kind == "pixel_surprisal":
         return PixelSurprisalObserver(
             embed_dim=embed_dim,
@@ -263,7 +284,16 @@ class EvolutionRunner:
         encoder: BaseEncoder | None = None,
         observer: BaseObserver | None = None,
         run_dir: str | Path | None = None,
+        rank_fidelity_interval: int = 0,
     ) -> None:
+        """Build the loop.
+
+        ``rank_fidelity_interval > 0`` attaches a :class:`RankFidelityProbe`: shadow RFF-BLR and
+        exact-GP observers (sharing kernel, prior and noise with ``cfg``) are conditioned on the
+        same winners, and every ``rank_fidelity_interval`` generations the current candidates are
+        scored under both and ``rankfid_*`` keys are added to that generation's metrics record.
+        The probe does not touch selection or any RNG stream used by evolution.
+        """
         self.cfg = cfg
         seed_everything(cfg.evolution.seed)
         self.device = resolve_device(cfg.evolution.device)
@@ -299,6 +329,29 @@ class EvolutionRunner:
             else:
                 trivial_batch = self._encode_images(trivial_imgs)
             self.observer.preseed(trivial_batch)
+
+        self.rank_fidelity_interval = max(0, int(rank_fidelity_interval))
+        self.rank_fidelity_probe: RankFidelityProbe | None = None
+        if self.rank_fidelity_interval > 0:
+            self.rank_fidelity_probe = RankFidelityProbe.for_observer(
+                self.observer,
+                embed_dim=self.encoder.dim,
+                num_features=cfg.observer.rff_dim,
+                lengthscales=cfg.observer.rff_lengthscales,
+                prior_precision=cfg.observer.prior_precision,
+                sigma0_sq=cfg.observer.sigma0_sq,
+                alpha_jit=cfg.encoder.alpha_jit,
+                cholesky_refresh_interval=cfg.observer.cholesky_refresh_interval,
+                seed=cfg.evolution.seed,
+                device=self.device,
+            )
+            if cfg.observer.preseed_trivial:
+                trivial_imgs = make_trivial_stimuli(
+                    render_size=cfg.cppn.render_size,
+                    device=self.device,
+                    seed=cfg.evolution.seed,
+                )
+                self.rank_fidelity_probe.preseed(self._encode_images(trivial_imgs))
 
         out_dir = (
             Path(run_dir)
@@ -375,6 +428,13 @@ class EvolutionRunner:
 
             self._archive_stats.append(winner_z, gen=gen)
 
+            # 5b. Optional RFF-versus-exact-GP rank fidelity (scored before this generation's update)
+            rankfid: dict[str, float] = {}
+            if self.rank_fidelity_probe is not None:
+                if gen % self.rank_fidelity_interval == 0 or gen == num_gens - 1:
+                    rankfid = self.rank_fidelity_probe.measure(encoded)
+                self.rank_fidelity_probe.update(encoded, winner_idx, generation=gen)
+
             # 6. Online posterior update on selected winners O_{S_t}
             obs_stats = self.observer.update(encoded, winner_idx, generation=gen)
             observer_ms = (time.perf_counter() - t0) * 1000.0
@@ -425,6 +485,7 @@ class EvolutionRunner:
             }
             for k, v in obs_stats.items():
                 record[k] = float(v)
+            record.update(rankfid)
 
             self.logger.log_generation(record)
             last_record = record

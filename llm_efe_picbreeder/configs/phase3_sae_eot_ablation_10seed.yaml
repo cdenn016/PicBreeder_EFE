@@ -1,0 +1,134 @@
+# 10-seed preset of phase3_sae_eot_ablation.yaml: identical except experiment.seeds (five added seeds) and the output
+# directory (suffix _10seed).
+# Phase 3 (Table 3 / Hypothesis H2): Broad SAE Concept Prior Calibration,
+# Anti-Mad-Libs & Discrete EoT Ablation on Track-2 Concept-DAG
+# Exact specification from 00_MASTER_RESEARCH_PLAN.md (§4, §5.2 Phase 3, §5.3 H2).
+
+experiment:
+  name: phase3_sae_eot_ablation
+  seeds: [42, 137, 256, 512, 1024, 2048, 3141, 4096, 5555, 7777]
+  output_dir: llm_efe_picbreeder/outputs/phase3_sae_eot_10seed
+  num_threads: 6
+  num_interop_threads: 1
+  cpu_bf16: true
+
+teacher:
+  model_id: google/gemma-3-1b-pt
+  sae_repo_id: google/gemma-scope-2-1b-pt
+  hook_layer: 17
+  hook_site: resid_post
+  width: "16k"
+  l0: medium
+  apply_b_dec_to_input: false
+  center_input_mean: false
+  local_files_only: true
+  whitening_and_concepts_pt: llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
+  tau: 15.0
+  top_q: 0.20
+  max_length: 128
+
+naturalness:
+  nu_lo: 1.5
+  nu_hi: 6.5
+  eta_hi: 0.25
+  eta_lo: 0.35
+  r_0: 0.15
+  eta_rep: 1.50
+  len_min: 6
+  len_max: 128
+  eta_len: 0.05
+  tau_dm: 0.65
+  eta_dm: 1.00
+
+substrate:
+  max_nodes: 24
+  max_depth: 6
+  salience_threshold: 0.25
+  max_words: 44
+  elitism: 2
+  min_prefix_len_screening: 4
+
+evolution:
+  outer_gens: 150
+  outer_pop: 48
+  outer_parents: 12
+  outer_elitism: 2
+  lambda_epi: 1.0
+  lambda_prag: 1.0
+  boltzmann_beta: 2.0
+  stochastic_selection: true
+  alpha_nat: 0.25
+  rff_dim: 1024
+  sigma0_sq: 0.05
+  alpha_jit: 1.0
+  cholesky_refresh_interval: 50
+  branch_interval: 5
+  branch_inject_count: 3
+  tail_nll_top_k: 16
+  strict_nll_parent_mask: true
+  nll_gate_block_penalty: 5.0
+  slots_per_niche: 3
+  margin_threshold: 0.0
+  max_frontier_size: 64
+  rank_by: u_detail_eot
+  tau_dup: 0.995
+  clone_cos_threshold: 0.9995
+  clone_deadband: 5.0e-4
+  min_r_nat: -1.0e-6
+
+regimes:
+  - full_curated_sae_eot
+  - pure_epistemic
+  - fixed_single_concept
+  - no_eot_single_view
+  - naive_all_sae_lse
+  - naive_zscore_sae
+  - no_bald_pragmatic_only
+  - random_madlibs_null
+
+# 1 paired target concept per seed for Arm 3 (fixed_single_concept), chosen from
+# the 256-concept curated bank (clean, distinct, domain-diverse semantic concepts):
+#   seed 42   -> idx 7   (sae 731:  sight / visible / viewing)
+#   seed 137  -> idx 54  (sae 3394: tunnels / subterranean / caver)
+#   seed 256  -> idx 170 (sae 1455: barriers / obstacles / barrier)
+#   seed 512  -> idx 29  (sae 1489: technologies / technology / breakthroughs)
+#   seed 1024 -> idx 110 (sae 10231: foreshadow / symbolize / symbolism)
+fixed_single_concept_targets:
+  42: 7
+  137: 54
+  256: 170
+  512: 29
+  1024: 110
+  # Seeds 2048, 3141, 4096, 5555 and 7777 have no target yet. Choose one concept per seed from the
+  # curated bank (as for the five above) before running fixed_single_concept with this preset;
+  # the script refuses to start that regime while a seed has no target.
+
+naive_zscore_corpus:
+  n_ref: 1024
+  n_val: 512
+  seed: 42
+  batch_size: 32
+  max_length: 96
+  moments_cache: llm_efe_picbreeder/outputs/phase3_sae_eot/naive_zscore_moments.pt
+
+audit:
+  v_audit_views: 5
+  smoothllm_char_rate: 0.05
+  smoothllm_token_drop_count: 1
+  delta_comp_top_k: 16
+  delta_comp_threshold: 0.15
+  blind_audit_seed: 42
+  blind_audit_top_k: 16
+  h2_max_exploit_deepity_rate: 0.15
+  h2_min_yield_ratio_vs_pure_epi: 3.0
+  h2_min_fp_reduction_vs_no_eot: 2.5
+  revisit_lag: 10
+  revisit_cos_threshold: 0.95
+  semantic_cos_threshold: 0.80
+  # Stage 2: record the Top-k elites of every seed (null keeps Top-16 for blind_audit_seed, Top-8 otherwise).
+  record_top_k_every_seed: null
+  # Stage 2 control 4: blinded human audit export (also --export-blind-audit).
+  blind_export:
+    enabled: false
+    top_k: 16
+    shuffle_seed: 20261209
