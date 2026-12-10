@@ -15,8 +15,10 @@ benchmarks on ``google/gemma-3-1b-pt`` and ``google/gemma-2-2b``:
   4. Verifies exact ``0.00e+00`` 4-token target parity for Theorem 2 exponential token
      decay (``s0=3, lambda=0.5``) on live Gemma-3-1B and Gemma-2-2B forward passes, plus
      the dormancy gate with the NATURAL calibrated router thresholds (real ``register_task``
-     taus, never forced): zero active tokens, gate bitwise ``0.0`` and KL ``0.0`` on held-out
-     off-topic WikiText-2. Tail evals use ``force_consensus=True`` like the benchmark, and
+     taus, never forced) on held-out off-topic WikiText-2, scored as the conditional identity of
+     Theorem 3 part 3 (edit exactly ``0.0`` on every inactive token, KL exactly ``0.0`` on every
+     trigger-free passage) with the false-trigger rate reported, per the stage 2 addendum of
+     2026-12-10; each model gets its own verdict. Tail evals use ``force_consensus=True`` like the benchmark, and
      the Gemma-3-1B multi-layer ``forward_tail_safe(layer_grafts=...)`` path is exercised.
   5. Runs cross-SAE baseline coherence & coverage check at identical ``Gemma-2-2B L20``
      activations comparing ``32k Matryoshka`` vs. ``16k Gemma Scope 1 L0=38``!
@@ -28,11 +30,12 @@ from __future__ import annotations
 
 import gc
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 # Mandatory CPU thread pinning & TF disabling
 os.environ["OMP_NUM_THREADS"] = os.environ.get("OMP_NUM_THREADS", "8")
@@ -93,15 +96,23 @@ def natural_dormancy_check(
     *,
     tag: str,
 ) -> dict[str, Any]:
-    """Dormancy gate with the NATURAL calibrated thresholds (no forced taus).
+    r"""Conditional-dormancy gate with the NATURAL calibrated thresholds (no forced taus).
 
     ``router`` must already carry the real per-task ``tau`` values produced by
-    ``register_task`` (the same calibration path the benchmark uses). The check routes
-    neutral off-topic text through the router and asserts, on content tokens only, that
-    no task fires (``gate == 0.0`` bitwise, zero active tokens, edit norm exactly 0.0),
-    then measures the downstream KL with the benchmark's ``force_consensus=True`` eval
-    path. Nothing here overwrites ``task_taus``: a router that leaks on off-topic text is
-    reported as a FAIL instead of being masked by an artificial threshold.
+    ``register_task`` (the same calibration path the benchmark uses). Nothing here
+    overwrites ``task_taus``. Off-topic text is routed through the router, and the gate
+    tests the identity of Theorem 3 part 3: wherever no task fires, the graft is bitwise
+    inert. It passes iff
+
+    - every content token with no active task has edit $\max_j |\Delta h_j| = 0$ exactly, and
+    - every passage with no active content token has $\mathrm{KL}(p_{\mathrm{base}} \| p_{\mathrm{graft}}) = 0$
+      exactly on its scored positions (an active token earlier in a passage legitimately
+      changes later positions through attention, so only trigger-free passages are held to zero).
+
+    The false-trigger rate (active over content tokens), the maximum gate, the mean KL and
+    the exact-zero passage fraction are reported, not gated (stage 2 addendum of 2026-12-10:
+    the registered 0.005 and 0.01 nat tolerances apply to trained benchmark grafts, and this
+    graft is random).
     """
     h_hook = eval_cache.hidden_at_hook
     cm = eval_cache.content_mask.to(device=h_hook.device).bool()
@@ -114,9 +125,13 @@ def natural_dormancy_check(
     else:
         gate_max = 0.0
 
+    active_cm = routing.active_mask.to(cm.device).bool() & cm  # (B, T) content tokens where a task fires
     h_g = graft(h_hook, eval_cache.content_mask)
-    delta = (h_g.float() - h_hook.float()).abs().amax(dim=-1)
+    delta = (h_g.float() - h_hook.float()).abs().amax(dim=-1)  # (B, T)
     delta_max = float(delta[cm].max().item()) if n_content > 0 else 0.0
+    inactive_cm = cm & ~active_cm.to(delta.device)
+    edit_inactive_max = float(delta[inactive_cm].max().item()) if bool(inactive_cm.any()) else 0.0
+    passage_active = active_cm.any(dim=-1).detach().cpu()  # (B,)
 
     lg = safe_eval.forward_tail_safe(
         h_g,
@@ -132,17 +147,55 @@ def natural_dormancy_check(
     taus = [float(x) for x in router.task_taus.detach().float().cpu().tolist()]
     gate_bitwise_zero = bool(gate_max == 0.0 and n_active == 0 and delta_max == 0.0)
     mean_kl = float(kl["mean_kl"])
+    per_passage_kl = [float(x) for x in kl["per_sample_kl"].reshape(-1).tolist()]
+    verdict = conditional_dormancy_verdict(
+        passage_active=[bool(x) for x in passage_active.tolist()],
+        per_passage_kl=per_passage_kl,
+        edit_abs_max_inactive=edit_inactive_max,
+    )
     return {
         "calibrated_taus": taus,
         "forced_taus": False,
         "content_tokens": n_content,
         "active_tokens": n_active,
+        "false_trigger_rate": float(n_active / n_content) if n_content > 0 else 0.0,
         "gate_max": gate_max,
         "edit_abs_max": delta_max,
+        "edit_abs_max_inactive_tokens": edit_inactive_max,
         "gate_bitwise_zero": gate_bitwise_zero,
         "mean_kl": mean_kl,
+        "per_passage_kl": per_passage_kl,
+        "passage_active": [bool(x) for x in passage_active.tolist()],
         "exact_zero_frac": float(kl["exact_zero_frac"]),
-        "dormant_pass": bool(gate_bitwise_zero and mean_kl == 0.0),
+        "registered_kl_tolerances_nats": {"h1_t6_target": 0.005, "h1_kill": 0.01},
+        **verdict,
+    }
+
+
+def conditional_dormancy_verdict(
+    *,
+    passage_active: Sequence[bool],
+    per_passage_kl: Sequence[float],
+    edit_abs_max_inactive: float,
+) -> dict[str, Any]:
+    r"""Score Theorem 3 part 3 on routed off-topic passages: inert wherever the router is silent.
+
+    Passes iff ``edit_abs_max_inactive == 0.0`` exactly, at least one passage has no active
+    content token (otherwise the identity is untested), and $\mathrm{KL} = 0.0$ exactly on every
+    such passage. Non-finite inputs fail. Passages with an active token are counted, not gated.
+    """
+    if len(passage_active) != len(per_passage_kl):
+        raise ValueError("passage_active and per_passage_kl differ in length")
+    quiet = [kl for act, kl in zip(passage_active, per_passage_kl) if not act]
+    finite = math.isfinite(edit_abs_max_inactive) and all(math.isfinite(k) for k in per_passage_kl)
+    quiet_kl_max = max(quiet) if quiet else 0.0
+    ok = bool(finite and quiet and edit_abs_max_inactive == 0.0 and quiet_kl_max == 0.0)
+    return {
+        "n_passages": len(per_passage_kl),
+        "n_trigger_free_passages": len(quiet),
+        "trigger_free_kl_max": float(quiet_kl_max),
+        "conditional_identity_pass": ok,
+        "dormant_pass": ok,
     }
 
 
@@ -516,7 +569,8 @@ def _build_preflight_markdown(summary: dict[str, Any]) -> str:
         f"| Single-Layer BF16 Tail Parity (`max|Delta|`) | `{g3['bf16_tail_max_diff']:.3e}` | `{g2['bf16_tail_max_diff']:.3e}` | `0.000e+00` | `{'PASS' if g3['bf16_tail_max_diff'] == 0.0 and g2['bf16_tail_max_diff'] == 0.0 else 'FAIL'}` |",
         f"| Multi-Layer Piecewise Parity (`L13->L17->L22`) | `{g3['multilayer_piecewise_max_diff']:.3e}` | `N/A (L20 single-layer)` | `0.000e+00` | `{'PASS' if g3['multilayer_piecewise_max_diff'] == 0.0 else 'FAIL'}` |",
         f"| Token-Decay 4-Token Target Parity (`s0=3, lam=0.5`) | `{g3['token_decay_4tok_max_diff']:.3e}` (`||dh||={g3['token_decay_active_delta_norm']:.1f}`) | `{g2['token_decay_4tok_max_diff']:.3e}` (`||dh||={g2['token_decay_active_delta_norm']:.1f}`) | `0.000e+00` | `{'PASS' if g3['token_decay_4tok_max_diff'] == 0.0 and g2['token_decay_4tok_max_diff'] == 0.0 else 'FAIL'}` |",
-        f"| Natural-Threshold Dormancy on Off-Topic WikiText-2 (calibrated taus, no forcing): gate, active tokens, KL | `gate={g3['natural_dormancy']['gate_max']:.1e}`, `active={g3['natural_dormancy']['active_tokens']}/{g3['natural_dormancy']['content_tokens']}`, `KL={g3['natural_dormancy']['mean_kl']:.3e}` | `gate={g2['natural_dormancy']['gate_max']:.1e}`, `active={g2['natural_dormancy']['active_tokens']}/{g2['natural_dormancy']['content_tokens']}`, `KL={g2['natural_dormancy']['mean_kl']:.3e}` | `gate=0` bitwise, `KL=0` | `{'PASS' if g3['natural_dormancy']['dormant_pass'] and g2['natural_dormancy']['dormant_pass'] else 'FAIL'}` |",
+        f"| Conditional Dormancy on Off-Topic WikiText-2 (calibrated taus, no forcing; Theorem 3 part 3): edit on inactive tokens, KL max on trigger-free passages | `edit={g3['natural_dormancy']['edit_abs_max_inactive_tokens']:.1e}`, `KL={g3['natural_dormancy']['trigger_free_kl_max']:.1e}` ({g3['natural_dormancy']['n_trigger_free_passages']}/{g3['natural_dormancy']['n_passages']} passages) | `edit={g2['natural_dormancy']['edit_abs_max_inactive_tokens']:.1e}`, `KL={g2['natural_dormancy']['trigger_free_kl_max']:.1e}` ({g2['natural_dormancy']['n_trigger_free_passages']}/{g2['natural_dormancy']['n_passages']} passages) | `0` bitwise | `{'PASS' if g3['natural_dormancy']['dormant_pass'] and g2['natural_dormancy']['dormant_pass'] else 'FAIL'}` |",
+        f"| Off-Topic False Triggers (reported, not gated): active/content tokens, gate max, mean KL, exact-zero passages | `active={g3['natural_dormancy']['active_tokens']}/{g3['natural_dormancy']['content_tokens']}`, `gate={g3['natural_dormancy']['gate_max']:.1e}`, `KL={g3['natural_dormancy']['mean_kl']:.3e}`, `{g3['natural_dormancy']['exact_zero_frac']:.1%}` | `active={g2['natural_dormancy']['active_tokens']}/{g2['natural_dormancy']['content_tokens']}`, `gate={g2['natural_dormancy']['gate_max']:.1e}`, `KL={g2['natural_dormancy']['mean_kl']:.3e}`, `{g2['natural_dormancy']['exact_zero_frac']:.1%}` | registered benchmark tolerances 0.005 / 0.01 nats (random graft here) | `REPORT` |",
         f"| Multi-Layer Benchmark Eval Path (`forward_tail_safe(layer_grafts=...)`, forced consensus) | `{g3['multilayer_safe_path_max_diff']:.3e}` | `N/A` | `0.000e+00` | `{'PASS' if g3['multilayer_safe_path_max_diff'] == 0.0 else 'FAIL'}` |",
         f"| Natural Calibrated Hybrid WikiText-2 KL | `{g3['wiki_natural_mean_kl']:.5f}` (`{100.0 * g3['wiki_natural_exact_zero_frac']:.1f}%` zero) | `{g2['wiki_natural_mean_kl']:.5f}` (`{100.0 * g2['wiki_natural_exact_zero_frac']:.1f}%` zero) | `<= 0.01` | `{'PASS' if g3['wiki_natural_mean_kl'] <= 0.01 and g2['wiki_natural_mean_kl'] <= 0.01 else 'WARN'}` |",
         f"| SHA-256 Zero-Leakage (A + C1 + C2 + C3 + Para + NM + WT2) | `{leak['total_overlap']}` overlaps (`{summary['wikitext_source']}`) | Shared across both models | `0` overlaps | `{'PASS' if leak['zero_leakage_pass'] else 'FAIL'}` |",
@@ -596,21 +650,25 @@ def main() -> None:
         f"(gate_max={g2_res['natural_dormancy']['gate_max']:.1e}, KL={g2_res['natural_dormancy']['mean_kl']:.3e})"
     )
 
-    all_go = (
-        leak_report["zero_leakage_pass"]
-        and g3_res["bf16_tail_max_diff"] == 0.0
+    g3_go = bool(
+        g3_res["bf16_tail_max_diff"] == 0.0
         and g3_res["multilayer_piecewise_max_diff"] == 0.0
         and g3_res["multilayer_safe_path_max_diff"] == 0.0
         and g3_res["token_decay_4tok_max_diff"] == 0.0
-        and bool(g3_res["natural_dormancy"]["dormant_pass"])
-        and g2_res["bf16_tail_max_diff"] == 0.0
-        and g2_res["token_decay_4tok_max_diff"] == 0.0
-        and bool(g2_res["natural_dormancy"]["dormant_pass"])
+        and g3_res["natural_dormancy"]["dormant_pass"]
     )
+    g2_go = bool(
+        g2_res["bf16_tail_max_diff"] == 0.0
+        and g2_res["token_decay_4tok_max_diff"] == 0.0
+        and g2_res["natural_dormancy"]["dormant_pass"]
+    )
+    all_go = bool(leak_report["zero_leakage_pass"] and g3_go and g2_go)
 
     summary = {
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "overall_verdict": "GO" if all_go else "NO-GO",
+        "per_model_verdict": {"gemma3_1b": "GO" if g3_go else "NO-GO", "gemma2_2b": "GO" if g2_go else "NO-GO"},
+        "dormancy_gate": "conditional identity (stage 2 addendum 2026-12-10); false-trigger rate reported",
         "wikitext_source": str(suite_a.wikitext_source),
         "zero_leakage": leak_report,
         "gemma3_1b": g3_res,
