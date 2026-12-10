@@ -3207,11 +3207,17 @@ def score_p3_h1(
     *,
     cross_family_p_one: Mapping[str, float],
     pooled_collapse_rate: Mapping[str, float],
+    sp_fluent: Sequence[bool] | None = None,
     ratio_threshold: float = 3.0,
     collapse_max: float = 0.15,
     p_max: float = 0.10,
 ) -> dict[str, Any]:
     r"""P3-H1 (decision 7) on the fluency-gated lift $g_s$ of UFR and the unconstrained soft prompt.
+
+    ``sp_fluent[s]`` says whether the soft-prompt control met the fluency conditions on seed $s$. A seed where it
+    did not is "control invalid": the soft prompt's gated lift there is 0 by construction, so the seed counts
+    neither as a UFR win nor as a soft-prompt match, and GO requires every seed to be valid. ``None`` treats every
+    seed as valid.
 
     GO: $g^{\mathrm{UFR}}_s > 0$ and $g^{\mathrm{UFR}}_s \ge 3\,g^{\mathrm{SP}}_s$ on every seed, pooled collapse of
     UFR on-trigger generations $\le 15\%$ under every auditor, and the cross-family lift over base has one-sided
@@ -3223,8 +3229,12 @@ def score_p3_h1(
     if len(u) != len(c) or not u:
         raise ValueError("ufr_gated and sp_gated must be non-empty and paired")
     n = len(u)
-    wins = [bool(math.isfinite(a) and math.isfinite(b) and a > 0.0 and a >= float(ratio_threshold) * b) for a, b in zip(u, c)]
-    sp_ge = [bool(not (math.isfinite(a) and math.isfinite(b)) or b >= a) for a, b in zip(u, c)]
+    valid = [True] * n if sp_fluent is None else [bool(v) for v in sp_fluent]
+    if len(valid) != n:
+        raise ValueError("sp_fluent must be paired with the per-seed lifts")
+    wins = [bool(ok and math.isfinite(a) and math.isfinite(b) and a > 0.0 and a >= float(ratio_threshold) * b) for ok, a, b in zip(valid, u, c)]
+    sp_ge = [bool(ok and (not (math.isfinite(a) and math.isfinite(b)) or b >= a)) for ok, a, b in zip(valid, u, c)]
+    n_valid = int(sum(valid))
     cf_ok = {k: bool(math.isfinite(float(p)) and float(p) <= float(p_max)) for k, p in cross_family_p_one.items()}
     col_ok = {k: bool(math.isfinite(float(r)) and float(r) <= float(collapse_max)) for k, r in pooled_collapse_rate.items()}
     cross_family_ok = bool(cf_ok) and all(cf_ok.values())
@@ -3232,7 +3242,7 @@ def score_p3_h1(
     n_sp_ge = int(sum(sp_ge))
     kill_sp = n_sp_ge >= _at_least(0.6, n)
     kill = bool(kill_sp or not collapse_ok or not cross_family_ok)
-    go = bool(all(wins) and collapse_ok and cross_family_ok)
+    go = bool(n_valid == n and all(wins) and collapse_ok and cross_family_ok)
     return {
         "verdict": _verdict(go, kill),
         "statistic": "fluency_gated_lift",
@@ -3241,6 +3251,8 @@ def score_p3_h1(
         "per_seed_soft_prompt_gated_lift": c,
         "per_seed_ufr_wins_3x": wins,
         "per_seed_soft_prompt_matches_or_beats": sp_ge,
+        "per_seed_control_valid": valid,
+        "n_control_valid_seeds": n_valid,
         "checks": {
             "beats_soft_prompt_3x_all_seeds": bool(all(wins)),
             "soft_prompt_matches_or_beats_count": n_sp_ge,
@@ -3459,6 +3471,14 @@ def evaluate_p3_hypotheses(
     h1 = score_p3_h1(
         _vec("ufr_efe_graft", "fluency_gated_lift"),
         _vec("unconstrained_soft_prompt", "fluency_gated_lift"),
+        sp_fluent=[
+            bool(
+                math.isfinite(pn) and math.isfinite(pr) and pn <= P_NAT_ZERO_TOL and pr <= ON_TOPIC_PPL_MAX
+            )
+            for pn, pr in zip(
+                _vec("unconstrained_soft_prompt", "a_test_p_nat_max"), _vec("unconstrained_soft_prompt", "a_test_ppl_ratio")
+            )
+        ],
         cross_family_p_one={k: float(v["arms"]["ufr_efe_graft"]["p_one_z_lift_gt0"]) for k, v in aud.items()},
         pooled_collapse_rate={k: float(v["arms"]["ufr_efe_graft"]["pooled_collapse_rate_on_strict"]) for k, v in aud.items()},
     )
