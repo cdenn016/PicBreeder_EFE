@@ -4,7 +4,6 @@
 **Target Repository:** `EFE_Picbreeder/`  
 **Core Loop:** Evolve Compositional Pattern Producing Networks (CPPN-NEAT) using a frozen pretrained visual backbone $\phi(o)$ (`DINOv2 ViT-S/14` or `CLIP`) and an online Bayesian observer $q_t(\theta)$ that selects parents by maximizing Bayesian Active Learning by Disagreement (BALD) epistemic value $I_t(o_i; \theta)$.
 
----
 
 ## 1. Project & Module Layout
 
@@ -15,11 +14,15 @@ EFE_Picbreeder/
 ├── pyproject.toml                   # Package metadata & dependencies
 ├── configs/
 │   ├── default_rff_dinov2.yaml      # Primary Full Model: Multi-Scale RFF-BLR + DINOv2 (112x112)
+│   ├── exact_gp_dinov2.yaml         # Exact-kernel GP observer, same kernel/prior/noise as default_rff_dinov2
 │   ├── ensemble_rnd_dinov2.yaml     # Neural Full Model: Anchored Heteroscedastic RND Ensemble + Replay
-│   ├── baseline_a_random.yaml       # Baseline A: Random Drift (uniform parent selection)
-│   ├── baseline_b_pixel_novelty.yaml# Baseline B: Pixel-Space k-NN Novelty Search
-│   ├── baseline_c_asal_knn.yaml     # Baseline C: Frozen DINOv2 k-NN Novelty Search (ASAL-style)
-│   └── ablation_no_replay.yaml      # Ablation: Neural Ensemble without Archive Replay (limit-cycle test)
+│   ├── baseline_a_pixel_surprisal.yaml # Baseline A: pixel-space surprisal observer
+│   ├── baseline_b_asal_knn.yaml     # Baseline B: Frozen DINOv2 k-NN Novelty Search (ASAL-style)
+│   ├── baseline_b_asal_knn_jitter.yaml # Baseline B with jitter-matched k-NN scoring (stage 2 control)
+│   ├── baseline_c_no_replay.yaml    # Baseline C: RND ensemble without archive replay (limit-cycle test)
+│   ├── baseline_random.yaml, uniform_random_dinov2.yaml # Uniform random parent selection controls
+│   ├── rff_dinov2_hsv.yaml, rff_dinov2_clip.yaml, picbreeder_exact_rff.yaml, cpu_overnight_rff_hsv.yaml
+│   └── semantic_branching_efe.yaml, semantic_branching_vitb16.yaml # EoT semantic EFE + branching archive
 ├── src/
 │   └── efe_picbreeder/
 │       ├── __init__.py
@@ -55,7 +58,7 @@ EFE_Picbreeder/
 ├── scripts/
 │   ├── run_evolution.py             # CLI entry point for any YAML config
 │   ├── run_sanity_checks.py         # Phase 3 automated White Noise Trap & Decay/Repulsion checks
-│   └── run_ablations.py             # Phase 4 multi-seed matched-budget ablation harness
+│   └── run_ablations.py             # Phase 4 multi-seed matched-budget ablation runner
 └── tests/
     ├── test_cppn_renderer.py        # Equivalence of batched evaluator vs. scalar topological reference
     ├── test_neat_ops.py             # Acyclicity, innovation numbering, speciation, Boltzmann sampling
@@ -63,16 +66,17 @@ EFE_Picbreeder/
     └── test_sanity_checks.py        # Fast pytest wrappers for Phase 3 sanity invariants
 ```
 
+The tree shows the core design. Later phases added, among others, `observer/exact_gp.py` (exact-kernel GP observer), `observer/semantic_efe.py` (EoT semantic EFE observer), `encoder/multi.py` (fused multi-backbone encoder), `engine/branching_archive.py`, `engine/exaptation.py`, `engine/cascading_exaptation.py` and `engine/matched_injection.py`, the UFR diagnostics in `diagnostics/` (layerization, weight-space sweeps, twin parity, wide control, rank fidelity), the interactive explorer in `app/`, `device.py` and `provenance.py`, the scripts of the later phases, and the re-run orchestrator `scripts/run_all_reruns.py`.
+
 ### Dependencies & Execution Environment
-All core runtime dependencies leverage packages already installed on this workstation (no JAX or `neat-python` required):
-- **Core:** `torch` (`>=2.9`, `cu128` for Blackwell/RTX 5090 or `+cpu`), `torchvision`, `transformers` (`>=4.57`, loads both `facebook/dinov2-small` and `openai/clip-vit-base-patch32` directly without needing `timm` or `open_clip`), `numpy`, `scipy`, `pillow`, `pyyaml`.
+No JAX or `neat-python` is required:
+- **Core:** `torch` (`pyproject.toml` requires `>=2.5`; a `+cpu` build or a CUDA build), `torchvision`, `transformers` (`>=4.45` in `pyproject.toml`, loads both `facebook/dinov2-small` and `openai/clip-vit-base-patch32` directly without needing `timm` or `open_clip`), `numpy`, `scipy`, `pillow`, `pyyaml`.
 - **Diagnostics & Visualization:** `matplotlib`, `networkx`.
 - **Device & Precision Policy (`device: "auto"`):**
   - Resolves `"cuda"` if `torch.cuda.is_available()` else `"cpu"`.
-  - On CUDA (e.g., RTX 5090, 32 GB VRAM, `sm_120`): enables `torch.amp.autocast("cuda", dtype=torch.bfloat16)` for the frozen perceptual encoder while keeping observer precision matrices ($\Lambda_t, \Sigma_t$) in `float64` or `float32` for numerical stability.
-  - On CPU (AMD Ryzen 9 9900X, 12C/24T, 61.7 GB RAM): uses `float32`, defaults to `112x112` DINOv2 resolution (**~0.37 s/gen** for `pop_size=64`, ~3 min per 500 generations).
+  - On CPU, the execution environment of the development machine (AMD Ryzen 9 9900X, 12 cores, no NVIDIA GPU): the frozen perceptual encoders run under `torch.amp.autocast("cpu", dtype=torch.bfloat16)` when `cpu_bf16` is true (the default), and rendering and observers run in `float32` (observer precision matrices in `float64`); runs use `112x112` DINOv2 resolution.
+  - On CUDA: enables `torch.amp.autocast("cuda", dtype=torch.bfloat16)` for the frozen perceptual encoder (FP16 autocast on GPUs without BF16) while keeping observer precision matrices ($\Lambda_t, \Sigma_t$) in `float64` or `float32` for numerical stability. This path exists in the code but is not exercised on the development machine; the Colab notebook `notebooks/Rerun_All_Colab.ipynb` runs the Paper 1 re-run steps on a GPU.
 
----
 
 ## 2. CPPN-NEAT Engine (`src/efe_picbreeder/cppn/`)
 
@@ -146,7 +150,6 @@ $$\tilde{s}_i = \frac{I_t(o_i; \theta) - \mu_I}{\sigma_I + \epsilon}, \qquad p_t
 - **Sampling Without Replacement:** Select $M$ parent/winner indices $S_t$ (default $M = 8$ for $N = 64$) via **Gumbel-top-$M$** ($\arg\text{top-}M_i(\beta \tilde{s}_i + g_i)$, $g_i \sim \text{Gumbel}(0, 1)$).
 - **Reproduction:** Generate the next population of size $N$ from $S_t$ (plus optional 1–2 elites from $S_t$ carried unchanged or lightly mutated, respecting species niches).
 
----
 
 ## 3. Perceptual Encoder $\phi(o)$ (`src/efe_picbreeder/encoder/`)
 
@@ -183,7 +186,6 @@ When `alpha_jit > 0`, `encode_with_jitter` generates $V = 2$ subtly perturbed vi
 $$\hat{\sigma}^2_{\text{alea}}(o_i) = \sigma^2_0 + \alpha_{\text{jit}} \cdot \frac{1}{V} \sum_{v=1}^{V} \left\| z(\mathcal{T}_v(o_i)) - \bar{z}(o_i) \right\|_2^2, \qquad \bar{z}(o_i) = \frac{1}{V} \sum_{v=1}^{V} z(\mathcal{T}_v(o_i))$$
 with defaults $\sigma^2_0 = 0.05$, $\alpha_{\text{jit}} \in [0, 5.0]$ (setting $\alpha_{\text{jit}} = 0$ disables extra forward passes for the fast single-pass homoscedastic regime). Operating on unit-norm $z \in \mathbb{S}^{d-1}$ keeps the squared dispersion term bounded in $[0, 1]$ and commensurate with $\sigma^2_0 = 0.05$; high-frequency aliasing/chaotic CPPNs suffer large embedding shift under 1-px jitter, suppressing their BALD score even on first sight.
 
----
 
 ## 4. Online Bayesian Observer $q_t(\theta)$ (`src/efe_picbreeder/observer/`)
 
@@ -239,7 +241,8 @@ All Phase 4 baselines share the exact same `BaseObserver` interface and `Evoluti
 - **Baseline B (`KnnNoveltyObserver` + `PixelEncoder`):** Computes mean L2 / cosine distance to the $k = 15$ nearest neighbors in the archive + current population in `32x32` pixel space.
 - **Baseline C (`KnnNoveltyObserver` + `DINOv2Encoder`, ASAL-style):** Computes mean cosine distance to the $k = 15$ nearest neighbors in frozen L2-normalized DINOv2 space $\mathbb{S}^{383}$.
 
----
+The lettering above is the original design. The regimes in `scripts/run_ablations.py` are named differently: `baseline_a_pixel_surprisal` uses `PixelSurprisalObserver`, `baseline_b_asal_knn` is the DINOv2 $k$-NN baseline (design Baseline C), `baseline_c_no_replay` is the RND ensemble without replay (design Ablation: No Replay), and `baseline_b_asal_knn_jitter` uses `JitterMatchedKnnObserver`. Uniform random selection remains available as `configs/baseline_random.yaml` and `configs/uniform_random_dinov2.yaml`.
+
 
 ## 5. Diagnostics, Lineage Tracking & Logging (`src/efe_picbreeder/diagnostics/`)
 
@@ -259,14 +262,13 @@ Every run writes to `runs/<exp_name>_seed<S>/`:
    - `plots/summary.png`: 4-panel dashboard (complexity growth, epistemic vs. aleatoric trajectories, embedding coverage/effective rank, revisit rate).
    - `checkpoints/gen_{t:04d}.pt`: Serialized population, innovation tracker, archive embeddings, and observer state.
 
----
 
 ## 6. Verification Plan
 
 ### 6.1 Phase 3 Mandatory Sanity Checks (`scripts/run_sanity_checks.py`)
 Must pass **before** launching full evolutionary runs or ablations:
 
-1. **Sanity Check 1 — White Noise & Blank Trap Test:**
+1. **Sanity Check 1: White Noise & Blank Trap Test:**
    - **Setup:** Construct a diagnostic probe batch of 64 images: 16 IID Gaussian white-noise images, 16 uniform/solid-color blank images, 16 high-frequency aliasing checkerboards/sinusoids, and 16 diverse structured CPPN images (evolved or multi-layer random CPPNs with radial/symmetric motifs). Pre-expose the observer to 8 noise + 8 blank images (simulating Gen 0–2 or `preseed_trivial=True`).
    - **Pass Criteria:**
      - $\text{median}\big(I_t(\text{structured CPPNs})\big) > 2.0 \times \text{median}\big(I_t(\text{white noise})\big)$
@@ -274,7 +276,7 @@ Must pass **before** launching full evolutionary runs or ablations:
      - With spatial jitter enabled ($\alpha_{\text{jit}} > 0$): $\text{median}\big(\hat{\sigma}^2_{\text{alea}}(\text{high-freq aliasing})\big) > 1.5 \times \text{median}\big(\hat{\sigma}^2_{\text{alea}}(\text{structured CPPNs})\big)$.
      - Zero white-noise or blank images appear in the top-8 selected winners.
 
-2. **Sanity Check 2 — Decay & Repulsion (Boredom) Test:**
+2. **Sanity Check 2: Decay & Repulsion (Boredom) Test:**
    - **Setup:** Fix a static test batch of 16 distinct structured CPPNs ($A_1 \dots A_{16}$) and a held-out novel batch of 16 distinct structured CPPNs ($B_1 \dots B_{16}$). Repeatedly update the observer $q_t \to q_{t+1}$ on batch $A$ for $T = 10$ steps.
    - **Pass Criteria:**
      - **Monotonic / Strong Decay:** Mean score on repeated batch $A$ drops by $\ge 70\%$ from $t=0$ to $t=10$ (and strictly monotonically for RFF-BLR: $I_{t+1}(A) \le I_t(A)$ at every step).
@@ -283,7 +285,7 @@ Must pass **before** launching full evolutionary runs or ablations:
 
 ### 6.2 Phase 4 Controlled Ablation Matrix (`scripts/run_ablations.py`)
 All regimes run under **strictly matched compute & evolutionary budgets**:
-- **Fixed Budget:** `pop_size = 64`, `M = 8` parents/gen, `generations = 300` (19,200 CPPN evaluations/run), `render_size = 112x112`, identical NEAT mutation/speciation hyperparameters, **3 independent random seeds** (`seed in {0, 1, 2}`) per regime.
+- **Fixed Budget (original design):** `pop_size = 64`, `M = 8` parents/gen, `generations = 300` (19,200 CPPN evaluations/run), `render_size = 112x112`, identical NEAT mutation/speciation hyperparameters, **3 independent random seeds** (`seed in {0, 1, 2}`) per regime. The registered Table 1 run instead uses the script defaults `pop_size = 48`, `M = 12`, `generations = 200` and seeds `42, 137, 256, 512, 1024` (step `p1_ablations` of `scripts/run_all_reruns.py`), with the five regimes `baseline_a_pixel_surprisal`, `baseline_b_asal_knn`, `baseline_c_no_replay`, `full_ensemble_replay` and `full_rff_blr`; `--regimes` adds `full_exact_gp` and `baseline_b_asal_knn_jitter` (see section 4.3 for the mapping to the table below).
 
 | Regime | Encoder $\phi(o)$ | Observer $q_t(\theta)$ | Replay / Memory | Selection | Purpose |
 |---|---|---|---|---|---|
