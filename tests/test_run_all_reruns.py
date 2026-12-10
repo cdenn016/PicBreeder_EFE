@@ -197,7 +197,9 @@ def test_dry_run_cuda_routes_only_paper1_through_the_deterministic_launcher(tmp_
     out = capsys.readouterr().out
     assert code == 0
     cmds = [ln for ln in out.splitlines() if ln.strip().startswith("$ ")]
-    p1 = [c for c in cmds if " scripts/run_" in c or "render_gallery" in c]
+    # run_r2_verify_p1.py (block 3, RFF versus exact GP) is a CPU-only Paper 1 analysis.
+    p1 = [c for c in cmds if (" scripts/run_" in c or "render_gallery" in c) and "run_r2_verify_p1.py" not in c]
+    assert all("launch_deterministic" not in c and "--device" not in c for c in cmds if "run_r2_verify_p1.py" in c)
     llm = [c for c in cmds if "llm_efe_picbreeder/scripts/" in c]
     assert p1 and all("launch_deterministic.py" in c and "--device cuda" in c for c in p1)
     assert llm and all("launch_deterministic" not in c and "--device" not in c for c in llm)
@@ -467,3 +469,209 @@ def test_device_helper_defaults_to_cpu() -> None:
         resolve_device_choice("cuda", env={}, cuda_available=False)
     with pytest.raises(ValueError):
         resolve_device_choice("tpu", env={})
+
+
+# ---------------------------------------------------------------------------
+# Ten-seed Paper 1 runs (stage 2 decisions, addendum of 2026-12-10)
+# ---------------------------------------------------------------------------
+
+TEN_SEED_P1_STEPS: tuple[str, ...] = (
+    "p1_ablations", "p1_phase10_ablation", "p1_cascading", "p1_semantic_emergence", "p1_phase5",
+    "p1_ufr_forgetting", "p1_kumar", "p1_rff_vs_exact_gp",
+)
+SUPPLEMENTARY_STEPS: tuple[str, ...] = (
+    *TEN_SEED_P1_STEPS, "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched", "p1_sanity_checks", "p2_phase1",
+)
+
+
+def _registered_outputs() -> list[str]:
+    """Every output folder of every step under the registered (five-seed) settings, controls on."""
+    cfg = rar.RunConfig(with_controls=True)
+    return [o for s in rar.default_steps() for o in rar.step_outputs(s, cfg)]
+
+
+def _nested(a: str, b: str) -> bool:
+    a, b = a.rstrip("/"), b.rstrip("/")
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+@pytest.mark.parametrize("preset", ["dev5_plus_fresh5", "fresh10"])
+@pytest.mark.parametrize("step_id", TEN_SEED_P1_STEPS)
+def test_ten_seed_paper1_outputs_and_commands_never_touch_five_seed_folders(step_id: str, preset: str) -> None:
+    steps = {s.id: s for s in rar.default_steps()}
+    step = steps[step_id]
+    cfg = rar.RunConfig(seed_preset=preset, with_controls=True)
+    outs = rar.step_outputs(step, cfg)
+    suffix = "_10seed" if preset == "dev5_plus_fresh5" else "_fresh10"
+    assert outs and all(suffix in o for o in outs), outs
+    registered = _registered_outputs()
+    for o in outs:
+        assert not any(_nested(o, r) for r in registered), (step_id, o)
+    cmd = rar.build_command(step, cfg)
+    path_args = [a for a in cmd if a.startswith("outputs/")]
+    assert path_args, cmd  # the ten-seed folder is passed explicitly
+    for a in path_args:
+        assert suffix in a, (step_id, a)
+        assert not any(_nested(a, r) for r in registered), (step_id, a)
+
+
+def test_every_preset_step_has_a_ten_seed_folder_or_refuses() -> None:
+    """No Paper 1 step that takes a seed preset may run a ten-seed preset into its registered folder."""
+    cfg = rar.RunConfig(seed_preset="dev5_plus_fresh5", with_controls=True)
+    registered = _registered_outputs()
+    for s in rar.default_steps():
+        if s.paper != "p1" or s.control_only:
+            continue
+        if s.seed_mode in ("preset", "preset_replaces_seeds") or s.ten_seed_refusal:
+            try:
+                outs = rar.step_outputs(s, cfg)
+                rar.build_command(s, cfg)
+            except ValueError:
+                assert s.ten_seed_refusal, s.id
+                continue
+            assert not any(_nested(o, r) for o in outs for r in registered), s.id
+
+
+def test_ten_seed_kumar_reads_the_ten_seed_ufr_runs_and_five_seed_commands_are_unchanged() -> None:
+    steps = {s.id: s for s in rar.default_steps()}
+    ten = rar.RunConfig(seed_preset="dev5_plus_fresh5")
+    kumar = rar.build_command(steps["p1_kumar"], ten)
+    assert kumar[kumar.index("--ufr-runs-dir") + 1] == "outputs/ufr_forgetting_10seed/runs"
+    assert kumar[kumar.index("--output-dir") + 1] == "outputs/kumar_alignment_10seed"
+    ufr = rar.build_command(steps["p1_ufr_forgetting"], ten)
+    assert ufr[ufr.index("--output-dir") + 1] == "outputs/ufr_forgetting_10seed"
+    phase5 = rar.build_command(steps["p1_phase5"], ten)
+    assert "--seed" not in phase5 and phase5[phase5.index("--seed-preset") + 1] == "dev5_plus_fresh5"
+    gp = rar.build_command(steps["p1_rff_vs_exact_gp"], ten)
+    assert gp[gp.index("--ablation-runs-dir") + 1] == "outputs/ablations_10seed/runs"
+    # Registered (five-seed) commands carry none of the ten-seed options.
+    reg = rar.RunConfig()
+    for sid in TEN_SEED_P1_STEPS:
+        cmd = rar.build_command(steps[sid], reg)
+        assert not any("10seed" in a for a in cmd), (sid, cmd)
+        assert rar.step_outputs(steps[sid], reg) == steps[sid].outputs
+    assert rar.build_command(steps["p1_kumar"], reg)[-2:] == ["--device", "cpu"]
+    assert "--seed" in rar.build_command(steps["p1_phase5"], reg)
+
+
+def test_weight_space_refuses_a_ten_seed_preset() -> None:
+    steps = {s.id: s for s in rar.default_steps()}
+    with pytest.raises(ValueError, match="weight"):
+        rar.build_command(steps["p1_weight_space"], rar.RunConfig(seed_preset="dev5_plus_fresh5"))
+    rar.build_command(steps["p1_weight_space"], rar.RunConfig())
+
+
+def test_new_paper1_steps_have_their_own_folders() -> None:
+    steps = {s.id: s for s in rar.default_steps()}
+    san = steps["p1_sanity_checks"]
+    assert san.script == "scripts/run_sanity_checks.py" and san.outputs == ("outputs/sanity_checks",)
+    cmd = rar.build_command(san, rar.RunConfig())
+    assert cmd[cmd.index("--save-dir") + 1] == "outputs/sanity_checks"
+    gp = steps["p1_rff_vs_exact_gp"]
+    assert "p1_ablations" in gp.needs and gp.outputs == ("outputs/rff_vs_exact_gp",)
+    cmd = rar.build_command(gp, rar.RunConfig())
+    assert cmd[cmd.index("--ablation-runs-dir") + 1] == "outputs/ablations_5seed/runs"
+    others = [o for s in rar.default_steps() if s.id not in ("p1_sanity_checks", "p1_rff_vs_exact_gp")
+              for o in s.outputs]
+    for o in (*san.outputs, *gp.outputs):
+        assert not any(_nested(o, r) for r in others), o
+    for s in (san, gp):
+        assert s.estimate_h is not None
+
+
+def test_only_with_controls_selects_the_supplementary_steps_and_their_control_args() -> None:
+    steps = rar.default_steps()
+    sel = rar.select_steps(steps, only=SUPPLEMENTARY_STEPS, with_controls=True)
+    assert {s.id for s in sel} == set(SUPPLEMENTARY_STEPS)
+    cfg = rar.RunConfig(seed_preset="dev5_plus_fresh5", with_controls=True, threads=8)
+    by_id = {s.id: s for s in sel}
+    assert "full_exact_gp" in rar.build_command(by_id["p1_ablations"], cfg)
+    assert "--flat-matched-injection" in rar.build_command(by_id["p1_cascading"], cfg)
+    p2 = rar.build_command(by_id["p2_phase1"], cfg)
+    assert "--matched-adaptation" in p2 and "llm_efe_picbreeder/configs/tier1_gemma3_1b_track1_10seed.yaml" in p2
+    # Control-only steps listed in --only run even without --with-controls; unlisted ones never do.
+    assert [s.id for s in rar.select_steps(steps, only=["p1c_selector_ablated_ufr"])] == ["p1c_selector_ablated_ufr"]
+    assert all(not s.control_only for s in rar.select_steps(steps, only=["p1_ablations", "p2_phase1"], with_controls=True))
+    # No output collision between any two supplementary steps.
+    outs = {s.id: rar.step_outputs(s, cfg) for s in sel}
+    ids = sorted(outs)
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            assert not rar.outputs_overlap(outs[a], outs[b]), (a, b)
+
+
+def test_supplementary_dry_run_lists_only_ten_seed_paper1_folders(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = rar.run(["--dry-run", "--device", "cpu", "--state-file", str(tmp_path / "s.json"),
+                    "--seed-preset", "dev5_plus_fresh5", "--with-controls", "--threads", "8", "--only", *SUPPLEMENTARY_STEPS])
+    out = capsys.readouterr().out
+    assert code == 0
+    registered = _registered_outputs()
+    out_lines = [ln.split("outputs:", 1)[1] for ln in out.splitlines() if ln.strip().startswith("outputs:")]
+    order = [s.id for s in rar.select_steps(rar.default_steps(), only=SUPPLEMENTARY_STEPS, with_controls=True)]
+    assert len(out_lines) == len(order) == len(SUPPLEMENTARY_STEPS)
+    for sid, line in zip(order, out_lines):
+        if sid in TEN_SEED_P1_STEPS:
+            for o in (p.strip() for p in line.split(",")):
+                assert not any(_nested(o, r) for r in registered), (sid, o)
+
+
+def test_phase5_multiseed_aggregate_pools_seeds_and_compares_with_the_reference() -> None:
+    spec = importlib.util.spec_from_file_location("_p5_script", REPO_ROOT / "scripts" / "run_phase5_experiments.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def summary(seed: int, shift: float) -> dict[str, Any]:
+        return {"budget": {"seed": seed}, "runs": [
+            {"regime": "rff_dinov2_jit2", "label": "ref", "seed": seed, "run_dir": "x", "dinov2_effective_rank": 10.0 + seed * 1e-3,
+             "archive_clip_effective_rank": None},
+            {"regime": "rff_dinov2_jit0", "label": "j0", "seed": seed, "run_dir": "x", "dinov2_effective_rank": 10.0 + shift + seed * 1e-3,
+             "archive_clip_effective_rank": None},
+        ]}
+
+    out = mod.aggregate_phase5_seeds([summary(s, -1.0) for s in (1, 2, 3, 4, 5)])
+    assert out["seeds"] == [1, 2, 3, 4, 5]
+    assert out["regimes"]["rff_dinov2_jit0"]["dinov2_effective_rank"]["n"] == 5
+    c = out["paired_comparisons"]["rff_dinov2_jit0_vs_rff_dinov2_jit2"]["dinov2_effective_rank"]
+    assert c["mean_diff"] == pytest.approx(-1.0) and c["p_two_sided"] == pytest.approx(0.0625) and c["a_wins"] == 0
+    assert "archive_clip_effective_rank" not in out["regimes"]["rff_dinov2_jit0"]  # None never enters
+
+
+def test_ten_seed_script_options_point_at_the_ten_seed_tree() -> None:
+    def load(name: str) -> Any:
+        spec = importlib.util.spec_from_file_location(f"_ten_{name}", REPO_ROOT / "scripts" / f"{name}.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    kumar = load("run_kumar_alignment")
+    assert kumar.hero_checkpoint_location(137)[0] == REPO_ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137"
+    p = kumar.build_parser().parse_args(["--seed-preset", "dev5_plus_fresh5", "--output-dir", "outputs/kumar_alignment_10seed",
+                                         "--ufr-runs-dir", "outputs/ufr_forgetting_10seed/runs"])
+    assert p.output_dir == "outputs/kumar_alignment_10seed"
+    kumar._use_ufr_runs_dir(p.ufr_runs_dir)
+    ten = REPO_ROOT / "outputs" / "ufr_forgetting_10seed" / "runs"
+    assert kumar.hero_checkpoint_location(137)[0] == ten / "full_rff_blr_hsv_seed137"
+    assert kumar.hero_checkpoint_location(2027)[0] == ten / "full_rff_blr_hsv_seed2027"
+    assert kumar.hero_checkpoint_location(42)[0] == REPO_ROOT / "outputs" / "hero_run"
+    ufr = load("run_ufr_forgetting")
+    assert ufr.build_parser().parse_args([]).output_dir == "outputs/ufr_forgetting"
+
+
+def test_dependencies_completed_in_another_campaign_are_accepted(tmp_path: Path) -> None:
+    ok = (sys.executable, "-c", "print(1)")
+    steps = [rar.Step("a_first", "p1", "first", raw_command=ok, estimate_h=0.1),
+             rar.Step("b_second", "p1", "second", raw_command=ok, needs=("a_first",), estimate_h=0.1)]
+    # Without the other campaign the dependency is missing.
+    assert _run(tmp_path, ["--only", "b_second"], steps=steps) == rar.EXIT_REFUSED
+    other = tmp_path / "main" / "state.json"
+    other.parent.mkdir(parents=True)
+    other.write_text(json.dumps({"git_commit": "b" * 40, "steps": {"a_first": {"status": "failed"}}}), encoding="utf-8")
+    assert _run(tmp_path, ["--only", "b_second", "--deps-from-state", str(other)], steps=steps) == rar.EXIT_REFUSED
+    other.write_text(json.dumps({"git_commit": "b" * 40, "steps": {"a_first": {"status": "completed"}}}), encoding="utf-8")
+    assert _run(tmp_path, ["--only", "b_second", "--deps-from-state", str(other)], steps=steps) == 0
+    st = _state(tmp_path)
+    assert st["steps"]["b_second"]["status"] == "completed" and "a_first" not in st["steps"]
+    ext = st["external_dependencies"][-1]
+    assert ext["steps"] == ["a_first"] and ext["git_commit"] == "b" * 40

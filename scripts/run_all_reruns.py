@@ -38,6 +38,10 @@ Guarantees:
   every step and every ``--sync-every-min`` minutes while a step runs. The scripts keep writing to
   their repo-relative folders; symlinking those folders out of the checkout is not possible because
   several scripts refuse or fail on output paths that resolve outside the repository root.
+* **Ten-seed folders.** Under a ten-seed preset every Paper 1 step that takes seeds writes to its own
+  ``*_10seed`` folder (``*_fresh10`` for ``fresh10``) or is refused; it never writes into the
+  registered five-seed folders. ``--deps-from-state`` accepts dependencies completed in another
+  campaign's state file (the supplementary campaign, ``scripts/launch_supplementary.ps1``).
 * **Provenance check.** After the steps, every completed step's output files are hashed into a
   per-step manifest, checked for files not written by that step (older than its start) and for
   script-level provenance records at another commit; a summary is written beside the state file.
@@ -72,6 +76,11 @@ OUTPUT_TREES: tuple[str, ...] = ("outputs", "llm_efe_picbreeder/outputs")
 PAPERS: tuple[str, ...] = ("shared", "p1", "p2", "p3", "p4")
 SEED_PRESET_CHOICES: tuple[str, ...] = ("registered", "dev5", "fresh10", "dev5_plus_fresh5")
 TEN_SEED_PRESETS_FOR_LLM: tuple[str, ...] = ("dev5_plus_fresh5",)
+# Paper 1 ten-seed presets and the folder suffix each one writes to. ``Step.outputs_10seed`` and
+# ``Step.args_10seed`` are spelled with ``_10seed``; ``fresh10`` substitutes its own suffix so the two
+# ten-seed presets never share a folder with each other or with the five-seed (registered) runs.
+TEN_SEED_SUFFIX_FOR_P1: dict[str, str] = {"dev5_plus_fresh5": "_10seed", "fresh10": "_fresh10"}
+PRESET_SEED_MODES: tuple[str, ...] = ("preset", "preset_replaces_seeds")
 EXIT_REFUSED = 2
 EXIT_STEP_FAILED = 1
 EXIT_PROVENANCE = 3
@@ -102,6 +111,12 @@ class Step:
     ``threads_pin`` is the CPU thread count the script uses when the command does not set one (its
     own default or hard-coded pin; worker processes times threads per worker). It only feeds the
     parallel scheduler's thread budget and never reaches the command.
+
+    Paper 1 ten-seed runs (``TEN_SEED_SUFFIX_FOR_P1``): ``outputs_10seed`` replaces ``outputs`` and
+    ``args_10seed`` (flags with their values) replaces the same flags in ``args``, so a ten-seed run
+    reads and writes its own tree. A Paper 1 step with a preset seed mode and no ``outputs_10seed``
+    refuses a ten-seed preset, as does any step with ``ten_seed_refusal`` set (the message says why).
+    ``estimate_10seed_h`` is the ten-seed wall-time estimate shown in the plan.
     """
 
     id: str
@@ -126,6 +141,9 @@ class Step:
     notes: str = ""
     raw_command: tuple[str, ...] | None = None
     threads_pin: int | None = None
+    args_10seed: tuple[str, ...] = ()
+    ten_seed_refusal: str | None = None
+    estimate_10seed_h: float | None = None
 
 
 def default_steps() -> list[Step]:
@@ -166,12 +184,18 @@ def default_steps() -> list[Step]:
              seed_mode="preset_replaces_seeds",
              control_args=("--regimes", "baseline_a_pixel_surprisal", "baseline_b_asal_knn", "baseline_c_no_replay",
                            "full_ensemble_replay", "full_rff_blr", "full_exact_gp", "baseline_b_asal_knn_jitter"),
+             outputs_10seed=("outputs/ablations_10seed",), args_10seed=("--output-dir", "outputs/ablations_10seed"),
+             estimate_10seed_h=1.7,
+             notes="--with-controls adds the full_exact_gp (RFF versus exact GP) and B-jitter regimes; "
+                   "ten-seed estimate: 0.58 h measured for 25 runs, 70 runs with controls, exact-GP cost not measured",
              **p1),
         Step("p1_phase10_ablation", title="Table 5, orthogonal ablation", script=f"{P1}/run_phase10_ablation.py",
              args=(*DEV5_ARGS, "--generations", "200", "--num-threads", "3",
                    "--output-dir", "outputs/phase10_ablation_5seed", "--force-reval"),
              outputs=("outputs/phase10_ablation_5seed",), estimate_h=1.0, thread_flag="--num-threads",
-             seed_mode="preset_replaces_seeds", notes="--heldout-views 4 is on by default", **p1),
+             seed_mode="preset_replaces_seeds", notes="--heldout-views 4 is on by default",
+             outputs_10seed=("outputs/phase10_ablation_10seed",),
+             args_10seed=("--output-dir", "outputs/phase10_ablation_10seed"), estimate_10seed_h=1.25, **p1),
         Step("p1_branching_500", title="Table 6, scaling 500 generations", script=f"{P1}/run_branching_efe.py",
              args=("--generations", "500", "--render-size", "112", "--pop-size", "48", "--num-parents", "12",
                    "--seed", "42", "--output-dir", "outputs/phase10_branching_500"),
@@ -189,16 +213,25 @@ def default_steps() -> list[Step]:
                    "--output-dir", "outputs/phase12_cascading_5seed"),
              outputs=("outputs/phase12_cascading_5seed",), estimate_h=1.2, thread_flag="--num-threads",
              seed_mode="preset_replaces_seeds", control_args=("--flat-matched-injection",),
-             notes="--heldout-critic-model needs an author-chosen checkpoint: pass it with --extra-args", **p1),
+             outputs_10seed=("outputs/phase12_cascading_10seed",),
+             args_10seed=("--output-dir", "outputs/phase12_cascading_10seed"), estimate_10seed_h=2.5,
+             notes="--heldout-critic-model needs an author-chosen checkpoint: pass it with --extra-args; "
+                   "ten-seed estimate includes --flat-matched-injection (a third arm per seed)", **p1),
         Step("p1_ufr_forgetting", title="Table A4, UFR forgetting", script=f"{P1}/run_ufr_forgetting.py",
              needs=("p1_hero_run",), outputs=("outputs/ufr_forgetting",), estimate_h=0.25, seed_mode="preset",
-             notes="default seeds 42 137 256 (hard-coded three); seed 42 reads outputs/hero_run", **p1),
+             outputs_10seed=("outputs/ufr_forgetting_10seed",),
+             args_10seed=("--output-dir", "outputs/ufr_forgetting_10seed"), estimate_10seed_h=1.2,
+             notes="default seeds 42 137 256 (hard-coded three); seed 42 reads outputs/hero_run, other seeds evolve "
+                   "heroes under <output-dir>/runs (ten-seed: outputs/ufr_forgetting_10seed/runs)", **p1),
         Step("p1_semantic_emergence", title="Table A5, semantic emergence", script=f"{P1}/run_semantic_emergence.py",
              args=(*DEV5_ARGS, "--pop-size", "48", "--num-parents", "12", "--generations", "100", "--render-size", "112",
                    "--jitter-views", "1", "--num-threads", "3", "--output-dir", "outputs/semantic_emergence_5seed"),
              needs=("p1_hero_run", "p1_ablations_legacy", "p1_ufr_forgetting"),
              outputs=("outputs/semantic_emergence_5seed",), estimate_h=0.8, thread_flag="--num-threads",
-             seed_mode="preset_replaces_seeds", notes="Stage 1 audits hero_run, ablations and ufr_forgetting checkpoints", **p1),
+             seed_mode="preset_replaces_seeds", outputs_10seed=("outputs/semantic_emergence_10seed",),
+             args_10seed=("--output-dir", "outputs/semantic_emergence_10seed"), estimate_10seed_h=1.0,
+             notes="Stage 1 audits fixed hero_run, ablations and ufr_forgetting (five-seed tree) checkpoints, "
+                   "also in a ten-seed run", **p1),
         Step("p1_exaptation_bursts", title="Table A7, isolated exaptation bursts", script=f"{P1}/run_exaptation_bursts.py",
              args=("--no-resume",), needs=("p1_branching_2000",), outputs=("outputs/phase11_exaptation",),
              estimate_h=0.5, notes="reads phase10_branching_vitb16_2000/checkpoints/gen_1999.pt", **p1),
@@ -207,14 +240,40 @@ def default_steps() -> list[Step]:
              outputs=("outputs/phase12_picbreeder_basis",), estimate_h=0.55, thread_flag="--threads", **p1),
         Step("p1_kumar", title="Table 2, Kumar alignment", script=f"{P1}/run_kumar_alignment.py",
              needs=("p1_hero_run", "p1_ufr_forgetting"), outputs=("outputs/kumar_alignment",), estimate_h=0.03,
-             seed_mode="preset", notes="default seeds 42 137 256; 6 worker processes x 2 threads on CPU", **p1),
+             seed_mode="preset", outputs_10seed=("outputs/kumar_alignment_10seed",),
+             args_10seed=("--output-dir", "outputs/kumar_alignment_10seed",
+                          "--ufr-runs-dir", "outputs/ufr_forgetting_10seed/runs"), estimate_10seed_h=0.4,
+             notes="default seeds 42 137 256; 6 worker processes x 2 threads on CPU; seeds other than 42 read "
+                   "the p1_ufr_forgetting heroes (ten-seed: outputs/ufr_forgetting_10seed/runs)", **p1),
         Step("p1_object_ufr", title="Table 3, object UFR", script=f"{P1}/run_object_ufr_showdown.py",
              needs=("p1_exaptation_bursts",), outputs=("outputs/phase12_object_ufr",), estimate_h=0.03, **p1),
         Step("p1_weight_space", title="Table A3, weight space", script=f"{P1}/run_weight_space_experiment.py",
-             needs=("p1_hero_run", "p1_ablations_legacy"), outputs=("outputs/weight_space",), estimate_h=0.03, **p1),
+             needs=("p1_hero_run", "p1_ablations_legacy"), outputs=("outputs/weight_space",), estimate_h=0.03,
+             ten_seed_refusal=("run_weight_space_experiment.py probes one hard-coded hero (outputs/hero_run gen 199) and "
+                               "the seed-42 legacy ablation genomes; it has no seed or output-folder option, so a "
+                               "ten-hero weight-space run needs a script change first"), **p1),
         Step("p1_phase5", title="Lens and jitter ablation", script=f"{P1}/run_phase5_experiments.py",
              args=("--seed", "42", "--pop-size", "48", "--num-parents", "12", "--generations", "100"),
-             outputs=("outputs/phase5",), estimate_h=0.25, resume_args=("--resume",), **p1),
+             outputs=("outputs/phase5",), estimate_h=0.25, resume_args=("--resume",), seed_mode="preset_replaces_seeds",
+             outputs_10seed=("outputs/phase5_10seed",), args_10seed=("--output-dir", "outputs/phase5_10seed"),
+             estimate_10seed_h=0.5,
+             notes="registered: single seed 42; a seed preset runs every seed into <output-dir>/seed<seed>/ and "
+                   "writes summary_multiseed.json", **p1),
+        Step("p1_sanity_checks", title="Table A1, observer sanity checks", script=f"{P1}/run_sanity_checks.py",
+             args=("--save-dir", "outputs/sanity_checks"), outputs=("outputs/sanity_checks",), estimate_h=0.02,
+             notes="fixed seed 0, no seed preset; exits 1 when a check fails (a result: the report is still written); "
+                   "estimate is a guess (64 probe images, two observers, 20 updates each)", **p1),
+        Step("p1_rff_vs_exact_gp", title="RFF-BLR versus exact-GP posterior variance (N = 200 to 2,400)",
+             script=f"{P1}/run_r2_verify_p1.py",
+             args=("--stage", "block3", "--ablation-runs-dir", "outputs/ablations_5seed/runs",
+                   "--output-dir", "outputs/rff_vs_exact_gp", "--num-threads", "6"),
+             needs=("p1_ablations",), outputs=("outputs/rff_vs_exact_gp",), estimate_h=0.1, thread_flag="--num-threads",
+             outputs_10seed=("outputs/rff_vs_exact_gp_10seed",),
+             args_10seed=("--ablation-runs-dir", "outputs/ablations_10seed/runs",
+                          "--output-dir", "outputs/rff_vs_exact_gp_10seed"), estimate_10seed_h=0.1,
+             notes="block 3 of run_r2_verify_p1.py on the Table 1 full_rff_blr runs (seed 42 archive, seeds 137 256 512 "
+                   "1024 held out); the manuscript's N = 200 to 2,400 RFF-to-GP variance ratios; estimate is a guess",
+             cuda_capable=False, paper="p1"),
         Step("p1c_selector_ablated_ufr", title="Stage 2 control: selector-ablated UFR", script=f"{P1}/run_selector_ablated_ufr.py",
              outputs=("outputs/selector_ablated_ufr",), thread_flag="--num-threads", seed_mode="preset",
              control_only=True, resume_args=("--resume",), notes="cost not measured", **p1),
@@ -226,7 +285,10 @@ def default_steps() -> list[Step]:
         Step("p2_phase1", "p2", "Track 1 (Table 1)", f"{LLM}/run_phase1_track1_ufr.py", ("--force-extract",),
              outputs=(f"{LLM_OUT}/phase1_track1",), estimate_h=0.65, seed_mode="config10",
              config_10seed=f"{LLM_CFG}/tier1_gemma3_1b_track1_10seed.yaml", outputs_10seed=(f"{LLM_OUT}/phase1_track1_10seed",),
-             control_args=("--matched-adaptation",)),
+             control_args=("--matched-adaptation",), estimate_10seed_h=3.0,
+             notes="ten-seed estimate: 0.84 h measured for five seeds, doubled, plus a guessed 1.3 h for the "
+                   "matched-adaptation sweep (--with-controls), which is not measured; the H4 verdict is scored by "
+                   "llm_efe_picbreeder.diagnostics.h4_gates"),
         Step("p2_phase2", "p2", "Observer ablation (Table 3)", f"{LLM}/run_phase2_observer_ablation.py",
              needs=("s0_phase0_gemma3",), outputs=(f"{LLM_OUT}/phase2_observer",), estimate_h=4.8, seed_mode="config10",
              config_10seed=f"{LLM_CFG}/phase2_observer_ablation_10seed.yaml", outputs_10seed=(f"{LLM_OUT}/phase2_observer_10seed",),
@@ -410,9 +472,36 @@ def _drop_flag_with_values(args: list[str], flag: str) -> list[str]:
     return out
 
 
+def p1_ten_seed_suffix(step: Step, cfg: RunConfig) -> str | None:
+    """Folder suffix of a Paper 1 ten-seed run of ``step`` under ``cfg``, or ``None`` when not ten-seed.
+
+    Raises ``ValueError`` when the preset is a ten-seed preset and the step cannot run it without
+    writing into its registered folders (``ten_seed_refusal``, or a preset seed mode with no
+    ``outputs_10seed``).
+    """
+    suffix = TEN_SEED_SUFFIX_FOR_P1.get(cfg.seed_preset)
+    if suffix is None or step.paper != "p1" or step.seed_mode == "config10" or step.raw_command is not None:
+        return None
+    if step.ten_seed_refusal:
+        raise ValueError(f"{step.id}: no ten-seed run: {step.ten_seed_refusal}")
+    if step.outputs_10seed:
+        return suffix
+    if step.seed_mode in PRESET_SEED_MODES and not step.control_only:
+        raise ValueError(f"{step.id}: no ten-seed output folder, so a {cfg.seed_preset!r} run would write into "
+                         f"the registered folders {step.outputs}")
+    return None
+
+
+def _ten_seed_paths(items: Iterable[str], suffix: str) -> tuple[str, ...]:
+    return tuple(x.replace("_10seed", suffix) for x in items)
+
+
 def step_outputs(step: Step, cfg: RunConfig) -> tuple[str, ...]:
     if step.seed_mode == "config10" and cfg.seed_preset in TEN_SEED_PRESETS_FOR_LLM and step.outputs_10seed:
         return step.outputs_10seed
+    suffix = p1_ten_seed_suffix(step, cfg)
+    if suffix is not None and step.outputs_10seed:
+        return _ten_seed_paths(step.outputs_10seed, suffix)
     return step.outputs
 
 
@@ -423,10 +512,16 @@ def build_command(step: Step, cfg: RunConfig, *, resume: bool = False) -> list[s
     assert step.script is not None, step.id
     args = list(step.args)
     preset = cfg.seed_preset
+    ten_suffix = p1_ten_seed_suffix(step, cfg)
+    if ten_suffix is not None and step.args_10seed:
+        replacement = list(_ten_seed_paths(step.args_10seed, ten_suffix))
+        for flag in (a for a in replacement if a.startswith("--")):
+            args = _drop_flag_with_values(args, flag)
+        args += replacement
     if preset != "registered":
-        if step.seed_mode in ("preset", "preset_replaces_seeds"):
+        if step.seed_mode in PRESET_SEED_MODES:
             if step.seed_mode == "preset_replaces_seeds":
-                args = _drop_flag_with_values(args, "--seeds")
+                args = _drop_flag_with_values(_drop_flag_with_values(args, "--seeds"), "--seed")
             args += ["--seed-preset", preset]
         elif step.seed_mode == "config10":
             if preset in TEN_SEED_PRESETS_FOR_LLM:
@@ -540,13 +635,19 @@ def format_plan(steps: Sequence[Step], cfg: RunConfig, state: Mapping[str, Any] 
     lines.append("")
     for i, s in enumerate(steps, 1):
         est = s.estimate_h
+        ten_seed = (p1_ten_seed_suffix(s, cfg) is not None
+                    or (s.seed_mode == "config10" and cfg.seed_preset in TEN_SEED_PRESETS_FOR_LLM))
+        use_ten = ten_seed and s.estimate_10seed_h is not None
+        if use_ten:
+            est = s.estimate_10seed_h
         if est is None:
             unknown.append(s.id)
             est_txt = "not measured"
         else:
             total += est
-            total_upper += s.estimate_upper_h or est
-            est_txt = f"{est:.2f} h" + (f" (upper {s.estimate_upper_h:.1f} h)" if s.estimate_upper_h else "")
+            total_upper += max(est, s.estimate_upper_h or est)
+            est_txt = (f"{est:.2f} h" + (" (ten-seed)" if use_ten else "")
+                       + (f" (upper {s.estimate_upper_h:.1f} h)" if s.estimate_upper_h else ""))
         status = done.get(s.id, {}).get("status", "pending")
         flags = []
         if not s.in_manifest:
@@ -976,6 +1077,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--status", action="store_true", help="Print progress from the state file; run nothing.")
     ap.add_argument("--check-only", action="store_true", help="Run only the provenance check and write the summary.")
     ap.add_argument("--state-file", type=Path, default=None)
+    ap.add_argument("--deps-from-state", type=Path, default=None, metavar="STATE",
+                    help="Count a dependency as met when it is not selected here and is completed in this other "
+                         "campaign's state file (for example the main campaign's hero run); recorded in the state file.")
     ap.add_argument("--output-root", type=Path, default=None, help="Persistent mirror of the output trees (Drive).")
     ap.add_argument("--sync-every-min", type=float, default=60.0)
     ap.add_argument("--online", action="store_true", help="Do not set HF_HUB_OFFLINE for the steps.")
@@ -1180,6 +1284,18 @@ def run(
         pending = [s for s in selected if recs.get(s.id, {}).get("status") != "completed"]
         completed = {sid for sid, r in recs.items() if r.get("status") == "completed"}
         selected_ids = {s.id for s in selected}
+        if args.deps_from_state is not None:
+            ext_state = load_state(args.deps_from_state)
+            if ext_state is None:
+                return refuse(f"--deps-from-state {args.deps_from_state} does not exist")
+            ext_done = {sid for sid, r in (ext_state.get("steps") or {}).items() if r.get("status") == "completed"}
+            used = sorted({d for s in pending for d in s.needs
+                           if d not in completed and d not in selected_ids and d in ext_done})
+            completed |= set(used)
+            state.setdefault("external_dependencies", []).append({
+                "at": _now(), "state_file": str(args.deps_from_state), "git_commit": ext_state.get("git_commit"),
+                "settings": ext_state.get("settings"), "steps": used})
+            save_state(state_path, state)
         missing_deps = sorted({f"{s.id} needs {d}" for s in pending for d in s.needs
                                if d not in completed and d not in selected_ids})
         if missing_deps:

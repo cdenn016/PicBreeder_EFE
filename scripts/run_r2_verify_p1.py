@@ -933,7 +933,7 @@ def stage_block3(args: argparse.Namespace) -> None:
     t0 = time.perf_counter()
     print("[r2-p1 block3] Running H1 real DINOv2 CPPN epistemic variance audit (RFF-BLR p=1024 vs Exact GP)...", flush=True)
 
-    abl_runs = OUT_DIR / "ablations" / "runs"
+    abl_runs = (REPO_ROOT / args.ablation_runs_dir) if getattr(args, "ablation_runs_dir", None) else (OUT_DIR / "ablations" / "runs")
     s42_ckpt_p = abl_runs / "full_rff_blr_seed42" / "checkpoints" / "gen_0199.pt"
     if not s42_ckpt_p.exists():
         raise FileNotFoundError(f"Block 1 Seed 42 checkpoint missing: {_rel(s42_ckpt_p)}. Run block1 first.")
@@ -1403,8 +1403,19 @@ def main() -> None:
         default="all",
     )
     parser.add_argument("--num-threads", type=int, default=6)
+    parser.add_argument(
+        "--ablation-runs-dir",
+        type=str,
+        default=None,
+        help="Block 3 only: repo-relative runs folder of a Table 1 ablation (e.g. outputs/ablations_5seed/runs) "
+        "instead of block 1's outputs/r2_verify_p1/ablations/runs.",
+    )
+    parser.add_argument("--output-dir", type=str, default=None, help="Repo-relative output folder (default outputs/r2_verify_p1).")
     args = parser.parse_args()
 
+    global OUT_DIR
+    if args.output_dir:
+        OUT_DIR = REPO_ROOT / args.output_dir
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     if args.stage in ("all", "block1"):
         stage_block1(args)

@@ -651,6 +651,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     parser.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS), help="Hero seeds (default: 42 137 256).")
     add_seed_preset_argument(parser)
+    parser.add_argument("--output-dir", type=str, default="outputs/ufr_forgetting",
+                        help="Repo-relative output folder; heroes of seeds other than 42 are evolved into <output-dir>/runs.")
     return parser
 
 
@@ -660,7 +662,7 @@ def main(argv: list[str] | None = None) -> None:
 
     t_start = time.perf_counter()
     device = resolve_device(args.device)
-    out_dir = ROOT / "outputs" / "ufr_forgetting"
+    out_dir = ROOT / args.output_dir
     runs_dir = out_dir / "runs"
     out_dir.mkdir(parents=True, exist_ok=True)
     runs_dir.mkdir(parents=True, exist_ok=True)
