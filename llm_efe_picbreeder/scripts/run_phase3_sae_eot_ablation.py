@@ -1729,6 +1729,20 @@ def collect_native_archive_elites(
     return dags, texts, gens
 
 
+def fixed_target_bank_index(cfg_yaml: dict[str, Any], bank: "CuratedConceptBank", seed: int) -> int:
+    """Bank position of ``seed``'s Fixed Single-Concept target, looked up by SAE feature id.
+
+    The YAML map ``fixed_single_concept_target_sae_ids`` names features, not positions, so a rebuilt
+    Phase 0 bank that holds the same features in another order still yields the intended target.
+    """
+    tmap = cfg_yaml["fixed_single_concept_target_sae_ids"]
+    fid = int(tmap[seed] if seed in tmap else tmap[str(seed)])
+    ids = [int(x) for x in bank.pos_sae_indices.tolist()]
+    if fid not in ids:
+        raise ValueError(f"seed {seed}: target SAE feature {fid} is not in the curated concept bank")
+    return ids.index(fid)
+
+
 def run_single_evolved_regime_seed(
     *,
     regime: str,
@@ -1784,8 +1798,7 @@ def run_single_evolved_regime_seed(
 
     target_c_idx: int | None = None
     if regime == "fixed_single_concept":
-        tmap = cfg_yaml["fixed_single_concept_targets"]
-        target_c_idx = int(tmap[seed] if seed in tmap else tmap[str(seed)])
+        target_c_idx = fixed_target_bank_index(cfg_yaml, bank, int(seed))
 
     # Regime-specific ablation switches driven by YAML evolution.* knobs (A3)
     base_lam_epi = float(ev_cfg["lambda_epi"])
@@ -3009,11 +3022,16 @@ def main() -> None:
     regimes = [str(r) for r in (args.regimes if args.regimes else cfg_yaml["regimes"])]
     if "fixed_single_concept" in regimes:
         # Each seed's fixed target concept comes from the YAML map; fail now rather than mid-sweep.
-        tmap_keys = {str(k) for k in cfg_yaml["fixed_single_concept_targets"]}
+        if "fixed_single_concept_targets" in cfg_yaml:
+            raise ValueError(
+                "fixed_single_concept_targets (bank positions) is no longer read; give the targets as "
+                "fixed_single_concept_target_sae_ids (SAE feature ids), since a Phase 0 rebuild can reorder the bank."
+            )
+        tmap_keys = {str(k) for k in cfg_yaml["fixed_single_concept_target_sae_ids"]}
         missing = [s for s in seeds if str(s) not in tmap_keys]
         if missing:
             raise ValueError(
-                f"fixed_single_concept_targets has no target for seeds {missing}; "
+                f"fixed_single_concept_target_sae_ids has no target for seeds {missing}; "
                 f"add them to the YAML or drop the regime with --regimes."
             )
     outer_gens = int(args.outer_gens) if args.outer_gens is not None else int(cfg_yaml["evolution"]["outer_gens"])

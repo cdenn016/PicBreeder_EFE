@@ -551,14 +551,14 @@ def test_ten_seed_presets_differ_only_in_seeds_and_outputs(stem: str) -> None:
     assert ten["experiment"]["seeds"][:5] == base["experiment"]["seeds"]
     assert ten["experiment"]["output_dir"] == base["experiment"]["output_dir"] + "_10seed"
     b2, t2 = json.loads(json.dumps(base)), json.loads(json.dumps(ten))
-    if "fixed_single_concept_targets" in t2:
+    if "fixed_single_concept_target_sae_ids" in t2:
         # Phase 3: the 10-seed preset adds drawn targets for the five new seeds (draw_phase3_targets.py).
-        tt = t2["fixed_single_concept_targets"]
+        tt = t2["fixed_single_concept_target_sae_ids"]
         added = {int(k): int(v) for k, v in tt.items() if int(k) not in base["experiment"]["seeds"]}
         assert sorted(added) == sorted(set(ten["experiment"]["seeds"]) - set(base["experiment"]["seeds"]))
         assert len(set(added.values())) == len(added)
-        assert not set(added.values()) & {int(v) for v in b2["fixed_single_concept_targets"].values()}
-        t2["fixed_single_concept_targets"] = {k: v for k, v in tt.items() if int(k) in base["experiment"]["seeds"]}
+        assert not set(added.values()) & {int(v) for v in b2["fixed_single_concept_target_sae_ids"].values()}
+        t2["fixed_single_concept_target_sae_ids"] = {k: v for k, v in tt.items() if int(k) in base["experiment"]["seeds"]}
     for d in (b2, t2):
         d["experiment"].pop("seeds")
         d["experiment"].pop("output_dir")

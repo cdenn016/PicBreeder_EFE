@@ -35,9 +35,18 @@ DRAW_RNG_SEED = 20261209
 
 
 def existing_targets(cfg: Mapping[str, Any]) -> dict[int, int]:
-    """``seed -> concept index`` already in ``fixed_single_concept_targets`` (keys may be str or int)."""
-    raw = cfg.get("fixed_single_concept_targets") or {}
+    """``seed -> SAE feature id`` already in ``fixed_single_concept_target_sae_ids`` (keys may be str or int)."""
+    raw = cfg.get("fixed_single_concept_target_sae_ids") or {}
     return {int(k): int(v) for k, v in raw.items()}
+
+
+def ids_to_positions(bank: Mapping[str, Any], ids: Mapping[int, int]) -> dict[int, int]:
+    """``seed -> bank position`` for ``seed -> SAE feature id`` in the given bank's order."""
+    order = [int(x) for x in bank["pos_sae_indices"]]
+    missing = {s: f for s, f in ids.items() if f not in order}
+    if missing:
+        raise SystemExit(f"target SAE features not in this bank: {missing}")
+    return {s: order.index(f) for s, f in ids.items()}
 
 
 def draw_targets(
@@ -98,16 +107,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     seeds = [int(s) for s in cfg["experiment"]["seeds"]]
     targets = existing_targets(cfg)
-    original = {s: targets[s] for s in args.original_seeds if s in targets}
+    original_ids = {s: targets[s] for s in args.original_seeds if s in targets}
     missing_orig = [s for s in args.original_seeds if s not in targets]
     if missing_orig:
         raise SystemExit(f"original seeds without a target in {args.config}: {missing_orig}")
-    new_seeds = [s for s in seeds if s not in original]
+    new_seeds = [s for s in seeds if s not in original_ids]
 
+    # The draw is over bank positions, so it reproduces only against the bank it was made on (the
+    # 2026-12-06 artifact for the registered ten-seed targets); the YAML records the drawn SAE ids.
     pt_path = args.pt or (REPO_ROOT / cfg["teacher"]["whitening_and_concepts_pt"])
     bank = load_bank(pt_path)
     n = int(len(bank["pos_sae_indices"]))
-    drawn = draw_targets(n, original, new_seeds, rng_seed=args.rng_seed)
+    original = ids_to_positions(bank, original_ids)
+    drawn_pos = draw_targets(n, original, new_seeds, rng_seed=args.rng_seed)
+    drawn = {s: int(bank["pos_sae_indices"][i]) for s, i in drawn_pos.items()}
 
     print(f"Phase 0 artifact: {pt_path}")
     print(f"Concept bank: N = {n} curated SAE concepts; rng = numpy.random.default_rng({args.rng_seed})")
@@ -115,9 +128,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     for s, i in original.items():
         print(f"  seed {s:5d} -> {concept_label(bank, i)}")
     print("Drawn targets:")
-    for s, i in drawn.items():
+    for s, i in drawn_pos.items():
         print(f"  seed {s:5d} -> {concept_label(bank, i)}")
-    print("YAML:")
+    print("YAML (fixed_single_concept_target_sae_ids):")
     for s, i in drawn.items():
         print(f"  {s}: {i}")
 
