@@ -25,6 +25,17 @@ excluded from the novel-map and forgetting aggregates of every condition (so the
 paired); symmetry and column-sweep aggregates use every seed. ``summary.json`` reports the excluded
 count and every twin's R^2 and PSNR under ``twin_parity``.
 
+Fit gap and wide SGD control (stage 2 addendum of 2026-12-10, helpers in
+``efe_picbreeder.diagnostics.wide_control``): ``summary.json`` carries a ``fit_gap`` block with, per
+seed and per twin family, the best R^2 and PSNR the family reached under the fixed schedule, the
+parity flag, and the counts of seeds with a twin at parity. Unless ``--no-wide-control`` is given,
+ReLU MLPs with the layerized network's depth and ``--wide-factors`` (default 2 and 4) times its
+hidden-layer widths (input and output widths unchanged) are trained with the ReLU-twin schedule above
+(``relu_mlp_w2``, ``relu_mlp_w4``). They are not in ``PARITY_REQUIRED_TWINS`` and do not change the
+pre-specified comparison. The ``wide_control`` block compares the EFE hero with each wide twin on
+novel-map fraction, held-out forgetting MSE and DINOv2 drift over the seeds whose wide twin of that
+width is at parity (exact sign-flip p, paired t interval). The control is not parameter-matched.
+
 Outputs in ``outputs/kumar_alignment/``:
   - ``summary.json``
   - ``internal_feature_maps_seed{S}.png`` and ``column_sweeps_seed{S}.png`` (S = 42 if run, else the first seed)
@@ -77,6 +88,14 @@ from efe_picbreeder.diagnostics.twin_parity import (
     summarize_parity,
 )
 from efe_picbreeder.diagnostics.weight_space import compute_psnr
+from efe_picbreeder.diagnostics.wide_control import (
+    DEFAULT_WIDE_FACTORS,
+    fit_gap_block,
+    wide_control_block,
+    wide_factor_from_name,
+    wide_relu_widths,
+    wide_twin_name,
+)
 from efe_picbreeder.encoder.dinov2 import DINOv2Encoder
 from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds
 
@@ -89,6 +108,8 @@ HERO_CHECKPOINTS: dict[int, tuple[Path, str]] = {
     256: (ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256", MATCHED_CKPT_NAME),
 }
 DEFAULT_SEEDS: list[int] = [42, 137, 256]
+# Hero runs of seeds outside the table; ``--ufr-runs-dir`` replaces it (and the table's 137 and 256 rows).
+UFR_RUNS_DIR: Path = ROOT / "outputs" / "ufr_forgetting" / "runs"
 # Seeds of the current run; ``main`` replaces the contents from ``--seeds`` / ``--seed-preset``.
 SEEDS: list[int] = list(DEFAULT_SEEDS)
 # Twins that must all reach parity for a seed's novel-map and forgetting values to be used.
@@ -152,7 +173,7 @@ def hero_checkpoint_location(seed: int) -> tuple[Path, str]:
     """``(run_dir, ckpt_name)`` of a seed's hero: the table entry, else the ``run_ufr_forgetting`` run."""
     if int(seed) in HERO_CHECKPOINTS:
         return HERO_CHECKPOINTS[int(seed)]
-    return ROOT / "outputs" / "ufr_forgetting" / "runs" / f"full_rff_blr_hsv_seed{int(seed)}", MATCHED_CKPT_NAME
+    return UFR_RUNS_DIR / f"full_rff_blr_hsv_seed{int(seed)}", MATCHED_CKPT_NAME
 
 
 def load_hero_checkpoint(
@@ -268,11 +289,14 @@ def _train_worker(args: tuple[int, str, str, bool, str]) -> tuple[int, str, dict
             max_restarts=MAX_RESTARTS,
             polish_steps=POLISH_STEPS,
         )
-    elif kind == "relu_mlp":
+    elif kind == "relu_mlp" or wide_factor_from_name(kind) is not None:
+        # Matched-width ReLU twin, or a wide ReLU twin (hidden widths times the factor) on the same schedule.
+        factor = wide_factor_from_name(kind)
+        widths = list(oracle.layer_widths) if factor is None else wide_relu_widths(oracle.layer_widths, factor)
         model, info = train_relu_sgd_twin(
             genome=genome,
             renderer=renderer,
-            layer_widths=oracle.layer_widths,
+            layer_widths=widths,
             steps=TRAIN_STEPS,
             lr=TRAIN_LR,
             render_size=RENDER_SIZE,
@@ -924,7 +948,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hero seeds (default: 42 137 256). Non-table seeds read outputs/ufr_forgetting/runs/full_rff_blr_hsv_seed{seed}.",
     )
     add_seed_preset_argument(parser)
+    parser.add_argument(
+        "--no-wide-control",
+        dest="wide_control",
+        action="store_false",
+        help="Skip the wide SGD control (ReLU MLPs with the layerized depth and k times its hidden widths).",
+    )
+    parser.add_argument(
+        "--wide-factors",
+        type=int,
+        nargs="+",
+        default=list(DEFAULT_WIDE_FACTORS),
+        help="Hidden-width multipliers of the wide ReLU twins (default: 2 4).",
+    )
+    parser.add_argument("--output-dir", type=str, default="outputs/kumar_alignment", help="Repo-relative output folder.")
+    parser.add_argument("--ufr-runs-dir", type=str, default=None,
+                        help="Repo-relative run_ufr_forgetting.py runs folder for every seed but 42 (default: outputs/ufr_forgetting/runs).")
     return parser
+
+
+def _use_ufr_runs_dir(rel_dir: str | None) -> None:
+    """Point every hero but seed 42 at ``rel_dir`` (also the process-pool initializer, so workers agree)."""
+    global UFR_RUNS_DIR
+    if rel_dir is None:
+        return
+    UFR_RUNS_DIR = ROOT / rel_dir
+    for s in [s for s in HERO_CHECKPOINTS if s != 42]:
+        del HERO_CHECKPOINTS[s]
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -932,18 +982,24 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     SEEDS[:] = resolve_seeds(args.seeds, args.seed_preset, DEFAULT_SEEDS)
     fig_seed = 42 if 42 in SEEDS else SEEDS[0]
+    _use_ufr_runs_dir(args.ufr_runs_dir)
 
     t_start = time.perf_counter()
     device = resolve_device(args.device)
-    out_dir = ROOT / "outputs" / "kumar_alignment"
+    out_dir = ROOT / args.output_dir
     models_dir = out_dir / "models"
     out_dir.mkdir(parents=True, exist_ok=True)
     models_dir.mkdir(parents=True, exist_ok=True)
 
-    # Stage 1: Train all 6 dense baseline models (parallel on CPU, sequential on CUDA)
+    wide_factors: list[int] = [int(k) for k in args.wide_factors] if args.wide_control else []
+    if any(k < 1 for k in wide_factors):
+        parser.error(f"--wide-factors must be positive integers, got {wide_factors}")
+    wide_kinds: list[str] = [wide_twin_name(k) for k in wide_factors]
+
+    # Stage 1: Train the dense baseline models (parallel on CPU, sequential on CUDA)
     jobs: list[tuple[int, str, str, bool, str]] = []
     for sd in SEEDS:
-        for kind in ("layerized_sgd", "relu_mlp"):
+        for kind in ("layerized_sgd", "relu_mlp", *wide_kinds):
             cache_file = models_dir / f"seed_{sd}_{kind}.pt"
             jobs.append((sd, kind, str(cache_file), args.reuse_models, str(device)))
 
@@ -966,7 +1022,9 @@ def main(argv: list[str] | None = None) -> None:
                 flush=True,
             )
     else:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=effective_workers) as pool:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=effective_workers, initializer=_use_ufr_runs_dir, initargs=(args.ufr_runs_dir,)
+        ) as pool:
             futures = [pool.submit(_train_worker, job) for job in jobs]
             for fut in concurrent.futures.as_completed(futures):
                 sd, kind, info = fut.result()
@@ -1108,7 +1166,75 @@ def main(argv: list[str] | None = None) -> None:
                     "psnr": t_info["psnr"] if t_info is not None else float("inf"),
                 }
 
+        # Wide SGD control: wide ReLU twins, own parity filter, novel-map fraction and forgetting only.
+        wide_entries: dict[str, Any] = {}
+        for k, name in zip(wide_factors, wide_kinds):
+            t_w = time.perf_counter()
+            w_ckpt = torch.load(models_dir / f"seed_{sd}_{name}.pt", map_location="cpu", weights_only=False)
+            w_model = ReLUCPPN(layer_widths=wide_relu_widths(oracle.layer_widths, k), renderer=renderer)
+            w_model.load_state_dict(w_ckpt["state_dict"])
+            w_info = dict(w_ckpt["info"])
+            with torch.no_grad():
+                w_pred = w_model(RENDER_SIZE)
+                w_info["psnr"] = float(compute_psnr(w_pred, target_img))
+                w_info["r2"] = compute_image_r2(w_pred, target_img)
+            w_maps = extract_layer_maps_and_pca(w_model, renderer, render_size=RENDER_SIZE, corr_threshold=0.98)
+            w_fg = run_layerized_masked_forgetting(
+                model=w_model,
+                renderer=renderer,
+                encoder=encoder,
+                mask_type=MASK_TYPE,
+                edit_type=EDIT_TYPE,
+                steps=FORGET_STEPS,
+                lr=FORGET_LR,
+                render_size=RENDER_SIZE,
+            )
+            wide_entries[name] = {
+                "train_info": w_info,
+                "layer_widths": list(w_model.layer_widths),
+                "num_parameters": int(w_model.num_parameters()),
+                "maps_pca": w_maps.to_dict(),
+                "masked_forgetting": w_fg.to_dict(),
+            }
+            print(
+                f"  [{name:13s}] ({time.perf_counter() - t_w:.1f}s eval, {w_info.get('train_wall_s', 0.0):.1f}s train) "
+                f"R^2={w_info['r2']:.4f} PSNR={w_info['psnr']:.2f} | "
+                f"NovelFrac={w_maps.novel_map_fraction:.3f} | ForgetMSE={w_fg.held_out_mse:.5f}, Drift={w_fg.dinov2_cosine_drift:.4f}",
+                flush=True,
+            )
+        if wide_entries:
+            seed_entry["wide_control"] = wide_entries
+
         per_seed_results[sd] = seed_entry
+
+    # Fit gap of every twin family (best R^2 and PSNR under the fixed schedule) and the wide control.
+    fit_gap = fit_gap_block(
+        {
+            str(s): {
+                "layerized_sgd": per_seed_results[s]["layerized_sgd"]["train_info"],
+                "relu_mlp": per_seed_results[s]["relu_mlp"]["train_info"],
+                **{n: e["train_info"] for n, e in per_seed_results[s].get("wide_control", {}).items()},
+            }
+            for s in SEEDS
+        },
+        required_families=list(PARITY_REQUIRED_TWINS),
+        twin_kind="dense layerized SGD twin, matched-width ReLU MLP and wide ReLU MLPs",
+    )
+    wide_control: dict[str, Any] | None = None
+    if wide_factors:
+        wide_control = wide_control_block(
+            {
+                str(s): {
+                    "layerized_efe": {
+                        "maps_pca": per_seed_results[s]["layerized_efe"]["maps_pca"],
+                        "masked_forgetting": per_seed_results[s]["layerized_efe"]["masked_forgetting"],
+                    },
+                    **per_seed_results[s].get("wide_control", {}),
+                }
+                for s in SEEDS
+            },
+            factors=wide_factors,
+        )
 
     # Stage 3: Aggregate statistics. Novel-map and forgetting keys use parity seeds only.
     parity_seeds = [s for s in SEEDS if per_seed_results[s]["twin_parity"]["genome_ok"]]
@@ -1213,8 +1339,11 @@ def main(argv: list[str] | None = None) -> None:
             "forgetting_edit": EDIT_TYPE,
             "forgetting_steps": FORGET_STEPS,
             "forgetting_lr": FORGET_LR,
+            "wide_factors": wide_factors,
         },
         "wall_time_s": float(wall_s),
+        "fit_gap": fit_gap,
+        "wide_control": wide_control if wide_control is not None else {"enabled": False},
         "aggregate_3seed": aggregate,
         "per_seed": {str(k): v for k, v in per_seed_results.items()},
     }
@@ -1227,6 +1356,15 @@ def main(argv: list[str] | None = None) -> None:
         f"{parity_summary['excluded_seeds']} from novel-map and forgetting aggregates",
         flush=True,
     )
+    print(
+        f"[Fit gap] seeds with any twin at parity: {fit_gap['counts']['num_with_any_twin_at_parity']}/"
+        f"{fit_gap['counts']['num_genomes']}; per family at parity: "
+        + ", ".join(f"{f}={c['n_at_parity']}/{c['n']}" for f, c in fit_gap["counts"]["per_family"].items()),
+        flush=True,
+    )
+    if wide_control is not None:
+        for name, agg in wide_control["aggregate"].items():
+            print(f"[Wide control, not parameter-matched] {name}: {agg['n_at_parity']}/{agg['n_genomes']} seeds at parity {agg['included_genomes']}", flush=True)
     print("\n=== 3-SEED SUMMARY (Layerized EFE vs. Layerized SGD vs. ReLU MLP) ===", flush=True)
     print(
         f"  {'Metric':34s} | {'Layerized EFE':>18s} | {'Layerized SGD':>18s} | {'ReLU MLP':>18s}",

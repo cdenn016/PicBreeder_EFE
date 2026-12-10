@@ -15,6 +15,12 @@ lag-10 revisit rate, and generates:
 - ``outputs/phase5/summary.csv``
 - ``outputs/phase5/figures/phase5_comparison.png``
 - ``outputs/phase5/figures/lineage_<regime>_seed42.png``
+
+``--seeds`` or ``--seed-preset`` (for example ``dev5_plus_fresh5``) runs the same single-seed
+experiment once per seed into ``<output-dir>/seed<seed>/`` and pools the seeds in
+``<output-dir>/summary_multiseed.json`` (per-regime mean and sample SD, and every regime against
+``rff_dinov2_jit2`` with the exact sign-flip test and a paired t interval). Without either flag the
+registered single-seed run is unchanged.
 """
 
 from __future__ import annotations
@@ -22,9 +28,10 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 import matplotlib
 
@@ -44,6 +51,8 @@ from efe_picbreeder.diagnostics import (
 from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder, MultiBackboneEncoder
 from efe_picbreeder.engine import EvolutionRunner
 from efe_picbreeder.provenance import build_provenance, run_is_reusable, write_provenance
+from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds
+from efe_picbreeder.stats import paired_comparison, sample_sd
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -528,9 +537,64 @@ def run_phase5(
     return summary
 
 
-def main() -> None:
+PHASE5_REFERENCE_REGIME = "rff_dinov2_jit2"
+PHASE5_LOWER_IS_BETTER: frozenset[str] = frozenset(
+    {"mean_revisit_rate_lag10", "max_revisit_rate_lag10", "final_pop_dinov2_jitter_mean", "final_pop_clip_jitter_mean", "wall_time_s"}
+)
+
+
+def aggregate_phase5_seeds(summaries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    r"""Pool single-seed Phase 5 summaries: per-regime mean and sample SD, and paired comparisons.
+
+    Every regime is compared with ``PHASE5_REFERENCE_REGIME`` (DINOv2, RGB, $\alpha_{\text{jit}}=2$) on
+    the seeds where both have a finite value, with the exact sign-flip test and the paired t interval
+    of :func:`efe_picbreeder.stats.paired_comparison` (``diff = regime - reference``). Metrics that are
+    ``None`` or non-finite for a seed (for example the CLIP archive metrics of single-backbone regimes)
+    drop that seed from that metric only, and the dropped seeds are listed.
+    """
+    per: dict[str, dict[str, dict[int, float]]] = {}
+    for s in summaries:
+        for row in s["runs"]:
+            reg = str(row["regime"])
+            for k, v in row.items():
+                if k in ("regime", "label", "seed", "run_dir") or isinstance(v, (str, bool)) or v is None:
+                    continue
+                fv = float(v)
+                if math.isfinite(fv):
+                    per.setdefault(reg, {}).setdefault(k, {})[int(row["seed"])] = fv
+    seeds = sorted({int(s["budget"]["seed"]) for s in summaries})
+    regimes_out: dict[str, Any] = {}
+    for reg, metrics in per.items():
+        regimes_out[reg] = {
+            k: {"n": len(v), "mean": float(np.mean(list(v.values()))),
+                "sd": sample_sd(list(v.values())), "per_seed": {str(s): v[s] for s in sorted(v)}}
+            for k, v in metrics.items()
+        }
+    comparisons: dict[str, Any] = {}
+    ref = per.get(PHASE5_REFERENCE_REGIME, {})
+    for reg, metrics in per.items():
+        if reg == PHASE5_REFERENCE_REGIME:
+            continue
+        comp: dict[str, Any] = {}
+        for k, vals in metrics.items():
+            common = [s for s in seeds if s in vals and s in ref.get(k, {})]
+            if len(common) < 2:
+                continue
+            c = paired_comparison([vals[s] for s in common], [ref[k][s] for s in common],
+                                  higher_is_better=k not in PHASE5_LOWER_IS_BETTER)
+            c["seeds_used"] = common
+            c["seeds_dropped"] = [s for s in seeds if s not in common]
+            comp[k] = c
+        comparisons[f"{reg}_vs_{PHASE5_REFERENCE_REGIME}"] = comp
+    return {"seeds": seeds, "reference_regime": PHASE5_REFERENCE_REGIME, "regimes": regimes_out, "paired_comparisons": comparisons}
+
+
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run Phase 5 Multi-Backbone Lens & Jitter-Sweep experiments.")
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=42, help="Single seed (the registered run).")
+    parser.add_argument("--seeds", type=int, nargs="+", default=None,
+                        help="Several seeds: each runs into <output-dir>/seed<seed>/, pooled in summary_multiseed.json.")
+    add_seed_preset_argument(parser)
     parser.add_argument("--pop-size", type=int, default=48)
     parser.add_argument("--num-parents", type=int, default=12)
     parser.add_argument("--generations", type=int, default=100)
@@ -538,18 +602,29 @@ def main() -> None:
     parser.add_argument("--output-dir", type=str, default="outputs/phase5")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--resume", action="store_true", help="Reuse completed runs on disk.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    run_phase5(
-        seed=args.seed,
+    common = dict(
         pop_size=args.pop_size,
         num_parents=args.num_parents,
         generations=args.generations,
         render_size=args.render_size,
-        output_dir=REPO_ROOT / args.output_dir,
         device_str=args.device,
         resume=args.resume,
     )
+    out_root = REPO_ROOT / args.output_dir
+    if args.seeds is None and not args.seed_preset:
+        run_phase5(seed=args.seed, output_dir=out_root, **common)
+        return
+
+    seeds = resolve_seeds(args.seeds, args.seed_preset, [args.seed])
+    summaries = [run_phase5(seed=int(s), output_dir=out_root / f"seed{int(s)}", **common) for s in seeds]
+    pooled = aggregate_phase5_seeds(summaries)
+    pooled["seed_preset"] = args.seed_preset
+    pooled["per_seed_dirs"] = [f"seed{int(s)}" for s in seeds]
+    with (out_root / "summary_multiseed.json").open("w", encoding="utf-8") as f:
+        json.dump(pooled, f, indent=2, allow_nan=True)
+    print(f"\n=== Phase 5 multi-seed summary ({len(seeds)} seeds): {out_root / 'summary_multiseed.json'} ===", flush=True)
 
 
 if __name__ == "__main__":

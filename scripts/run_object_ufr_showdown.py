@@ -23,8 +23,20 @@ condition, including the sparse-DAG EFE forgetting aggregate that is read agains
 symmetry and column-sweep aggregates use every object. ``summary.json`` reports the excluded count
 and each twin's R^2 and PSNR under ``twin_parity``.
 
+Fit gap and wide SGD control (stage 2 addendum of 2026-12-10, helpers in
+``efe_picbreeder.diagnostics.wide_control``): ``summary.json`` carries a ``fit_gap`` block with, per
+object and per twin family, the best R^2 and PSNR (112 px) the family reached under the fixed
+schedule, the parity flag, and the counts of objects with a twin at parity. Unless
+``--no-wide-control`` is given, ReLU MLPs with the layerized network's depth and ``--wide-factors``
+(default 2 and 4) times its hidden-layer widths (input and output widths unchanged) are trained with
+the ReLU-twin schedule above, including its extra polish and lower-lr retry (``relu_mlp_w2``,
+``relu_mlp_w4``). They are not in ``PARITY_REQUIRED_TWINS`` and do not change the pre-specified
+comparison. The ``wide_control`` block compares the layerized EFE object with each wide twin on
+novel-map fraction, held-out dense forgetting MSE and DINOv2 drift over the objects whose wide twin of
+that width is at parity (exact sign-flip p, paired t interval). The control is not parameter-matched.
+
 Outputs in ``outputs/phase12_object_ufr/``:
-  - ``models/{obj}_{layerized_sgd,relu_mlp}.pt``
+  - ``models/{obj}_{layerized_sgd,relu_mlp}.pt`` (and ``models/{obj}_relu_mlp_w{k}.pt`` for the wide control)
   - ``object_internal_maps_showdown.png``  (Kumar Figs. 5/14/18/24 across eye, apple, mushroom)
   - ``object_weight_sweeps_showdown.png``  (7-frame 256x256 paired column sweeps: eye & apple)
   - ``summary.json``
@@ -77,6 +89,14 @@ from efe_picbreeder.diagnostics.twin_parity import (
     summarize_parity,
 )
 from efe_picbreeder.diagnostics.weight_space import compute_psnr
+from efe_picbreeder.diagnostics.wide_control import (
+    DEFAULT_WIDE_FACTORS,
+    fit_gap_block,
+    wide_control_block,
+    wide_factor_from_name,
+    wide_relu_widths,
+    wide_twin_name,
+)
 from efe_picbreeder.encoder.dinov2 import DINOv2Encoder
 from efe_picbreeder.provenance import build_provenance, file_sha256, run_is_reusable, write_provenance
 
@@ -326,11 +346,14 @@ def _train_worker(args: tuple[str, str, str, bool, int, str]) -> tuple[str, str,
             if p_psnr > info["psnr"]:
                 info["psnr"] = float(p_psnr)
                 info["mse"] = float(p_mse)
-    elif kind == "relu_mlp":
+    elif kind == "relu_mlp" or wide_factor_from_name(kind) is not None:
+        # Matched-width ReLU twin, or a wide ReLU twin (hidden widths times the factor) on the same schedule.
+        factor = wide_factor_from_name(kind)
+        relu_widths = list(oracle.layer_widths) if factor is None else wide_relu_widths(oracle.layer_widths, factor)
         model, info = train_relu_sgd_twin(
             genome=genome,
             renderer=renderer,
-            layer_widths=oracle.layer_widths,
+            layer_widths=relu_widths,
             steps=TRAIN_STEPS,
             lr=TRAIN_LR,
             render_size=RENDER_SIZE,
@@ -361,7 +384,7 @@ def _train_worker(args: tuple[str, str, str, bool, int, str]) -> tuple[str, str,
             alt_model, alt_info = train_relu_sgd_twin(
                 genome=genome,
                 renderer=renderer,
-                layer_widths=oracle.layer_widths,
+                layer_widths=relu_widths,
                 steps=TRAIN_STEPS,
                 lr=2.0e-3,
                 render_size=RENDER_SIZE,
@@ -913,7 +936,8 @@ def save_object_weight_sweeps_showdown(
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """CLI of the Phase 12A run."""
     parser = argparse.ArgumentParser(
         description="Phase 12A Showstopper Kumar-Exact UFR vs. FER Showdown on Recognizable Objects"
     )
@@ -934,7 +958,29 @@ def main() -> None:
         default="auto",
         help="Compute device ('auto', 'cpu', 'cuda').",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--no-wide-control",
+        dest="wide_control",
+        action="store_false",
+        help="Skip the wide SGD control (ReLU MLPs with the layerized depth and k times its hidden widths).",
+    )
+    parser.add_argument(
+        "--wide-factors",
+        type=int,
+        nargs="+",
+        default=list(DEFAULT_WIDE_FACTORS),
+        help="Hidden-width multipliers of the wide ReLU twins (default: 2 4).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    wide_factors: list[int] = [int(k) for k in args.wide_factors] if args.wide_control else []
+    if any(k < 1 for k in wide_factors):
+        parser.error(f"--wide-factors must be positive integers, got {wide_factors}")
+    wide_kinds: list[str] = [wide_twin_name(k) for k in wide_factors]
 
     device = resolve_device(args.device)
     if device.type == "cpu":
@@ -944,12 +990,12 @@ def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     models_dir.mkdir(parents=True, exist_ok=True)
 
-    # Stage 1: Train all 6 dense baseline MLPs (parallel on CPU, sequential on CUDA)
+    # Stage 1: Train the dense baseline MLPs (parallel on CPU, sequential on CUDA)
     effective_workers = 1 if device.type != "cpu" else max(1, int(args.workers))
     worker_threads = max(1, 4 // effective_workers)
     jobs: list[tuple[str, str, str, bool, int, str]] = []
     for obj in OBJECTS:
-        for kind in ("layerized_sgd", "relu_mlp"):
+        for kind in ("layerized_sgd", "relu_mlp", *wide_kinds):
             cache_file = models_dir / f"{obj}_{kind}.pt"
             jobs.append((obj, kind, str(cache_file), args.reuse_models, worker_threads, str(device)))
 
@@ -1151,6 +1197,46 @@ def main() -> None:
         )
         obj_entry["sparse_dag_efe_forgetting"] = sparse_fg.to_dict()
 
+        # Wide SGD control: wide ReLU twins, own parity filter, novel-map fraction and forgetting only.
+        wide_entries: dict[str, Any] = {}
+        for k, name in zip(wide_factors, wide_kinds):
+            t_w = time.perf_counter()
+            w_ckpt = torch.load(models_dir / f"{obj_name}_{name}.pt", map_location="cpu", weights_only=False)
+            w_model = ReLUCPPN(layer_widths=wide_relu_widths(oracle.layer_widths, k), renderer=renderer)
+            w_model.load_state_dict(w_ckpt["state_dict"])
+            w_info = dict(w_ckpt["info"])
+            with torch.no_grad():
+                w_pred = w_model(RENDER_SIZE)
+                w_info["psnr"] = float(compute_psnr(w_pred, target_112))
+                w_info["mse"] = float(F.mse_loss(w_pred, target_112).item())
+                w_info["r2"] = compute_image_r2(w_pred, target_112)
+            w_maps = extract_layer_maps_and_pca(w_model, renderer, render_size=RENDER_SIZE, corr_threshold=0.98)
+            w_fg = run_layerized_masked_forgetting(
+                model=w_model,
+                renderer=renderer,
+                encoder=encoder,
+                mask_type=MASK_TYPE,
+                edit_type=EDIT_TYPE,
+                steps=FORGET_STEPS,
+                lr=FORGET_LR,
+                render_size=RENDER_SIZE,
+            )
+            wide_entries[name] = {
+                "train_info": w_info,
+                "layer_widths": list(w_model.layer_widths),
+                "num_parameters": int(w_model.num_parameters()),
+                "maps_pca": w_maps.to_dict(),
+                "masked_forgetting": w_fg.to_dict(),
+            }
+            print(
+                f"  [{name:13s}] ({time.perf_counter() - t_w:.1f}s eval, {w_info.get('train_wall_s', 0.0):.1f}s train) "
+                f"R^2={w_info['r2']:.4f} PSNR={w_info['psnr']:.2f} | "
+                f"NovelFrac={w_maps.novel_map_fraction:.3f} | ForgetMSE={w_fg.held_out_mse:.5f}, Drift={w_fg.dinov2_cosine_drift:.4f}",
+                flush=True,
+            )
+        if wide_entries:
+            obj_entry["wide_control"] = wide_entries
+
         per_object_results[obj_name] = obj_entry
         vis_bundles[obj_name] = obj_bundle
 
@@ -1162,6 +1248,35 @@ def main() -> None:
     parity_summary["included_objects"] = parity_objects
     parity_summary["excluded_objects"] = [o for o in OBJECTS if o not in parity_objects]
     parity_summary["per_object"] = {o: per_object_results[o]["twin_parity"] for o in OBJECTS}
+
+    # Fit gap of every twin family (best R^2 and PSNR under the fixed schedule) and the wide control.
+    fit_gap = fit_gap_block(
+        {
+            o: {
+                "layerized_sgd": per_object_results[o]["layerized_sgd"]["train_info"],
+                "relu_mlp": per_object_results[o]["relu_mlp"]["train_info"],
+                **{n: e["train_info"] for n, e in per_object_results[o].get("wide_control", {}).items()},
+            }
+            for o in OBJECTS
+        },
+        required_families=list(PARITY_REQUIRED_TWINS),
+        twin_kind="dense layerized SGD twin, matched-width ReLU MLP and wide ReLU MLPs",
+    )
+    wide_control: dict[str, Any] | None = None
+    if wide_factors:
+        wide_control = wide_control_block(
+            {
+                o: {
+                    "layerized_efe": {
+                        "maps_pca": per_object_results[o]["layerized_efe"]["maps_pca"],
+                        "masked_forgetting": per_object_results[o]["layerized_efe"]["masked_forgetting"],
+                    },
+                    **per_object_results[o].get("wide_control", {}),
+                }
+                for o in OBJECTS
+            },
+            factors=wide_factors,
+        )
 
     def _agg_cond(ck: str) -> dict[str, dict[str, float]]:
         out: dict[str, dict[str, float]] = {
@@ -1256,8 +1371,11 @@ def main() -> None:
             "forgetting_edit": EDIT_TYPE,
             "forgetting_steps": FORGET_STEPS,
             "forgetting_lr": FORGET_LR,
+            "wide_factors": wide_factors,
         },
         "wall_time_s": float(wall_s),
+        "fit_gap": fit_gap,
+        "wide_control": wide_control if wide_control is not None else {"enabled": False},
         "selected_sweep_rows": selected_sweeps,
         "aggregate_3object": aggregate,
         "per_object": per_object_results,
@@ -1271,6 +1389,15 @@ def main() -> None:
         f"{parity_summary['excluded_objects']} from novel-map and forgetting aggregates",
         flush=True,
     )
+    print(
+        f"[Fit gap] objects with any twin at parity: {fit_gap['counts']['num_with_any_twin_at_parity']}/"
+        f"{fit_gap['counts']['num_genomes']}; per family at parity: "
+        + ", ".join(f"{f}={c['n_at_parity']}/{c['n']}" for f, c in fit_gap["counts"]["per_family"].items()),
+        flush=True,
+    )
+    if wide_control is not None:
+        for name, agg in wide_control["aggregate"].items():
+            print(f"[Wide control, not parameter-matched] {name}: {agg['n_at_parity']}/{agg['n_genomes']} objects at parity {agg['included_genomes']}", flush=True)
     print("\n=== 3-OBJECT AGGREGATE SUMMARY (eye, apple, mushroom) ===", flush=True)
     print(
         f"  {'Metric':34s} | {'Layerized EFE':>18s} | {'Layerized SGD':>18s} | {'ReLU MLP':>18s}",
