@@ -1,6 +1,8 @@
 """Run every stage 3 re-run of ``docs/rerun-manifest_2026-12-09.md`` in dependency order, resumably.
 
-One step at a time, never in parallel. Each step is one invocation of an existing experiment script
+One step at a time by default; ``--jobs N`` runs up to N steps at once, each only after all its
+dependencies completed, under a CPU thread budget (``--thread-budget``) and never two steps whose
+declared output folders overlap. Each step is one invocation of an existing experiment script
 with the arguments that produced the manuscript item (the README commands without ``--resume``).
 The script records what happened in a JSON state file, so rerunning the same command continues
 where the last session stopped::
@@ -74,6 +76,7 @@ EXIT_REFUSED = 2
 EXIT_STEP_FAILED = 1
 EXIT_PROVENANCE = 3
 EXIT_INTERRUPTED = 130
+POLL_S = 0.5  # how often the scheduler polls its running steps
 
 P1 = "scripts"
 LLM = "llm_efe_picbreeder/scripts"
@@ -95,6 +98,10 @@ class Step:
     ``"preset"`` (the script takes ``--seed-preset``), ``"preset_replaces_seeds"`` (as ``"preset"``,
     and the explicit ``DEV5_ARGS`` in ``args`` are dropped) or ``"config10"`` (LLM scripts: a 10-seed
     preset selects ``config_10seed`` through ``--config``).
+
+    ``threads_pin`` is the CPU thread count the script uses when the command does not set one (its
+    own default or hard-coded pin; worker processes times threads per worker). It only feeds the
+    parallel scheduler's thread budget and never reaches the command.
     """
 
     id: str
@@ -118,12 +125,13 @@ class Step:
     in_manifest: bool = True
     notes: str = ""
     raw_command: tuple[str, ...] | None = None
+    threads_pin: int | None = None
 
 
 def default_steps() -> list[Step]:
     """The manifest's steps in run order (dependencies always precede their dependents)."""
     p1 = dict(paper="p1", cuda_capable=True)
-    return [
+    steps = [
         # Shared artifacts: rebuilt before anything that reads them.
         Step("s0_phase0_gpt2", "shared", "Phase 0 sanity, GPT-2 tier (README command)",
              f"{LLM}/run_phase0_sanity.py", ("--tier", "gpt2", "--threads", "6"),
@@ -281,6 +289,28 @@ def default_steps() -> list[Step]:
              config_10seed=f"{LLM_CFG}/p4_gemma2_2b_10seed.yaml", outputs_10seed=(f"{LLM_OUT}/p4_gemma2_2b_10seed",),
              control_args=("--controls",), notes="config reads p3_suite_b_runs_dir, p3_phase0_artifacts and preflight_dir"),
     ]
+    return [dataclasses.replace(s, threads_pin=KNOWN_THREAD_PINS[s.id]) if s.id in KNOWN_THREAD_PINS else s for s in steps]
+
+
+# Threads a script uses when its command sets none (read from each script's defaults; used only by the
+# parallel scheduler). Steps absent here and without a thread value in their command count as
+# --threads if given, else UNKNOWN_STEP_THREADS. Unknown: run_branching_efe.py (--threads defaults to
+# PyTorch's own choice), render_gallery.py, run_ufr_forgetting.py, run_exaptation_bursts.py,
+# run_weight_space_experiment.py and run_phase5_experiments.py pin nothing themselves.
+KNOWN_THREAD_PINS: dict[str, int] = {
+    "s0_p3_phase0": 6,  # --num-threads default: YAML experiment.num_threads (6)
+    "s0_p4_preflight": 8,  # hard-coded 8
+    "p1_ablations_legacy": 3,  # --num-threads default 3
+    "p1_picbreeder_basis": 4,  # --threads default 4
+    "p1_kumar": 12,  # 6 worker processes x 2 threads on CPU
+    "p1_object_ufr": 4,  # 4 threads split over its workers
+    "p1c_selector_ablated_ufr": 4,  # --num-threads default 4
+    # LLM scripts: YAML experiment.num_threads (6).
+    "p2_phase1": 6, "p2_phase2": 6, "p2_phase3": 6, "p2_phase3b": 6, "p2_phase5b": 6, "p2_phase6": 6, "p2_phase7": 6,
+    "p3_suite_a_gemma3": 6, "p3_suite_b_gemma3": 6, "p3_suite_a_gemma2": 6, "p3_suite_b_gemma2": 6,
+    "p4_gemma3": 6, "p4_gemma2": 6,
+}
+UNKNOWN_STEP_THREADS = 4
 
 
 # ---------------------------------------------------------------------------
@@ -427,10 +457,53 @@ def build_command(step: Step, cfg: RunConfig, *, resume: bool = False) -> list[s
     return head + [step.script] + args
 
 
+def step_threads(step: Step, cfg: RunConfig) -> tuple[int, str]:
+    """CPU threads a step uses, for the scheduler's budget, and where that number comes from.
+
+    ``--threads`` when given and the step takes a thread flag; else the thread flag's value in the
+    built command (manifest arguments or ``--extra-args``); else the script's known pin; else
+    ``--threads`` (the orchestrator pins OMP/MKL to it in the child environment); else
+    ``UNKNOWN_STEP_THREADS``.
+    """
+    if cfg.threads is not None and step.thread_flag:
+        return int(cfg.threads), "--threads"
+    if step.thread_flag and step.raw_command is None:
+        cmd = build_command(step, cfg)
+        idx = [i for i, a in enumerate(cmd) if a == step.thread_flag]
+        if idx and idx[-1] + 1 < len(cmd):
+            try:
+                return int(cmd[idx[-1] + 1]), "command"
+            except ValueError:
+                pass
+    if step.threads_pin is not None:
+        return int(step.threads_pin), "script pin"
+    if cfg.threads is not None:
+        return int(cfg.threads), "--threads (environment)"
+    return UNKNOWN_STEP_THREADS, "unknown"
+
+
+def outputs_overlap(a: Iterable[str], b: Iterable[str]) -> list[tuple[str, str]]:
+    """Pairs of declared output paths that are equal or nested one inside the other."""
+    out: list[tuple[str, str]] = []
+    for x in a:
+        xs = x.rstrip("/")
+        for y in b:
+            ys = y.rstrip("/")
+            if xs == ys or xs.startswith(ys + "/") or ys.startswith(xs + "/"):
+                out.append((x, y))
+    return out
+
+
 def step_env(step: Step, cfg: RunConfig, *, online: bool, repo_root: Path, base: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Child environment: offline Hub (unless the step needs the network), thread pins, CUDA determinism."""
+    """Child environment: offline Hub (unless the step needs the network), thread pins, CUDA determinism.
+
+    ``PYTHONUTF8`` and ``PYTHONIOENCODING`` make the child's stdio UTF-8, so a script printing a
+    non-ASCII character into its log does not die on a cp1252 console encoding (Windows).
+    """
     env = dict(os.environ if base is None else base)
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     env["USE_TF"] = "0"
     env["TRANSFORMERS_NO_TF"] = "1"
     paths = [str(repo_root / "src"), str(repo_root / "llm_efe_picbreeder" / "src")]
@@ -482,7 +555,8 @@ def format_plan(steps: Sequence[Step], cfg: RunConfig, state: Mapping[str, Any] 
         if s.needs_network:
             flags.append("needs network")
         lines.append(f"{i:>2}. {s.id} [{s.paper}] {s.title}")
-        lines.append(f"    estimate {est_txt} | device {effective_device(s, cfg)} | status {status}"
+        thr, thr_src = step_threads(s, cfg)
+        lines.append(f"    estimate {est_txt} | device {effective_device(s, cfg)} | threads {thr} ({thr_src}) | status {status}"
                      + (f" | {', '.join(flags)}" if flags else ""))
         lines.append(f"    needs: {', '.join(s.needs) if s.needs else '-'}")
         lines.append(f"    outputs: {', '.join(step_outputs(s, cfg)) or '-'}")
@@ -673,6 +747,12 @@ class OutputMirror:
         for t in OUTPUT_TREES:
             out[t] = sync_tree(self.repo_root / t, self.root / t, delete_extraneous=settle_s == 0.0, settle_s=settle_s)
         return out
+
+    def mirror_paths(self, rel_paths: Iterable[str]) -> dict[str, Any]:
+        """Mirror only these repo-relative output paths (a finished step's folders while others still run)."""
+        if self.root is None or not self.restored:
+            return {}
+        return {p: sync_tree(self.repo_root / p, self.root / p, delete_extraneous=True) for p in rel_paths}
 
 
 def stale_files(repo_root: Path, rel_dirs: Iterable[str], before_ts: float, tracked: set[str],
@@ -906,6 +986,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--deterministic-warn-only", action="store_true",
                     help="CUDA: warn instead of raising on ops without a deterministic kernel (recorded).")
     ap.add_argument("--keep-going", action="store_true", help="After a failed step, continue with steps that do not depend on it.")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="Run up to N steps at once, each after all its dependencies completed (default 1: one at a time). "
+                         "Scheduling only: not a locked setting.")
+    ap.add_argument("--thread-budget", type=int, default=16,
+                    help="With --jobs > 1, never start a step that would push the running steps' summed CPU threads "
+                         "above this (default 16).")
     for flag, helptext in (
         ("--allow-commit-mismatch", "continue a state file written at another commit"),
         ("--allow-dirty", "start a campaign with tracked code changes"),
@@ -986,9 +1072,14 @@ def run(
     state_dir = state_path.parent
     state = load_state(state_path)
 
+    if args.jobs < 1 or args.thread_budget < 1:
+        print("REFUSED: --jobs and --thread-budget must be positive", file=sys.stderr, flush=True)
+        return EXIT_REFUSED
     if args.dry_run:
         print(format_plan(selected, cfg, state))
-        print(f"\nState file: {state_path}" + (" (exists)" if state else " (new)"))
+        print(f"\nScheduling: --jobs {args.jobs}"
+              + (f", thread budget {args.thread_budget}, overlapping outputs never co-scheduled" if args.jobs > 1 else " (one step at a time)"))
+        print(f"State file: {state_path}" + (" (exists)" if state else " (new)"))
         return 0
     if args.status:
         print_status(state, all_steps)
@@ -1072,7 +1163,8 @@ def run(
             print(f"[sync] restoring output trees from {args.output_root}", flush=True)
             print(f"[sync] {mirror.restore()}", flush=True)
         state["sessions"].append({"started_at": _now(), "host": socket.gethostname(), "argv": list(argv or sys.argv[1:]),
-                                  "python": platform.python_version()})
+                                  "python": platform.python_version(), "jobs": args.jobs,
+                                  "thread_budget": args.thread_budget if args.jobs > 1 else None})
         recs: dict[str, Any] = state["steps"]
         for sid, rec in recs.items():
             if rec.get("status") == "running":
@@ -1091,6 +1183,12 @@ def run(
                                if d not in completed and d not in selected_ids})
         if missing_deps:
             return refuse("dependencies neither selected nor completed in this campaign: " + "; ".join(missing_deps))
+        step_thr = {s.id: step_threads(s, cfg) for s in pending}
+        if args.jobs > 1:
+            over = {sid: t for sid, (t, _) in step_thr.items() if t > args.thread_budget}
+            if over:
+                return refuse(f"steps use more threads than --thread-budget {args.thread_budget}: {over}. "
+                              "Raise the budget, lower --threads, or run them with --jobs 1.")
         if not pending:
             print("Nothing to run: every selected step is completed.", flush=True)
         else:
@@ -1131,16 +1229,27 @@ def run(
             failed: set[str] = set()
             log_dir = state_dir / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)
-            for s in pending:
-                blocked = [d for d in s.needs if d in failed or (d not in completed and d not in selected_ids)]
-                if blocked:
-                    print(f"[skip] {s.id}: dependency failed {blocked}", flush=True)
-                    failed.add(s.id)
-                    continue
+            outs = {s.id: step_outputs(s, cfg) for s in pending}
+            budget = args.thread_budget if args.jobs > 1 else None
+            # step id -> {"step", "proc", "fh", "rec", "threads", "log_path"}; one thread polls every handle.
+            running: dict[str, dict[str, Any]] = {}
+            queue = list(pending)  # manifest order, so dependencies precede their dependents
+            stop_starting = False
+            last_sync = last_beat = time.time()
+
+            def used_threads() -> int:
+                return sum(int(r["threads"]) for r in running.values())
+
+            def running_txt() -> str:
+                body = ", ".join(f"{sid}:{r['threads']}" for sid, r in running.items()) or "-"
+                return f"running [{body}] {used_threads()}" + (f"/{budget}" if budget is not None else "") + " threads"
+
+            def start(s: Step) -> None:
                 prev = recs.get(s.id, {})
                 retry_resume = bool(args.resume_interrupted and s.resume_args and prev.get("status") == "interrupted")
                 cmd = build_command(s, cfg, resume=retry_resume)
                 dev = effective_device(s, cfg)
+                thr, thr_src = step_thr[s.id]
                 log_path = log_dir / f"{s.id}.attempt{int(prev.get('attempts', 0)) + 1}.log"
                 rec = {
                     "status": "running", "attempts": int(prev.get("attempts", 0)) + 1, "started_at": _now(), "ended_at": None,
@@ -1148,56 +1257,106 @@ def run(
                     "accelerator": accel if dev == cfg.device else probe_cpu_name(runtime),
                     "torch_version": runtime.get("torch"), "determinism_check": det_by_device.get(dev),
                     "command": cmd, "script_resume_used": retry_resume, "host": socket.gethostname(),
+                    "threads": thr, "threads_source": thr_src,
                     "previous_attempts": prev.get("previous_attempts", []) + ([{k: prev.get(k) for k in
                                                                                 ("status", "started_at", "ended_at", "exit_code", "log_path")}]
                                                                               if prev else []),
                 }
                 recs[s.id] = rec
                 save_state(state_path, state)
-                print(f"[run] {s.id} ({dev}) -> {log_path}\n      $ {shlex.join(cmd)}", flush=True)
                 env = step_env(s, cfg, online=args.online, repo_root=repo_root)
-                with log_path.open("w", encoding="utf-8") as fh:
+                fh = log_path.open("w", encoding="utf-8")
+                try:
                     fh.write(f"# {s.id} attempt {rec['attempts']} at {rec['started_at']} commit {commit} device {dev}\n"
                              f"# $ {shlex.join(cmd)}\n")
                     fh.flush()
                     proc = subprocess.Popen(cmd, cwd=str(repo_root), env=env, stdout=fh, stderr=subprocess.STDOUT)
-                    last_sync = time.time()
-                    try:
-                        while True:
-                            try:
-                                code = proc.wait(timeout=30)
-                                break
-                            except subprocess.TimeoutExpired:
-                                lock.beat()
-                                if args.output_root is not None and time.time() - last_sync > args.sync_every_min * 60:
-                                    mirror.mirror(settle_s=120.0)
-                                    last_sync = time.time()
-                    except KeyboardInterrupt:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=60)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                        rec.update(status="interrupted", ended_at=_now(), exit_code=None, note="KeyboardInterrupt")
-                        save_state(state_path, state)
-                        raise
+                except BaseException:
+                    fh.close()
+                    raise
+                running[s.id] = {"step": s, "proc": proc, "fh": fh, "rec": rec, "threads": thr, "log_path": log_path}
+                print(f"[start] {s.id} ({dev}, {thr} threads) -> {log_path} | {running_txt()}\n      $ {shlex.join(cmd)}",
+                      flush=True)
+
+            def finish(sid: str, code: int) -> None:
+                r = running.pop(sid)
+                r["fh"].close()
+                s, rec = r["step"], r["rec"]
                 rec["ended_at"] = _now()
                 rec["exit_code"] = code
                 rec["status"] = "completed" if code == 0 else "failed"
                 if code == 0:
-                    completed.add(s.id)
+                    completed.add(sid)
                     man = write_step_manifest(s, all_steps, cfg, rec, repo_root, state_dir / "provenance")
                     rec["output_files"] = len(man["files"])
                     rec["output_files_not_written_by_step"] = sum(1 for v in man["files"].values() if not v["written_by_step"])
                 else:
-                    failed.add(s.id)
+                    failed.add(sid)
                 save_state(state_path, state)
                 if args.output_root is not None:
-                    print(f"[sync] {mirror.mirror()}", flush=True)
-                print(f"[done] {s.id}: {rec['status']} (exit {code})", flush=True)
+                    if running:  # other steps still write their trees: mirror only this step's folders
+                        print(f"[sync] {sid} outputs: {mirror.mirror_paths(outs[sid])}", flush=True)
+                    else:
+                        print(f"[sync] {mirror.mirror()}", flush=True)
+                print(f"[done] {sid}: {rec['status']} (exit {code}) | {running_txt()}", flush=True)
                 if code != 0 and not args.keep_going:
-                    print(f"Stopping after the failed step {s.id}; see {log_path}.", file=sys.stderr, flush=True)
-                    break
+                    print(f"Stopping after the failed step {sid}; see {r['log_path']}."
+                          + (f" Waiting for the running steps {sorted(running)}." if running else ""),
+                          file=sys.stderr, flush=True)
+
+            try:
+                while queue or running:
+                    started = finished = False
+                    for s in list(queue):
+                        blocked = [d for d in s.needs if d in failed or (d not in completed and d not in selected_ids)]
+                        if blocked:
+                            print(f"[skip] {s.id}: dependency failed {blocked}", flush=True)
+                            failed.add(s.id)
+                            queue.remove(s)
+                            continue
+                        if stop_starting or len(running) >= args.jobs or any(d not in completed for d in s.needs):
+                            continue
+                        if budget is not None and used_threads() + step_thr[s.id][0] > budget:
+                            continue
+                        if any(outputs_overlap(outs[s.id], outs[o]) for o in running):
+                            continue
+                        queue.remove(s)
+                        start(s)
+                        started = True
+                    for sid in list(running):
+                        code = running[sid]["proc"].poll()
+                        if code is None:
+                            continue
+                        finished = True
+                        finish(sid, code)
+                        if code != 0 and not args.keep_going:
+                            stop_starting = True
+                    if stop_starting and not running:
+                        break
+                    if queue and not running and not started and not finished:
+                        print(f"Nothing can start: {[s.id for s in queue]}", file=sys.stderr, flush=True)
+                        break
+                    now = time.time()
+                    if now - last_beat > 30:
+                        lock.beat()
+                        last_beat = now
+                    if args.output_root is not None and running and now - last_sync > args.sync_every_min * 60:
+                        mirror.mirror(settle_s=120.0)
+                        last_sync = now
+                    if running and not finished:
+                        time.sleep(POLL_S)
+            except KeyboardInterrupt:
+                for r in running.values():
+                    r["proc"].terminate()
+                for r in running.values():
+                    try:
+                        r["proc"].wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        r["proc"].kill()
+                    r["fh"].close()
+                    r["rec"].update(status="interrupted", ended_at=_now(), exit_code=None, note="KeyboardInterrupt")
+                save_state(state_path, state)
+                raise
 
         prov = provenance_check(state, all_steps, cfg_from_state(state, cfg), repo_root, state_dir / "provenance")
         state["last_provenance_check"] = {"at": _now(), "passed": prov["passed"]}
@@ -1209,7 +1368,7 @@ def run(
             return EXIT_STEP_FAILED
         return 0 if prov["passed"] else EXIT_PROVENANCE
     except KeyboardInterrupt:
-        print("Interrupted; the running step is marked interrupted and reruns next time.", file=sys.stderr)
+        print("Interrupted; the running steps are marked interrupted and rerun next time.", file=sys.stderr)
         return EXIT_INTERRUPTED
     finally:
         try:

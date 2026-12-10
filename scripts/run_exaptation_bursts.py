@@ -165,6 +165,71 @@ BURST_SPECS: tuple[BurstSpec, ...] = (
 )
 
 
+def archive_niches(checkpoint: Any) -> dict[str, Any] | None:
+    """The ``archive.niches`` mapping of a loaded upstream checkpoint, or ``None`` when it has none."""
+    if not isinstance(checkpoint, dict):
+        return None
+    archive = checkpoint.get("archive")
+    if not isinstance(archive, dict) or not isinstance(archive.get("niches"), dict):
+        return None
+    return archive["niches"]
+
+
+def partition_specs_by_archive(
+    specs: Sequence[BurstSpec],
+    niches: dict[str, Any] | None,
+) -> tuple[list[BurstSpec], list[dict[str, Any]]]:
+    """Split ``specs`` into those whose source niche exists in the archive and skip records for the rest.
+
+    From-scratch controls (``source_concept is None``) never need a niche and are always kept. A spec
+    whose ``source_concept`` is absent from ``niches`` (or present with an empty bucket) is skipped,
+    never replaced by another concept. ``niches=None`` (archive unknown) keeps every spec, so the
+    stepping-stone loader reports a missing checkpoint as before.
+    """
+    if niches is None:
+        return list(specs), []
+    available = sorted(k for k, v in niches.items() if v)
+    kept: list[BurstSpec] = []
+    skipped: list[dict[str, Any]] = []
+    for s in specs:
+        if s.source_concept is None or niches.get(s.source_concept):
+            kept.append(s)
+            continue
+        skipped.append(
+            {
+                "run_name": s.run_name,
+                "source_concept": s.source_concept,
+                "target_concept": s.target_concept,
+                "reason": f"source niche {s.source_concept!r} is absent from the upstream archive "
+                f"({len(available)} niches); the spec is skipped, not substituted",
+                "available_niches": available,
+            }
+        )
+    return kept, skipped
+
+
+def _report_skipped(skipped: Sequence[dict[str, Any]], tag: str) -> None:
+    for rec in skipped:
+        print(
+            f"{tag} SKIPPED spec {rec['run_name']}: {rec['reason']}. Available: {rec['available_niches']}",
+            flush=True,
+        )
+
+
+def _matched_comparison(per_run_summary: dict[str, Any], exapted: str, scratch: str) -> dict[str, Any]:
+    """Exapted vs. from-scratch final ``u_detail_eot``; a skipped run leaves the comparison marked skipped."""
+    missing = [n for n in (exapted, scratch) if n not in per_run_summary]
+    if missing:
+        return {"skipped": f"runs not available: {missing}"}
+    u_exapted = per_run_summary[exapted]["final"]["u_detail_eot"]
+    u_scratch = per_run_summary[scratch]["final"]["u_detail_eot"]
+    return {
+        "exapted_u_detail_eot": u_exapted,
+        "from_scratch_u_detail_eot": u_scratch,
+        "delta_u_detail_eot": (u_exapted - u_scratch),
+    }
+
+
 def _canonicalize_for_renderer(genome: Genome) -> Genome:
     """Merge duplicate enabled (in_id, out_id) edges additively to match CPPNRenderer and LayerizedCPPN."""
     g = genome.clone()
@@ -455,15 +520,21 @@ def run_budget_matched_controls(
     if args.control_specs:
         wanted = set(args.control_specs)
         specs = [s for s in specs if s.run_name in wanted]
+
+    ckpt_meta = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    upstream_pop = int(((ckpt_meta.get("config") or {}).get("evolution") or {}).get("pop_size", 0))
+    specs, skipped_specs = partition_specs_by_archive(specs, archive_niches(ckpt_meta))
+    del ckpt_meta
+    _report_skipped(skipped_specs, "[budget-matched]")
     if not specs:
-        raise ValueError("no exaptation specs selected for --budget-matched-controls")
+        raise ValueError(
+            "no exaptation specs selected for --budget-matched-controls"
+            + (f" (skipped for missing source niches: {[r['run_name'] for r in skipped_specs]})" if skipped_specs else "")
+        )
 
     out_dir: Path = args.output_dir / "budget_matched"
     runs_dir = out_dir / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_meta = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
-    upstream_pop = int(((ckpt_meta.get("config") or {}).get("evolution") or {}).get("pop_size", 0))
-    del ckpt_meta
     ckpt_sha = file_sha256(args.checkpoint)
 
     text_cache = CLIPTextEncoderCache(model_name="openai/clip-vit-base-patch16", device=device)
@@ -594,6 +665,7 @@ def run_budget_matched_controls(
         "pop_size": int(args.pop_size),
         "budget_rule": "control gens = burst gens + ceil(upstream evals / pop); upstream evals = (stone gen + 1) * upstream pop",
         "rows": rows,
+        "skipped_specs": skipped_specs,
         "per_spec": per_spec,
         "pooled_over_specs_by_seed": paired_comparison(pooled_t, pooled_c, higher_is_better=True),
     }
@@ -667,10 +739,13 @@ def main() -> None:
 
     # Load CPPN config from source checkpoint if available (preserves color_mode / activation_preset / radial_scale)
     ckpt_cppn_cfg = CPPNConfig(render_size=args.render_size, color_mode="hsv")
+    upstream_niches: dict[str, Any] | None = None
     if args.checkpoint.exists():
         ckpt_meta = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
         if isinstance(ckpt_meta, dict) and isinstance(ckpt_meta.get("config"), dict):
             ckpt_cppn_cfg = _cppn_cfg_from_dict(ckpt_meta["config"], render_size=args.render_size)
+        niches = archive_niches(ckpt_meta)
+        upstream_niches = {k: bool(v) for k, v in niches.items()} if niches is not None else None
         del ckpt_meta
 
     # Load shared MultiBackboneEncoder (DINOv2-small + CLIP ViT-B/16) ONCE
@@ -685,13 +760,17 @@ def main() -> None:
         run_budget_matched_controls(args, encoder, device, ckpt_cppn_cfg)
         return
 
+    # Specs whose source niche is absent from the upstream archive are skipped (never substituted).
+    active_specs, skipped_specs = partition_specs_by_archive(BURST_SPECS, upstream_niches)
+    _report_skipped(skipped_specs, "[Phase 11]")
+
     # Determine which bursts actually need to run before instantiating CLIP text critics
     specs_to_run = (
         []
         if args.eval_only
         else [
             s
-            for s in BURST_SPECS
+            for s in active_specs
             if args.no_resume or not (bursts_dir / f"{s.run_name}.pt").exists()
         ]
     )
@@ -719,7 +798,7 @@ def main() -> None:
     log_gens = {0, max(0, args.generations // 3 - 1), max(0, (2 * args.generations) // 3 - 1), max(0, args.generations - 1)}
     burst_cfg_fields = {f.name for f in dataclasses.fields(ExaptationBurstConfig)}
 
-    for idx, spec in enumerate(BURST_SPECS, start=1):
+    for idx, spec in enumerate(active_specs, start=1):
         save_pt = bursts_dir / f"{spec.run_name}.pt"
         fp_path = bursts_dir / f"{spec.run_name}.fp.json"
         import hashlib as _hashlib
@@ -748,7 +827,7 @@ def main() -> None:
             except Exception:
                 fp_ok = False
         if save_pt.exists() and (args.eval_only or (not args.no_resume and fp_ok)):
-            print(f"[{idx}/{len(BURST_SPECS)}] Loading cached burst: {spec.run_name} ({save_pt})", flush=True)
+            print(f"[{idx}/{len(active_specs)}] Loading cached burst: {spec.run_name} ({save_pt})", flush=True)
             res: ExaptationBurstResult = torch.load(save_pt, map_location="cpu", weights_only=False)
             results.append((spec, res))
             continue
@@ -758,7 +837,7 @@ def main() -> None:
         if spec.source_concept is not None:
             stone, meta = load_niche_stepping_stone(args.checkpoint, spec.source_concept, rank=0)
             print(
-                f"\n[{idx}/{len(BURST_SPECS)}] Starting Exaptation Burst: {spec.run_name} "
+                f"\n[{idx}/{len(active_specs)}] Starting Exaptation Burst: {spec.run_name} "
                 f"({spec.source_concept} -> {spec.target_concept} | Gen {meta.get('generation')} "
                 f"N={len(stone.nodes)} E={len(stone.enabled_connections())} D={stone.max_depth})",
                 flush=True,
@@ -766,7 +845,7 @@ def main() -> None:
         else:
             stone = None
             print(
-                f"\n[{idx}/{len(BURST_SPECS)}] Starting Gen-0 From-Scratch Control: {spec.run_name} "
+                f"\n[{idx}/{len(active_specs)}] Starting Gen-0 From-Scratch Control: {spec.run_name} "
                 f"(target={spec.target_concept})",
                 flush=True,
             )
@@ -983,25 +1062,15 @@ def main() -> None:
             "ufr_after_from_scratch": summarize_ufr_audits(ufr_after_scratch),
         },
         "matched_comparisons": {
-            "skull": {
-                "exapted_u_detail_eot": per_run_summary["skull_exapted"]["final"]["u_detail_eot"],
-                "from_scratch_u_detail_eot": per_run_summary["from_scratch_skull"]["final"]["u_detail_eot"],
-                "delta_u_detail_eot": (
-                    per_run_summary["skull_exapted"]["final"]["u_detail_eot"]
-                    - per_run_summary["from_scratch_skull"]["final"]["u_detail_eot"]
-                ),
-            },
-            "butterfly": {
-                "exapted_u_detail_eot": per_run_summary["butterfly"]["final"]["u_detail_eot"],
-                "from_scratch_u_detail_eot": per_run_summary["from_scratch_butterfly"]["final"]["u_detail_eot"],
-                "delta_u_detail_eot": (
-                    per_run_summary["butterfly"]["final"]["u_detail_eot"]
-                    - per_run_summary["from_scratch_butterfly"]["final"]["u_detail_eot"]
-                ),
-            },
+            label: _matched_comparison(per_run_summary, exapted, scratch)
+            for label, exapted, scratch in (
+                ("skull", "skull_exapted", "from_scratch_skull"),
+                ("butterfly", "butterfly", "from_scratch_butterfly"),
+            )
         },
         "gifs": gif_records,
         "runs": per_run_summary,
+        "skipped_specs": skipped_specs,
     }
 
     summary_path = out_dir / "summary.json"
