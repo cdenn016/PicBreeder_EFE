@@ -1822,7 +1822,8 @@ def main() -> None:
         yaml_out = cfg.get("experiment", {}).get("output_dir")
         if yaml_out:
             p_out = Path(str(yaml_out))
-            out_dir = p_out if p_out.is_absolute() else (PKG_ROOT / p_out)
+            # YAML paths are repository-relative (llm_efe_picbreeder/outputs/...), as in phases 2 to 7.
+            out_dir = p_out if p_out.is_absolute() else (REPO_ROOT / p_out)
         else:
             out_dir = DEFAULT_OUT_DIR
     out_dir.mkdir(parents=True, exist_ok=True)

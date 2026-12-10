@@ -86,34 +86,31 @@ regimes:
   - no_bald_pragmatic_only
   - random_madlibs_null
 
-# 1 paired target concept per seed for Arm 3 (fixed_single_concept), chosen from
-# the 256-concept curated bank (clean, distinct, domain-diverse semantic concepts):
-#   seed 42   -> idx 7   (sae 731:  sight / visible / viewing)
-#   seed 137  -> idx 54  (sae 3394: tunnels / subterranean / caver)
-#   seed 256  -> idx 170 (sae 1455: barriers / obstacles / barrier)
-#   seed 512  -> idx 29  (sae 1489: technologies / technology / breakthroughs)
-#   seed 1024 -> idx 110 (sae 10231: foreshadow / symbolize / symbolism)
-fixed_single_concept_targets:
-  42: 7
-  137: 54
-  256: 170
-  512: 29
-  1024: 110
+# 1 paired target concept per seed for Arm 3 (fixed_single_concept), keyed by SAE feature id.
+# The run script looks each id up in the Phase 0 concept bank, so the target does not depend on the
+# bank's order (a Phase 0 rebuild keeps the same 256 features but may reorder them). The five original
+# targets were chosen by hand from the 2026-12-06 bank (positions 7, 54, 170, 29, 110 there):
+#   seed 42   -> sae 731   (sight / visible / viewing)
+#   seed 137  -> sae 3394  (tunnels / subterranean / caver)
+#   seed 256  -> sae 1455  (barriers / obstacles / barrier)
+#   seed 512  -> sae 1489  (technologies / technology / breakthroughs)
+#   seed 1024 -> sae 10231 (foreshadow / symbolize / symbolism)
+fixed_single_concept_target_sae_ids:
+  42: 731
+  137: 3394
+  256: 1455
+  512: 1489
+  1024: 10231
   # Seeds 2048, 3141, 4096, 5555 and 7777 (stage 2 decision, 2026-12-09): drawn uniformly without
-  # replacement from the curated-bank indices 0..255 not used above, with
-  # numpy.random.default_rng(20261209), one per seed in increasing seed order. Reproduce (and, after
-  # the Phase 0 rebuild, re-check the labels) with llm_efe_picbreeder/scripts/draw_phase3_targets.py --check.
-  # Labels in the Phase 0 artifact of 2026-12-06 (rebuilt in the re-runs; same indices if N stays 256):
-  #   seed 2048 -> idx 33  (sae 2306:  campus / Campus)
-  #   seed 3141 -> idx 191 (sae 6730:  indie / anarchist / Kickstarter)
-  #   seed 4096 -> idx 4   (sae 1152:  dwellers / breezes / dwelling)
-  #   seed 5555 -> idx 68  (sae 10939: Dublin / Irish / Ireland)
-  #   seed 7777 -> idx 190 (sae 2225:  affected / Affected)
-  2048: 33
-  3141: 191
-  4096: 4
-  5555: 68
-  7777: 190
+  # replacement from the positions 0..255 of the 2026-12-06 bank not used above, with
+  # numpy.random.default_rng(20261209), one per seed in increasing seed order, and recorded here as the
+  # SAE ids at those positions (33, 191, 4, 68, 190). Reproduce with
+  # llm_efe_picbreeder/scripts/draw_phase3_targets.py --check --pt <the 2026-12-06 whitening_and_concepts.pt>.
+  2048: 2306    # campus / Campus
+  3141: 6730    # indie / anarchist / Kickstarter
+  4096: 1152    # dwellers / breezes / dwelling
+  5555: 10939   # Dublin / Irish / Ireland
+  7777: 2225    # affected / Affected
 
 naive_zscore_corpus:
   n_ref: 1024

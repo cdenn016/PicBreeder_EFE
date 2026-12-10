@@ -24,6 +24,6 @@ These decisions settle the category (iii) rows of `docs/p3-protocol-differences.
 Cross-paper decisions:
 
 - **Twin parity.** Papers 1 and 2 both exclude a port whose twin misses parity (R^2 at least 0.99 and PSNR at least 38 dB) from forgetting and novel-map comparisons, and report the excluded count. Paper 1 currently keeps and flags such twins and must be changed.
-- **Phase 3 ten-seed targets.** The five new `fixed_single_concept_targets` are drawn uniformly from concept-bank entries not already used, with a fixed recorded seed.
+- **Phase 3 ten-seed targets.** The five new `fixed_single_concept_targets` are drawn uniformly from concept-bank entries not already used, with a fixed recorded seed. Addendum, 2026-12-10: the targets are now keyed by SAE feature id (`fixed_single_concept_target_sae_ids`), because the Phase 0 rebuild in the re-run kept the same 256 features but reordered 156 of them, so the position-keyed targets of seeds 137, 256 and 1024 pointed at features nobody chose. The feature ids are those at the recorded positions of the 2026-12-06 bank; the first Phase 3 re-run attempt, which used positions, is discarded.
 
 Twin training targets were raised to 40 dB (from 30 and 35 dB) so that the 38 dB parity bar is reachable; historical exact-topology sparse twins reached about 31 to 34 dB, so many sparse-twin comparisons may still be excluded.

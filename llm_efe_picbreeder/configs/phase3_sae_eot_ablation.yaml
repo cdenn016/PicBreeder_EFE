@@ -84,19 +84,21 @@ regimes:
   - no_bald_pragmatic_only
   - random_madlibs_null
 
-# 1 paired target concept per seed for Arm 3 (fixed_single_concept), chosen from
-# the 256-concept curated bank (clean, distinct, domain-diverse semantic concepts):
-#   seed 42   -> idx 7   (sae 731:  sight / visible / viewing)
-#   seed 137  -> idx 54  (sae 3394: tunnels / subterranean / caver)
-#   seed 256  -> idx 170 (sae 1455: barriers / obstacles / barrier)
-#   seed 512  -> idx 29  (sae 1489: technologies / technology / breakthroughs)
-#   seed 1024 -> idx 110 (sae 10231: foreshadow / symbolize / symbolism)
-fixed_single_concept_targets:
-  42: 7
-  137: 54
-  256: 170
-  512: 29
-  1024: 110
+# 1 paired target concept per seed for Arm 3 (fixed_single_concept), keyed by SAE feature id.
+# The run script looks each id up in the Phase 0 concept bank, so the target does not depend on the
+# bank's order (a Phase 0 rebuild keeps the same 256 features but may reorder them). The five original
+# targets were chosen by hand from the 2026-12-06 bank (positions 7, 54, 170, 29, 110 there):
+#   seed 42   -> sae 731   (sight / visible / viewing)
+#   seed 137  -> sae 3394  (tunnels / subterranean / caver)
+#   seed 256  -> sae 1455  (barriers / obstacles / barrier)
+#   seed 512  -> sae 1489  (technologies / technology / breakthroughs)
+#   seed 1024 -> sae 10231 (foreshadow / symbolize / symbolism)
+fixed_single_concept_target_sae_ids:
+  42: 731
+  137: 3394
+  256: 1455
+  512: 1489
+  1024: 10231
 
 naive_zscore_corpus:
   n_ref: 1024
