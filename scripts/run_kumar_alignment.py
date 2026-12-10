@@ -108,6 +108,8 @@ HERO_CHECKPOINTS: dict[int, tuple[Path, str]] = {
     256: (ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256", MATCHED_CKPT_NAME),
 }
 DEFAULT_SEEDS: list[int] = [42, 137, 256]
+# Hero runs of seeds outside the table; ``--ufr-runs-dir`` replaces it (and the table's 137 and 256 rows).
+UFR_RUNS_DIR: Path = ROOT / "outputs" / "ufr_forgetting" / "runs"
 # Seeds of the current run; ``main`` replaces the contents from ``--seeds`` / ``--seed-preset``.
 SEEDS: list[int] = list(DEFAULT_SEEDS)
 # Twins that must all reach parity for a seed's novel-map and forgetting values to be used.
@@ -171,7 +173,7 @@ def hero_checkpoint_location(seed: int) -> tuple[Path, str]:
     """``(run_dir, ckpt_name)`` of a seed's hero: the table entry, else the ``run_ufr_forgetting`` run."""
     if int(seed) in HERO_CHECKPOINTS:
         return HERO_CHECKPOINTS[int(seed)]
-    return ROOT / "outputs" / "ufr_forgetting" / "runs" / f"full_rff_blr_hsv_seed{int(seed)}", MATCHED_CKPT_NAME
+    return UFR_RUNS_DIR / f"full_rff_blr_hsv_seed{int(seed)}", MATCHED_CKPT_NAME
 
 
 def load_hero_checkpoint(
@@ -959,7 +961,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=list(DEFAULT_WIDE_FACTORS),
         help="Hidden-width multipliers of the wide ReLU twins (default: 2 4).",
     )
+    parser.add_argument("--output-dir", type=str, default="outputs/kumar_alignment", help="Repo-relative output folder.")
+    parser.add_argument("--ufr-runs-dir", type=str, default=None,
+                        help="Repo-relative run_ufr_forgetting.py runs folder for every seed but 42 (default: outputs/ufr_forgetting/runs).")
     return parser
+
+
+def _use_ufr_runs_dir(rel_dir: str | None) -> None:
+    """Point every hero but seed 42 at ``rel_dir`` (also the process-pool initializer, so workers agree)."""
+    global UFR_RUNS_DIR
+    if rel_dir is None:
+        return
+    UFR_RUNS_DIR = ROOT / rel_dir
+    for s in [s for s in HERO_CHECKPOINTS if s != 42]:
+        del HERO_CHECKPOINTS[s]
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -967,10 +982,11 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     SEEDS[:] = resolve_seeds(args.seeds, args.seed_preset, DEFAULT_SEEDS)
     fig_seed = 42 if 42 in SEEDS else SEEDS[0]
+    _use_ufr_runs_dir(args.ufr_runs_dir)
 
     t_start = time.perf_counter()
     device = resolve_device(args.device)
-    out_dir = ROOT / "outputs" / "kumar_alignment"
+    out_dir = ROOT / args.output_dir
     models_dir = out_dir / "models"
     out_dir.mkdir(parents=True, exist_ok=True)
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -1006,7 +1022,9 @@ def main(argv: list[str] | None = None) -> None:
                 flush=True,
             )
     else:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=effective_workers) as pool:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=effective_workers, initializer=_use_ufr_runs_dir, initargs=(args.ufr_runs_dir,)
+        ) as pool:
             futures = [pool.submit(_train_worker, job) for job in jobs]
             for fut in concurrent.futures.as_completed(futures):
                 sd, kind, info = fut.result()

@@ -20,6 +20,16 @@ Executes the full Table 1 / Hypothesis H4 benchmark from ``00_MASTER_RESEARCH_PL
    10k bootstrap 95% CI), publication figures (``track1_ufr_showdown.png`` &
    ``track1_forgetting_flip.png``), ``summary.json``, ``summary.csv``, and
    ``PHASE1_TRACK1_REPORT.md`` with strictly repo-relative POSIX paths (zero privacy leaks!).
+
+Verdict: the printed and reported H4 status comes from the registered H4 row (plan line 320), scored
+per teacher by :func:`llm_efe_picbreeder.diagnostics.h4_gates.score_h4_gates` and stored as
+``h4_registered_gates``. It is NO-GO whenever a registered refutation clause fires for an LLM+SAE
+teacher, GO only when every confirmation clause passes, PARTIAL otherwise. The gates read the stage 2
+per-seed values, in which the novel-map fraction, the Adam compatible and incompatible forgetting
+(sparse DAG, dense SGD twin, dense UFR+X) and the in-mask adaptation ratios are parity-filtered
+(a port enters only when both its SGD and ReLU twins reach ``R^2 >= 0.99`` and PSNR ``>= 38 dB``),
+while PCA symmetry energy, ``Fact(r)`` and active sweep jitter use every port. The older per-teacher
+``gates`` block is kept and reported as legacy gates.
 """
 
 from __future__ import annotations
@@ -73,6 +83,7 @@ from llm_efe_picbreeder.diagnostics.stage2_controls import (
     render_matched_adaptation_markdown,
     summarize_port_parity,
 )
+from llm_efe_picbreeder.diagnostics.h4_gates import combine_h4_verdicts, score_h4_gates
 from llm_efe_picbreeder.substrates.track1_circuit.algo_symbol_circuit import (
     AlgoSymmetryPermutations,
     build_algo_symbol_dataset,
@@ -314,6 +325,12 @@ def _stage2_metric_specs() -> list[tuple[str, bool, bool, Any]]:
             lambda a, k: a["maps_efe" if k == "evolved" else _TWIN_MAPS[k]]["pca_active_sym_energy"],
         ),
         ("active_fact_r", True, False, lambda a, k: a["sweeps_efe" if k == "evolved" else _TWIN_SWEEPS[k]]["active_fact_r"]),
+        (
+            "active_mid_sweep_jitter",
+            False,
+            False,
+            lambda a, k: a["sweeps_efe" if k == "evolved" else _TWIN_SWEEPS[k]].get("active_mid_sweep_jitter"),
+        ),
         (
             "valid_fact_fraction",
             True,
@@ -845,6 +862,16 @@ def run_benchmark_for_dataset(
             "incompat_adam_sgdtwin_mean_sd": list(_sample_mean_sd(_col(recs, "incompat_adam_sgdtwin_mse"))),
         }
 
+    # Registered H4 row (plan line 320) scored as written, on the stage 2 per-seed values: novel-map,
+    # forgetting and adaptation metrics parity-filtered, PCA / Fact(r) / sweep jitter over every port.
+    stage2_block = _build_stage2_track1(per_seed_records, seeds, audit_cfg)
+    h4_registered = score_h4_gates(
+        stage2_block["seed_metric_values"],
+        [int(s) for s in seeds],
+        max_layerize_diff=float(max(all_max_diffs)) if all_max_diffs else None,
+        layerize_atol=float(audit_cfg.get("layerize_atol", 1e-5)),
+    )
+
     return {
         "teacher_name": dataset.teacher_name,
         "model_id": dataset.model_id,
@@ -900,7 +927,8 @@ def run_benchmark_for_dataset(
         },
         "arm_summary": arm_evo_summary,
         "paired_stats": stats,
-        "stage2_controls": _build_stage2_track1(per_seed_records, seeds, audit_cfg),
+        "stage2_controls": stage2_block,
+        "h4_registered_gates": h4_registered,
         "wall_time_s": round(time.perf_counter() - t_start, 2),
         # Keep compact per-seed summary (drop giant nested elite dicts from top-level summary if needed,
         # or keep clean scalar seed summaries so summary.json stays readable & <250 KB!)
@@ -1351,7 +1379,7 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
         pca_st = ps["casc_efe_vs_sgd_pca_sym"]
         fac_st = ps["casc_efe_vs_sgd_fact_r"]
         jit_st = ps["casc_efe_vs_sgd_jitter"]
-        g_ok = "GO" if td["gates"]["all_core_h4_gates_pass"] else "PARTIAL/NO-GO"
+        g_ok = td["h4_registered_gates"]["verdict"]  # registered H4 row, not the legacy gates
         lines.append(
             f"| `{t_key}` | `{td['num_ports_audited']}` (`{td['max_layerize_diff_all_ports']:.2e}`) "
             f"| `{tp['sgd_r2_mean']:.4f}` / `{tp['sgd_psnr_mean']:.1f} dB` "
@@ -1635,18 +1663,33 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
 
 
 def _build_h4_verdict(results: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    llm_teachers = [k for k in results if k != "algo_mod_p17"]
-    all_pass = all(results[k]["gates"]["all_core_h4_gates_pass"] for k in results)
-    llm_pass = all(results[k]["gates"]["all_core_h4_gates_pass"] for k in llm_teachers) if llm_teachers else all_pass
+    """Overall H4 verdict from the registered gates (``h4_registered_gates``) of every LLM teacher.
+
+    The status is the registered verdict combined over the LLM+SAE teachers (the algorithmic
+    companion ``algo_mod_p17`` is reported, not gated): NO-GO when any registered refutation clause
+    fires for any LLM teacher, GO only when every confirmation clause passes for all of them, PARTIAL
+    otherwise. The script's older per-teacher gates stay in the details as ``legacy gates``.
+    """
+    llm_teachers = [k for k in results if k != "algo_mod_p17"] or list(results)
+    registered = {k: results[k]["h4_registered_gates"]["verdict"] for k in llm_teachers}
+    overall = combine_h4_verdicts(registered)
 
     details: list[str] = []
+    for t_key, td in results.items():
+        reg = td["h4_registered_gates"]
+        clause_txt = "; ".join(f"`{c['id']}`={c['status']}" for c in reg["clauses"])
+        details.append(
+            f"`{t_key}` registered H4 gates ({'gated' if t_key in llm_teachers else 'companion, not gated'}): "
+            f"**{reg['verdict']}** (fired refutations {reg['fired_refutations'] or '-'}, failed confirmations "
+            f"{reg['failed_confirmations'] or '-'}, undetermined {reg['undetermined'] or '-'}). Clauses: {clause_txt}."
+        )
     for t_key, td in results.items():
         g = td["gates"]
         ps = td["paired_stats"]
         dd = td["double_dissociation_summary"]
         n_s = len(td["seeds"])
         details.append(
-            f"`{t_key}`: lossless=`{g['lossless_ports_le_1e5']}` (max|Δ|=`{td['max_layerize_diff_all_ports']:.2e}`), "
+            f"`{t_key}` legacy gates: lossless=`{g['lossless_ports_le_1e5']}` (max|Δ|=`{td['max_layerize_diff_all_ports']:.2e}`), "
             f"SGD parity=`{g['dense_sgd_twin_parity']}` (R²=`{td['twin_parity_summary']['sgd_r2_mean']:.4f}`, "
             f"PSNR=`{td['twin_parity_summary']['sgd_psnr_mean']:.1f} dB`), "
             f"novel=`{g['novel_maps_ge_2_5x_and_4of5']}` (`{ps['casc_efe_vs_sgd_novel_frac']['ratio_b_over_a']:.2f}x`, `{ps['casc_efe_vs_sgd_novel_frac']['a_wins']}/{n_s}`), "
@@ -1657,23 +1700,21 @@ def _build_h4_verdict(results: dict[str, dict[str, Any]]) -> dict[str, Any]:
             f"compat_adapt=`{dd['compat_adam_sparse_adapt_ratio_mean']:.3f}` vs incompat_adapt=`{dd['incompat_adam_sparse_adapt_ratio_mean']:.3f}`)."
         )
 
-    if all_pass:
-        status = "GO (HYPOTHESIS H4 CONFIRMED)"
-        headline = (
-            "All mandatory Phase 1 / Hypothesis H4 weight-space FER->UFR gates passed across every tested frozen teacher and algorithmic companion."
-        )
-    elif llm_pass:
-        status = "CONDITIONAL GO (LLM TEACHERS CONFIRMED; ALGO SUB-GATE NOTED)"
-        headline = (
-            "All core H4 gates passed on the real frozen LLM+SAE teachers; see details for algorithmic companion nuance."
-        )
+    if overall == "NO-GO":
+        fired = {k: results[k]["h4_registered_gates"]["fired_refutations"] for k in llm_teachers
+                 if results[k]["h4_registered_gates"]["fired_refutations"]}
+        status = "NO-GO (REGISTERED H4 REFUTATION CLAUSE FIRED)"
+        headline = f"A registered H4 refutation clause fired: {fired}."
+    elif overall == "GO":
+        status = "GO (REGISTERED H4 GATES PASSED)"
+        headline = "Every registered H4 confirmation clause passed and no refutation clause fired on every LLM+SAE teacher."
     else:
-        status = "PARTIAL / REVIEW REQUIRED"
-        headline = (
-            "One or more strict H4 Go/No-Go sub-gates missed threshold; inspect exact per-teacher diagnostics below before proceeding."
-        )
+        status = "PARTIAL (REGISTERED H4 GATES NOT ALL MET)"
+        headline = ("No registered H4 refutation clause fired, but at least one confirmation clause failed or could not be "
+                    "evaluated; see the per-teacher clauses below.")
 
-    return {"status": status, "headline": headline, "details": details}
+    return {"status": status, "headline": headline, "details": details, "registered_verdict": overall,
+            "registered_by_teacher": registered}
 
 
 def _load_or_extract_teacher(
