@@ -1805,7 +1805,7 @@ def write_phase6_report(
         f"**Frozen Teacher:** `google/gemma-3-1b-pt` (`L17`, Trunc 18L, BF16, 6 physical CPU threads) + `google/gemma-scope-2-1b-pt` (`16k` JumpReLU, `apply_b_dec_to_input=False`)  ",
         f"**Read-Only Phase-0 Artifact:** `llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt`  ",
         f"**Concept Bank Filtering (in-script):** `{b_info['raw_pos_concepts']} -> {b_info['filtered_pos_concepts']}` semantic concepts (`{b_info['dropped_count']}` BPE suffix/fragment features filtered; `12` SAE negative controls retained)  ",
-        f"**Matched Seeds:** `[42, 137, 256, 512, 1024]` (`ddof=1` across seeds; `ddof=0` inside `u_EoT^sd`)  ",
+        f"**Matched Seeds:** `{sorted({int(x) for a_s in summary['arms'].values() for x in a_s.get('seeds', [])})}` (`ddof=1` across seeds; `ddof=0` inside `u_EoT^sd`)  ",
         f"**Total Wall-Clock Time:** `{summary['total_wall_time_s']:.1f} s` (`{summary['total_wall_time_s'] / 60.0:.2f} min`)  ",
         f"**Phase 6 Go / No-Go Verdict:** **`{go['verdict']}`**",
         "",

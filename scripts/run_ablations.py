@@ -91,6 +91,8 @@ from efe_picbreeder.diagnostics import (
 from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
 from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder, PixelEncoder
 from efe_picbreeder.engine import EvolutionRunner
+from efe_picbreeder.provenance import build_provenance, write_provenance
+from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds
 from efe_picbreeder.stats import paired_t_interval, sign_flip_pvalues
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -103,12 +105,26 @@ REGIMES: list[tuple[str, str, str]] = [
     ("full_rff_blr", "configs/default_rff_dinov2.yaml", "Full Model: Exact RFF-BLR"),
 ]
 
+# Stage 2 control regimes. They are never part of the default run; select them with ``--regimes``.
+EXTRA_REGIMES: list[tuple[str, str, str]] = [
+    (
+        "baseline_b_asal_knn_jitter",
+        "configs/baseline_b_asal_knn_jitter.yaml",
+        "Baseline B-jit: ASAL k-NN / Jitter Term",
+    ),
+    ("full_exact_gp", "configs/exact_gp_dinov2.yaml", "Full Model: Exact-Kernel GP"),
+]
+ALL_REGIMES: list[tuple[str, str, str]] = REGIMES + EXTRA_REGIMES
+DEFAULT_SEEDS: list[int] = [42, 137, 256, 512, 1024]
+
 SHORT_LABELS: dict[str, str] = {
     "baseline_a_pixel_surprisal": "Baseline A\nPixel Surp.",
     "baseline_b_asal_knn": "Baseline B\nASAL k-NN",
     "baseline_c_no_replay": "Baseline C\nRND No Rep.",
     "full_ensemble_replay": "Full RND\n+ Replay",
     "full_rff_blr": "Full Exact\nRFF-BLR",
+    "baseline_b_asal_knn_jitter": "Baseline B-jit\nk-NN / Jitter",
+    "full_exact_gp": "Full Exact\nKernel GP",
 }
 
 REGIME_COLORS: dict[str, str] = {
@@ -117,6 +133,8 @@ REGIME_COLORS: dict[str, str] = {
     "baseline_c_no_replay": "#dc2626",        # crimson red
     "full_ensemble_replay": "#2563eb",        # royal blue
     "full_rff_blr": "#059669",                # emerald green
+    "baseline_b_asal_knn_jitter": "#92400e",  # dark amber
+    "full_exact_gp": "#7c3aed",               # violet
 }
 
 LOWER_IS_BETTER_METRICS: set[str] = {
@@ -135,6 +153,10 @@ PAIRED_COMPARISONS: list[tuple[str, str, str]] = [
     ("full_rff_blr_vs_baseline_c", "full_rff_blr", "baseline_c_no_replay"),
     ("full_rff_blr_vs_full_ensemble", "full_rff_blr", "full_ensemble_replay"),
     ("full_ensemble_vs_baseline_c", "full_ensemble_replay", "baseline_c_no_replay"),
+    # Stage 2 controls; skipped when either regime was not run.
+    ("full_rff_blr_vs_baseline_b_jitter", "full_rff_blr", "baseline_b_asal_knn_jitter"),
+    ("baseline_b_jitter_vs_baseline_b", "baseline_b_asal_knn_jitter", "baseline_b_asal_knn"),
+    ("full_rff_blr_vs_full_exact_gp", "full_rff_blr", "full_exact_gp"),
 ]
 
 
@@ -800,8 +822,15 @@ def run_ablations(
     num_threads: int | None = 3,
     cpu_bf16: bool = True,
     regime_filter: list[str] | None = None,
+    rank_fidelity_interval: int = 0,
 ) -> dict[str, Any]:
-    """Run controlled ablations across ``seeds`` and produce full evaluation artifacts."""
+    """Run controlled ablations across ``seeds`` and produce full evaluation artifacts.
+
+    ``regime_filter`` selects from :data:`ALL_REGIMES`; without it only :data:`REGIMES` run.
+    ``rank_fidelity_interval > 0`` attaches the RFF-versus-exact-GP probe to every run (see
+    :class:`efe_picbreeder.diagnostics.rank_fidelity.RankFidelityProbe`); its per-generation values
+    land in ``metrics.jsonl`` and their run means in the evaluation summary.
+    """
     active_threads = _configure_torch_threads(num_threads)
     device = resolve_device(device_str)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -809,7 +838,7 @@ def run_ablations(
     figures_dir.mkdir(parents=True, exist_ok=True)
 
     active_regimes = (
-        [r for r in REGIMES if r[0] in set(regime_filter)]
+        [r for r in ALL_REGIMES if r[0] in set(regime_filter)]
         if regime_filter
         else list(REGIMES)
     )
@@ -883,6 +912,7 @@ def run_ablations(
                         "seed": int(seed),
                         "generations": int(generations),
                         "config": cfg.to_dict(),
+                        **({"rank_fidelity_interval": int(rank_fidelity_interval)} if rank_fidelity_interval > 0 else {}),
                     },
                     sort_keys=True,
                 ).encode("utf-8")
@@ -936,7 +966,9 @@ def run_ablations(
                 )
                 t_run0 = time.perf_counter()
                 enc = shared_pixel if cfg.encoder.backend == "pixel" else shared_dinov2
-                runner = EvolutionRunner(cfg, encoder=enc, run_dir=run_dir)
+                runner = EvolutionRunner(
+                    cfg, encoder=enc, run_dir=run_dir, rank_fidelity_interval=rank_fidelity_interval
+                )
 
                 genome_store: dict[int, tuple[int, Genome]] = {}
                 milestone_snaps: list[tuple[int, torch.Tensor, dict[str, Any]]] = []
@@ -1143,6 +1175,18 @@ def run_ablations(
             )
             eval_metrics["unique_archived_genomes"] = _count_unique_archived_genomes(lineage_path)
             eval_metrics["wall_time_s"] = float(final_rec.get("wall_time_s", 0.0))
+            if rank_fidelity_interval > 0:
+                for rk in (
+                    "rankfid_spearman_bald",
+                    "rankfid_spearman_epistemic",
+                    "rankfid_jitter_share_rff",
+                    "rankfid_jitter_share_exact",
+                    "rankfid_mean_epi_ratio_rff_over_exact",
+                ):
+                    rvals = [float(m[rk]) for m in metrics_hist if rk in m and np.isfinite(float(m[rk]))]
+                    eval_metrics[f"{rk}_run_mean"] = float(np.mean(rvals)) if rvals else float("nan")
+                    late = [float(m[rk]) for m in metrics_hist[len(metrics_hist) // 2 :] if rk in m and np.isfinite(float(m[rk]))]
+                    eval_metrics[f"{rk}_late_mean"] = float(np.mean(late)) if late else float("nan")
 
             per_regime_eval[regime_name].append(eval_metrics)
             run_row = {
@@ -1256,6 +1300,21 @@ def run_ablations(
     }
 
     summary_json_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    write_provenance(
+        summary_json_path,
+        build_provenance(
+            {
+                "script": "run_ablations",
+                "regimes": [r[0] for r in active_regimes],
+                "regime_configs": {
+                    r[0]: load_config(REPO_ROOT / r[1]).to_dict() for r in active_regimes
+                },
+                "budget": {k: v for k, v in summary["budget"].items() if "wall_time" not in k},
+                "rank_fidelity_interval": int(rank_fidelity_interval),
+            },
+            repo_root=REPO_ROOT,
+        ),
+    )
 
     fieldnames = ["regime", "label", "seed", "run_dir"] + metric_keys
     with csv_path.open("w", newline="", encoding="utf-8") as f:
@@ -1274,7 +1333,14 @@ def run_ablations(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Phase 4 controlled ablations for EFE-Picbreeder.")
-    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 137, 256, 512, 1024])
+    parser.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
+    add_seed_preset_argument(parser)
+    parser.add_argument(
+        "--rank-fidelity-interval",
+        type=int,
+        default=0,
+        help="Every k generations, log Spearman(BALD_RFF, BALD_exactGP) and the jitter share of the score (0 = off).",
+    )
     parser.add_argument("--pop-size", type=int, default=48)
     parser.add_argument("--num-parents", type=int, default=12)
     parser.add_argument("--generations", type=int, default=200)
@@ -1290,16 +1356,20 @@ def main() -> None:
         type=str,
         nargs="+",
         default=None,
-        help="Optional subset of regime names to run.",
+        help=(
+            "Optional subset of regime names to run. Stage 2 controls (not in the default set): "
+            + ", ".join(r[0] for r in EXTRA_REGIMES)
+        ),
     )
     args = parser.parse_args()
+    seeds = resolve_seeds(args.seeds, args.seed_preset, DEFAULT_SEEDS)
 
     out_path = Path(args.output_dir)
     if not out_path.is_absolute():
         out_path = REPO_ROOT / out_path
 
     run_ablations(
-        seeds=args.seeds,
+        seeds=seeds,
         pop_size=args.pop_size,
         num_parents=args.num_parents,
         generations=args.generations,
@@ -1311,6 +1381,7 @@ def main() -> None:
         num_threads=args.num_threads if args.num_threads > 0 else None,
         cpu_bf16=not args.no_cpu_bf16,
         regime_filter=args.regimes,
+        rank_fidelity_interval=int(args.rank_fidelity_interval),
     )
 
 

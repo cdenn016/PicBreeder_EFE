@@ -436,6 +436,89 @@ def compute_dark_matter_audit(
     return out
 
 
+@torch.no_grad()
+def same_norm_random_directions(dh: torch.Tensor, *, seed: int) -> torch.Tensor:
+    r"""Empirical-null edits: each row replaced by an isotropic random direction of the same norm.
+
+    For row $\Delta h_i$ returns $\lVert \Delta h_i \rVert \, z_i / \lVert z_i \rVert$ with
+    $z_i \sim \mathcal{N}(0, I_d)$ from a fixed-seed generator; zero rows stay zero.
+    Shape ``(N, d_model)`` in, ``(N, d_model)`` float32 out.
+    """
+    dh_f = dh.detach().cpu().float().reshape(-1, int(dh.shape[-1]))
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    z = torch.randn(dh_f.shape, generator=gen, dtype=torch.float32)
+    z = z / torch.linalg.vector_norm(z, dim=-1, keepdim=True).clamp_min(1e-12)
+    return z * torch.linalg.vector_norm(dh_f, dim=-1, keepdim=True)
+
+
+def _scalar_excess(obs: dict[str, Any], null: dict[str, Any]) -> dict[str, Any]:
+    """Observed minus empirical-null value for every finite scalar leaf shared by two audit dicts."""
+    out: dict[str, Any] = {}
+    for k, v in obs.items():
+        if k not in null:
+            continue
+        nv = null[k]
+        if isinstance(v, dict) and isinstance(nv, dict):
+            sub = _scalar_excess(v, nv)
+            if sub:
+                out[k] = sub
+        elif isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(nv, (int, float)) and not isinstance(nv, bool):
+            if math.isfinite(float(v)) and math.isfinite(float(nv)):
+                out[k] = float(v) - float(nv)
+    return out
+
+
+@torch.no_grad()
+def compute_dark_matter_audit_with_empirical_null(
+    sae: PureTorchSAE,
+    recruited_atoms_by_task: Sequence[dict[int, torch.Tensor]],
+    h_by_task: Sequence[torch.Tensor],
+    dh_by_task: Sequence[torch.Tensor],
+    *,
+    m_values: Sequence[int] = (8, 16, 64, 256),
+    max_active_supp_tokens: int = 32,
+    mean_logprob_lift: float | None = None,
+    null_seed: int = 0,
+) -> dict[str, Any]:
+    r"""``compute_dark_matter_audit`` plus a same-norm random-direction empirical null.
+
+    The null audit is the same audit run on ``same_norm_random_directions(dh)`` at the same base
+    activations ``h``, so every reported number (cos/sin$^2$ by $m$, active-support projection, Engels
+    dark-matter ratio factor, reconstruction ratio) has an empirical chance value beside it under
+    ``empirical_random_direction_null`` and the observed-minus-null difference under
+    ``excess_over_empirical_null``. The analytic isotropic null fields are kept as before.
+    """
+    obs = compute_dark_matter_audit(
+        sae,
+        recruited_atoms_by_task,
+        h_by_task,
+        dh_by_task,
+        m_values=m_values,
+        max_active_supp_tokens=max_active_supp_tokens,
+        mean_logprob_lift=mean_logprob_lift,
+    )
+    dh_null = [
+        same_norm_random_directions(dh_t, seed=int(null_seed) * 1009 + t_i).reshape(dh_t.shape)
+        for t_i, dh_t in enumerate(dh_by_task)
+    ]
+    null = compute_dark_matter_audit(
+        sae,
+        recruited_atoms_by_task,
+        h_by_task,
+        dh_null,
+        m_values=m_values,
+        max_active_supp_tokens=max_active_supp_tokens,
+        mean_logprob_lift=None,
+    )
+    null["null_kind"] = "same_norm_isotropic_random_direction"
+    null["null_seed"] = int(null_seed)
+    obs["empirical_random_direction_null"] = null
+    obs["excess_over_empirical_null"] = _scalar_excess(
+        {k: v for k, v in obs.items() if k != "empirical_random_direction_null"}, null
+    )
+    return obs
+
+
 # ---------------------------------------------------------------------------
 # 2. Reusable 2-Pass BF16 Consensus + FP32 lm_head Fallback Guard
 # ---------------------------------------------------------------------------
@@ -1261,6 +1344,35 @@ def _encode_hf_residuals(
     return torch.cat(chunks, dim=0)
 
 
+# Blind fluency pass rule (AUDIT F13, peer review M9). A completion passes iff its auditor NLL, the mean
+# per-token cross-entropy of ``prompt + " " + completion`` under the auditor model (BOS prepended, at most
+# 128 tokens), lies in ``nll_range`` AND the completion's 3-gram repetition rate is at most ``rep3_max``.
+# ``blind_fluency_pass_rate`` is the passing fraction of on-topic completions, per auditor.
+BLIND_FLUENCY_PASS_RULE: dict[str, Any] = {
+    "unit": "one on-topic completion",
+    "nll_text": "prompt + ' ' + completion (prompt tokens included, which dilutes arm differences; audit F13)",
+    "nll_statistic": "mean per-token cross-entropy under the auditor, BOS prepended, max_length 128",
+    "nll_range": [1.0, 6.5],
+    "rep3_max": 0.15,
+    "rep3_statistic": "compute_me_ppl_and_repetition([completion])['mean_rep3'] (completion only)",
+    "rule": "pass iff nll_range[0] <= NLL <= nll_range[1] and rep3 <= rep3_max",
+    "reported_as": "blind_fluency_pass_rate = passing fraction of on-topic completions, per auditor, then averaged over auditors per seed",
+}
+
+
+def split_completion_windows(token_ids: Sequence[int], edges: Sequence[int]) -> list[list[int]]:
+    """Split generated token ids into half-open offset windows ``[edges[j], edges[j+1])``.
+
+    Offset ``j`` is the ``j``-th generated token, predicted from prompt-relative position ``j`` (offset 0
+    is predicted from the last prompt token), which is the offset the ``TokenDecayGate`` uses.
+    """
+    e = [int(x) for x in edges]
+    if len(e) < 2 or any(b <= a for a, b in zip(e[:-1], e[1:])):
+        raise ValueError(f"window edges must be strictly increasing with at least 2 entries, got {e}.")
+    ids = [int(t) for t in token_ids]
+    return [ids[a:b] for a, b in zip(e[:-1], e[1:])]
+
+
 class BlindCrossFamilyEvaluator:
     """Reusable 48-token blind ``Pythia-160M`` & ``GPT-2`` cross-family fluency auditor."""
 
@@ -1365,8 +1477,12 @@ class BlindCrossFamilyEvaluator:
                         / max(1, len(off_comps))
                     )
                     on_nlls = on_nlls_t.tolist()
+                    nll_lo, nll_hi = (float(x) for x in BLIND_FLUENCY_PASS_RULE["nll_range"])
+                    rep3_max = float(BLIND_FLUENCY_PASS_RULE["rep3_max"])
                     flu_ok = [
-                        1.0 if (1.0 <= nl <= 6.5 and compute_me_ppl_and_repetition([txt])["mean_rep3"] <= 0.15) else 0.0
+                        1.0
+                        if (nll_lo <= nl <= nll_hi and compute_me_ppl_and_repetition([txt])["mean_rep3"] <= rep3_max)
+                        else 0.0
                         for nl, txt in zip(on_nlls, on_comps)
                     ]
                     arm_metrics[arm_name] = {
@@ -1382,6 +1498,36 @@ class BlindCrossFamilyEvaluator:
                         "off_exact_text_match": exact_off_match,
                         "blind_fluency_pass_rate": float(sum(flu_ok) / max(1, len(flu_ok))),
                     }
+
+                # Edit persistence (peer review M9): target-concept z-score of each generated-token offset
+                # window scored alone (no prompt) by the same concept probe, so "decay cures looping" can be
+                # separated from "decay switches the edit off" past s0.
+                pw = gen_record.get("persistence_windows")
+                if isinstance(pw, dict) and isinstance(pw.get("arms"), dict):
+                    n_win = len(pw.get("edges", [])) - 1
+
+                    def _window_z(texts_by_prompt: Sequence[Sequence[str]]) -> list[float | None]:
+                        out_z: list[float | None] = []
+                        for j in range(n_win):
+                            pairs = [
+                                (sk, str(tw[j]))
+                                for sk, tw in zip(on_skills, texts_by_prompt)
+                                if j < len(tw) and str(tw[j]).strip()
+                            ]
+                            out_z.append(
+                                float(auditor.audit_elites(pairs, seed=seed).mean_target_zscore) if pairs else None
+                            )
+                        return out_z
+
+                    base_wz = _window_z(pw["arms"]["base"]) if "base" in pw["arms"] else [None] * n_win
+                    for arm_name, win_texts in pw["arms"].items():
+                        if arm_name not in arm_metrics:
+                            continue
+                        wz = _window_z(win_texts)
+                        arm_metrics[arm_name]["persistence_target_zscore_by_window"] = wz
+                        arm_metrics[arm_name]["persistence_z_lift_vs_base_by_window"] = [
+                            (a - b) if (a is not None and b is not None) else None for a, b in zip(wz, base_wz)
+                        ]
 
                 results_by_auditor[aud_key] = {
                     "model_id": model_id,
@@ -1422,16 +1568,20 @@ def assert_clean_report_text(text: str) -> dict[str, int]:
 
 
 __all__ = [
+    "BLIND_FLUENCY_PASS_RULE",
     "BlindCrossFamilyEvaluator",
     "SafeTailEvaluator",
     "assert_clean_report_text",
     "compute_cross_block_coherence",
     "compute_dark_matter_audit",
+    "compute_dark_matter_audit_with_empirical_null",
     "compute_orthogonal_decomposition",
     "exact_wilcoxon_signed_rank",
     "full_paired_comparison",
     "generate_grafted_with_decay",
     "paired_bootstrap_ci",
     "paired_sign_flip_test",
+    "same_norm_random_directions",
+    "split_completion_windows",
     "summarize_seeds",
 ]

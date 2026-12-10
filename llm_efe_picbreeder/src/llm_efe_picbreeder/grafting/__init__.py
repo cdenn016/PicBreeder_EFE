@@ -64,6 +64,22 @@ from llm_efe_picbreeder.grafting.sae_span_graft import (
     port_graft_genome_to_layerized,
     smooth_odd_deadzone,
 )
+from llm_efe_picbreeder.grafting.stage2_controls import (
+    NO_ADAPTER_ARM,
+    FrozenBaseAdapter,
+    ParetoSweepPoint,
+    ValidationEarlyStopper,
+    audit_leakage_beyond_hashes,
+    audit_suite_leakage_beyond_hashes,
+    build_pareto_grid,
+    compare_at_matched_lift,
+    interpolate_at_lift,
+    lift_above_base_block,
+    matched_lift_targets,
+    pareto_frontier,
+    pareto_record,
+    resolve_suite_a_dataset_seed,
+)
 from llm_efe_picbreeder.grafting.tail_runner import (
     CachedPrefixBatch,
     CachedTailRunner,
@@ -72,6 +88,20 @@ from llm_efe_picbreeder.grafting.tail_runner import (
 )
 
 __all__ = [
+    "NO_ADAPTER_ARM",
+    "FrozenBaseAdapter",
+    "ParetoSweepPoint",
+    "ValidationEarlyStopper",
+    "audit_leakage_beyond_hashes",
+    "audit_suite_leakage_beyond_hashes",
+    "build_pareto_grid",
+    "compare_at_matched_lift",
+    "interpolate_at_lift",
+    "lift_above_base_block",
+    "matched_lift_targets",
+    "pareto_frontier",
+    "pareto_record",
+    "resolve_suite_a_dataset_seed",
     "AtomCandidateAudit",
     "AtomCuratorConfig",
     "CachedPrefixBatch",

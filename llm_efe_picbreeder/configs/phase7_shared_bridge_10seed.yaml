@@ -1,0 +1,99 @@
+# 10-seed preset of phase7_shared_bridge.yaml: identical except experiment.seeds (five added seeds) and the output
+# directory (suffix _10seed), and phase3b_runs_dir points at the 10-seed Phase 3b output.
+# Phase 7 (Track 3): Shared-Weight Modular UFR Neural Bridge
+# Closes the bridge between Track 1 (weight-space UFR+X on NEAT) and Track 2A
+# (autonomously evolved coherent concepts in frozen Gemma-3-1B L17 + Gemma Scope 2)
+# using ONE unified 8-output shared-weight neural network (ZERO separate-string trickery!).
+
+experiment:
+  name: phase7_shared_bridge
+  seeds: [42, 137, 256, 512, 1024, 2048, 3141, 4096, 5555, 7777]
+  output_dir: llm_efe_picbreeder/outputs/phase7_shared_bridge_10seed
+  num_threads: 6
+  num_interop_threads: 1
+  cpu_bf16: true
+
+teacher:
+  model_id: google/gemma-3-1b-pt
+  sae_repo_id: google/gemma-scope-2-1b-pt
+  hook_layer: 17
+  hook_site: resid_post
+  width: "16k"
+  l0: medium
+  top_q: 0.20
+  max_length: 64
+  batch_size: 32
+  local_files_only: true
+  phase0_pt: llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
+  phase3b_runs_dir: llm_efe_picbreeder/outputs/phase3b_deepity_cure_10seed/runs
+  n_wiki_train: 1000
+  n_wiki_val: 400
+  num_concepts: 8
+  d_epi: 32
+  zca_eps: 1.0e-4
+
+evolution:
+  # Exact matched evaluation budget across Arm 1 (efe_modular_router) & Arm 2 (direct_multitask_neat):
+  # 64 pop x 380 gens = 24,320 exact matched evaluations per arm per seed!
+  pop_size: 64
+  num_generations: 380
+  num_parents: 14
+  elitism: 4
+  init_hidden_nodes: 4
+  init_edges_per_hidden: 2
+  max_nodes: 42
+  max_conns: 88
+  weight_mutate_rate: 0.28
+  weight_mutate_power: 0.35
+  bias_mutate_rate: 0.25
+  bias_mutate_power: 0.28
+  activation_mutate_rate: 0.14
+  add_conn_rate: 0.26
+  add_node_rate: 0.16
+  toggle_conn_rate: 0.08
+  crossover_rate: 0.45
+  localized_node_mut_prob: 0.50
+  prune_weak_rate: 0.10
+  # Arm 1 (efe_modular_router) Active Inference + Incremental Stepping-Stone params:
+  lambda_epi_start: 0.25
+  lambda_epi_end: 0.02
+  lambda_conn: 0.0015
+  min_floor_weight: 0.18
+  recruit_interval: 14
+  boltzmann_beta: 5.0
+  rff_dim: 256
+  sigma0_sq: 0.05
+  alpha_jit: 1.5
+
+audit:
+  layerize_atol: 1.0e-5
+  twin_steps: 2000
+  twin_polish_steps: 1000
+  twin_lr: 0.012
+  twin_max_restarts: 3
+  lora_min_hidden_width: 24
+  lora_rank: 4
+  lora_alpha: 8.0
+  forgetting_steps_single: 120
+  forgetting_steps_seq3: 100
+  forgetting_lr_adam: 0.005
+  forgetting_lr_sgd: 0.08
+  forgetting_lr_lora_adam: 0.008
+  bootstrap_resamples: 10000
+  # Stage 2 control 1: the seed's port enters novel-map and forgetting comparisons only if every
+  # listed twin reaches both thresholds; r2_key names the field of the twin parity record used as R^2.
+  parity_exclusion:
+    r2_key: mean_concept_r2
+    r2_min: 0.99
+    psnr_min: 38.0
+    required_twins: [sgd, lora]
+  # Stage 2 control 2: learning-rate x step-count sweep of the single-concept edit for all five models
+  # (off by default; --matched-adaptation turns it on). The LoRA twin gets the same grid.
+  matched_adaptation:
+    enabled: false
+    lrs_adam: [0.0005, 0.001, 0.002, 0.005, 0.01, 0.02]
+    lrs_sgd: [0.01, 0.02, 0.04, 0.08, 0.16, 0.32]
+    steps: [5, 10, 20, 40, 80, 120, 240]
+    levels: [0.25, 0.5, 0.75]
+    common_level_fraction: 0.9
+    include_origin: true

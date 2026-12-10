@@ -14,6 +14,11 @@ by default; only the off-topic and base passes run consensus):
                                 force_consensus=True and eval_fp32_lm_head=True and
                                 report any mismatch against the standard pass.
 
+Stage-2 peer-review controls (all OFF by default; see ``P4_CONTROL_DEFAULTS`` in the runner):
+
+  --controls                    enable every control arm/metric; a YAML ``controls:`` block can instead
+                                enable them one at a time. 10-seed presets: ``configs/p4_*_10seed.yaml``.
+
 Both flags are forwarded unchanged to the shared runner CLI; this wrapper only checks
 that they are well formed and that the runner supports them, so a stale runner cannot
 silently ignore a verification request.

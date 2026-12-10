@@ -47,6 +47,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
 from efe_picbreeder.provenance import json_sha256
+from efe_picbreeder.stats import lift_over_base, paired_comparison
 from llm_efe_picbreeder.grafting.atom_curator import CuratedAtomBank
 from llm_efe_picbreeder.grafting.benchmark_suites import (
     SKILL_NAMES,
@@ -68,6 +69,8 @@ from llm_efe_picbreeder.grafting.tail_runner import CachedPrefixBatch, CachedTai
 from llm_efe_picbreeder.plasticity.baselines_p4 import (
     ContinualPEFTController,
     GRACEAdapter,
+    RoutedPerTaskLoReFTGraft,
+    RoutedPerTaskTailLoRA,
     WISEAdapter,
     build_p4_lora,
     build_p4_loreft,
@@ -75,14 +78,17 @@ from llm_efe_picbreeder.plasticity.baselines_p4 import (
     compute_off_topic_kl_reg,
 )
 from llm_efe_picbreeder.plasticity.dark_matter_audit import (
+    BLIND_FLUENCY_PASS_RULE,
     BlindCrossFamilyEvaluator,
     SafeTailEvaluator,
     analytic_isotropic_null,
     assert_clean_report_text,
     compute_cross_block_coherence,
     compute_dark_matter_audit,
+    compute_dark_matter_audit_with_empirical_null,
     full_paired_comparison,
     generate_grafted_with_decay,
+    split_completion_windows,
     summarize_seeds,
 )
 from llm_efe_picbreeder.plasticity.dynamic_sae_graft import (
@@ -94,12 +100,14 @@ from llm_efe_picbreeder.plasticity.dynamic_sae_graft import (
     compute_shared_bank_conduit_stats,
     compute_shared_bank_w2_grad_overlap,
     load_cached_sae,
+    random_orthonormal_atom_basis,
     recruit_differential_sae_atoms,
     recruit_nested_sae_atoms,
 )
 from llm_efe_picbreeder.plasticity.kv_residual_graft import (
     KVFreeResidualGraft,
     MultiLayerGraftEnsemble,
+    NormMatchedFreeResidualGraft,
 )
 from llm_efe_picbreeder.plasticity.stress_tasks_p4 import (
     SuiteC1Stream,
@@ -442,6 +450,90 @@ def _seed_thresholds(n_s: int) -> tuple[int, int, int, int]:
     half_plus_1 = (n // 2) + 1
     two_fail = max(1, int(math.ceil(0.4 * n)))
     return all_s, maj_s, half_plus_1, two_fail
+
+
+# ---------------------------------------------------------------------------
+# Stage-2 peer-review controls (YAML ``controls:`` block or ``--controls`` CLI flag). Every control is OFF
+# by default, so configs without a ``controls`` block run exactly the registered arms.
+# ---------------------------------------------------------------------------
+
+P4_CONTROL_DEFAULTS: dict[str, Any] = {
+    # (1) Random-subspace graft arms ``dyn_randsub_m{m}`` and the norm-matched free-residual arm.
+    "random_subspace_m": [],
+    "random_subspace_seed": 20261209,
+    "norm_matched_free_residual": False,
+    "norm_matched_rank": 4,
+    "norm_matched_reference_m": 256,
+    # (2) Router-gated per-task LoRA / LoReFT arms in C1 and C2.
+    "router_gated_peft": False,
+    "routed_peft_rank": 4,
+    "routed_lora_alpha": 8.0,
+    "routed_lr_loreft": 0.002,
+    "routed_lr_lora": 0.001,
+    # (5) Validation-split metrics for every C1/C3 arm and validation-based selection of the reported m.
+    "validation_selection": False,
+    # (6) Edit persistence past the decay window (generated-token offset windows, scored blind).
+    "token_decay_persistence": False,
+    "persistence_window_edges": None,
+    # (7) Suite C3 learning-rate sweep per optimizer, for every topology.
+    "c3_lr_sweep": {},
+    # (8) Same-norm random-direction empirical null in the dark-matter audit.
+    "dark_matter_empirical_null": False,
+    "dark_matter_null_seed": 7,
+}
+
+P4_ALL_CONTROLS_ON: dict[str, Any] = {
+    "random_subspace_m": [256],
+    "norm_matched_free_residual": True,
+    "router_gated_peft": True,
+    "validation_selection": True,
+    "token_decay_persistence": True,
+    "c3_lr_sweep": {"adam": [0.005, 0.015, 0.045], "sgd": [0.027, 0.080, 0.240]},
+    "dark_matter_empirical_null": True,
+}
+
+
+def p4_controls(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Effective stage-2 control settings: ``P4_CONTROL_DEFAULTS`` overlaid by ``cfg['controls']``."""
+    out = dict(P4_CONTROL_DEFAULTS)
+    out.update(dict(cfg.get("controls") or {}))
+    return out
+
+
+def enable_all_controls(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of ``cfg`` with every stage-2 control enabled (``--controls``); explicit YAML values win."""
+    new_cfg = dict(cfg)
+    merged = dict(P4_ALL_CONTROLS_ON)
+    merged.update(dict(cfg.get("controls") or {}))
+    new_cfg["controls"] = merged
+    return new_cfg
+
+
+def _lr_tag(lr: float) -> str:
+    """Arm-name-safe learning-rate tag, e.g. ``0.015 -> 'lr0p015'``."""
+    return "lr" + f"{float(lr):g}".replace(".", "p").replace("-", "m")
+
+
+@torch.no_grad()
+def _base_ungrafted_row(test_packs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Ungrafted base model on each task's test split, from the cached base logits (no extra forward).
+
+    Lift over base is zero by construction, so only Top-1 / Top-5 are informative.
+    """
+    top1, top5 = [], []
+    for pack in test_packs:
+        c: CachedPrefixBatch = pack["cache"]
+        cm = compute_continuation_metrics(c.base_logits, c.base_logits, pack["tgt"], pack["pv"])
+        top1.append(float(cm["top1_acc"]))
+        top5.append(float(cm["top5_acc"]))
+    n = max(1, len(top1))
+    return {
+        "arm_name": "base_ungrafted",
+        "source": "ungrafted_base_cached_logits",
+        "per_task_top1": top1,
+        "avg_top1": float(sum(top1) / n),
+        "avg_top5": float(sum(top5) / n),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1925,7 +2017,10 @@ def run_six_task_continual_arm(
         "final_bwt_top1_t0_t5": float(bwt_acc_full["final_bwt"]),
         "final_bwt_lift_t0_t5": float(bwt_lift_full["final_bwt"]),
         "final_bwt_top1_t1_t5": bwt_t1_t5_top1,
+        # Peer review M4: ``final_forget_kl_t0_t5`` is the COMBINED column (T0 base-skill collateral plus
+        # prior edited tasks); ``final_forget_kl_t0`` and ``final_forget_kl_t1_t5`` report the two parts.
         "final_forget_kl_t0_t5": float(bwt_acc_full["final_kl_forget"]),
+        "final_forget_kl_t0": float(kl_matrix[6][0]),
         "final_forget_kl_t1_t5": forget_kl_t1_t5,
         "t6_wiki_kl": float(step_logs[6]["wiki_kl"]),
         "max_wiki_kl": max_wiki_kl,
@@ -1936,6 +2031,25 @@ def run_six_task_continual_arm(
         "t6_integrity_delta_vs_base": float(step_logs[6]["integrity_delta_vs_base"]),
         "wall_time_s": arm_wall,
     }
+
+    # Stage-2 control (5): validation-split metrics at the final step, used only for arm / hyperparameter
+    # selection (never for scoring). Computed only when the caller cached ``t{i}_val`` splits.
+    if all(f"t{i}_val" in splits for i in range(1, 7)):
+        single_mod, layer_grafts, _ = get_eval_handles_fn()
+        val_top1, val_lift = [], []
+        for i_task in range(1, 7):
+            m_v, _ = eval_continuation_split(
+                safe_eval,
+                splits[f"t{i_task}_val"],
+                single_mod=single_mod,
+                layer_grafts=layer_grafts,
+                strict_kl_guard=strict_kl_guard,
+                tag=f"{arm_name}_t6_val{i_task}",
+            )
+            val_top1.append(float(m_v["top1_acc"]))
+            val_lift.append(float(m_v["mean_logprob_lift"]))
+        summary["val_final_avg_top1_t1_t6"] = float(sum(val_top1) / 6.0)
+        summary["val_final_avg_lift_t1_t6"] = float(sum(val_lift) / 6.0)
 
     extras = compute_step6_extras_fn(summary) if compute_step6_extras_fn is not None else {}
     if "dark_matter" in extras:
@@ -1987,6 +2101,27 @@ def run_suite_c1_seed(
     hook_layer = int(cfg["model"]["hook_layer"])
     ml_sites = [int(x) for x in cfg["model"].get("multilayer_sites", [hook_layer])]
     kv_r4_name = f"kv_free_r4_l{hook_layer}"
+    ctl = p4_controls(cfg)
+
+    def _dm_audit(
+        sae_dm: PureTorchSAE,
+        atoms_dm: Sequence[dict[int, torch.Tensor]],
+        h_bt: Sequence[torch.Tensor],
+        dh_bt: Sequence[torch.Tensor],
+        lift: float,
+    ) -> dict[str, Any]:
+        """Dark-matter audit, with the same-norm random-direction empirical null when control (8) is on."""
+        if bool(ctl["dark_matter_empirical_null"]):
+            return compute_dark_matter_audit_with_empirical_null(
+                sae_dm,
+                atoms_dm,
+                h_bt,
+                dh_bt,
+                m_values=(8, 16, 64, 256),
+                mean_logprob_lift=lift,
+                null_seed=int(ctl["dark_matter_null_seed"]) * 100003 + int(seed),
+            )
+        return compute_dark_matter_audit(sae_dm, atoms_dm, h_bt, dh_bt, m_values=(8, 16, 64, 256), mean_logprob_lift=lift)
 
     c1_cfg = cfg["suite_c1"]
     c2_cfg = cfg.get("suite_c2", {})
@@ -2320,6 +2455,7 @@ def run_suite_c1_seed(
     # 2. Dynamic Modular SAE Grafts (m in m_grid)
     dark_matter_audits: dict[str, Any] = {}
     dyn_sae_m256_mod: DynamicModularSAEGraft | None = None
+    dyn_sae_mods: dict[int, DynamicModularSAEGraft] = {}
     ctrl_sae_mods: dict[str, DynamicModularSAEGraft] = {}
 
     for m_val in [int(x) for x in c1_cfg["m_grid"]]:
@@ -2341,13 +2477,8 @@ def run_suite_c1_seed(
             if _m != 256:
                 return {}
             h_bt, dh_bt = _collect_task_deltas(_g, t1_t6_test_packs)
-            dm = compute_dark_matter_audit(
-                sae_by_layer[hook_layer],
-                recruited_atoms[hook_layer],
-                h_bt,
-                dh_bt,
-                m_values=(8, 16, 64, 256),
-                mean_logprob_lift=float(summ["final_avg_lift_t1_t6"]),
+            dm = _dm_audit(
+                sae_by_layer[hook_layer], recruited_atoms[hook_layer], h_bt, dh_bt, float(summ["final_avg_lift_t1_t6"])
             )
             return {"dark_matter": dm}
 
@@ -2362,6 +2493,7 @@ def run_suite_c1_seed(
             get_eval_handles_fn=lambda _g=graft_m: (_g, None, _g.num_active_parameters()),
             compute_step6_extras_fn=_extras_m,
         )
+        dyn_sae_mods[m_val] = graft_m
         if m_val == 256:
             dyn_sae_m256_mod = graft_m
             dark_matter_audits["dyn_sae_m256"] = arms[arm_name]["extras"]["dark_matter"]
@@ -2463,13 +2595,8 @@ def run_suite_c1_seed(
             h_bt, dh_bt = _collect_task_deltas(_g, t1_t6_test_packs)
             if _rv == 4:
                 kv_r4_h_dh = (h_bt, dh_bt)
-            dm = compute_dark_matter_audit(
-                sae_by_layer[hook_layer],
-                recruited_atoms[hook_layer],
-                h_bt,
-                dh_bt,
-                m_values=(8, 16, 64, 256),
-                mean_logprob_lift=float(summ["final_avg_lift_t1_t6"]),
+            dm = _dm_audit(
+                sae_by_layer[hook_layer], recruited_atoms[hook_layer], h_bt, dh_bt, float(summ["final_avg_lift_t1_t6"])
             )
             return {"dark_matter": dm}
 
@@ -2493,14 +2620,106 @@ def run_suite_c1_seed(
         h_kv4, dh_kv4 = kv_r4_h_dh
         lift_kv4 = float(arms[kv_r4_name]["summary"]["final_avg_lift_t1_t6"])
         for cname, csae in control_saes.items():
-            dark_matter_audits[f"kv_free_r4_vs_{cname}"] = compute_dark_matter_audit(
-                csae,
-                recruited_atoms_controls[cname],
-                h_kv4,
-                dh_kv4,
-                m_values=(8, 16, 64, 256),
-                mean_logprob_lift=lift_kv4,
+            dark_matter_audits[f"kv_free_r4_vs_{cname}"] = _dm_audit(
+                csae, recruited_atoms_controls[cname], h_kv4, dh_kv4, lift_kv4
             )
+
+    # 5b. Stage-2 control (1): random-subspace graft and norm-matched free-residual arm. Same router
+    # construction, parameterization, read rank, cap, lr, steps and seeds as the dynamic SAE graft; only
+    # the write basis (random orthonormal instead of SAE decoder atoms) or the write direction/norm differs.
+    control_gen_specs: list[tuple[str, nn.Module]] = []
+    d_model_c1 = int(sae_by_layer[hook_layer].d_model)
+    for m_rand in [int(x) for x in (ctl["random_subspace_m"] or [])]:
+        arm_rs = f"dyn_randsub_m{m_rand}"
+        rtr_rs = _make_primary_router()
+        graft_rs = DynamicModularSAEGraft(
+            rtr_rs, bg_by_layer[hook_layer].mu_off, layer_idx=hook_layer, read_rank=read_rank, rho_cap=rho_cap
+        )
+        # Fixed control seed per task slot: the subspace draw is identical across training seeds.
+        rs_bases = [
+            random_orthonormal_atom_basis(m_rand, d_model_c1, seed=int(ctl["random_subspace_seed"]) + 7919 * (t_i + 1))
+            for t_i in range(6)
+        ]
+
+        def _train_rs(step_t: int, _g=graft_rs, _r=rtr_rs, _b=rs_bases, _m=m_rand) -> dict[str, float]:
+            t_idx = step_t - 1
+            _r.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
+            _g.add_task_module(_b[t_idx], seed=seed * 100 + step_t * 31 + _m)
+            return train_modular_single_task(
+                runner, _g, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17
+            )
+
+        def _extras_rs(summ: dict[str, Any], _g=graft_rs) -> dict[str, Any]:
+            h_bt, dh_bt = _collect_task_deltas(_g, t1_t6_test_packs)
+            return {
+                "dark_matter": _dm_audit(
+                    sae_by_layer[hook_layer], recruited_atoms[hook_layer], h_bt, dh_bt, float(summ["final_avg_lift_t1_t6"])
+                )
+            }
+
+        arms[arm_rs] = run_six_task_continual_arm(
+            arm_rs,
+            safe_eval=safe_eval,
+            task_ids=task_ids,
+            splits=splits,
+            base_integrity=base_integrity,
+            base_step0_cache=base_step0_cache,
+            step_train_fn=_train_rs,
+            get_eval_handles_fn=lambda _g=graft_rs: (_g, None, _g.num_active_parameters()),
+            compute_step6_extras_fn=_extras_rs,
+        )
+        arms[arm_rs]["source"] = "stage2_control_random_subspace"
+        arms[arm_rs]["summary"]["random_subspace_seed"] = int(ctl["random_subspace_seed"])
+        dark_matter_audits[arm_rs] = arms[arm_rs]["extras"]["dark_matter"]
+        control_gen_specs.append((arm_rs, graft_rs))
+
+    if bool(ctl["norm_matched_free_residual"]):
+        ref_m = int(ctl["norm_matched_reference_m"])
+        if ref_m not in dyn_sae_mods:
+            raise ValueError(f"controls.norm_matched_reference_m={ref_m} is not in suite_c1.m_grid {sorted(dyn_sae_mods)}.")
+        nm_rank = int(ctl["norm_matched_rank"])
+        arm_nm = f"kv_free_r{nm_rank}_normmatched_m{ref_m}"
+        rtr_nm = _make_primary_router()
+        nm_mod = NormMatchedFreeResidualGraft(
+            rtr_nm,
+            bg_by_layer[hook_layer].mu_off,
+            dyn_sae_mods[ref_m],
+            layer_idx=hook_layer,
+            rank=nm_rank,
+            rho_cap=rho_cap,
+        )
+
+        def _train_nm(step_t: int) -> dict[str, float]:
+            t_idx = step_t - 1
+            rtr_nm.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
+            nm_mod.add_task_module(seed=seed * 100 + step_t * 43 + nm_rank)
+            return train_modular_single_task(
+                runner, nm_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17
+            )
+
+        def _extras_nm(summ: dict[str, Any]) -> dict[str, Any]:
+            h_bt, dh_bt = _collect_task_deltas(nm_mod, t1_t6_test_packs)
+            return {
+                "dark_matter": _dm_audit(
+                    sae_by_layer[hook_layer], recruited_atoms[hook_layer], h_bt, dh_bt, float(summ["final_avg_lift_t1_t6"])
+                )
+            }
+
+        arms[arm_nm] = run_six_task_continual_arm(
+            arm_nm,
+            safe_eval=safe_eval,
+            task_ids=task_ids,
+            splits=splits,
+            base_integrity=base_integrity,
+            base_step0_cache=base_step0_cache,
+            step_train_fn=_train_nm,
+            get_eval_handles_fn=lambda: (nm_mod, None, nm_mod.num_active_parameters()),
+            compute_step6_extras_fn=_extras_nm,
+        )
+        arms[arm_nm]["source"] = "stage2_control_norm_matched_free_residual"
+        arms[arm_nm]["summary"]["norm_reference_arm"] = f"dyn_sae_m{ref_m}"
+        dark_matter_audits[arm_nm] = arms[arm_nm]["extras"]["dark_matter"]
+        control_gen_specs.append((arm_nm, nm_mod))
 
     # 6. Zero-Retrain 2 x 2 Temporal Gating (s0=3, lam=0.5)
     assert dyn_sae_m256_mod is not None and kv_free_r4_mod is not None
@@ -2599,6 +2818,64 @@ def run_suite_c1_seed(
         get_eval_handles_fn=lambda: (wise_mod, None, wise_mod.num_active_parameters()),
     )
 
+    # 7b. Stage-2 control (2): router-gated per-task LoReFT / LoRA. Same router construction and
+    # registration, same training loop, loss, steps and seeds as the dynamic SAE arms; modules are frozen
+    # after their task. Only the write space differs (hook-layer LoReFT subspace / tail q,v LoRA).
+    if bool(ctl["router_gated_peft"]):
+        rp_rank = int(ctl["routed_peft_rank"])
+        rtr_rlf = _make_primary_router()
+        rlf_mod = RoutedPerTaskLoReFTGraft(rtr_rlf, layer_idx=hook_layer, rank=rp_rank, rho_cap=rho_cap)
+
+        def _train_rlf(step_t: int) -> dict[str, float]:
+            t_idx = step_t - 1
+            rtr_rlf.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
+            rlf_mod.add_task_module(seed=seed * 100 + step_t * 47 + rp_rank)
+            return train_modular_single_task(
+                runner, rlf_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_loreft"]), seed=seed * 100 + step_t * 17
+            )
+
+        arm_rlf = f"routed_loreft_r{rp_rank}"
+        arms[arm_rlf] = run_six_task_continual_arm(
+            arm_rlf,
+            safe_eval=safe_eval,
+            task_ids=task_ids,
+            splits=splits,
+            base_integrity=base_integrity,
+            base_step0_cache=base_step0_cache,
+            step_train_fn=_train_rlf,
+            get_eval_handles_fn=lambda: (rlf_mod, None, rlf_mod.num_active_parameters()),
+        )
+        arms[arm_rlf]["source"] = "stage2_control_router_gated_peft"
+        control_gen_specs.append((arm_rlf, rlf_mod))
+
+        rtr_rl = _make_primary_router()
+        arm_rl = f"routed_lora_r{rp_rank}"
+        with RoutedPerTaskTailLoRA(
+            rtr_rl, runner, layer_idx=hook_layer, rank=rp_rank, alpha=float(ctl["routed_lora_alpha"])
+        ) as rl_mod:
+
+            def _train_rl(step_t: int) -> dict[str, float]:
+                t_idx = step_t - 1
+                rtr_rl.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
+                rl_mod.add_task_module(seed=seed * 100 + step_t * 53 + rp_rank)
+                return train_modular_single_task(
+                    runner, rl_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_lora"]), seed=seed * 100 + step_t * 17
+                )
+
+            arms[arm_rl] = run_six_task_continual_arm(
+                arm_rl,
+                safe_eval=safe_eval,
+                task_ids=task_ids,
+                splits=splits,
+                base_integrity=base_integrity,
+                base_step0_cache=base_step0_cache,
+                step_train_fn=_train_rl,
+                get_eval_handles_fn=lambda: (rl_mod, None, rl_mod.num_active_parameters()),
+            )
+            arms[arm_rl]["source"] = "stage2_control_router_gated_peft"
+            # Generated while the routed tail adapters are attached (they are removed on exit).
+            _gen_arm(arm_rl, rl_mod, None, None)
+
     # 8. Step-T6 48-Token KV-Cached Generation for Remaining Paper 4 Arms
     gen_specs: list[tuple[str, nn.Module | None, dict[int, nn.Module] | None, TokenDecayGate | None]] = [
         ("dyn_sae_m256", dyn_sae_m256_mod, None, None),
@@ -2613,9 +2890,39 @@ def run_suite_c1_seed(
         gen_specs.append(("multilayer_sae_m64", None, ml_ens.as_layer_dict(), None))
     for cname, cmod in ctrl_sae_mods.items():
         gen_specs.append((cname, cmod, None, None))
+    for cg_name, cg_mod in control_gen_specs:
+        gen_specs.append((cg_name, cg_mod, None, None))
 
     for g_name, g_mod, g_ml, g_dec in gen_specs:
         _gen_arm(g_name, g_mod, g_ml, g_dec)
+
+    # Stage-2 control (6): split every on-topic completion into generated-token offset windows so the blind
+    # auditor can score target-concept presence beyond the decay window s0 (scored at aggregation time).
+    persistence_windows: dict[str, Any] | None = None
+    if bool(ctl["token_decay_persistence"]):
+        s0_dec = int(td_cfg["s0"])
+        edges_cfg = ctl.get("persistence_window_edges")
+        if edges_cfg:
+            pw_edges = [int(x) for x in edges_cfg]
+        else:
+            pw_edges = sorted({0, min(s0_dec + 1, max_new), min(16, max_new), min(32, max_new), max_new})
+        pw_arms: dict[str, list[list[str]]] = {}
+        for g_arm, rec in gen_samples.items():
+            per_prompt: list[list[str]] = []
+            for comp in rec["on_completions"]:
+                ids = runner.tokenizer.encode(str(comp), add_special_tokens=False)
+                per_prompt.append(
+                    [runner.tokenizer.decode(w, skip_special_tokens=True) for w in split_completion_windows(ids, pw_edges)]
+                )
+            pw_arms[g_arm] = per_prompt
+        persistence_windows = {
+            "edges": pw_edges,
+            "s0": s0_dec,
+            "decay_lambda": float(td_cfg["decay_lambda"]),
+            "offset_convention": "window [a, b) holds generated tokens a..b-1; token j is predicted from prompt-relative offset j",
+            "tokenization": "completion text re-encoded with the generator tokenizer (decode/encode round trip)",
+            "arms": pw_arms,
+        }
 
     coherence: dict[str, Any] = {
         "primary_m64": compute_cross_block_coherence([recruited_atoms[hook_layer][t][64] for t in range(6)]),
@@ -2637,6 +2944,11 @@ def run_suite_c1_seed(
         "dark_matter_audits": dark_matter_audits,
         "coherence": coherence,
         "token_decay_4tok_parity": {"dyn_sae_m256": sae_parity, kv_r4_name: kv_parity},
+        "base_ungrafted": {
+            **_base_ungrafted_row(t1_t6_test_packs),
+            "t0_top1": float(base_step0_cache["t0_metrics"]["top1_acc"]),
+        },
+        "controls": ctl,
         "generation_samples": {
             "seed": int(seed),
             "on_prompts": gen_on_prompts,
@@ -2645,6 +2957,7 @@ def run_suite_c1_seed(
             "off_prompts": gen_off_prompts,
             "samples": gen_samples,
             "gen_wall_time_s": float(t_gen_tot),
+            **({"persistence_windows": persistence_windows} if persistence_windows is not None else {}),
         },
         "bf16_sanity_guard": safe_eval.snapshot_stats(),
         "wall_time_s": float(time.perf_counter() - t_seed),
@@ -3474,6 +3787,65 @@ def run_suite_c2_seed(
         )
         _gen_arm("continual_lora_qv", None, None)
 
+    # 8. Stage-2 control (2): router-gated per-task LoReFT / LoRA behind the SAME hybrid router construction
+    # and registration as ``dyn_sae_m256_hybrid``, trained with the same loop, loss, lr schedule and seeds.
+    ctl = p4_controls(cfg)
+    if bool(ctl["router_gated_peft"]):
+        rp_rank = int(ctl["routed_peft_rank"])
+        rtr_rlf = _build_hybrid_router(bg_primary, sae_primary, rcfg)
+        _register_t0_anchors(rtr_rlf, c2_splits["t0_evo"], bg_primary, hook_layer)
+        rlf_mod = RoutedPerTaskLoReFTGraft(rtr_rlf, layer_idx=hook_layer, rank=rp_rank, rho_cap=rho_cap)
+
+        def _train_c2_rlf(step_t: int) -> dict[str, float]:
+            t_idx = step_t - 1
+            rtr_rlf.register_task(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
+            rlf_mod.add_task_module(seed=seed * 100 + step_t * 47 + rp_rank)
+            return train_modular_single_task(
+                runner, rlf_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_loreft"]), seed=seed * 100 + step_t * 17
+            )
+
+        arm_rlf = f"routed_loreft_r{rp_rank}_hybrid"
+        arms[arm_rlf], _ = _run_c2_twelve_task_arm(
+            arm_rlf,
+            safe_eval=safe_eval,
+            c2=c2,
+            c2_splits=c2_splits,
+            base_integrity=base_integrity,
+            hook_layer=hook_layer,
+            step_train_fn=_train_c2_rlf,
+            get_eval_handles_fn=lambda: (rlf_mod, rtr_rlf, rlf_mod.num_active_parameters()),
+        )
+        arms[arm_rlf]["source"] = "stage2_control_router_gated_peft"
+        _gen_arm(arm_rlf, rlf_mod, None)
+
+        rtr_rl = _build_hybrid_router(bg_primary, sae_primary, rcfg)
+        _register_t0_anchors(rtr_rl, c2_splits["t0_evo"], bg_primary, hook_layer)
+        arm_rl = f"routed_lora_r{rp_rank}_hybrid"
+        with RoutedPerTaskTailLoRA(
+            rtr_rl, runner, layer_idx=hook_layer, rank=rp_rank, alpha=float(ctl["routed_lora_alpha"])
+        ) as rl_mod:
+
+            def _train_c2_rl(step_t: int) -> dict[str, float]:
+                t_idx = step_t - 1
+                rtr_rl.register_task(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
+                rl_mod.add_task_module(seed=seed * 100 + step_t * 53 + rp_rank)
+                return train_modular_single_task(
+                    runner, rl_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_lora"]), seed=seed * 100 + step_t * 17
+                )
+
+            arms[arm_rl], _ = _run_c2_twelve_task_arm(
+                arm_rl,
+                safe_eval=safe_eval,
+                c2=c2,
+                c2_splits=c2_splits,
+                base_integrity=base_integrity,
+                hook_layer=hook_layer,
+                step_train_fn=_train_c2_rl,
+                get_eval_handles_fn=lambda: (rl_mod, rtr_rl, rl_mod.num_active_parameters()),
+            )
+            arms[arm_rl]["source"] = "stage2_control_router_gated_peft"
+            _gen_arm(arm_rl, rl_mod, None)
+
     return {
         "suite": "C2",
         "seed": int(seed),
@@ -3482,6 +3854,7 @@ def run_suite_c2_seed(
         "base_integrity": base_integrity,
         "arms": arms,
         "n16_scaling_probe": n16_probe_cache,
+        "base_ungrafted": _base_ungrafted_row(t1_t12_test_packs),
         "token_decay_4tok_parity": {"dyn_sae_m256_hybrid": c2_sae_parity, "kv_free_r4_hybrid": c2_kv_parity},
         "generation_samples": {
             "seed": int(seed),
@@ -3657,6 +4030,20 @@ def run_suite_c3_seed(
         ("shared_randsparse_momsgd", "randsparse", 0.0, "sgd", float(c3_cfg["lr_sgd"])),
         ("shared_dense_momsgd", "dense", 0.0, "sgd", float(c3_cfg["lr_sgd"])),
     ]
+    # Stage-2 control (7): learning-rate sweep for every topology and optimizer. Sweep arms are named
+    # ``shared_{topo}_{adam|momsgd}_lr{lr}``; a sweep point equal to the registered lr is not retrained
+    # (the registered arm is that point). Everything except the lr is identical to the registered arm.
+    lr_sweep = dict(p4_controls(cfg).get("c3_lr_sweep") or {})
+    reg_lr = {"adam": float(c3_cfg["lr_adam"]), "sgd": float(c3_cfg["lr_sgd"])}
+    for opt_kind_sw, lrs in sorted(lr_sweep.items()):
+        if opt_kind_sw not in ("adam", "sgd"):
+            raise ValueError(f"controls.c3_lr_sweep keys must be 'adam' or 'sgd', got {opt_kind_sw!r}.")
+        opt_tag = "adam" if opt_kind_sw == "adam" else "momsgd"
+        for lr_sw in [float(x) for x in lrs]:
+            if math.isclose(lr_sw, reg_lr[opt_kind_sw], rel_tol=1e-9):
+                continue
+            for topo_sw in ("ufr", "randsparse", "dense"):
+                c3_specs.append((f"shared_{topo_sw}_{opt_tag}_{_lr_tag(lr_sw)}", topo_sw, 0.0, opt_kind_sw, lr_sw))
 
     arms: dict[str, Any] = {}
     for arm_name, topo, br_frac, opt_kind, lr_v in c3_specs:
@@ -3725,6 +4112,10 @@ def run_suite_c3_seed(
         res["summary"]["empirical_cross_conduit_frac"] = mech["conduit_stats"]["empirical_cross_conduit_frac"]
         res["summary"]["empirical_q_out"] = mech["conduit_stats"]["empirical_q_out"]
         res["summary"]["empirical_bridge_frac"] = mech["conduit_stats"]["empirical_bridge_frac"]
+        res["summary"]["topology"] = topo
+        res["summary"]["optimizer"] = opt_kind
+        res["summary"]["lr"] = float(lr_v)
+        res["summary"]["bridge_frac"] = float(br_frac)
         arms[arm_name] = res
 
     return {
@@ -3734,6 +4125,7 @@ def run_suite_c3_seed(
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "base_integrity": base_integrity,
         "p3_low_rho_anchors": p3_low_rho_anchors,
+        "base_ungrafted": _base_ungrafted_row([splits[f"t{i}_test"] for i in range(1, 7)]),
         "arms": arms,
         "bf16_sanity_guard": safe_eval.snapshot_stats(),
         "wall_time_s": float(time.perf_counter() - t_seed),
@@ -3807,9 +4199,40 @@ def run_blind_generation_audit_suite(
                 for m in metrics
             }
 
+    # Stage-2 control (6): per-window target-concept z-score (and lift over base) for every arm, when the
+    # per-seed generation records carried ``persistence_windows``. A window missing on any seed is reported None.
+    persistence_agg: dict[str, Any] = {}
+    for ak in aud_keys:
+        for arm in sample_arms:
+            per_seed = [by_seed[str(int(s))]["auditors"][ak]["arms"][arm].get("persistence_target_zscore_by_window") for s in seeds]
+            per_seed_l = [by_seed[str(int(s))]["auditors"][ak]["arms"][arm].get("persistence_z_lift_vs_base_by_window") for s in seeds]
+            if not all(isinstance(x, list) for x in per_seed):
+                continue
+            n_w = min(len(x) for x in per_seed)
+            rows = []
+            for j in range(n_w):
+                zj = [x[j] for x in per_seed]
+                lj = [x[j] if isinstance(x, list) and j < len(x) else None for x in per_seed_l]
+                rows.append(
+                    {
+                        "window": j,
+                        "target_zscore": summarize_seeds([float(v) for v in zj]) if all(v is not None for v in zj) else None,
+                        "z_lift_vs_base": summarize_seeds([float(v) for v in lj]) if all(v is not None for v in lj) else None,
+                    }
+                )
+            persistence_agg.setdefault(ak, {})[arm] = rows
+    first_rec = _read_json_or_none(runs_dir / f"{suite_tag.lower()}_seed_{int(seeds[0])}.json") or {}
+    pw_meta = (first_rec.get("generation_samples") or {}).get("persistence_windows")
+    if persistence_agg and isinstance(pw_meta, dict):
+        persistence_agg["window_edges"] = pw_meta.get("edges")
+        persistence_agg["s0"] = pw_meta.get("s0")
+        persistence_agg["offset_convention"] = pw_meta.get("offset_convention")
+
     payload = {
         "suite": suite_tag,
         "seeds": [int(s) for s in seeds],
+        "fluency_pass_rule": BLIND_FLUENCY_PASS_RULE,
+        "persistence_aggregated": persistence_agg,
         "fingerprint": {"sha256": audit_fp, "schema": P4_FINGERPRINT_SCHEMA},
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "by_seed": by_seed,
@@ -3852,6 +4275,30 @@ def _audit_row_excess(
     if kind == "cos":
         return float(audit_by_m_row["cos_psi"]) - null_cos
     return float(audit_by_m_row["sin2_psi"]) - null_sin2
+
+
+def _audit_row_null(audit_by_m_row: dict[str, Any], m_key: str, kind: str, d_model_fallback: int | None) -> float | None:
+    """Analytic isotropic null for a cos / sin2 audit row (logged value, else back-filled from ``m`` and width)."""
+    key = "null_cos" if kind == "cos" else "null_sin2"
+    if key in audit_by_m_row:
+        return float(audit_by_m_row[key])
+    if d_model_fallback is None:
+        return None
+    null_cos, null_sin2 = analytic_isotropic_null(int(m_key), int(d_model_fallback))
+    return null_cos if kind == "cos" else null_sin2
+
+
+def _empirical_null_row(audit: dict[str, Any], m_key: str) -> dict[str, Any] | None:
+    """Same-norm random-direction empirical-null ``by_m`` row, when the audit carries one (control 8)."""
+    nul = audit.get("empirical_random_direction_null")
+    if not isinstance(nul, dict):
+        return None
+    row = (nul.get("by_m") or {}).get(str(m_key))
+    return row if isinstance(row, dict) else None
+
+
+def _summ_or_none(xs: Sequence[float | None]) -> dict[str, Any] | None:
+    return summarize_seeds([float(x) for x in xs]) if (xs and all(x is not None for x in xs)) else None
 
 
 def _mean_or_none(xs: Sequence[float | None]) -> float | None:
@@ -3985,6 +4432,14 @@ def score_pre_registered_hypotheses(
     ]
     kv_sin2_exc_mean = _mean_or_none(kv_sin2_exc_256)
     kv_cos_exc_mean = _mean_or_none(kv_cos_exc_256)
+    kv_cos_null_256 = [
+        _audit_row_null(r["dark_matter_audits"][kv_r4_arm]["by_m"]["256"], "256", "cos", d_model) for r in c1_runs
+    ]
+    kv_sin2_null_256 = [
+        _audit_row_null(r["dark_matter_audits"][kv_r4_arm]["by_m"]["256"], "256", "sin2", d_model) for r in c1_runs
+    ]
+    kv_emp_rows = [_empirical_null_row(r["dark_matter_audits"][kv_r4_arm], "256") for r in c1_runs]
+    kv_emp_ok = all(x is not None for x in kv_emp_rows)
     kv_dm_fac = [float(r["dark_matter_audits"][kv_r4_arm]["engels_dm_ratio_factor"]) for r in c1_runs]
     # lift_normalized_edit_norm is None whenever an arm's mean test lift <= 0 (negative-lift arm).
     # Such seeds are NON-wins and are excluded from the saving-fraction summary (never float(None)!).
@@ -4100,12 +4555,36 @@ def score_pre_registered_hypotheses(
     wise_dom_wins = sum(
         1 for hp, wp, hnm, wnm in zip(c2_hyb_para, c2_wise_para, c2_hyb_nmkl, c2_wise_nmkl) if wp >= hp and wnm <= hnm
     )
+    # Registered H3 kill 4 (implemented 2026-12-09, peer review section 4): "pure coarse SAE-soft matches
+    # Hybrid on conflicting pairs (within 2 pp) at equal recall". Scored on seed means, like the other
+    # mean-based kill clauses: SAE-soft paraphrase pair collision at most 2 pp above the hybrid's, AND
+    # SAE-soft paraphrase route recall at least the hybrid's minus 2 pp (equal or better recall). Not
+    # evaluable (and not triggered) when a run lacks the SAE-soft recall or collision fields.
+    h3_k4_eval = all(
+        isinstance(r["arms"].get("pure_sae_soft_key", {}).get("summary"), dict)
+        and "para_route_recall" in r["arms"]["pure_sae_soft_key"]["summary"]
+        and "para_pair_collision" in r["arms"]["pure_sae_soft_key"]["summary"]
+        for r in c2_runs
+    )
+    if h3_k4_eval:
+        c2_sae_prec = _extract_seed_vals(c2_runs, "pure_sae_soft_key", "para_route_recall")
+        k4_coll_gap = float(np.mean(c2_sae_pcol) - np.mean(c2_hyb_pcol))
+        k4_rec_gap = float(np.mean(c2_sae_prec) - np.mean(c2_hyb_prec))
+        h3_kill4 = bool(k4_coll_gap <= 0.02 and k4_rec_gap >= -0.02)
+        k4_seed_wins = sum(
+            1
+            for sp, hp, sr, hr in zip(c2_sae_pcol, c2_hyb_pcol, c2_sae_prec, c2_hyb_prec)
+            if (sp - hp) <= 0.02 and (sr - hr) >= -0.02
+        )
+    else:
+        k4_coll_gap, k4_rec_gap, h3_kill4, k4_seed_wins = None, None, False, None
     h3_kill = (
         grace_dom_wins >= half_plus_1
         or wise_dom_wins >= half_plus_1
         or float(np.mean(c2_hyb_fin)) < 0.60
         or float(np.mean(c2_hyb_nmkl)) > 0.08
         or float(np.mean(c2_hyb_wkl)) > 0.02
+        or h3_kill4
     )
     h3_verdict = "FAIL (NO-GO)" if h3_kill else ("PASS (GO)" if (h3_c1 and h3_c2 and h3_c3) else "PARTIAL")
 
@@ -4222,6 +4701,33 @@ def score_pre_registered_hypotheses(
                 "kv_cos_excess_over_null_256": (
                     summarize_seeds([float(x) for x in kv_cos_exc_256]) if kv_cos_exc_mean is not None else None
                 ),
+                "kv_cos_null_256_analytic": _summ_or_none(kv_cos_null_256),
+                "kv_sin2_null_256_analytic": _summ_or_none(kv_sin2_null_256),
+                "null_note": (
+                    "analytic isotropic null: null_cos = sqrt(rank/d) = sqrt(E[cos^2]) (an upper bound on E[cos] by "
+                    "Jensen), null_sin2 = 1 - rank/d exactly; proj_deficit and sin_psi have no exact analytic null and "
+                    "are paired with the empirical same-norm random-direction null when that control is on."
+                ),
+                "kv_empirical_null_256": (
+                    {
+                        k: summarize_seeds([float(row[k]) for row in kv_emp_rows])  # type: ignore[index]
+                        for k in ("cos_psi", "proj_norm_deficit", "sin_psi", "sin2_psi")
+                    }
+                    if kv_emp_ok
+                    else None
+                ),
+                "kv_excess_over_empirical_null_256": (
+                    {
+                        "cos_psi": summarize_seeds([a - float(row["cos_psi"]) for a, row in zip(kv_cos256, kv_emp_rows)]),  # type: ignore[index]
+                        "proj_norm_deficit": summarize_seeds(
+                            [a - float(row["proj_norm_deficit"]) for a, row in zip(kv_def256, kv_emp_rows)]  # type: ignore[index]
+                        ),
+                        "sin_psi": summarize_seeds([a - float(row["sin_psi"]) for a, row in zip(kv_sin256, kv_emp_rows)]),  # type: ignore[index]
+                        "sin2_psi": summarize_seeds([a - float(row["sin2_psi"]) for a, row in zip(kv_sin2_256, kv_emp_rows)]),  # type: ignore[index]
+                    }
+                    if kv_emp_ok
+                    else None
+                ),
                 "c1_scored_on": "raw sin2 >= 0.58 AND mean excess sin2 over analytic isotropic null > 0",
                 "kv_engels_dm_factor": summarize_seeds(kv_dm_fac),
                 "lift_norm_saving_frac": _summarize_valid_seeds(norm_saving_fracs, n_total=len(norm_saving_per_seed)),
@@ -4245,6 +4751,7 @@ def score_pre_registered_hypotheses(
                 "c1_12task_vs_baselines": h3_c1,
                 "c2_para_and_conflict": h3_c2,
                 "c3_nearmiss_and_locality": h3_c3,
+                "kill4_sae_soft_matches_hybrid_on_pairs": h3_kill4,
                 "kill_triggered": h3_kill,
             },
             "metrics": {
@@ -4261,6 +4768,13 @@ def score_pre_registered_hypotheses(
                 "hyb_vs_grace_para_t1": full_paired_comparison(c2_hyb_para, c2_grace_para, n_resamples=n_boot),
                 "hyb_vs_sae_pair_coll": full_paired_comparison(c2_hyb_pcol, c2_sae_pcol, n_resamples=n_boot),
                 "step12_off_exact_match": summarize_seeds(c2_off_exact),
+                "kill4": {
+                    "evaluable": bool(h3_k4_eval),
+                    "rule": "mean(sae_soft para_pair_collision) - mean(hybrid) <= 0.02 AND mean(sae_soft para_route_recall) - mean(hybrid) >= -0.02",
+                    "collision_gap_sae_minus_hybrid": k4_coll_gap,
+                    "recall_gap_sae_minus_hybrid": k4_rec_gap,
+                    "seed_count_meeting_rule": (f"{k4_seed_wins}/{n_s}" if k4_seed_wins is not None else None),
+                },
             },
         },
         "P4-H4": {
@@ -4350,6 +4864,13 @@ def score_pre_registered_hypotheses(
                     "primary_cov_plus3pp_wins": f"{prim_cov_plus3_wins}/{n_s}",
                     "primary_cos256_excess_over_null_mean": kv_cos_exc_mean,
                     "ctrl0_cos256_excess_over_null_mean": ctrl0_cos_exc_mean,
+                    "primary_cos256_null_analytic": _summ_or_none(kv_cos_null_256),
+                    "ctrl0_cos256_null_analytic": _summ_or_none(
+                        [
+                            _audit_row_null(r["dark_matter_audits"][dm_key_c0]["by_m"]["256"], "256", "cos", d_model)
+                            for r in c1_runs
+                        ]
+                    ),
                     "both_cos256_above_isotropic_null": bool(both_above_null),
                     "primary_lower_coherence": prim_lower_coh,
                     "primary_m64_op_norm": coh_prim,
@@ -4365,6 +4886,311 @@ def score_pre_registered_hypotheses(
 # ---------------------------------------------------------------------------
 
 
+# Legacy summary keys accepted for the separate forgetting columns (pre-stage-2 seed JSONs).
+_METRIC_ALIASES: dict[str, str] = {"final_forget_kl_t0": "t0_final_forget_kl"}
+
+FORGET_KL_COLUMN_DEFINITIONS: dict[str, str] = {
+    "final_forget_kl_t0_t5": (
+        "COMBINED: mean over i in {T0..T5} of KL(diag logits of task i || logits after T6) on task i's test split; "
+        "T0 is the Suite A base-skill set (not an edited task), so this column mixes base-skill collateral and "
+        "prior-edit forgetting."
+    ),
+    "final_forget_kl_t0": "T0 base-skill collateral: KL on the Suite A test set between step 0 and step 6.",
+    "final_forget_kl_t1_t5": "Prior edited tasks only: mean KL over T1..T5 between each task's own step and step 6.",
+    "final_forget_kl_t1_t11": "Suite C2 prior edited tasks only (T1..T11); Suite C2 has no T0 column.",
+}
+
+
+def deviations_from_registered_plan() -> list[dict[str, Any]]:
+    """Machine-readable record of every place the scorer differs from the registered plan.
+
+    Source: ``02_math_and_benchmark_plan.md`` section 8 (dated 2026-12-08) against the scorer in this module,
+    as tabulated in ``docs/peer-review_2026-12-09.md`` section 4. ``direction`` says whether the scorer is
+    more lenient, stricter, or neither than the registered text.
+    """
+    return [
+        {
+            "id": "D1",
+            "hypotheses": ["P4-H1", "P4-H3"],
+            "item": "backward-transfer criterion",
+            "registered": "|BWT| <= 0.020 (H1) / 0.035 (H3)",
+            "scorer": "max(0, -BWT) <= threshold (positive backward transfer counts as zero forgetting)",
+            "direction": "more_lenient",
+            "post_hoc": False,
+        },
+        {
+            "id": "D2",
+            "hypotheses": ["P4-H2"],
+            "item": "c1 CurT1 tolerance",
+            "registered": "kv_free_r4 matches/exceeds dyn_sae_m256 on CurT1 (>= 78%)",
+            "scorer": "mean kv CurT1 >= max(0.78, mean m256 CurT1 - 0.005)",
+            "direction": "more_lenient",
+            "post_hoc": False,
+        },
+        {
+            "id": "D3",
+            "hypotheses": ["P4-H2"],
+            "item": "c1 null clause",
+            "registered": "none (raw sin2_psi_256 >= 0.58)",
+            "scorer": "additionally requires mean excess sin2 over the analytic isotropic null > 0",
+            "direction": "stricter",
+            "post_hoc": True,
+            "date": "2026-12-09",
+        },
+        {
+            "id": "D4",
+            "hypotheses": ["P4-H2"],
+            "item": "c3 4-token parity sub-criterion and its kill clause",
+            "registered": "kv_free_r4_decay drops 4-token FinalT1 by <= 0.5 pp; kill if > 1.0 pp",
+            "scorer": "removed from pass and kill (parity holds by construction at s0=3; reported as a structural check)",
+            "direction": "neither (criterion cannot fail by construction)",
+            "post_hoc": True,
+            "date": "2026-12-09",
+        },
+        {
+            "id": "D5",
+            "hypotheses": ["P4-H4"],
+            "item": "c3 W2 gradient overlap",
+            "registered": "Random Sparse > 85% vs clean-gate UFR < 15%",
+            "scorer": "scored on live_w2_support_overlap (measured); the clean-gate value is a mask invariant, reported unscored",
+            "direction": "stricter",
+            "post_hoc": True,
+            "date": "2026-12-09",
+        },
+        {
+            "id": "D6",
+            "hypotheses": ["P4-H5"],
+            "item": "c1 and kill scope",
+            "registered": "c1: H1..H4 pass directionally with >= 4/5 seed wins on both models; kill if any of H1..H4 reverses (< 3/5 wins) on Gemma-2-2B",
+            "scorer": "c1: no H1..H4 verdict is FAIL; kill on any H1..H4 FAIL",
+            "direction": "stricter",
+            "post_hoc": False,
+        },
+        {
+            "id": "D7",
+            "hypotheses": ["P4-H5"],
+            "item": "c2 coverage null clause",
+            "registered": "+3 pp higher cos_psi_256 coverage (5/5) and lower coherence",
+            "scorer": "additionally requires both cos_psi_256 values above the analytic isotropic null",
+            "direction": "stricter",
+            "post_hoc": True,
+            "date": "2026-12-09",
+        },
+        {
+            "id": "D8",
+            "hypotheses": ["P4-H3"],
+            "item": "kill 4 (SAE-soft matches hybrid on conflicting pairs within 2 pp at equal recall)",
+            "registered": "kill clause present",
+            "scorer": "absent from scores dated 2026-12-08; implemented 2026-12-09 on seed means (see P4-H3 metrics.kill4)",
+            "direction": "now matches registration (was more lenient)",
+            "post_hoc": False,
+            "date": "2026-12-09",
+        },
+        {
+            "id": "D9",
+            "hypotheses": ["P4-H1"],
+            "item": "FgtKL column definition",
+            "registered": "FgtKL (undefined split between base skills and prior edits)",
+            "scorer": "final_forget_kl_t0_t5 (combined T0 collateral + T1..T5); separate columns reported, not scored",
+            "direction": "neither (definition)",
+            "post_hoc": False,
+        },
+    ]
+
+
+def _all_runs_have(runs: Sequence[dict[str, Any]], arm: str, key: str) -> bool:
+    return bool(runs) and all(
+        arm in r.get("arms", {}) and isinstance(r["arms"][arm].get("summary"), dict) and key in r["arms"][arm]["summary"]
+        for r in runs
+    )
+
+
+def _arm_order(runs: Sequence[dict[str, Any]], registered: Sequence[str]) -> list[str]:
+    """Registered arm order first, then any extra (control) arms present in every run, in run order."""
+    present = [a for a in runs[0]["arms"].keys() if all(a in r["arms"] for r in runs)] if runs else []
+    return [a for a in registered if a in present] + [a for a in present if a not in registered]
+
+
+def _suite_base_and_lift(
+    runs: Sequence[dict[str, Any]],
+    arm_names: Sequence[str],
+    metric_keys: Sequence[str],
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Ungrafted base row and per-arm ``efe_picbreeder.stats.lift_over_base`` on Top-1 metrics.
+
+    The base value is the base model's mean test Top-1 over the suite's edited tasks (``base_ungrafted.avg_top1``),
+    compared per seed with each arm's metric. Returns ``(base_row_or_None, {arm: {metric: lift}})``.
+    """
+    if not runs or not all(isinstance(r.get("base_ungrafted"), dict) for r in runs):
+        return None, {}
+    base_vals = [float(r["base_ungrafted"]["avg_top1"]) for r in runs]
+    base_row = {"avg_top1": summarize_seeds(base_vals), "source": "ungrafted_base_cached_logits"}
+    lifts: dict[str, Any] = {}
+    for arm in arm_names:
+        for k in metric_keys:
+            if _all_runs_have(runs, arm, k):
+                lifts.setdefault(arm, {})[k] = lift_over_base(_extract_seed_vals(runs, arm, k), base_vals)
+    return base_row, lifts
+
+
+def validation_select(
+    runs: Sequence[dict[str, Any]],
+    candidates: Sequence[str],
+    *,
+    report_keys: Sequence[str],
+    val_key: str = "val_final_avg_top1_t1_t6",
+    tie_key: str = "val_final_avg_lift_t1_t6",
+) -> dict[str, Any]:
+    """Per-seed selection of one arm among ``candidates`` on the validation split, never on test metrics.
+
+    For each seed the arm with the highest ``val_key`` is chosen (ties: higher ``tie_key``, then the earlier
+    candidate). The test metrics reported are those of the per-seed selected arm, so selection and evaluation
+    use disjoint prompts. Returns ``available=False`` when any candidate lacks validation metrics.
+    """
+    cands = [a for a in candidates if all(a in r.get("arms", {}) for r in runs)]
+    if not cands or not all(_all_runs_have(runs, a, val_key) for a in cands):
+        return {"available": False, "reason": f"validation metric {val_key!r} missing for some candidate arm", "candidates": list(cands)}
+    selected: list[str] = []
+    for r in runs:
+        best = max(
+            cands,
+            key=lambda a: (
+                float(r["arms"][a]["summary"][val_key]),
+                float(r["arms"][a]["summary"].get(tie_key, float("-inf"))),
+                -cands.index(a),
+            ),
+        )
+        selected.append(best)
+    counts = {a: selected.count(a) for a in cands}
+    mode_arm = max(cands, key=lambda a: (counts[a], -cands.index(a)))
+    test_of_selected = {
+        k: summarize_seeds([float(r["arms"][a]["summary"][k]) for r, a in zip(runs, selected)])
+        for k in report_keys
+        if all(k in r["arms"][a]["summary"] for r, a in zip(runs, selected))
+    }
+    return {
+        "available": True,
+        "criterion": f"argmax {val_key} per seed (tie: {tie_key}); test metrics of the selected arm per seed",
+        "candidates": list(cands),
+        "selected_per_seed": selected,
+        "selection_counts": counts,
+        "modal_selected_arm": mode_arm,
+        "selected_test_metrics": test_of_selected,
+    }
+
+
+def summarize_c3_lr_sweep(c3_runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Learning-rate sweep table per (topology, optimizer) and the matched-plasticity Adam vs SGD pair.
+
+    Plasticity is mean ``avg_current_top1_t1_t6`` (current-task test Top-1). For every topology the Adam and
+    momentum-SGD points whose mean plasticity is closest are paired, and their forgetting columns are compared
+    per seed with ``efe_picbreeder.stats.paired_comparison`` (lower forgetting is better). Arms with
+    ``bridge_frac > 0`` are excluded.
+    """
+    if not c3_runs:
+        return {"available": False}
+    keys = (
+        "avg_current_top1_t1_t6",
+        "final_avg_top1_t1_t6",
+        "final_bwt_top1_t0_t5",
+        "final_forget_kl_t0_t5",
+        "final_forget_kl_t0",
+        "final_forget_kl_t1_t5",
+        "val_final_avg_top1_t1_t6",
+    )
+    groups: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for arm in _arm_order(c3_runs, C3_ALL_ARM_ORDER):
+        s0 = c3_runs[0]["arms"][arm]["summary"]
+        if "topology" not in s0 or "lr" not in s0 or float(s0.get("bridge_frac", 0.0)) > 0.0:
+            continue
+        pt: dict[str, Any] = {"arm": arm, "lr": float(s0["lr"])}
+        for k in keys:
+            if _all_runs_have(c3_runs, arm, k):
+                pt[k] = summarize_seeds(_extract_seed_vals(c3_runs, arm, k))
+        groups.setdefault(str(s0["topology"]), {}).setdefault(str(s0["optimizer"]), []).append(pt)
+    for topo in groups:
+        for opt in groups[topo]:
+            groups[topo][opt].sort(key=lambda d: d["lr"])
+    matched: dict[str, Any] = {}
+    for topo, by_opt in groups.items():
+        if "adam" not in by_opt or "sgd" not in by_opt:
+            continue
+        best = min(
+            ((a, g) for a in by_opt["adam"] for g in by_opt["sgd"]),
+            key=lambda ag: abs(float(ag[0]["avg_current_top1_t1_t6"]["mean"]) - float(ag[1]["avg_current_top1_t1_t6"]["mean"])),
+        )
+        a_pt, g_pt = best
+        cmp: dict[str, Any] = {}
+        for k in ("final_forget_kl_t0_t5", "final_forget_kl_t0", "final_forget_kl_t1_t5"):
+            if _all_runs_have(c3_runs, a_pt["arm"], k) and _all_runs_have(c3_runs, g_pt["arm"], k):
+                cmp[k] = paired_comparison(
+                    _extract_seed_vals(c3_runs, g_pt["arm"], k), _extract_seed_vals(c3_runs, a_pt["arm"], k), higher_is_better=False
+                )
+        matched[topo] = {
+            "adam_arm": a_pt["arm"],
+            "sgd_arm": g_pt["arm"],
+            "plasticity_gap_sgd_minus_adam": float(g_pt["avg_current_top1_t1_t6"]["mean"])
+            - float(a_pt["avg_current_top1_t1_t6"]["mean"]),
+            "forgetting_sgd_vs_adam": cmp,
+        }
+    return {"available": bool(groups), "points": groups, "matched_plasticity_adam_vs_sgd": matched}
+
+
+def summarize_dark_matter_with_nulls(c1_runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Every reported dark-matter cos / sin2 (and Engels factor) with its null and excess beside it.
+
+    For each audit present in every C1 run and each ``m``: raw value, analytic isotropic null and excess, and,
+    when the audit carries one, the same-norm random-direction empirical null and the excess over it.
+    """
+    if not c1_runs:
+        return {}
+    keys = [k for k in (c1_runs[0].get("dark_matter_audits") or {}) if all(k in (r.get("dark_matter_audits") or {}) for r in c1_runs)]
+    out: dict[str, Any] = {}
+    for k in keys:
+        audits = [r["dark_matter_audits"][k] for r in c1_runs]
+        entry: dict[str, Any] = {"by_m": {}}
+        m_keys = [m for m in (audits[0].get("by_m") or {}) if all(m in (a.get("by_m") or {}) for a in audits)]
+        for m in m_keys:
+            row: dict[str, Any] = {}
+            for fld in (
+                "cos_psi",
+                "null_cos",
+                "excess_cos_over_null",
+                "sin2_psi",
+                "null_sin2",
+                "excess_sin2_over_null",
+                "proj_norm_deficit",
+                "sin_psi",
+            ):
+                vals = [a["by_m"][m].get(fld) for a in audits]
+                if all(isinstance(v, (int, float)) for v in vals):
+                    row[fld] = summarize_seeds([float(v) for v in vals])
+            emp = [_empirical_null_row(a, m) for a in audits]
+            if all(e is not None for e in emp):
+                for fld in ("cos_psi", "proj_norm_deficit", "sin_psi", "sin2_psi"):
+                    row[f"empirical_null_{fld}"] = summarize_seeds([float(e[fld]) for e in emp])  # type: ignore[index]
+                    row[f"excess_{fld}_over_empirical_null"] = summarize_seeds(
+                        [float(a["by_m"][m][fld]) - float(e[fld]) for a, e in zip(audits, emp)]  # type: ignore[index]
+                    )
+            entry["by_m"][m] = row
+        for fld in ("engels_dm_ratio_factor", "active_sae_cos_psi", "active_sae_sin2_psi"):
+            vals = [a.get(fld) for a in audits]
+            if all(isinstance(v, (int, float)) for v in vals):
+                entry[fld] = summarize_seeds([float(v) for v in vals])
+                nulls = [(a.get("empirical_random_direction_null") or {}).get(fld) for a in audits]
+                if all(isinstance(v, (int, float)) for v in nulls):
+                    entry[f"{fld}_empirical_null"] = summarize_seeds([float(v) for v in nulls])
+                    entry[f"{fld}_excess_over_empirical_null"] = summarize_seeds(
+                        [float(v) - float(n) for v, n in zip(vals, nulls)]
+                    )
+        for fld, nfld in (("active_sae_cos_psi", "active_sae_null_cos"), ("active_sae_sin2_psi", "active_sae_null_sin2")):
+            nulls = [a.get(nfld) for a in audits]
+            if fld in entry and all(isinstance(v, (int, float)) for v in nulls):
+                entry[f"{fld}_null_analytic"] = summarize_seeds([float(v) for v in nulls])
+        out[k] = entry
+    return out
+
+
 def _agg_arm_metrics(
     runs: Sequence[dict[str, Any]],
     arm_names: Sequence[str],
@@ -4376,8 +5202,10 @@ def _agg_arm_metrics(
             continue
         out[arm] = {}
         for k in metric_keys:
-            if k in runs[0]["arms"][arm]["summary"]:
+            if _all_runs_have(runs, arm, k):
                 out[arm][k] = summarize_seeds(_extract_seed_vals(runs, arm, k))
+            elif k in _METRIC_ALIASES and _all_runs_have(runs, arm, _METRIC_ALIASES[k]):
+                out[arm][k] = summarize_seeds(_extract_seed_vals(runs, arm, _METRIC_ALIASES[k]))
     return out
 
 
@@ -4451,6 +5279,14 @@ def _write_summary_csv(
         w.writerows(rows)
 
 
+def _fmt_cell(mv: Any) -> str:
+    """Table cell ``mean (sd)`` from a ``summarize_seeds`` dict; ``n/a`` when missing or non-finite."""
+    if not isinstance(mv, dict) or _safe_finite(mv.get("mean")) is None:
+        return "n/a"
+    sd = _safe_finite(mv.get("sd_ddof1", mv.get("sd")))
+    return f"{float(mv['mean']):.4f}" + (f" ({sd:.4f})" if sd is not None else "")
+
+
 def _write_markdown_report(summary: dict[str, Any], out_path: Path) -> None:
     lines = [
         f"# Paper 4 Benchmark Report ({summary['model_id']})",
@@ -4478,6 +5314,76 @@ def _write_markdown_report(summary: dict[str, Any], out_path: Path) -> None:
                 "",
             ]
         )
+    for suite_key, title, lift_key, cols in (
+        (
+            "suite_c1",
+            "Suite C1",
+            "final_avg_top1_t1_t6",
+            (
+                ("CurT1", "avg_current_top1_t1_t6"),
+                ("FinT1", "final_avg_top1_t1_t6"),
+                ("FgtKL T0", "final_forget_kl_t0"),
+                ("FgtKL T1-T5", "final_forget_kl_t1_t5"),
+                ("FgtKL T0-T5 (combined)", "final_forget_kl_t0_t5"),
+            ),
+        ),
+        (
+            "suite_c2",
+            "Suite C2",
+            "final_avg_top1_t1_t12",
+            (
+                ("CurT1", "avg_current_top1_t1_t12"),
+                ("FinT1", "final_avg_top1_t1_t12"),
+                ("FgtKL T1-T11 (prior tasks; no T0 in C2)", "final_forget_kl_t1_t11"),
+            ),
+        ),
+        (
+            "suite_c3",
+            "Suite C3",
+            "final_avg_top1_t1_t6",
+            (
+                ("CurT1", "avg_current_top1_t1_t6"),
+                ("FinT1", "final_avg_top1_t1_t6"),
+                ("FgtKL T0", "final_forget_kl_t0"),
+                ("FgtKL T1-T5", "final_forget_kl_t1_t5"),
+                ("FgtKL T0-T5 (combined)", "final_forget_kl_t0_t5"),
+            ),
+        ),
+    ):
+        sd = summary.get(suite_key)
+        if not isinstance(sd, dict) or not isinstance(sd.get("arms"), dict):
+            continue
+        lifts = sd.get("lift_over_base") or {}
+        hdr = ["Arm"] + [c for c, _ in cols] + ["FinT1 lift over base (seeds above)"]
+        lines.extend([f"## {title} (mean over seeds)", "", "| " + " | ".join(hdr) + " |", "|" + " :--- |" * len(hdr)])
+        base_row = sd.get("base_ungrafted")
+        if isinstance(base_row, dict):
+            b = _fmt_cell(base_row.get("avg_top1"))
+            lines.append("| base_ungrafted | " + " | ".join([b, b] + ["0"] * (len(cols) - 2)) + " | 0 |")
+        for arm, md in sd["arms"].items():
+            cells = [_fmt_cell(md.get(k)) for _, k in cols]
+            lf = (lifts.get(arm) or {}).get(lift_key)
+            lf_txt = f"{lf['mean_lift']:+.4f} ({lf['seeds_above_base']}/{lf['n']})" if isinstance(lf, dict) else "n/a"
+            lines.append(f"| {arm} | " + " | ".join(cells) + f" | {lf_txt} |")
+        lines.append("")
+    vs = (summary.get("suite_c1") or {}).get("validation_selection")
+    if isinstance(vs, dict) and vs.get("available"):
+        lines.extend(
+            [
+                "## Validation-based arm selection (Suite C1)",
+                "",
+                f"- **Criterion:** {vs['criterion']}",
+                f"- **Selected per seed:** {vs['selected_per_seed']}",
+                f"- **Registered arm (always reported):** {vs.get('registered_arm', 'dyn_sae_m256')}",
+                "",
+            ]
+        )
+    devs = summary.get("deviations_from_registered_plan")
+    if isinstance(devs, list) and devs:
+        lines.extend(["## Deviations from the registered plan", "", "| ID | Hypotheses | Item | Direction | Post hoc |", "| :--- | :--- | :--- | :--- | :--- |"])
+        for d in devs:
+            lines.append(f"| {d['id']} | {', '.join(d['hypotheses'])} | {d['item']} | {d['direction']} | {d['post_hoc']} |")
+        lines.append("")
     md_text = "\n".join(lines) + "\n"
     assert_clean_report_text(md_text)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4539,6 +5445,10 @@ def run_aggregation(
         "final_avg_top1_t1_t6",
         "final_bwt_top1_t0_t5",
         "final_forget_kl_t0_t5",
+        "final_forget_kl_t0",
+        "final_forget_kl_t1_t5",
+        "val_final_avg_top1_t1_t6",
+        "val_final_avg_lift_t1_t6",
         "t6_wiki_kl",
         "max_wiki_ppl_ratio",
         "t6_integrity_acc",
@@ -4567,6 +5477,9 @@ def run_aggregation(
         "final_avg_top1_t1_t6",
         "final_bwt_top1_t0_t5",
         "final_forget_kl_t0_t5",
+        "final_forget_kl_t0",
+        "final_forget_kl_t1_t5",
+        "val_final_avg_top1_t1_t6",
         "t6_wiki_kl",
         "max_wiki_ppl_ratio",
         "structural_mask_overlap_invariant",
@@ -4574,8 +5487,46 @@ def run_aggregation(
     )
 
     c1_agg = _agg_arm_metrics(c1_runs, c1_arm_names, c1_metrics)
-    c2_agg = _agg_arm_metrics(c2_runs, C2_ALL_ARM_ORDER, c2_metrics)
-    c3_agg = _agg_arm_metrics(c3_runs, C3_ALL_ARM_ORDER, c3_metrics)
+    c2_arm_names = _arm_order(c2_runs, C2_ALL_ARM_ORDER)
+    c3_arm_names = _arm_order(c3_runs, C3_ALL_ARM_ORDER)
+    c2_agg = _agg_arm_metrics(c2_runs, c2_arm_names, c2_metrics)
+    c3_agg = _agg_arm_metrics(c3_runs, c3_arm_names, c3_metrics)
+
+    # Stage-2 controls (3, 4): ungrafted base row and lift over base for every arm of every suite.
+    c1_base, c1_lift = _suite_base_and_lift(c1_runs, c1_arm_names, ("final_avg_top1_t1_t6", "avg_current_top1_t1_t6"))
+    c2_base, c2_lift = _suite_base_and_lift(c2_runs, c2_arm_names, ("final_avg_top1_t1_t12", "avg_current_top1_t1_t12"))
+    c3_base, c3_lift = _suite_base_and_lift(c3_runs, c3_arm_names, ("final_avg_top1_t1_t6", "avg_current_top1_t1_t6"))
+
+    # Stage-2 control (5): m selected on the validation split (registered dyn_sae_m256 always reported).
+    sel_report_keys = (
+        "avg_current_top1_t1_t6",
+        "final_avg_top1_t1_t6",
+        "avg_current_lift_t1_t6",
+        "final_avg_lift_t1_t6",
+        "final_forget_kl_t0_t5",
+        "final_forget_kl_t0",
+        "final_forget_kl_t1_t5",
+    )
+    m_cands = [f"dyn_sae_m{int(m)}" for m in cfg.get("suite_c1", {}).get("m_grid", [16, 64, 256])]
+    c1_val_sel = validation_select(c1_runs, m_cands, report_keys=sel_report_keys)
+    c1_val_sel["registered_arm"] = "dyn_sae_m256"
+    c1_val_sel["registered_arm_test_metrics"] = c1_agg.get("dyn_sae_m256", {})
+    c1_val_sel["note"] = (
+        "Selection uses only the validation split (task.val prompts, disjoint from test); the registered "
+        "arm dyn_sae_m256 is reported whether or not it is selected."
+    )
+    c3_val_sel: dict[str, Any] = {}
+    for topo in ("ufr", "randsparse", "dense"):
+        for opt_kind in ("adam", "sgd"):
+            cands = [
+                a
+                for a in c3_arm_names
+                if c3_runs[0]["arms"][a]["summary"].get("topology") == topo
+                and c3_runs[0]["arms"][a]["summary"].get("optimizer") == opt_kind
+                and float(c3_runs[0]["arms"][a]["summary"].get("bridge_frac", 0.0)) == 0.0
+            ]
+            if len(cands) > 1:
+                c3_val_sel[f"{topo}_{opt_kind}"] = validation_select(c3_runs, cands, report_keys=sel_report_keys)
 
     ctrl_names = [str(c["name"]) for c in (cfg["model"].get("control_saes") or [])]
     n_boot = int(cfg["stats"]["bootstrap_resamples"])
@@ -4611,9 +5562,35 @@ def run_aggregation(
         "seed_fingerprint_status": fp_status,
         "figures": figs,
         "hypotheses": hypotheses,
-        "suite_c1": {"arms": c1_agg, "blind_generation": {"aggregated": c1_blind["aggregated"]}},
-        "suite_c2": {"arms": c2_agg, "n16_scaling_probe": c2_runs[0]["n16_scaling_probe"], "blind_generation": {"aggregated": c2_blind["aggregated"]}},
-        "suite_c3": {"arms": c3_agg},
+        "controls": p4_controls(cfg),
+        "deviations_from_registered_plan": deviations_from_registered_plan(),
+        "forget_kl_column_definitions": FORGET_KL_COLUMN_DEFINITIONS,
+        "blind_fluency_pass_rule": BLIND_FLUENCY_PASS_RULE,
+        "suite_c1": {
+            "arms": c1_agg,
+            "base_ungrafted": c1_base,
+            "lift_over_base": c1_lift,
+            "validation_selection": c1_val_sel,
+            "dark_matter": summarize_dark_matter_with_nulls(c1_runs),
+            "blind_generation": {
+                "aggregated": c1_blind["aggregated"],
+                "persistence": c1_blind.get("persistence_aggregated", {}),
+            },
+        },
+        "suite_c2": {
+            "arms": c2_agg,
+            "base_ungrafted": c2_base,
+            "lift_over_base": c2_lift,
+            "n16_scaling_probe": c2_runs[0]["n16_scaling_probe"],
+            "blind_generation": {"aggregated": c2_blind["aggregated"]},
+        },
+        "suite_c3": {
+            "arms": c3_agg,
+            "base_ungrafted": c3_base,
+            "lift_over_base": c3_lift,
+            "lr_sweep": summarize_c3_lr_sweep(c3_runs),
+            "validation_selection": c3_val_sel,
+        },
     }
 
     summary_json_path = out_dir / "summary.json"
@@ -4654,6 +5631,15 @@ def build_p4_arg_parser(default_config: str, description: str) -> argparse.Argum
         help=(
             "AUDIT F2: re-run ONE seed end-to-end under the strict policy (force_consensus=True + FP32 lm_head) "
             "into <output_root>/consensus_verify/ and write a comparison against the main run's metrics."
+        ),
+    )
+    ap.add_argument(
+        "--controls",
+        action="store_true",
+        help=(
+            "Enable every stage-2 peer-review control (random-subspace and norm-matched grafts, router-gated "
+            "per-task LoRA/LoReFT, validation-based m selection, edit-persistence windows, C3 lr sweep, "
+            "empirical dark-matter null). Values in the YAML 'controls:' block take precedence."
         ),
     )
     ap.add_argument(
@@ -4725,6 +5711,8 @@ def run_p4_cli(
     cfg_path = _resolve_repo_path(args.config)
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+    if bool(getattr(args, "controls", False)):
+        cfg = enable_all_controls(cfg)
 
     exp_cfg = cfg["experiment"]
     num_threads = int(args.num_threads if args.num_threads is not None else exp_cfg.get("num_threads", 6))
@@ -4910,6 +5898,11 @@ def run_p4_cli(
                 c1_splits[f"t{i_t}_test"] = cache_prompt_continuation_split(
                     runner, safe_eval, task.test, w_hook=w_hook, max_length=int(cfg["suite_c1"]["max_length"]), multilayer_sites=active_ml_sites, compute_base_tail=True, tag=f"c1_t{i_t}_te"
                 )
+                if bool(p4_controls(cfg)["validation_selection"]):
+                    # Stage-2 control (5): validation split, used only for arm / lr selection.
+                    c1_splits[f"t{i_t}_val"] = cache_prompt_continuation_split(
+                        runner, safe_eval, task.val, w_hook=w_hook, max_length=int(cfg["suite_c1"]["max_length"]), multilayer_sites=active_ml_sites, compute_base_tail=True, tag=f"c1_t{i_t}_va"
+                    )
             m0_base, lg0_base = eval_continuation_split(
                 safe_eval, c1_splits["t0_test"], single_mod=None, force_consensus=True, tag="base_t0", return_logits=True
             )
@@ -5086,10 +6079,19 @@ __all__ = [
     "C2_ALL_ARM_ORDER",
     "C3_ALL_ARM_ORDER",
     "DEFAULT_SEEDS",
+    "FORGET_KL_COLUMN_DEFINITIONS",
+    "P4_ALL_CONTROLS_ON",
+    "P4_CONTROL_DEFAULTS",
     "FRESH_P3_BASELINE_ARMS",
     "TriggerGatedRadiusOnlyK8",
     "atomic_write_json",
     "build_p4_arg_parser",
+    "deviations_from_registered_plan",
+    "enable_all_controls",
+    "p4_controls",
+    "summarize_c3_lr_sweep",
+    "summarize_dark_matter_with_nulls",
+    "validation_select",
     "cache_integrity_probe",
     "cache_off_topic_split",
     "cache_prompt_continuation_split",

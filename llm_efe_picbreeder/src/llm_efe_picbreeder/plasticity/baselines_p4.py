@@ -679,6 +679,345 @@ class WISEAdapter(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# 2b. Router-Gated Per-Task PEFT Baselines (stage-2 control: routing shared, write space varied)
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def _router_train_gate(
+    router: nn.Module, h_at_hook: torch.Tensor, slot: int, *, min_train_gate: float = 0.25
+) -> torch.Tensor:
+    """Training-time gate for task ``slot``, identical to ``DynamicModularSAEGraft.forward_active_task_train``.
+
+    Returns ``(B, S, 1)`` float32.
+    """
+    if hasattr(router, "score_single_task"):
+        z_k = router.score_single_task(h_at_hook, int(slot))  # type: ignore[operator]
+        beta = float(getattr(router, "beta_soft", 2.0))
+        return torch.tanh(F.relu(z_k) * beta).clamp(min=float(min_train_gate)).unsqueeze(-1)
+    rout = router.route(h_at_hook, top1_only=False)  # type: ignore[operator]
+    if rout.gate_weights.shape[-1] > int(slot):
+        return rout.gate_weights[..., int(slot)].clamp(min=float(min_train_gate)).unsqueeze(-1)
+    return torch.ones(h_at_hook.shape[:-1] + (1,), dtype=torch.float32, device=h_at_hook.device)
+
+
+@torch.no_grad()
+def _router_top1(router: nn.Module, h_at_hook: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Routed top-1 task index and gate per token: ``idx (B, S)`` int64 (-1 dormant), ``gate (B, S)`` float32."""
+    rout = router.route(h_at_hook, top1_only=True)  # type: ignore[operator]
+    active = rout.active_mask  # (B, S)
+    idx = torch.where(active, rout.best_task_idx, torch.full_like(rout.best_task_idx, -1))
+    gate = rout.best_task_gate.reshape(active.shape).float() * active.float()  # (B, S)
+    return idx, gate
+
+
+def _loreft_delta(mod: LoReFTAdapter, h_f: torch.Tensor) -> torch.Tensor:
+    r"""LoReFT edit $R^\top (W h + b - R h)$ computed in float32 without a round trip through ``h``'s dtype."""
+    r_mat = mod.get_orthonormal_R()  # (r, d)
+    proj_diff = F.linear(h_f, mod.W, mod.b) - F.linear(h_f, r_mat)  # (..., r)
+    return torch.matmul(proj_diff, r_mat)  # (..., d)
+
+
+class RoutedPerTaskLoReFTGraft(nn.Module):
+    r"""Per-task LoReFT modules at the hook layer, frozen after their task and gated by a trigger router.
+
+    For a token routed to task $k$ with gate $g_k$, the edit is $\tilde\Pi_R(g_k R_k^\top(W_k h + b_k - R_k h))$
+    with the same smooth radial cap $\tilde\Pi_R$ (radius ``rho_cap * ||h||``) as ``DynamicModularSAEGraft``;
+    dormant tokens are bitwise unedited. Training uses the same gate rule and loss as the SAE-span arm
+    (``train_modular_single_task``), so this arm differs from it only in write space.
+    """
+
+    def __init__(
+        self,
+        router: nn.Module,
+        *,
+        layer_idx: int = 17,
+        rank: int = 4,
+        rho_cap: float = 1.0,
+        token_decay: TokenDecayGate | None = None,
+    ) -> None:
+        super().__init__()
+        self.layer_idx = int(layer_idx)
+        self.d_model = int(router.d_model)  # type: ignore[arg-type]
+        self.rank = int(rank)
+        self.rho_cap = float(rho_cap)
+        self.router = router
+        self.token_decay = token_decay
+        self.cap = SmoothDeadzoneCap(tau_gate=0.0, delta_dz=0.0, rho=float(rho_cap), cap_mode="smooth")
+        self.modules_list = nn.ModuleList()
+        self._ar_decay_ctx: AutoregressiveDecayContext | None = None
+
+    @property
+    def num_tasks(self) -> int:
+        return len(self.modules_list)
+
+    def set_token_decay(self, decay_gate: TokenDecayGate | None) -> None:
+        self.token_decay = decay_gate
+
+    def set_autoregressive_context(self, ctx: AutoregressiveDecayContext | None) -> None:
+        self._ar_decay_ctx = ctx
+
+    def add_task_module(self, *, seed: int = 42) -> LoReFTAdapter:
+        """Freeze every prior task's LoReFT module and append an identity-initialized one."""
+        for m in self.modules_list:
+            for p in m.parameters():
+                p.requires_grad_(False)
+        dev = next(self.router.buffers(), torch.zeros(())).device
+        mod = LoReFTAdapter(self.d_model, rank=self.rank, seed=int(seed), device=dev)
+        self.modules_list.append(mod)
+        return mod
+
+    def forward_active_task_train(
+        self,
+        h_at_hook: torch.Tensor,
+        content_mask: torch.Tensor | None,
+        task_slot: int,
+        *,
+        min_train_gate: float = 0.25,
+    ) -> torch.Tensor:
+        orig_dtype, orig_dev = h_at_hook.dtype, h_at_hook.device
+        mod: LoReFTAdapter = self.modules_list[int(task_slot)]  # type: ignore[assignment]
+        gate = _router_train_gate(self.router, h_at_hook, int(task_slot), min_train_gate=min_train_gate)  # (B, S, 1)
+        h_f = h_at_hook.float()
+        hn = torch.linalg.vector_norm(h_f.detach(), dim=-1, keepdim=True)  # (B, S, 1)
+        dh = self.cap.apply_radial_cap(gate * _loreft_delta(mod, h_f), hn)  # (B, S, d)
+        if content_mask is not None:
+            dh = dh * content_mask.to(device=orig_dev, dtype=torch.float32).unsqueeze(-1)
+        return h_at_hook + dh.to(device=orig_dev, dtype=orig_dtype)
+
+    def forward_delta(
+        self,
+        h_at_hook: torch.Tensor,
+        content_mask: torch.Tensor | None = None,
+        *,
+        token_offsets: torch.Tensor | None = None,
+        prompt_last_positions: torch.Tensor | None = None,
+        step_offset: int | None = None,
+        advance_ar_context: bool = True,
+    ) -> torch.Tensor:
+        if self._ar_decay_ctx is not None and advance_ar_context and h_at_hook.ndim >= 2:
+            self._ar_decay_ctx.advance_for_seq_len(int(h_at_hook.shape[1]))
+        if len(self.modules_list) == 0 or int(self.router.num_tasks) == 0:  # type: ignore[arg-type]
+            return torch.zeros_like(h_at_hook, dtype=torch.float32)
+        idx, gate = _router_top1(self.router, h_at_hook)  # (B, S), (B, S)
+        h_f = h_at_hook.float()
+        hn = torch.linalg.vector_norm(h_f.detach(), dim=-1, keepdim=True)  # (B, S, 1)
+        dh = torch.zeros_like(h_f)
+        for t_idx, mod in enumerate(self.modules_list):
+            sel = idx == t_idx  # (B, S)
+            if not bool(sel.any().item()):
+                continue
+            g = (gate * sel.float()).unsqueeze(-1)  # (B, S, 1)
+            dh = dh + self.cap.apply_radial_cap(g * _loreft_delta(mod, h_f), hn) * sel.float().unsqueeze(-1)  # type: ignore[arg-type]
+        if self._ar_decay_ctx is not None:
+            dh = self._ar_decay_ctx.step_and_scale(dh, advance=False)
+        elif self.token_decay is not None:
+            dh = self.token_decay.apply(
+                dh, token_offsets=token_offsets, prompt_last_positions=prompt_last_positions, step_offset=step_offset
+            )
+        if content_mask is not None:
+            dh = dh * content_mask.to(device=h_at_hook.device, dtype=torch.float32).unsqueeze(-1)
+        return dh
+
+    def forward(
+        self,
+        h_at_hook: torch.Tensor,
+        content_mask: torch.Tensor | None = None,
+        *,
+        token_offsets: torch.Tensor | None = None,
+        prompt_last_positions: torch.Tensor | None = None,
+        step_offset: int | None = None,
+    ) -> torch.Tensor:
+        dh = self.forward_delta(
+            h_at_hook,
+            content_mask,
+            token_offsets=token_offsets,
+            prompt_last_positions=prompt_last_positions,
+            step_offset=step_offset,
+        )
+        return h_at_hook + dh.to(device=h_at_hook.device, dtype=h_at_hook.dtype)
+
+    def num_active_parameters(self) -> int:
+        val_p = sum(int(p.numel()) for p in self.modules_list.parameters())
+        return int(val_p + self.router.num_key_parameters())  # type: ignore[operator]
+
+
+class _LoRATaskParams(nn.Module):
+    """One task's LoRA factors for every adapted tail projection: ``A[j]`` ``(r, in_j)``, ``B[j]`` ``(out_j, r)``."""
+
+    def __init__(self, shapes: Sequence[tuple[int, int]], *, rank: int, seed: int, device: torch.device) -> None:
+        super().__init__()
+        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        a_list, b_list = [], []
+        for in_f, out_f in shapes:
+            bound = 1.0 / math.sqrt(max(1, int(in_f)))
+            a = torch.empty((int(rank), int(in_f)), dtype=torch.float32).uniform_(-bound, bound, generator=gen)
+            a_list.append(nn.Parameter(a.to(device)))
+            b_list.append(nn.Parameter(torch.zeros((int(out_f), int(rank)), dtype=torch.float32, device=device)))
+        self.A = nn.ParameterList(a_list)
+        self.B = nn.ParameterList(b_list)
+
+
+class _RoutedLoRALinear(nn.Module):
+    """Tail ``nn.Linear`` wrapper adding the routed task's LoRA delta per token."""
+
+    def __init__(self, base_layer: nn.Linear, owner: "RoutedPerTaskTailLoRA", slot: int) -> None:
+        super().__init__()
+        self.base_layer = base_layer
+        self.in_features = int(base_layer.in_features)
+        self.out_features = int(base_layer.out_features)
+        self._owner = [owner]  # plain list: no module cycle
+        self.slot = int(slot)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_out = self.base_layer(x)
+        owner = self._owner[0]
+        ctx = owner._ctx
+        if ctx is None or len(owner.modules_list) == 0:
+            return base_out
+        idx, gate = ctx  # (B, S), (B, S)
+        if tuple(idx.shape) != tuple(x.shape[:-1]):
+            raise RuntimeError(
+                f"routed LoRA context shape {tuple(idx.shape)} does not match projection input {tuple(x.shape[:-1])}; "
+                "the hook-layer module must run before every tail forward."
+            )
+        x_f = x.float()
+        delta = torch.zeros(base_out.shape, dtype=torch.float32, device=base_out.device)
+        for k, task in enumerate(owner.modules_list):
+            sel = idx == k
+            if not bool(sel.any().item()):
+                continue
+            w = (gate * sel.float()).unsqueeze(-1).to(device=x_f.device)  # (B, S, 1)
+            lo = F.linear(F.linear(x_f, task.A[self.slot]), task.B[self.slot]) * owner.scaling  # type: ignore[index]
+            delta = delta + w * lo
+        return base_out + delta.to(dtype=base_out.dtype)
+
+
+class RoutedPerTaskTailLoRA(nn.Module):
+    r"""Per-task tail ``q_proj``/``v_proj`` LoRA, frozen after its task and gated per token by a trigger router.
+
+    The module is called at the hook layer like a graft: it routes the hook residual (top-1, same router
+    as the SAE-span arm), stores ``(task_idx, gate)`` per token, and returns ``h`` unchanged; the wrapped tail
+    projections then add $g_k \tfrac{\alpha}{r} B_k A_k x$ for the routed task $k$ only. Dormant tokens get
+    no LoRA delta, so the routing advantage is shared with the hybrid arm and only the write space differs.
+    No radial cap applies (the edit lives in attention projections, not the residual stream).
+    Use as a context manager (``attach``/``detach``) so base weights are restored.
+    """
+
+    def __init__(
+        self,
+        router: nn.Module,
+        runner: CachedTailRunner,
+        *,
+        layer_idx: int = 17,
+        rank: int = 4,
+        alpha: float = 8.0,
+        target_keywords: Sequence[str] = ("q_proj", "v_proj"),
+    ) -> None:
+        super().__init__()
+        self.router = router
+        self.layer_idx = int(layer_idx)
+        self.d_model = int(router.d_model)  # type: ignore[arg-type]
+        self.rank = int(rank)
+        self.alpha = float(alpha)
+        self.scaling = float(alpha) / float(max(1, int(rank)))
+        self.target_keywords = tuple(target_keywords)
+        self.modules_list = nn.ModuleList()
+        self.token_decay: TokenDecayGate | None = None
+        self._runner = [runner]
+        self._handles: list[tuple[nn.Module, str, nn.Module]] = []
+        self._shapes: list[tuple[int, int]] = []
+        self._ctx: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._attached = False
+
+    @property
+    def num_tasks(self) -> int:
+        return len(self.modules_list)
+
+    def attach(self) -> "RoutedPerTaskTailLoRA":
+        if self._attached:
+            return self
+        runner = self._runner[0]
+        self._handles.clear()
+        self._shapes.clear()
+        for blk in runner.tail_layers:
+            for mod_name, module in list(blk.named_modules()):
+                if not mod_name or mod_name.split(".")[-1] not in self.target_keywords:
+                    continue
+                if not isinstance(module, nn.Linear):
+                    continue
+                parent = blk
+                parts = mod_name.split(".")
+                for p_name in parts[:-1]:
+                    parent = getattr(parent, p_name)
+                wrapper = _RoutedLoRALinear(module, self, len(self._shapes))
+                setattr(parent, parts[-1], wrapper)
+                self._handles.append((parent, parts[-1], module))
+                self._shapes.append((int(module.in_features), int(module.out_features)))
+        if not self._handles:
+            raise RuntimeError(f"RoutedPerTaskTailLoRA matched 0 nn.Linear modules for {self.target_keywords}.")
+        self._attached = True
+        return self
+
+    def detach(self) -> None:
+        if not self._attached:
+            return
+        for parent, attr_name, orig_mod in self._handles:
+            setattr(parent, attr_name, orig_mod)
+        self._handles.clear()
+        self._ctx = None
+        self._attached = False
+
+    def __enter__(self) -> "RoutedPerTaskTailLoRA":
+        return self.attach()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.detach()
+
+    def add_task_module(self, *, seed: int = 42) -> _LoRATaskParams:
+        if not self._attached:
+            raise RuntimeError("attach() the routed LoRA before adding task modules.")
+        for m in self.modules_list:
+            for p in m.parameters():
+                p.requires_grad_(False)
+        dev = self._handles[0][2].weight.device  # type: ignore[union-attr]
+        mod = _LoRATaskParams(self._shapes, rank=self.rank, seed=int(seed), device=dev)
+        self.modules_list.append(mod)
+        return mod
+
+    def forward_active_task_train(
+        self,
+        h_at_hook: torch.Tensor,
+        content_mask: torch.Tensor | None,
+        task_slot: int,
+        *,
+        min_train_gate: float = 0.25,
+    ) -> torch.Tensor:
+        gate = _router_train_gate(self.router, h_at_hook, int(task_slot), min_train_gate=min_train_gate)[..., 0]  # (B, S)
+        if content_mask is not None:
+            gate = gate * content_mask.to(device=gate.device, dtype=torch.float32)
+        idx = torch.full(gate.shape, int(task_slot), dtype=torch.long, device=gate.device)
+        self._ctx = (idx, gate)
+        return h_at_hook
+
+    def forward(self, h_at_hook: torch.Tensor, content_mask: torch.Tensor | None = None, **_: Any) -> torch.Tensor:
+        if len(self.modules_list) == 0 or int(self.router.num_tasks) == 0:  # type: ignore[arg-type]
+            self._ctx = None
+            return h_at_hook
+        idx, gate = _router_top1(self.router, h_at_hook)
+        if content_mask is not None:
+            cm = content_mask.to(device=gate.device)
+            gate = gate * cm.float()
+            idx = torch.where(cm.bool(), idx, torch.full_like(idx, -1))
+        self._ctx = (idx, gate)
+        return h_at_hook
+
+    def num_active_parameters(self) -> int:
+        val_p = sum(int(p.numel()) for p in self.modules_list.parameters())
+        return int(val_p + self.router.num_key_parameters())  # type: ignore[operator]
+
+
 PEFTKind = Literal["loreft_r4", "loreft_r1", "olora_qv", "lora_qv"]
 
 
@@ -813,6 +1152,8 @@ __all__ = [
     "ContinualPEFTController",
     "GRACEAdapter",
     "PEFTKind",
+    "RoutedPerTaskLoReFTGraft",
+    "RoutedPerTaskTailLoRA",
     "WISEAdapter",
     "build_p4_lora",
     "build_p4_loreft",

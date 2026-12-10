@@ -47,6 +47,7 @@ import numpy as np
 import torch
 import yaml
 
+from efe_picbreeder.provenance import build_provenance
 from llm_efe_picbreeder.diagnostics.layerize_dag import (
     LayerizedDAG,
     train_dense_sgd_twin,
@@ -56,8 +57,21 @@ from llm_efe_picbreeder.diagnostics.ufr_suite import (
     analyze_hidden_maps_and_pca,
     paired_seed_stats,
     run_active_column_sweeps,
+    run_track1_adaptation_sweep,
     run_ufr_x_forgetting_suite,
     sample_layer_column_specs,
+)
+from llm_efe_picbreeder.diagnostics.stage2_controls import (
+    PARITY_PSNR_MIN_DB,
+    PARITY_R2_MIN,
+    build_control_comparison_block,
+    common_adaptation_level,
+    finite_mean,
+    matched_adaptation_comparison,
+    port_parity_record,
+    render_control_comparison_markdown,
+    render_matched_adaptation_markdown,
+    summarize_port_parity,
 )
 from llm_efe_picbreeder.substrates.track1_circuit.algo_symbol_circuit import (
     AlgoSymmetryPermutations,
@@ -226,6 +240,32 @@ def _audit_single_elite(
         lr_sgd=float(audit_cfg.get("forgetting_lr_sgd", 8e-2)),
     )
 
+    # Stage 2 control 1: per-port twin parity (both R^2 and PSNR thresholds, per twin).
+    par_cfg = dict(audit_cfg.get("parity_exclusion", {}) or {})
+    parity = port_parity_record(
+        {"sgd": sgd_info, "relu": relu_info},
+        r2_min=float(par_cfg.get("r2_min", PARITY_R2_MIN)),
+        psnr_min=float(par_cfg.get("psnr_min", PARITY_PSNR_MIN_DB)),
+        required_twins=list(par_cfg.get("required_twins", ["sgd", "relu"])),
+    )
+
+    # Stage 2 control 2: learning-rate x step-count sweep for matched-adaptation forgetting (opt-in).
+    ma_cfg = dict(audit_cfg.get("matched_adaptation", {}) or {})
+    adaptation_sweep: dict[str, Any] | None = None
+    if bool(ma_cfg.get("enabled", False)):
+        adaptation_sweep = run_track1_adaptation_sweep(
+            genome,
+            lay_efe,
+            sgd_twin,
+            relu_twin,
+            dataset,
+            target_concept_idx=c_idx,
+            lrs_adam=[float(x) for x in ma_cfg["lrs_adam"]],
+            lrs_sgd=[float(x) for x in ma_cfg["lrs_sgd"]],
+            step_grid=[int(x) for x in ma_cfg["steps"]],
+            edit_kinds=[str(x) for x in ma_cfg.get("edit_kinds", ["compat_concept"])],
+        )
+
     return {
         "concept_label": concept_label,
         "concept_idx": int(c_idx),
@@ -243,7 +283,206 @@ def _audit_single_elite(
         "sweeps_sgd": sw_sgd.to_dict(),
         "sweeps_relu": sw_relu.to_dict(),
         "forgetting": fg.to_dict(),
+        "port_parity": parity,
+        "adaptation_sweep": adaptation_sweep,
     }
+
+TRACK1_ARMS: tuple[str, ...] = ("cascading_efe", "flat_efe", "fixed_goal")
+TRACK1_TWINS: tuple[str, ...] = ("sgd_twin", "relu_twin")
+_TWIN_MAPS = {"sgd_twin": "maps_sgd", "relu_twin": "maps_relu"}
+_TWIN_SWEEPS = {"sgd_twin": "sweeps_sgd", "relu_twin": "sweeps_relu"}
+_TWIN_FG_MODEL = {"sgd_twin": "dense_sgd_twin", "relu_twin": "dense_relu_twin"}
+
+
+def _stage2_metric_specs() -> list[tuple[str, bool, bool, Any]]:
+    """``(metric, higher_is_better, parity_filtered, getter(elite_audit, label_kind) -> value or None)``.
+
+    ``label_kind`` is ``"evolved"`` for the arm's own evolved circuit or a twin name. Novel-map and
+    forgetting metrics are parity-filtered; PCA symmetry and the sweep metrics use every port.
+    """
+    specs: list[tuple[str, bool, bool, Any]] = [
+        (
+            "novel_map_fraction",
+            False,
+            True,
+            lambda a, k: a["maps_efe" if k == "evolved" else _TWIN_MAPS[k]]["novel_map_fraction"],
+        ),
+        (
+            "pca_active_sym_energy",
+            False,
+            False,
+            lambda a, k: a["maps_efe" if k == "evolved" else _TWIN_MAPS[k]]["pca_active_sym_energy"],
+        ),
+        ("active_fact_r", True, False, lambda a, k: a["sweeps_efe" if k == "evolved" else _TWIN_SWEEPS[k]]["active_fact_r"]),
+        (
+            "valid_fact_fraction",
+            True,
+            False,
+            lambda a, k: a["sweeps_efe" if k == "evolved" else _TWIN_SWEEPS[k]]["valid_fact_fraction"],
+        ),
+    ]
+    for edit in ("compat_concept", "incompat_xor"):
+        for opt in ("adam", "sgd"):
+            specs.append(
+                (
+                    f"forgetting_{edit}_{opt}",
+                    False,
+                    True,
+                    lambda a, k, e=edit, o=opt: a["forgetting"]["results"][
+                        f"{e}_{o}_{'sparse_dag' if k == 'evolved' else _TWIN_FG_MODEL[k]}"
+                    ]["held_out_mse"],
+                )
+            )
+            specs.append(
+                (
+                    f"forgetting_{edit}_{opt}_dense_ufr_x",
+                    False,
+                    True,
+                    lambda a, k, e=edit, o=opt: (
+                        a["forgetting"]["results"][f"{e}_{o}_dense_ufr_x"]["held_out_mse"] if k == "evolved" else None
+                    ),
+                )
+            )
+            specs.append(
+                (
+                    f"adapt_ratio_{edit}_{opt}",
+                    False,
+                    True,
+                    lambda a, k, e=edit, o=opt: a["forgetting"]["results"][
+                        f"{e}_{o}_{'sparse_dag' if k == 'evolved' else _TWIN_FG_MODEL[k]}"
+                    ]["in_mask_adaptation_ratio"],
+                )
+            )
+    return specs
+
+
+def _build_stage2_track1(
+    per_seed_records: dict[str, list[dict[str, Any]]],
+    seeds: Sequence[int],
+    audit_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    r"""Stage 2 controls for one teacher: per-port parity, EFE against every control, matched adaptation.
+
+    Seed values are means over the seed's audited ports; parity-filtered metrics average only the
+    ports whose required twins meet parity (both $R^2 \ge 0.99$ and PSNR $\ge 38$ dB by default),
+    and a seed with no such port is dropped from the paired test (listed in ``seeds_dropped``).
+    """
+    arms = [a for a in TRACK1_ARMS if a in per_seed_records]
+    ports: list[dict[str, Any]] = []
+    for arm in arms:
+        for rec in per_seed_records[arm]:
+            for e_idx, aud in enumerate(rec["elites"]):
+                ports.append({"arm": arm, "seed": int(rec["seed"]), "elite_index": e_idx, **aud["port_parity"]})
+
+    metric_values: dict[str, dict[str, list[float]]] = {}
+    hib: dict[str, bool] = {}
+    filtered: dict[str, bool] = {}
+    for metric, higher, par_f, getter in _stage2_metric_specs():
+        hib[metric] = higher
+        filtered[metric] = par_f
+        by_label: dict[str, list[float]] = {}
+        for arm in arms:
+            for kind in ("evolved", *TRACK1_TWINS):
+                label = arm if kind == "evolved" else f"{arm}:{kind}"
+                vals: list[float] = []
+                applicable = True
+                for rec in per_seed_records[arm]:
+                    port_vals: list[float] = []
+                    for aud in rec["elites"]:
+                        if par_f and not aud["port_parity"]["port_ok"]:
+                            continue
+                        v = getter(aud, kind)
+                        if v is None:
+                            applicable = False
+                            break
+                        port_vals.append(float(v))
+                    if not applicable:
+                        break
+                    vals.append(finite_mean(port_vals))
+                if applicable:
+                    by_label[label] = vals
+        metric_values[metric] = by_label
+
+    seed_list = [int(s) for s in seeds]
+    efe_vs_controls = build_control_comparison_block(
+        metric_values,
+        hib,
+        reference="cascading_efe",
+        controls=[a for a in arms if a != "cascading_efe"] + [f"cascading_efe:{t}" for t in TRACK1_TWINS],
+        seeds=seed_list,
+        parity_filtered=filtered,
+    )
+    arm_vs_own_twins = {
+        arm: build_control_comparison_block(
+            metric_values,
+            hib,
+            reference=arm,
+            controls=[f"{arm}:{t}" for t in TRACK1_TWINS],
+            seeds=seed_list,
+            parity_filtered=filtered,
+        )
+        for arm in arms
+        if arm != "cascading_efe"
+    }
+
+    out: dict[str, Any] = {
+        "parity_criterion": {
+            "r2_min": float((audit_cfg.get("parity_exclusion") or {}).get("r2_min", PARITY_R2_MIN)),
+            "psnr_min_db": float((audit_cfg.get("parity_exclusion") or {}).get("psnr_min", PARITY_PSNR_MIN_DB)),
+            "required_twins": list((audit_cfg.get("parity_exclusion") or {}).get("required_twins", ["sgd", "relu"])),
+            "applies_to": sorted(m for m, f in filtered.items() if f),
+        },
+        "port_parity": ports,
+        "port_parity_summary": summarize_port_parity(ports),
+        "seed_metric_values": metric_values,
+        "efe_vs_controls": efe_vs_controls,
+        "arm_vs_own_twins": arm_vs_own_twins,
+        "matched_adaptation": None,
+    }
+
+    # Matched-adaptation forgetting (only when the sweep ran).
+    ma_cfg = dict(audit_cfg.get("matched_adaptation", {}) or {})
+    if bool(ma_cfg.get("enabled", False)):
+        curves: dict[str, dict[str, dict[int, list[list[tuple[float, float]]]]]] = {}
+        for arm in arms:
+            for rec in per_seed_records[arm]:
+                s = int(rec["seed"])
+                for aud in rec["elites"]:
+                    if not aud["port_parity"]["port_ok"] or aud.get("adaptation_sweep") is None:
+                        continue
+                    port_curves: dict[str, dict[str, list[tuple[float, float]]]] = {}
+                    for p in aud["adaptation_sweep"]["points"]:
+                        cond = f"{p['edit']}_{p['optimizer']}"
+                        port_curves.setdefault(cond, {}).setdefault(f"{arm}/{p['model_kind']}", []).append(
+                            (float(p["adaptation"]), float(p["interference"]))
+                        )
+                    for cond, by_label in port_curves.items():
+                        for label, pts in by_label.items():
+                            curves.setdefault(cond, {}).setdefault(label, {}).setdefault(s, []).append(pts)
+        include_origin = bool(ma_cfg.get("include_origin", True))
+        ma_out: dict[str, Any] = {"include_origin": include_origin, "conditions": {}}
+        for cond, cset in curves.items():
+            ref = "cascading_efe/sparse_dag"
+            if ref not in cset:
+                continue
+            levels = [float(x) for x in ma_cfg.get("levels", [])]
+            common = common_adaptation_level(cset, fraction=float(ma_cfg.get("common_level_fraction", 0.9)))
+            if math.isfinite(common) and common > 0.0:
+                levels.append(common)
+            ma_out["conditions"][cond] = {
+                "common_level": common,
+                "comparison": matched_adaptation_comparison(
+                    cset,
+                    reference=ref,
+                    controls=sorted(k for k in cset if k != ref),
+                    levels=levels,
+                    seeds=seed_list,
+                    include_origin=include_origin,
+                ),
+                "curves": {lab: {str(s): ports_c for s, ports_c in by_s.items()} for lab, by_s in cset.items()},
+            }
+        out["matched_adaptation"] = ma_out
+    return out
 
 
 def run_benchmark_for_dataset(
@@ -661,6 +900,7 @@ def run_benchmark_for_dataset(
         },
         "arm_summary": arm_evo_summary,
         "paired_stats": stats,
+        "stage2_controls": _build_stage2_track1(per_seed_records, seeds, audit_cfg),
         "wall_time_s": round(time.perf_counter() - t_start, 2),
         # Keep compact per-seed summary (drop giant nested elite dicts from top-level summary if needed,
         # or keep clean scalar seed summaries so summary.json stays readable & <250 KB!)
@@ -1335,6 +1575,51 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
             f"(mean `R² = {tp_a['sgd_r2_mean']:.4f}` at `{tp_a['sgd_psnr_mean']:.1f} dB`, `PCA L_G` `{ps_a['casc_efe_vs_sgd_pca_sym']['a_wins']}/{n_sa}`) — reported candidly without post-hoc retuning."
         )
 
+    lines.extend(["", "## Stage 2 Controls: EFE Against Every Control Arm, Twin Parity per Port, Matched Adaptation", ""])
+    for t_key, td in teachers.items():
+        s2 = td.get("stage2_controls")
+        if not s2:
+            continue
+        pc = s2["parity_criterion"]
+        pps = s2["port_parity_summary"]
+        lines.append(f"#### Teacher `{t_key}`")
+        lines.append("")
+        lines.append(
+            f"Twin parity criterion: R² ≥ `{pc['r2_min']}` and PSNR ≥ `{pc['psnr_min_db']}` dB for twins `{pc['required_twins']}`. "
+            f"Ports audited `{pps['num_ports']}`, included `{pps['num_ports_included']}`, excluded `{pps['num_ports_excluded']}` "
+            f"from `{', '.join(pc['applies_to'])}`."
+        )
+        lines.append("")
+        lines.append("| Twin | Ports | Missing parity | R² min | R² mean | PSNR min (dB) | PSNR mean (dB) |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for tw, ts in pps["per_twin"].items():
+            lines.append(
+                f"| `{tw}` | `{ts['n']}` | `{ts['n_missing_parity']}` | `{ts['r2_min']:.4f}` | `{ts['r2_mean']:.4f}` "
+                f"| `{ts['psnr_min']:.2f}` | `{ts['psnr_mean']:.2f}` |"
+            )
+        lines.append("")
+        lines.append("| Arm | Seed | Elite | Twin R² / PSNR (per twin) | Included |")
+        lines.append("| :--- | :---: | :---: | :--- | :---: |")
+        for port in s2["port_parity"]:
+            tw_s = "; ".join(f"{n}: {t['r2']:.4f} / {t['psnr']:.1f} dB" for n, t in port["twins"].items())
+            lines.append(f"| `{port['arm']}` | `{port['seed']}` | `{port['elite_index']}` | {tw_s} | `{port['port_ok']}` |")
+        lines.append("")
+        lines.extend(render_control_comparison_markdown(s2["efe_vs_controls"], title=f"`{t_key}`: Cascading EFE against Flat, Fixed-Goal and its own twins"))
+        for arm, blk in s2["arm_vs_own_twins"].items():
+            lines.extend(render_control_comparison_markdown(blk, title=f"`{t_key}`: `{arm}` against its own twins"))
+        ma = s2.get("matched_adaptation")
+        if ma:
+            for cond, cd in ma["conditions"].items():
+                lines.extend(
+                    render_matched_adaptation_markdown(
+                        cd["comparison"],
+                        title=f"`{t_key}` `{cond}`: off-target interference at matched target adaptation (common level `{cd['common_level']:.4g}`)",
+                    )
+                )
+        else:
+            lines.append("Matched-adaptation sweep not run (`audit.matched_adaptation.enabled` false and `--matched-adaptation` not given).")
+            lines.append("")
+
     lines.extend(
         [
             "",
@@ -1519,6 +1804,12 @@ def main() -> None:
     )
     parser.add_argument("--output-dir", type=str, default=None)
     parser.add_argument("--force-extract", action="store_true")
+    parser.add_argument("--seeds", type=int, nargs="+", default=None, help="Override experiment.seeds.")
+    parser.add_argument(
+        "--matched-adaptation",
+        action="store_true",
+        help="Run the learning-rate x step-count forgetting sweep (sets audit.matched_adaptation.enabled).",
+    )
     args = parser.parse_args()
 
     t_all = time.perf_counter()
@@ -1546,7 +1837,14 @@ def main() -> None:
     except RuntimeError:
         pass
 
-    seeds = [int(s) for s in cfg["experiment"]["seeds"]]
+    seeds = [int(s) for s in (args.seeds if args.seeds else cfg["experiment"]["seeds"])]
+    if args.matched_adaptation:
+        cfg.setdefault("audit", {}).setdefault("matched_adaptation", {})["enabled"] = True
+    ma_cfg_chk = (cfg.get("audit", {}) or {}).get("matched_adaptation", {}) or {}
+    if bool(ma_cfg_chk.get("enabled", False)):
+        missing_ma = [k for k in ("lrs_adam", "lrs_sgd", "steps") if not ma_cfg_chk.get(k)]
+        if missing_ma:
+            raise ValueError(f"audit.matched_adaptation is enabled but {missing_ma} are not set in {args.config}")
     ev = cfg["evolution"]
     evo_cfg = Track1EvolutionConfig(
         total_eval_budget=int(ev["total_eval_budget"]),
@@ -1704,6 +2002,10 @@ def main() -> None:
         "seeds": seeds,
         "total_wall_time_s": round(time.perf_counter() - t_all, 2),
         "h4_verdict": verdict,
+        "provenance": build_provenance(
+            {"cfg": cfg, "mode": args.mode, "seeds": seeds, "matched_adaptation": bool(args.matched_adaptation)},
+            repo_root=REPO_ROOT,
+        ),
         "figures": figs,
         "artifacts": {
             "summary_json": _repo_rel_posix(summary_json_path),

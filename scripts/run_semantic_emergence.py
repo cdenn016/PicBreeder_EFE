@@ -93,6 +93,7 @@ from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.diagnostics.gallery import load_run_genomes
 from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
 from efe_picbreeder.provenance import json_sha256
+from efe_picbreeder.seeds import add_seed_preset_argument, load_seed_presets
 from efe_picbreeder.stats import paired_t_interval, sign_flip_pvalues
 from efe_picbreeder.diagnostics.metrics import (
     effective_rank,
@@ -2491,6 +2492,7 @@ def main() -> None:
         default=None,
         help="Multi-seed list (e.g., --seeds 42 137 256 512 1024).",
     )
+    add_seed_preset_argument(parser)
     parser.add_argument("--pop-size", type=int, default=48)
     parser.add_argument("--num-parents", type=int, default=12)
     parser.add_argument("--generations", type=int, default=100)
@@ -2556,6 +2558,13 @@ def main() -> None:
         out_dir = ROOT / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    if args.seed_preset:
+        if args.seeds:
+            raise ValueError("Pass either --seeds or --seed-preset, not both")
+        presets = load_seed_presets()
+        if args.seed_preset not in presets:
+            raise ValueError(f"Unknown seed preset {args.seed_preset!r}; available: {sorted(presets)}")
+        args.seeds = list(presets[args.seed_preset])
     seeds: list[int] = [int(s) for s in args.seeds] if args.seeds else [int(args.seed)]
     multi_seed_mode = args.seeds is not None or len(seeds) > 1
 

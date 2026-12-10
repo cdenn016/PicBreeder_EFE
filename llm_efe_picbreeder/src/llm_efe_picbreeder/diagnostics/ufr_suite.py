@@ -993,6 +993,132 @@ def run_ufr_x_forgetting_suite(
     )
 
 
+def _masked_edit_trajectory(
+    model: nn.Module,
+    coords: torch.Tensor,
+    mask: torch.Tensor,
+    target_field: torch.Tensor,
+    *,
+    optimizer_kind: Literal["adam", "sgd"],
+    lr: float,
+    record_steps: Sequence[int],
+    grad_clip_norm: float = 5.0,
+) -> list[dict[str, float]]:
+    r"""Run one continual edit and record target adaptation and off-target interference along the way.
+
+    The loss and update are those of :func:`_finetune_single_condition` (masked MSE, gradient
+    clipping at ``grad_clip_norm``, constant learning rate). Because neither optimizer has a
+    schedule, the state after $k$ steps of a long run equals the state of a run of $k$ steps, so one
+    trajectory gives every step count in ``record_steps``. At each recorded step,
+    $a = 1 - \mathrm{MSE}_{\text{mask}}(t)/\mathrm{MSE}_{\text{mask}}(0)$ and the interference is
+    $\frac{1}{|\bar M|}\sum_{x \notin M} (f_t(x) - f_0(x))^2$ against the model's own pre-edit field.
+    """
+    dev = next(model.parameters()).device
+    x_dev = coords.detach().to(device=dev, dtype=torch.float32)
+    m_dev = mask.detach().to(device=dev, dtype=torch.float32).reshape(-1, 1)
+    inv_m = 1.0 - m_dev
+    y_dev = target_field.detach().to(device=dev, dtype=torch.float32).reshape(-1, 1)
+    m_den = max(1.0, float(m_dev.sum().item()))
+    inv_den = max(1.0, float(inv_m.sum().item()))
+    rec = sorted({int(s) for s in record_steps if int(s) >= 1})
+    with torch.no_grad():
+        f0 = model(x_dev).reshape(-1, 1).detach().clone()
+        mse0 = float((((f0 - y_dev) ** 2) * m_dev).sum().item() / m_den)
+    opt: torch.optim.Optimizer = (
+        torch.optim.Adam(model.parameters(), lr=float(lr))
+        if optimizer_kind == "adam"
+        else torch.optim.SGD(model.parameters(), lr=float(lr))
+    )
+    out: list[dict[str, float]] = []
+    for step in range(1, (rec[-1] if rec else 0) + 1):
+        opt.zero_grad(set_to_none=True)
+        pred = model(x_dev).reshape(-1, 1)
+        loss = (((pred - y_dev) ** 2) * m_dev).sum() / m_den
+        loss.backward()
+        if grad_clip_norm > 0.0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip_norm)
+        opt.step()
+        if step in rec:
+            with torch.no_grad():
+                ft = model(x_dev).reshape(-1, 1)
+                mse_t = float((((ft - y_dev) ** 2) * m_dev).sum().item() / m_den)
+                interf = float((((ft - f0) ** 2) * inv_m).sum().item() / inv_den)
+            out.append(
+                {
+                    "steps": int(step),
+                    "in_mask_mse_initial": mse0,
+                    "in_mask_mse": mse_t,
+                    "adaptation": float(1.0 - mse_t / max(mse0, 1e-12)),
+                    "interference": interf,
+                }
+            )
+    return out
+
+
+def run_track1_adaptation_sweep(
+    genome: Genome,
+    layerized_evolved: LayerizedDAG,
+    dense_sgd_twin: LayerizedDAG,
+    dense_relu_twin: ReLUDAG,
+    dataset: TeacherConceptDataset,
+    *,
+    target_concept_idx: int,
+    lrs_adam: Sequence[float],
+    lrs_sgd: Sequence[float],
+    step_grid: Sequence[int],
+    edit_kinds: Sequence[str] = ("compat_concept",),
+    grad_clip_norm: float = 5.0,
+) -> dict[str, Any]:
+    """Learning-rate by step-count sweep of the Track-1 continual edits for all four models.
+
+    Every model (``sparse_dag``, ``dense_ufr_x``, ``dense_sgd_twin``, ``dense_relu_twin``) gets the
+    same learning-rate grid per optimizer, so forgetting can be compared at matched target
+    adaptation (``diagnostics.stage2_controls.matched_adaptation_comparison``) instead of at one
+    learning rate. Edits are those of :func:`run_ufr_x_forgetting_suite`. Returns flat points with
+    keys ``edit, optimizer, model_kind, lr, steps, adaptation, interference``.
+    """
+    with torch.no_grad():
+        base_field = layerized_evolved(dataset.coords)[:, 0].detach().cpu()
+    edits = make_track1_edit_masks_and_targets(
+        dataset.coords, base_field, dataset.concept_fields[:, target_concept_idx]
+    )
+    points: list[dict[str, Any]] = []
+    for edit_kind in edit_kinds:
+        mask, target_field = edits[edit_kind]
+        for opt_kind, lrs in (("adam", lrs_adam), ("sgd", lrs_sgd)):
+            for lr in lrs:
+                builders: list[tuple[str, nn.Module]] = [
+                    (
+                        "sparse_dag",
+                        DifferentiableDAG(genome, output_mode=layerized_evolved.output_mode, device=layerized_evolved.device),
+                    ),
+                    ("dense_ufr_x", layerized_evolved.clone_model()),
+                    ("dense_sgd_twin", dense_sgd_twin.clone_model()),
+                    ("dense_relu_twin", dense_relu_twin.clone_model()),
+                ]
+                for m_kind, model in builders:
+                    traj = _masked_edit_trajectory(
+                        model,
+                        dataset.coords,
+                        mask,
+                        target_field,
+                        optimizer_kind=opt_kind,  # type: ignore[arg-type]
+                        lr=float(lr),
+                        record_steps=step_grid,
+                        grad_clip_norm=grad_clip_norm,
+                    )
+                    for p in traj:
+                        points.append({"edit": edit_kind, "optimizer": opt_kind, "model_kind": m_kind, "lr": float(lr), **p})
+    return {
+        "target_concept_idx": int(target_concept_idx),
+        "lrs_adam": [float(x) for x in lrs_adam],
+        "lrs_sgd": [float(x) for x in lrs_sgd],
+        "step_grid": sorted({int(s) for s in step_grid}),
+        "edit_kinds": list(edit_kinds),
+        "points": points,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 4. Exact 5-Seed Statistical Protocol (ddof=1, 2^5 Sign-Flip, Paired t CI)
 # ---------------------------------------------------------------------------

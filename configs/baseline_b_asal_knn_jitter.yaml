@@ -1,0 +1,41 @@
+# Baseline B-jit: ASAL-style DINOv2 k-NN novelty divided by the EFE jitter term (sigma0_sq + alpha_jit * jitter_var).
+evolution:
+  pop_size: 64
+  generations: 300
+  seed: 0
+  device: auto
+
+cppn:
+  render_size: 112
+  color_mode: rgb
+  init_hidden_nodes: 2
+
+selection:
+  mode: boltzmann
+  num_parents: 8
+  beta: 2.0
+  adaptive_beta: false
+
+encoder:
+  backend: dinov2
+  model_name: facebook/dinov2-small
+  dinov2_pool: cls
+  use_amp_bf16: true
+  alpha_jit: 2.0
+  jitter_views: 2
+  jitter_max_shift_px: 1.0
+
+observer:
+  kind: knn_novelty_jitter
+  knn_k: 15
+  knn_metric: cosine
+  max_archive_size: 10000
+  sigma0_sq: 0.05
+
+diagnostics:
+  output_dir: runs
+  exp_name: baseline_b_asal_knn_jitter
+  grid_interval: 25
+  checkpoint_interval: 50
+  revisit_min_gen_gap: 20
+  revisit_cos_threshold: 0.95

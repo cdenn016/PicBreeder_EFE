@@ -101,6 +101,9 @@ from efe_picbreeder.diagnostics.semantic_emergence import (
     audit_genome_kumar_ufr,
 )
 from efe_picbreeder.encoder import MultiBackboneEncoder
+from efe_picbreeder.encoder.base import encode_views_at_offsets, heldout_jitter_offsets
+from efe_picbreeder.provenance import build_provenance, write_provenance
+from efe_picbreeder.seeds import add_seed_preset_argument
 from efe_picbreeder.engine.branching_archive import (
     BranchingEvolutionRunner,
     MultiNicheBranchingArchive,
@@ -121,6 +124,17 @@ from efe_picbreeder.observer.semantic_efe import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UNIFORM_EVAL_SCHEMA_VERSION = 2
+DEFAULT_SEEDS: tuple[int, ...] = (42, 137, 256, 512, 1024)
+
+# C6: the 2-view survival metrics reuse the EoT arms' admission views (0,0) and (s,s), so they are
+# in-sample for those arms. The held-out metrics use offsets disjoint from every canonical offset.
+METRIC_SCOPE_NOTES: dict[str, str] = {
+    "uniform_eot_positive_elite_frac": "in-sample: admission views (0,0),(s,s) of the EoT arms",
+    "archive_2v_false_positive_rate": "in-sample: admission views (0,0),(s,s) of the EoT arms",
+    "insample_2v_survival_frac": "in-sample alias of uniform_eot_positive_elite_frac",
+    "heldout_view_pos_elite_frac": "held-out: seeded offsets disjoint from admission and 5-view stress offsets",
+    "heldout_view_false_positive_rate": "held-out: 1 - heldout_view_pos_elite_frac",
+}
 
 
 @dataclass(frozen=True)
@@ -562,6 +576,40 @@ def _score_detail_critic_per_item(
 
 
 @torch.no_grad()
+def _heldout_view_clip_eot_eval(
+    genomes: Sequence[Genome],
+    renderer: CPPNRenderer,
+    encoder: MultiBackboneEncoder,
+    obj_embeds: torch.Tensor,
+    abs_embeds: torch.Tensor,
+    offsets: Sequence[tuple[float, float]],
+    tau: float = 20.0,
+    gamma_amb: float = 50.0,
+    batch_size: int = 32,
+) -> dict[str, list[Any]]:
+    """CLIP EoT margin of each genome over held-out view ``offsets`` only (no admission view)."""
+    out: dict[str, list[Any]] = {"eot_margin": [], "u_var": [], "best_concept_labels": []}
+    for start in range(0, len(genomes), batch_size):
+        chunk = list(genomes[start : start + batch_size])
+        imgs = renderer.render_batch(chunk, render_size=112)
+        enc = encode_views_at_offsets(encoder.clip, imgs, offsets)
+        views = F.normalize(enc.view_embeddings.float(), p=2, dim=-1, eps=1e-12)  # (B, V, d)
+        eot = compute_eot_pragmatic_utility(
+            clip_view_embeds=views,
+            object_text_embeds=obj_embeds,
+            abstract_text_embeds=abs_embeds,
+            tau=tau,
+            gamma_amb=gamma_amb,
+        )
+        out["eot_margin"].extend(eot["eot_margin"].detach().float().cpu().tolist())
+        out["u_var"].extend(eot["u_var"].detach().float().cpu().tolist())
+        out["best_concept_labels"].extend(
+            CONCRETE_CONCEPT_LABELS_64[int(i)] for i in eot["best_obj_idx"].detach().cpu().tolist()
+        )
+    return out
+
+
+@torch.no_grad()
 def evaluate_run_uniformly(
     regime: AblationRegime,
     seed: int,
@@ -575,8 +623,14 @@ def evaluate_run_uniformly(
     force_reval: bool = False,
     device: torch.device | str = "cpu",
     clip_model_name: str | None = None,
+    heldout_offsets: Sequence[tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
-    """Run uniform 2-view EoT, 5-view EoT, multi-scale, u_detail_eot, clone & Kumar UFR audits."""
+    """Run uniform 2-view EoT, 5-view EoT, multi-scale, u_detail_eot, clone & Kumar UFR audits.
+
+    With ``heldout_offsets`` the EoT survival is also measured on views disjoint from the admission
+    views (``heldout_view_*`` metrics); the 2-view metrics stay and are labelled in-sample.
+    """
+    heldout_key = [[float(dx), float(dy)] for dx, dy in heldout_offsets] if heldout_offsets else None
     resolved_clip_model = str(
         clip_model_name
         or getattr(encoder, "clip_model_name", "openai/clip-vit-base-patch32")
@@ -595,6 +649,7 @@ def evaluate_run_uniformly(
                 and cached.get("ckpt_size") == int(ckpt_stat.st_size)
                 and cached.get("ufr_sweeps") == int(ufr_sweeps)
                 and cached.get("clip_model_name") == resolved_clip_model
+                and cached.get("heldout_view_offsets") == heldout_key
             ):
                 print(f"  [cached uniform eval] {regime.key} seed={seed}", flush=True)
                 return cached
@@ -675,6 +730,21 @@ def evaluate_run_uniformly(
         device=device,
     )
 
+    ev_ho = (
+        _heldout_view_clip_eot_eval(
+            genomes=all_eval_genomes,
+            renderer=renderer,
+            encoder=encoder,
+            obj_embeds=obj_embeds,
+            abs_embeds=abs_embeds,
+            offsets=heldout_offsets,
+            tau=20.0,
+            gamma_amb=50.0,
+        )
+        if heldout_offsets
+        else None
+    )
+
     n_niche = len(niche_entries)
     evaluated_items: list[dict[str, Any]] = []
     for idx, entry in enumerate(all_eval_entries):
@@ -719,6 +789,10 @@ def evaluate_run_uniformly(
                 "visibility_reg": float(ev_detail["visibility_reg"][idx]),
             }
         )
+        if ev_ho is not None:
+            evaluated_items[-1]["heldout_view_eot_margin"] = float(ev_ho["eot_margin"][idx])
+            evaluated_items[-1]["heldout_view_u_var"] = float(ev_ho["u_var"][idx])
+            evaluated_items[-1]["heldout_view_concept_label"] = ev_ho["best_concept_labels"][idx]
 
     niche_items = evaluated_items[:n_niche]
 
@@ -946,6 +1020,19 @@ def evaluate_run_uniformly(
     comp_sum = summary["complexity_stats"]
 
     pos_2v_frac = _safe_mean(niche_all_pos_2v)
+    heldout_metrics: dict[str, Any] = {}
+    if ev_ho is not None:
+        ho_pos = [1.0 if d["heldout_view_eot_margin"] > 0.0 else 0.0 for d in niche_items]
+        ho_frac = _safe_mean(ho_pos)
+        ho_niches = {d["heldout_view_concept_label"] for d in evaluated_items if d["heldout_view_eot_margin"] > 0.0}
+        heldout_metrics = {
+            "heldout_view_pos_elite_frac": ho_frac,
+            "heldout_view_false_positive_rate": float(1.0 - ho_frac),
+            "heldout_view_num_niches": int(len(ho_niches)),
+            "heldout_view_mean_eot_margin": _safe_mean([d["heldout_view_eot_margin"] for d in niche_items]),
+            "heldout_view_top8_mean_eot_margin": _safe_mean([d["heldout_view_eot_margin"] for d in top8_items]),
+            "heldout_view_mean_u_var": _safe_mean([d["heldout_view_u_var"] for d in niche_items]),
+        }
     result = {
         "schema_version": UNIFORM_EVAL_SCHEMA_VERSION,
         "regime": regime.key,
@@ -956,6 +1043,8 @@ def evaluate_run_uniformly(
         "ckpt_size": int(ckpt_stat.st_size),
         "ufr_sweeps": int(ufr_sweeps),
         "clip_model_name": resolved_clip_model,
+        "heldout_view_offsets": heldout_key,
+        "metric_scope_notes": METRIC_SCOPE_NOTES,
         "wall_time_s": float(summary["total_wall_time_s"]),
         "eval_time_s": float(time.perf_counter() - t0),
         "metrics": {
@@ -966,6 +1055,8 @@ def evaluate_run_uniformly(
             "uniform_eot_num_niches": int(len(uniform_niches_2v)),
             "uniform_eot_positive_elite_frac": pos_2v_frac,
             "archive_2v_false_positive_rate": float(1.0 - pos_2v_frac),
+            "insample_2v_survival_frac": pos_2v_frac,
+            **heldout_metrics,
             "uniform_archive_max_eot_margin": _safe_max([d["uniform_eot_margin"] for d in evaluated_items]),
             "uniform_archive_mean_top_niche_eot_margin": _safe_mean(niche_top_margins_2v),
             "uniform_archive_top8_mean_eot_margin": _safe_mean([d["uniform_eot_margin"] for d in top8_items]),
@@ -1060,7 +1151,13 @@ def evaluate_run_uniformly(
     print(
         f"  [uniform eval done in {result['eval_time_s']:.1f}s] {regime.key} seed={seed}: "
         f"niches={result['metrics']['uniform_eot_num_niches']} (raw={result['metrics']['raw_num_niches']}), "
-        f"2vSurv={result['metrics']['uniform_eot_positive_elite_frac']*100:.1f}%, "
+        f"2vSurv(in-sample)={result['metrics']['uniform_eot_positive_elite_frac']*100:.1f}%, "
+        + (
+            f"heldoutSurv={result['metrics']['heldout_view_pos_elite_frac']*100:.1f}%, "
+            if "heldout_view_pos_elite_frac" in result["metrics"]
+            else ""
+        )
+        +
         f"top8_EoT={result['metrics']['uniform_archive_top8_mean_eot_margin']:+.4f}, "
         f"top8_uDet={result['metrics']['top8_mean_u_detail_eot']:+.4f}, "
         f"top8_clust={result['metrics']['top8_unique_visual_clusters']}/8, "
@@ -1081,6 +1178,13 @@ METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "uniform_eot_num_niches": True,
     "uniform_eot_positive_elite_frac": True,
     "archive_2v_false_positive_rate": False,
+    "insample_2v_survival_frac": True,
+    "heldout_view_pos_elite_frac": True,
+    "heldout_view_false_positive_rate": False,
+    "heldout_view_num_niches": True,
+    "heldout_view_mean_eot_margin": True,
+    "heldout_view_top8_mean_eot_margin": True,
+    "heldout_view_mean_u_var": False,
     "uniform_archive_max_eot_margin": True,
     "uniform_archive_mean_top_niche_eot_margin": True,
     "uniform_archive_top8_mean_eot_margin": True,
@@ -1190,6 +1294,7 @@ def aggregate_results(
     curves_path: Path,
     showcase_path: Path,
     base_cfg: ExperimentConfig | None = None,
+    heldout_offsets: Sequence[tuple[float, float]] | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-run metrics into N-seed stats, paired tests, JSON & CSV (repo-relative paths)."""
     sample_metrics = next(iter(eval_results.values()))["metrics"]
@@ -1415,6 +1520,10 @@ def aggregate_results(
             "std_ddof_primary": 1,
             "ci_method": "paired_t",
             "perm_test": f"exact_two_sided_sign_flip_2^{n_seeds}",
+            "heldout_view_offsets": (
+                [[float(dx), float(dy)] for dx, dy in heldout_offsets] if heldout_offsets else None
+            ),
+            "metric_scope_notes": METRIC_SCOPE_NOTES,
         },
         "artifacts": {
             "output_dir": _to_repo_rel_posix(output_dir),
@@ -1434,6 +1543,19 @@ def aggregate_results(
     }
 
     summary_json_path.write_text(json.dumps(full_summary, indent=2), encoding="utf-8")
+    write_provenance(
+        summary_json_path,
+        build_provenance(
+            {
+                "script": "run_phase10_ablation",
+                "seeds": list(seeds),
+                "generations": int(generations),
+                "base_cfg": base_cfg.to_dict() if base_cfg is not None else None,
+                "protocol": full_summary["protocol"],
+            },
+            repo_root=REPO_ROOT,
+        ),
+    )
 
     # Write flat summary.csv (per-run rows + mean/std/std_sample/min/max aggregate rows)
     fieldnames = ["row_type", "regime", "seed", "wall_time_s"] + metric_keys
@@ -1820,9 +1942,23 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--seeds",
         nargs="+",
-        default=["42", "137", "256", "512", "1024"],
+        default=[str(s) for s in DEFAULT_SEEDS],
         help="Seeds (space-separated or comma-separated, e.g. --seeds 42 137 256 512 1024).",
     )
+    add_seed_preset_argument(parser)
+    parser.add_argument(
+        "--heldout-views",
+        type=int,
+        default=4,
+        help="Number of held-out EoT evaluation views (0 disables the held-out survival metrics).",
+    )
+    parser.add_argument(
+        "--heldout-view-seed",
+        type=int,
+        default=7771,
+        help="Seed of the deterministic held-out view offsets (disjoint from admission offsets).",
+    )
+    parser.add_argument("--heldout-max-shift-px", type=float, default=1.0)
     parser.add_argument(
         "--num-threads",
         "--threads",
@@ -1856,7 +1992,14 @@ def main() -> None:
     if not output_dir.is_absolute():
         output_dir = REPO_ROOT / output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
-    seeds = _parse_seeds_list(args.seeds)
+    from efe_picbreeder.seeds import resolve_seeds
+
+    seeds = resolve_seeds(_parse_seeds_list(args.seeds), args.seed_preset, DEFAULT_SEEDS)
+    heldout_offsets = (
+        heldout_jitter_offsets(int(args.heldout_views), float(args.heldout_max_shift_px), int(args.heldout_view_seed))
+        if int(args.heldout_views) > 0
+        else None
+    )
     base_cfg = load_config(cfg_path)
     effective_generations = (
         int(args.generations)
@@ -2020,6 +2163,7 @@ def main() -> None:
                 force_reval=args.force_reval,
                 device=device,
                 clip_model_name=clip_model_name,
+                heldout_offsets=heldout_offsets,
             )
             trajectories[(regime.key, seed)] = _load_jsonl(run_dir / "metrics.jsonl")
 
@@ -2038,6 +2182,7 @@ def main() -> None:
         curves_path=curves_path,
         showcase_path=showcase_path,
         base_cfg=base_cfg,
+        heldout_offsets=heldout_offsets,
     )
 
     # Generate publication-grade figures

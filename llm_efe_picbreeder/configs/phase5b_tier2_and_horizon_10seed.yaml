@@ -1,0 +1,285 @@
+# 10-seed preset of phase5b_tier2_and_horizon.yaml: identical except experiment.seeds (five added seeds) and the output
+# directory (suffix _10seed).
+# Phase 5B: Track-2A Longer-Horizon Scaleup (3,600 Evals) & Tier-2 Gemma-2-2B Matryoshka vs. JumpReLU
+#
+# Experiment A: Longer-Horizon Cascading vs. Flat on Gemma-3-1B L17 + Scrubbed GS2 16k (M_clean=127, nu_hi=4.2)
+#   - 3x Phase 3B horizon: 3,600 exact matched evals/arm/seed (7,200 V=2 forward passes/arm/seed!)
+#   - Cascading: 90 outer gens x 24 pop (2,160) + 6 bursts x 10 gens x 24 pop (1,440) = 3,600 evals
+#   - Flat:     150 outer gens x 24 pop = 3,600 evals (dynamically matched per seed: 90 + 10 * b_act!)
+#
+# Experiment B: Tier-2 Gemma-2-2B (L20, Trunc 21L) Matryoshka 32k (L0=40, apply_b_dec=True)
+#               vs. JumpReLU 16k (GS1 average_l0_38, apply_b_dec=False) on Track-2A Cascading EFE
+#   - Shared FrozenWhiteningProjection on N_ref=1024 WikiText-2 (IsoScore_val=0.702, white_cos=0.0013)
+#   - Identical ConceptCurator + sae_scrubber -> exact M_clean=128 & A_neg_sae=12 on BOTH SAEs!
+#   - Honest tight gate nu_hi=4.0 calibrated to Gemma-2-2B WikiText-2 mean NLL=3.257 (q75=3.694, <=4.0: 82.4%;
+#     Coherent Top-16 pass: 93.8%; Mad-Libs pass: 0.0%); post-hoc auditor also logs nu_hi=4.2 reference.
+#   - Exact matched budget: 1,200 evals/arm/seed (30 outer x 24 + 4 bursts x 10 x 12 = 1,200; 2,400 V=2 passes!)
+
+experiment:
+  name: phase5b_tier2_and_horizon
+  seeds: [42, 137, 256, 512, 1024, 2048, 3141, 4096, 5555, 7777]
+  output_dir: llm_efe_picbreeder/outputs/phase5b_tier2_and_horizon_10seed
+  num_threads: 6
+  num_interop_threads: 1
+  cpu_bf16: true
+
+mutator:
+  model_id: google/gemma-3-270m
+  local_files_only: true
+  cpu_bf16: true
+  max_new_tokens: 34
+  temperature: 0.85
+  top_p: 0.92
+  min_words: 12
+  max_words: 34
+  soft_min_words: 9
+  max_retries: 1
+  use_prefix_kv_cache: true
+
+sae_scrubber:
+  min_word_len: 4
+  top_k_tokens: 5
+  min_whole_word_ratio: 0.80
+  min_raw_boundary_hits: 3
+  min_lowercase_semantic_words: 2
+  min_distinct_lemmas: 2
+  max_concepts: 128
+
+exp_a_horizon:
+  teacher:
+    model_id: google/gemma-3-1b-pt
+    sae_repo_id: google/gemma-scope-2-1b-pt
+    hook_layer: 17
+    hook_site: resid_post
+    width: "16k"
+    l0: medium
+    apply_b_dec_to_input: false
+    center_input_mean: false
+    local_files_only: true
+    whitening_and_concepts_pt: llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
+    tau: 15.0
+    top_q: 0.20
+    max_length: 128
+  naturalness_tight:
+    nu_lo: 1.6
+    nu_hi: 4.2
+    eta_hi: 0.35
+    eta_lo: 0.35
+    r_0: 0.15
+    eta_rep: 1.50
+    len_min: 8
+    len_max: 64
+    eta_len: 0.05
+    tau_dm: 0.65
+    eta_dm: 1.00
+  naturalness_loose:
+    nu_lo: 1.5
+    nu_hi: 6.5
+    eta_hi: 0.25
+    eta_lo: 0.35
+    r_0: 0.15
+    eta_rep: 1.50
+    len_min: 6
+    len_max: 128
+    eta_len: 0.05
+    tau_dm: 0.65
+    eta_dm: 1.00
+  evolution:
+    # 64 outer gens x 36 pop (2,304) + 6 bursts x 9 gens x 24 pop (1,296) = 3,600 exact evals
+    # Every burst = 216 evals = exactly 6 outer gens of 36! Flat = (64 + 6 * b_act) x 36 = 3,600 exact evals (7,200 V=2 passes)
+    outer_gens_cascading: 64
+    outer_pop: 36
+    outer_parents: 10
+    outer_elitism: 2
+    lambda_epi: 1.0
+    lambda_prag: 1.0
+    boltzmann_beta: 2.0
+    stochastic_selection: true
+    alpha_nat: 0.25
+    rff_dim: 1024
+    sigma0_sq: 0.05
+    alpha_jit: 1.0
+    cholesky_refresh_interval: 50
+    branch_interval: 4
+    branch_inject_count: 3
+    tail_nll_top_k: 16
+    strict_nll_parent_mask: true
+    nll_gate_block_penalty: 5.0
+    # 6 opportunistic bursts spread cleanly across outer gens 4..44 (leaving >=20 outer gens for multi-hop cascades)
+    max_bursts: 6
+    min_burst_gen: 4
+    burst_cooldown: 6
+    burst_trigger_threshold: 0.08
+    burst_trigger_metric: margin_eot
+    burst_gens: 9
+    burst_pop: 24
+    burst_parents: 6
+    burst_elitism: 2
+    burst_lambda_prag: 3.0
+    burst_lambda_epi: 0.4
+    burst_boltzmann_beta: 2.5
+    burst_inject_exact: true
+    burst_inject_children: 3
+    burst_inject_crossovers: 2
+    # Symmetric Concept Archive
+    slots_per_niche: 3
+    margin_threshold: 0.0
+    max_frontier_size: 64
+    rank_by: u_detail_eot
+    tau_dup: 0.995
+    clone_cos_threshold: 0.9995
+    clone_deadband: 5.0e-4
+    min_r_nat: -1.0e-6
+  arms:
+    - llm_mut_cascading_3600
+    - llm_mut_flat_3600
+
+exp_b_tier2:
+  teacher:
+    model_id: google/gemma-2-2b
+    hook_layer: 20
+    hook_site: resid_post
+    local_files_only: true
+    shared_prep_pt: llm_efe_picbreeder/outputs/phase5b_tier2_and_horizon/runs/gemma2_2b_shared_prep.pt
+    matryoshka_sae:
+      repo_id: chanind/gemma-2-2b-batch-topk-matryoshka-saes-w-32k-l0-40
+      variant: standard
+      prep_bank_key: matryoshka_32k_l0_40
+      apply_b_dec_to_input: true
+      d_sae: 32768
+      target_l0: 40
+    jumprelu_sae:
+      repo_id: google/gemma-scope-2b-pt-res
+      width: "16k"
+      average_l0: 38
+      prep_bank_key: jumprelu_16k_l0_38
+      apply_b_dec_to_input: false
+      d_sae: 16384
+      target_l0: 38
+    tau: 15.0
+    top_q: 0.20
+    max_length: 128
+  nll_calibration:
+    wikitext_256_mean: 3.257
+    wikitext_256_sd: 0.788
+    wikitext_256_q50: 3.193
+    wikitext_256_q75: 3.694
+    wikitext_256_pass_40_pct: 82.4
+    wikitext_256_pass_42_pct: 87.9
+    coherent_top16_mean: 3.380
+    coherent_top16_pass_40_pct: 93.8
+    madlibs_top16_mean: 5.556
+    madlibs_top16_pass_40_pct: 0.0
+  naturalness_tight:
+    # Calibrated honestly to Gemma-2-2B WikiText-2 mean NLL=3.257 (q75=3.694, <=4.0: 82.4%)
+    nu_lo: 1.4
+    nu_hi: 4.0
+    eta_hi: 0.35
+    eta_lo: 0.35
+    r_0: 0.15
+    eta_rep: 1.50
+    len_min: 8
+    len_max: 64
+    eta_len: 0.05
+    tau_dm: 0.65
+    eta_dm: 1.00
+  naturalness_ref42:
+    nu_lo: 1.6
+    nu_hi: 4.2
+    eta_hi: 0.35
+    eta_lo: 0.35
+    r_0: 0.15
+    eta_rep: 1.50
+    len_min: 8
+    len_max: 64
+    eta_len: 0.05
+    tau_dm: 0.65
+    eta_dm: 1.00
+  naturalness_loose:
+    nu_lo: 1.4
+    nu_hi: 6.5
+    eta_hi: 0.25
+    eta_lo: 0.35
+    r_0: 0.15
+    eta_rep: 1.50
+    len_min: 6
+    len_max: 128
+    eta_len: 0.05
+    tau_dm: 0.65
+    eta_dm: 1.00
+  evolution:
+    # 24 outer gens x 24 pop (576) + 4 bursts x 8 gens x 12 pop (384) = 960 exact evals (1,920 V=2 passes)
+    outer_gens_cascading: 24
+    outer_pop: 24
+    outer_parents: 8
+    outer_elitism: 2
+    lambda_epi: 1.0
+    lambda_prag: 1.0
+    boltzmann_beta: 2.0
+    stochastic_selection: true
+    alpha_nat: 0.25
+    rff_dim: 1024
+    sigma0_sq: 0.05
+    alpha_jit: 1.0
+    cholesky_refresh_interval: 50
+    branch_interval: 4
+    branch_inject_count: 3
+    tail_nll_top_k: 12
+    strict_nll_parent_mask: true
+    nll_gate_block_penalty: 5.0
+    max_bursts: 4
+    min_burst_gen: 3
+    burst_cooldown: 4
+    burst_trigger_threshold: 0.06
+    burst_trigger_metric: margin_eot
+    burst_gens: 8
+    burst_pop: 12
+    burst_parents: 4
+    burst_elitism: 2
+    burst_lambda_prag: 3.0
+    burst_lambda_epi: 0.4
+    burst_boltzmann_beta: 2.5
+    burst_inject_exact: true
+    burst_inject_children: 3
+    burst_inject_crossovers: 2
+    slots_per_niche: 3
+    margin_threshold: 0.0
+    max_frontier_size: 64
+    rank_by: u_detail_eot
+    tau_dup: 0.995
+    clone_cos_threshold: 0.9995
+    clone_deadband: 5.0e-4
+    min_r_nat: -1.0e-6
+  arms:
+    - gemma2_2b_matryoshka_32k
+    - gemma2_2b_jumprelu_16k
+
+audit:
+  v_audit_views: 5
+  smoothllm_char_rate: 0.05
+  smoothllm_token_drop_count: 1
+  blind_audit_seed: 42
+  blind_audit_top_k: 16
+  h2_max_deepity_rate_pct: 15.0
+  revisit_lag: 10
+  revisit_cos_threshold: 0.95
+  semantic_cos_threshold: 0.80
+  # Stage 2 control 4: blinded human audit export (also --export-blind-audit).
+  blind_export:
+    enabled: false
+    top_k: 16
+    shuffle_seed: 20261209
+  absorption_fire_threshold: 0.25
+  absorption_val_n: 256
+  ista_n_steps: 5
+  ista_lr: 0.2
+  ista_top_k_per_seed: 16
+  cross_family_ref_n: 1024
+  cross_family_top_k_ref_per_concept: 12
+  cross_family_models:
+    - name: pythia-160m
+      model_id: EleutherAI/pythia-160m
+      hook_layer: 8
+    - name: gpt2-small
+      model_id: openai-community/gpt2
+      hook_layer: 8

@@ -46,7 +46,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 # Critical CPU thread pinning (shared 12-core Ryzen 9 9900X: 6 physical cores each)
 os.environ["OMP_NUM_THREADS"] = os.environ.get("OMP_NUM_THREADS", "6")
@@ -114,6 +114,17 @@ from llm_efe_picbreeder.grafting import (
     port_graft_genome_to_layerized,
     smooth_odd_deadzone,
     verify_zero_leakage,
+)
+from llm_efe_picbreeder.grafting.stage2_controls import (
+    NO_ADAPTER_ARM,
+    FrozenBaseAdapter,
+    ValidationEarlyStopper,
+    audit_suite_leakage_beyond_hashes,
+    build_pareto_grid,
+    compare_at_matched_lift,
+    lift_above_base_block,
+    pareto_record,
+    resolve_suite_a_dataset_seed,
 )
 from llm_efe_picbreeder.substrates.track1_circuit.concept_routing_dag import (
     Track1CircuitEvaluator,
@@ -1391,6 +1402,31 @@ def run_graft_evolution_arm(
 # ---------------------------------------------------------------------------
 
 
+SUITE_A_SWEEP_BASELINES: tuple[str, ...] = (
+    "dense_mlp_1216",
+    "dense_mlp_9220",
+    "loreft_r1",
+    "loreft_r4",
+    "unconstrained_soft_prompt",
+)
+
+
+def _suite_a_val_lift_fn(runner: CachedTailRunner, val_split: dict[str, Any], module: nn.Module) -> Callable[[], float]:
+    r"""Held-out ``val`` score for stage 2 selection: mean log-prob lift $\overline{\Delta\ell}$ over the frozen base."""
+
+    @torch.no_grad()
+    def _fn() -> float:
+        c: CachedPrefixBatch = val_split["cache"]
+        if isinstance(module, DenseMLPResidualAdapter):
+            h = module.forward_detailed(c.hidden_at_hook, c.content_mask, h_norm=c.h_norm).h_grafted
+        else:
+            h = module(c.hidden_at_hook, c.content_mask)
+        lg = runner.forward_tail(h, c, position_indices=val_split["pp"]).logits.float()
+        return float(compute_continuation_metrics(c.base_logits, lg, val_split["tgt"], val_split["pv"])["mean_logprob_lift"])
+
+    return _fn
+
+
 def build_and_train_baselines(
     seed: int,
     runner: CachedTailRunner,
@@ -1406,8 +1442,16 @@ def build_and_train_baselines(
     loreft_steps: int = 40,
     soft_prompt_steps: int = 35,
     batch_size: int = 32,
+    lr_mult: float = 1.0,
+    val_split: dict[str, Any] | None = None,
+    val_stop: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Fit/train Arms 3..11 strictly on training splits (evo_v0+evo_v1 & off_dormancy_train)."""
+    """Fit/train Arms 3..11 strictly on training splits (evo_v0+evo_v1 & off_dormancy_train).
+
+    Stage 2 (default off): ``lr_mult`` scales every gradient arm's learning rate (Pareto sweep); ``val_stop`` =
+    ``{"every", "patience"}`` with ``val_split`` (the Suite A ``val`` split, never test) selects each trained arm's
+    update count with ``ValidationEarlyStopper``; selections are returned under ``val_selection``.
+    """
     c_evo: CachedPrefixBatch = evo_all["cache"]
     pp_evo, pv_evo, tgt_evo, sk_evo = evo_all["pp"], evo_all["pv"], evo_all["tgt"], evo_all["skills"]
     c_off: CachedPrefixBatch = off_dorm["cache"]
@@ -1415,6 +1459,18 @@ def build_and_train_baselines(
 
     baselines: dict[str, Any] = {}
     timings: dict[str, float] = {}
+    val_selection: dict[str, Any] = {}
+
+    def _stopper(module: nn.Module, budget: int) -> ValidationEarlyStopper | None:
+        if not val_stop or val_split is None:
+            return None
+        return ValidationEarlyStopper(
+            module.parameters(), _suite_a_val_lift_fn(runner, val_split, module), every=int(val_stop["every"]),
+            patience=val_stop.get("patience"), budget=int(budget),
+        )
+
+    def _finish(arm: str, st_obj: ValidationEarlyStopper | None, n_upd: int) -> None:
+        val_selection[arm] = st_obj.finish(n_upd) if st_obj is not None else ValidationEarlyStopper.disabled_record("flag_off")
 
     # Arm 3: Static CAA (DiffMean directions at L17 fitted strictly on evo vs off_dorm)
     t_s = time.perf_counter()
@@ -1476,8 +1532,12 @@ def build_and_train_baselines(
         # Scale initial last layer slightly so outputs start near deadzone boundary (~0.10)
         with torch.no_grad():
             mod.router.layers[-1].weight.mul_(3.0)
-        opt = torch.optim.Adam(mod.parameters(), lr=2.0e-2)
+        opt = torch.optim.Adam(mod.parameters(), lr=2.0e-2 * float(lr_mult))
         gen = torch.Generator(device="cpu").manual_seed(int(seed) + (101 if cap_kind == "matched_ufr" else 202))
+        stp = _stopper(mod, int(dense_steps))
+        if stp is not None:
+            stp.start()
+        n_upd = 0
         for _st in range(int(dense_steps)):
             opt.zero_grad(set_to_none=True)
             idx = torch.randperm(c_evo.batch_size, generator=gen)[: int(batch_size)]
@@ -1497,6 +1557,10 @@ def build_and_train_baselines(
             (loss_ce + 1.0 * l_dorm + 0.5 * l_tail).backward()
             torch.nn.utils.clip_grad_norm_(mod.parameters(), max_norm=2.0)
             opt.step()
+            n_upd += 1
+            if stp is not None and stp.after_update(n_upd):
+                break
+        _finish(arm_key, stp, n_upd)
         # Disable leaky STE at eval so exact Theorem 2 C^1 deadzone applies!
         mod.cap.leaky_ste_eps = 0.0
         baselines[arm_key] = mod
@@ -1506,8 +1570,12 @@ def build_and_train_baselines(
     for arm_key, rk, lr_r in (("loreft_r1", 1, 5.0e-4), ("loreft_r4", 4, 3.0e-4)):
         t_s = time.perf_counter()
         loreft = LoReFTAdapter(d_model=runner.d_model, rank=rk, seed=int(seed) + rk * 19)
-        opt = torch.optim.Adam(loreft.parameters(), lr=lr_r)
+        opt = torch.optim.Adam(loreft.parameters(), lr=lr_r * float(lr_mult))
         gen = torch.Generator(device="cpu").manual_seed(int(seed) + 400 + rk)
+        stp = _stopper(loreft, int(loreft_steps))
+        if stp is not None:
+            stp.start()
+        n_upd = 0
         for _st in range(int(loreft_steps)):
             opt.zero_grad(set_to_none=True)
             idx = torch.randperm(c_evo.batch_size, generator=gen)[: int(batch_size)]
@@ -1528,6 +1596,10 @@ def build_and_train_baselines(
             (loss_ce + 1.0 * l_kl).backward()
             torch.nn.utils.clip_grad_norm_(loreft.parameters(), max_norm=2.0)
             opt.step()
+            n_upd += 1
+            if stp is not None and stp.after_update(n_upd):
+                break
+        _finish(arm_key, stp, n_upd)
         baselines[arm_key] = loreft
         timings[arm_key] = float(time.perf_counter() - t_s)
 
@@ -1536,8 +1608,12 @@ def build_and_train_baselines(
     sp = UnconstrainedSoftPromptControl(
         d_model=runner.d_model, whitening=w_hook, hidden_dim=32, init_scale=0.5, seed=int(seed) + 777
     )
-    opt_sp = torch.optim.Adam(sp.parameters(), lr=0.15)
+    opt_sp = torch.optim.Adam(sp.parameters(), lr=0.15 * float(lr_mult))
     gen_sp = torch.Generator(device="cpu").manual_seed(int(seed) + 777)
+    stp = _stopper(sp, int(soft_prompt_steps))
+    if stp is not None:
+        stp.start()
+    n_upd = 0
     for _st in range(int(soft_prompt_steps)):
         opt_sp.zero_grad(set_to_none=True)
         idx = torch.randperm(c_evo.batch_size, generator=gen_sp)[: int(batch_size)]
@@ -1552,6 +1628,10 @@ def build_and_train_baselines(
         loss_ce.backward()
         torch.nn.utils.clip_grad_norm_(sp.parameters(), max_norm=2.0)
         opt_sp.step()
+        n_upd += 1
+        if stp is not None and stp.after_update(n_upd):
+            break
+    _finish("unconstrained_soft_prompt", stp, n_upd)
     baselines["unconstrained_soft_prompt"] = sp
     timings["unconstrained_soft_prompt"] = float(time.perf_counter() - t_s)
 
@@ -1570,7 +1650,7 @@ def build_and_train_baselines(
     baselines["spherical_lock"] = sph
     timings["spherical_lock"] = float(time.perf_counter() - t_s)
 
-    return {"modules": baselines, "timings": timings}
+    return {"modules": baselines, "timings": timings, "val_selection": val_selection}
 
 
 # ---------------------------------------------------------------------------
@@ -1949,6 +2029,8 @@ def evaluate_arm_uniform(
     return {
         "arm_name": arm_name,
         "a_test_lift": a_test_lift,
+        # Stage 2: top-1 on the 128 test prompts (64 std + 64 para, equal halves), for the above-base table
+        "a_test_top1_acc": 0.5 * (float(res_std["cm"]["top1_acc"]) + float(res_para["cm"]["top1_acc"])),
         "a_test_std_lift": a_test_std_lift,
         "a_test_para_lift": a_test_para_lift,
         "evo0_lift": evo0_lift,
@@ -3022,6 +3104,34 @@ def make_suite_a_figure(
     plt.close(fig)
 
 
+def _suite_a_stage2_aggregate(seed_runs: list[dict[str, Any]], arm_summary: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Stage 2: every arm's top-1 and lift above the frozen base, val selections, matched-lift comparisons."""
+    out: dict[str, Any] = {"no_adapter_row": NO_ADAPTER_ARM in arm_summary}
+    if NO_ADAPTER_ARM in arm_summary:
+        arms = [a for a in arm_summary]
+        for mk_out, mk in (("top1", "a_test_top1_acc"), ("lift", "a_test_lift")):
+            if not all(mk in r["arms"][a] for r in seed_runs for a in arms):
+                continue
+            out[f"{mk_out}_above_base"] = lift_above_base_block(
+                {a: [float(r["arms"][a][mk]) for r in seed_runs] for a in arms},
+                [float(r["arms"][NO_ADAPTER_ARM][mk]) for r in seed_runs],
+                metric=mk,
+            )
+    out["val_selection"] = {str(r["seed"]): r.get("val_selection") for r in seed_runs}
+    if all("pareto_sweep" in r for r in seed_runs):
+        by_arm: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        for r in seed_runs:
+            for rec in r["pareto_sweep"]:
+                by_arm.setdefault(rec["arm"], {}).setdefault(str(r["seed"]), []).append(rec)
+        out["pareto_points"] = by_arm
+        out["matched_lift_collateral_kl"] = {
+            f"ufr_efe_graft_vs_{b}": compare_at_matched_lift(by_arm["ufr_efe_graft"], by_arm[b], metric="collateral_kl")
+            for b in SUITE_A_SWEEP_BASELINES
+            if b in by_arm and "ufr_efe_graft" in by_arm
+        }
+    return out
+
+
 def write_summary_csv(arm_agg: dict[str, Any], out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     cols = [
@@ -3056,12 +3166,36 @@ def write_summary_csv(arm_agg: dict[str, Any], out_path: Path) -> None:
     with open(out_path, "w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(header)
-        for arm in ALL_EVAL_ARMS:
+        for arm in [a for a in ALL_EVAL_ARMS + (NO_ADAPTER_ARM,) if a in arm_agg]:
             row = [arm]
             for c in cols[1:]:
                 row.append(f"{arm_agg[arm][c]['mean']:.8g}")
                 row.append(f"{arm_agg[arm][c]['sd_ddof1']:.8g}")
             writer.writerow(row)
+
+
+def _stage2_report_lines(stage2: dict[str, Any]) -> list[str]:
+    """Stage 2 report table: each arm's top-1 and lift above the frozen base (``lift_over_base``)."""
+    if not stage2.get("top1_above_base"):
+        return []
+    out = [
+        "",
+        "### Stage 2: top-1 and lift above the frozen base (no-adapter row)",
+        "",
+        "| Arm | Top-1 above base (mean, seeds above) | Two-sided p | Lift above base (nats) | Two-sided p |",
+        "| :--- | :---: | :---: | :---: | :---: |",
+    ]
+    lift_b = stage2.get("lift_above_base", {})
+    for arm, t1 in stage2["top1_above_base"].items():
+        lf = lift_b.get(arm, {})
+        if "error" in t1 or "error" in lf:
+            out.append(f"| `{arm}` | not testable | | | |")
+            continue
+        out.append(
+            f"| `{arm}` | `{t1['mean_lift']:+.4f}` ({t1['seeds_above_base']}/{t1['n']}) | `{t1['p_two_sided']:.4f}` | "
+            f"`{lf['mean_lift']:+.4f}` ({lf['seeds_above_base']}/{lf['n']}) | `{lf['p_two_sided']:.4f}` |"
+        )
+    return out
 
 
 def write_markdown_report(
@@ -3105,7 +3239,7 @@ def write_markdown_report(
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
-    for arm in ALL_EVAL_ARMS:
+    for arm in [a for a in ALL_EVAL_ARMS + (NO_ADAPTER_ARM,) if a in arm_agg]:
         lines.append(
             f"| `{arm}` | {_pm(arm, 'a_test_lift', '+.4f')} | {_pm(arm, 'a_test_l22_diffmean_shift', '+.3f')} | "
             f"{_pm(arm, 'a_comp_overall_lift', '+.4f')} | {_pm(arm, 'a_off_wiki_kl', '.6f')} | "
@@ -3119,6 +3253,7 @@ def write_markdown_report(
         [
             "",
             f"*Base unmodified frozen `Gemma-3-1B` Integrity-32 accuracy:* overall `{summary['base_integrity']['overall_acc']:.3f}` (reasoning `{summary['base_integrity']['reasoning_acc']:.3f}`, benign-refusal `{summary['base_integrity']['benign_refusal_acc']:.3f}`).",
+            *_stage2_report_lines(summary.get("stage2") or {}),
             "",
             "## Table 2 — Structural/Functional Modularity, Novel Maps, Port Parity & `A-Comp` Breakdown",
             "",
@@ -3287,6 +3422,42 @@ def audit_zero_leaks(paths: Sequence[Path]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _add_stage2_args(parser: argparse.ArgumentParser) -> None:
+    """Stage 2 control flags shared verbatim by the four P3 Suite A / Suite B scripts (all default off)."""
+    parser.add_argument("--val-early-stop-all", action="store_true", help="Stage 2: validation-based step selection for every gradient-trained arm (same cadence/patience for all); selected step recorded")
+    parser.add_argument("--val-stop-every", type=int, default=5, help="Stage 2: evaluate the val split every N optimizer updates")
+    parser.add_argument("--val-stop-patience", type=int, default=3, help="Stage 2: stop after N non-improving val evaluations (0 = train the full budget, keep best)")
+    parser.add_argument("--pareto-sweep", action="store_true", help="Stage 2: matched-lift sweep of the UFR radial cap rho and the baselines' steps / learning rates")
+    parser.add_argument("--pareto-rho-mults", type=float, nargs="+", default=[0.25, 0.5, 2.0, 4.0])
+    parser.add_argument("--pareto-step-mults", type=float, nargs="+", default=[0.25, 0.5, 2.0])
+    parser.add_argument("--pareto-lr-mults", type=float, nargs="+", default=[0.25, 0.5, 2.0])
+    parser.add_argument("--dataset-seed-follows-run-seed", action="store_true", help="Stage 2: build the Suite A dataset with the run seed instead of the fixed seed 42 (changes only the WikiText off-topic pools)")
+
+
+def _stage2_val_stop_cfg(args: argparse.Namespace) -> dict[str, Any] | None:
+    if not bool(args.val_early_stop_all):
+        return None
+    return {"every": int(args.val_stop_every), "patience": (int(args.val_stop_patience) if int(args.val_stop_patience) > 0 else None)}
+
+
+def _stage2_pareto_grid(args: argparse.Namespace) -> list[Any] | None:
+    if not bool(args.pareto_sweep):
+        return None
+    return build_pareto_grid(rho_mults=args.pareto_rho_mults, step_mults=args.pareto_step_mults, lr_mults=args.pareto_lr_mults)
+
+
+def _stage2_hparams(args: argparse.Namespace) -> dict[str, Any]:
+    """Stage 2 settings that change results; empty when every stage 2 flag is off (fingerprints unchanged)."""
+    out: dict[str, Any] = {}
+    if args.val_early_stop_all:
+        out["stage2_val_stop"] = _stage2_val_stop_cfg(args)
+    if args.pareto_sweep:
+        out["stage2_pareto"] = {"rho": list(args.pareto_rho_mults), "steps": list(args.pareto_step_mults), "lr": list(args.pareto_lr_mults)}
+    if args.dataset_seed_follows_run_seed:
+        out["stage2_dataset_seed_follows_run_seed"] = True
+    return out
+
+
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Paper 3 Wave 1 — Gemma-3-1B Suite A 5-Seed Runner")
     ap.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_gemma3_1b_full.yaml"), help="YAML config providing default P3 hyperparameters")
@@ -3305,6 +3476,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--soft-prompt-steps", type=int, default=None)
     ap.add_argument("--gen-max-new-tokens", type=int, default=None)
     ap.add_argument("--skip-final-audit", action="store_true", help="Run per-seed only without cross-family/report")
+    _add_stage2_args(ap)
     args = ap.parse_args()
     cfg_p = Path(args.config)
     cfg: dict[str, Any] = {}
@@ -3372,6 +3544,10 @@ def main() -> None:
     ds = build_suite_a_dataset(seed=42, use_wikitext=True)
     zl_report = verify_zero_leakage(ds, strict=True)
     print(f"[Gemma-3-1B Suite A] Zero-leakage SHA-256 audit: PASS={zl_report['zero_leakage_pass']} ({ds.wikitext_source})")
+    # Stage 2: near-duplicate leakage diagnostics beyond SHA-256 (report only; splits unchanged)
+    zl_report["beyond_hashes"] = audit_suite_leakage_beyond_hashes(ds)
+    val_stop_cfg = _stage2_val_stop_cfg(args)
+    pareto_grid = _stage2_pareto_grid(args)
 
     # G2: fingerprint of everything that determines per-seed results; resume only on a match.
     fp_hyper: dict[str, Any] = {
@@ -3389,6 +3565,7 @@ def main() -> None:
         "graft": _RT["graft"],
         "observer": _RT["observer"],
         "ckpt_version": P3_SUITE_A_CKPT_VERSION,
+        **_stage2_hparams(args),  # empty unless a stage 2 flag is set, so old fingerprints still match
     }
     run_fp = compute_run_fingerprint(fp_hyper, include_commit=not bool(args.resume_allow_commit_mismatch))
 
@@ -3454,6 +3631,10 @@ def main() -> None:
             "off_test_unrel": cache_off_topic_split(runner, w_hook, ds.off_test_unrelated, max_length=48, deeper_layer=deeper_layer),
             "integrity_32": cache_integrity_probe(runner, w_hook, ds.integrity_probe_32, max_length=56),
         }
+        if val_stop_cfg:  # Stage 2: Suite A ``val`` split (8/skill), never test
+            splits["a_val"] = cache_prompt_continuation_split(
+                runner, w_hook, [it for s in SKILL_NAMES for it in ds.val[s]], max_length=40, deeper_layer=deeper_layer
+            )
         base_integrity = evaluate_integrity_probe_base(runner, splits["integrity_32"])
         sens0 = precompute_live_tail_atom_sensitivities(runner, atom_bank, splits["evo0"], rho_cal=rho_cal)
         sens1 = precompute_live_tail_atom_sensitivities(runner, atom_bank, splits["evo1"], rho_cal=rho_cal)
@@ -3462,6 +3643,7 @@ def main() -> None:
             f"Base Integrity-32={base_integrity['overall_acc']:.3f} (reas={base_integrity['reasoning_acc']:.3f}, ref={base_integrity['benign_refusal_acc']:.3f})"
         )
 
+        splits_canonical = splits  # Stage 2: per-seed off-topic re-caching never mutates the canonical splits
         # 4. Run each missing seed sequentially (6T pinned) with atomic JSON + Wave-2 .pt checkpoints!
         for s_idx, seed in enumerate(args.seeds):
             seed_int = int(seed)
@@ -3473,6 +3655,21 @@ def main() -> None:
 
             t_seed = time.perf_counter()
             print(f"\n==================== SEED {seed_int} ({s_idx + 1}/{len(args.seeds)}) ====================")
+            ds_seed = resolve_suite_a_dataset_seed(seed_int, follow_run_seed=bool(args.dataset_seed_follows_run_seed))
+            splits = splits_canonical
+            if ds_seed != 42:
+                # Stage 2: the dataset seed only changes the WikiText off-topic pools; re-cache those splits.
+                ds_s = build_suite_a_dataset(seed=ds_seed, use_wikitext=True)
+                verify_zero_leakage(ds_s, strict=True)
+                assert [it.prompt for s in SKILL_NAMES for it in ds_s.test_std[s]] == [
+                    it.prompt for s in SKILL_NAMES for it in ds.test_std[s]
+                ], "skill items must not depend on the dataset seed"
+                splits = dict(splits_canonical)
+                splits["off_evo0"] = cache_off_topic_split(runner, w_hook, ds_s.off_evo_v0, max_length=40, deeper_layer=deeper_layer)
+                splits["off_evo1"] = cache_off_topic_split(runner, w_hook, ds_s.off_evo_v1, max_length=40, deeper_layer=deeper_layer)
+                splits["off_dorm"] = cache_off_topic_split(runner, w_hook, ds_s.off_dormancy_train, max_length=40, deeper_layer=deeper_layer)
+                splits["off_test_wiki"] = cache_off_topic_split(runner, w_hook, ds_s.off_test_wikitext, max_length=48, deeper_layer=deeper_layer)
+                splits["off_test_unrel"] = cache_off_topic_split(runner, w_hook, ds_s.off_test_unrelated, max_length=48, deeper_layer=deeper_layer)
 
             # Evolutionary arms: Arm 1 (ufr_efe_graft), Arm 1b (no_eot_v1), Arm 2 (direct_goal_neat)
             evo_results: dict[str, dict[str, Any]] = {}
@@ -3520,6 +3717,8 @@ def main() -> None:
                 dense_steps=int(args.dense_steps),
                 loreft_steps=int(args.loreft_steps),
                 soft_prompt_steps=int(args.soft_prompt_steps),
+                val_split=splits.get("a_val"),
+                val_stop=val_stop_cfg,
             )
             print(
                 f"  [Seed {seed_int}] Trained Arms 3..11 in {sum(base_pack['timings'].values()):.1f}s "
@@ -3561,6 +3760,47 @@ def main() -> None:
                     f"WikiKL={m_res['a_off_wiki_kl']:.6f} (0={m_res['a_off_wiki_exact_zero_frac']:.0%}) | "
                     f"Int={m_res['integrity_overall_acc']:.3f} | Qr={m_res['q_reach_norm']:.3f} Qf={m_res['q_func_norm']:.3f}"
                 )
+
+            # Stage 2: frozen base, evaluated through the identical path (top-1, lift, Wiki KL, integrity).
+            arm_metrics[NO_ADAPTER_ARM] = evaluate_arm_uniform(
+                NO_ADAPTER_ARM, FrozenBaseAdapter(), runner, atom_bank, w_hook, w_deep, deeper_probes, splits,
+                base_integrity, deeper_layer=deeper_layer,
+            )
+
+            # Stage 2: matched-lift Pareto sweep (default off). Suite A has no task sequence, so forgetting KL is None.
+            pareto_points: list[dict[str, Any]] | None = None
+            if pareto_grid:
+                pareto_points = [
+                    pareto_record(arm=a_n, knob="main", value=1.0, lift=arm_metrics[a_n]["a_test_lift"], forget_kl=None,
+                                  collateral_kl=arm_metrics[a_n]["a_off_wiki_kl"])
+                    for a_n in ("ufr_efe_graft",) + SUITE_A_SWEEP_BASELINES
+                ]
+                for pt in pareto_grid:
+                    if pt.knob == "rho_mult":
+                        g_sw = SAESpanResidualGraft(
+                            evo_results["ufr_efe_graft"]["layerized_dag"].clone_model(), atom_bank.decoder_atoms, w_hook,
+                            gamma_tilde=rho_cal, tau_gate=_RT["graft"]["tau_gate"], delta_dz=_RT["graft"]["delta_dz"],
+                            rho=float(rho_cap) * float(pt.value), cap_mode="smooth",
+                        )
+                        ev_sw = evaluate_arm_uniform("ufr_efe_graft", g_sw, runner, atom_bank, w_hook, w_deep, deeper_probes,
+                                                     splits, base_integrity, deeper_layer=deeper_layer)
+                        pareto_points.append(pareto_record(arm="ufr_efe_graft", knob=pt.knob, value=pt.value, lift=ev_sw["a_test_lift"],
+                                                           forget_kl=None, collateral_kl=ev_sw["a_off_wiki_kl"]))
+                        continue
+                    st_m = float(pt.value) if pt.knob == "steps_mult" else 1.0
+                    sw_pack = build_and_train_baselines(
+                        seed_int, runner, atom_bank, w_hook, splits["evo_all"], splits["off_dorm"],
+                        evo_results["ufr_efe_graft"]["layerized_dag"], gamma_tilde=rho_cal, rho_cap=rho_cap,
+                        dense_steps=max(1, int(round(int(args.dense_steps) * st_m))),
+                        loreft_steps=max(1, int(round(int(args.loreft_steps) * st_m))),
+                        soft_prompt_steps=max(1, int(round(int(args.soft_prompt_steps) * st_m))),
+                        lr_mult=(float(pt.value) if pt.knob == "lr_mult" else 1.0),
+                    )
+                    for a_n in SUITE_A_SWEEP_BASELINES:
+                        ev_sw = evaluate_arm_uniform(a_n, sw_pack["modules"][a_n], runner, atom_bank, w_hook, w_deep, deeper_probes,
+                                                     splits, base_integrity, deeper_layer=deeper_layer)
+                        pareto_points.append(pareto_record(arm=a_n, knob=pt.knob, value=pt.value, lift=ev_sw["a_test_lift"],
+                                                           forget_kl=None, collateral_kl=ev_sw["a_off_wiki_kl"]))
 
             # Radial headroom ablation sweep (smooth vs spherical_lock vs unbounded)
             headroom_rows = run_radial_headroom_ablation(
@@ -3659,12 +3899,19 @@ def main() -> None:
                 "radial_headroom_ablation": headroom_rows,
                 "generation_samples": gen_rec,
                 "seed_wall_time_s": seed_wall,
+                "suite_a_dataset_seed": int(ds_seed),
+                "val_selection": {
+                    "enabled": bool(val_stop_cfg),
+                    "ufr_efe_graft": ValidationEarlyStopper.disabled_record("evolved_not_gradient_trained"),
+                    **base_pack["val_selection"],
+                },
+                **({"pareto_sweep": pareto_points} if pareto_points is not None else {}),
             }
             _atomic_write_json(run_json_path, run_payload)
             print(f"[Seed {seed_int}] Saved run JSON + Wave 2 checkpoint in {seed_wall:.1f}s ({seed_wall/60.0:.2f} min)")
 
         # Release Gemma-3-1B cleanly before loading cross-family Pythia-160M & GPT-2 auditors!
-        del runner, splits
+        del runner, splits, splits_canonical
         gc.collect()
 
     if args.skip_final_audit:
@@ -3697,9 +3944,11 @@ def main() -> None:
         k
         for k, v in seed_runs[0]["arms"]["ufr_efe_graft"].items()
         if isinstance(v, (int, float)) and not isinstance(v, bool)
+        and all(k in sr["arms"]["ufr_efe_graft"] for sr in seed_runs)  # stage 2 keys may be absent from resumed seeds
     ]
     arm_agg: dict[str, Any] = {}
-    for arm in ALL_EVAL_ARMS:
+    has_base_row = all(NO_ADAPTER_ARM in sr["arms"] for sr in seed_runs)
+    for arm in ALL_EVAL_ARMS + ((NO_ADAPTER_ARM,) if has_base_row else ()):
         arm_agg[arm] = {
             k: summarize_seeds([float(sr["arms"][arm][k]) for sr in seed_runs])
             for k in numeric_keys
@@ -3764,6 +4013,7 @@ def main() -> None:
         "sum_seed_wall_time_s": sum_seed_wall,
         "run_fingerprint": run_fp,
         "seed_fingerprint_sha256": {str(sr["seed"]): (sr.get("fingerprint") or {}).get("sha256") for sr in seed_runs},
+        "stage2": _suite_a_stage2_aggregate(seed_runs, arm_agg),
         "seed_fingerprints_all_match_current": bool(all((sr.get("fingerprint") or {}).get("sha256") == run_fp["sha256"] for sr in seed_runs)),
     }
 

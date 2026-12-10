@@ -58,6 +58,7 @@ import torch.nn.functional as F
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from efe_picbreeder.stats import paired_t_interval
+from llm_efe_picbreeder.diagnostics.stage2_controls import export_blinded_audit
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     CrossFamilyTransferAuditor,
@@ -65,6 +66,7 @@ from llm_efe_picbreeder.diagnostics.compositional_ufr import (
 )
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     compute_diversity_suite,
+    count_distinct_text_clusters,
     lag_revisit_rate,
     multi_view_fp_report,
     paired_seed_stats,
@@ -1490,6 +1492,13 @@ class UniformPhase5BAuditor:
             "num_archive_elites_raw": int(run_res.archive.total_niche_elites),
             "valid_niches_v2_tight": len(niches_v2_t) if used_archive else 0,
             "valid_niches_v5_tight": len(niches_v5_t) if used_archive else 0,
+            # Distinct texts among the valid tight-V5 elites (near-duplicates merged at word-Jaccard
+            # >= 0.7); the label-based count above counts one sentence filed under several concepts.
+            "valid_text_clusters_v5_tight": (
+                count_distinct_text_clusters([str(eval_texts[i]) for i in range(n_el) if bool(valid_v5_t[i].item())])
+                if used_archive
+                else 0
+            ),
             "valid_niches_v5_ref42": len(niches_v5_r42) if used_archive else 0,
             "valid_niches_v5_loose65": len(niches_v5_l),
             "archive_yield_v5_tight_pct": float(valid_v5_t.float().mean().item() * 100.0) if (used_archive and n_el) else 0.0,
@@ -2176,6 +2185,7 @@ def execute_single_evolution_run(
 
 METRICS_SPEC_ALL: list[tuple[str, bool]] = [
     ("valid_niches_v5_tight", True),
+    ("valid_text_clusters_v5_tight", True),
     ("valid_niches_v2_tight", True),
     ("valid_niches_v5_ref42", True),
     ("valid_niches_v5_loose65", True),
@@ -2762,9 +2772,9 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append("## 1. Experiment A — Longer-Horizon Track-2A Cascading vs. Flat (`Gemma-3-1B`, `3,600` Exact Matched Evals, `ddof=1`)")
     lines.append("")
     lines.append(
-        "| Arm | Valid Niches V5 (`nu_hi=4.2`) | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. (Final #1) / In-Burst / Chains | Total Evals (`V=2` Fwds) |"
+        "| Arm | Valid Niches V5 (`nu_hi=4.2`) | Distinct Text Clusters V5 (Jaccard 0.7) | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. (Final #1) / In-Burst / Chains | Total Evals (`V=2` Fwds) |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for a in EXP_A_ARMS:
         if a not in asum:
             continue
@@ -2777,7 +2787,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             else "`0 / N/A / 0 (0) / 0 / 0`"
         )
         lines.append(
-            f"| **{ARM_DISPLAY_NAMES[a]}** | {_pm(a, 'valid_niches_v5_tight', 1)} | {_pm(a, 'eval_r_nat_tight_zero_pct', 1)} | {_pm(a, 'mean_nll', 2)} "
+            f"| **{ARM_DISPLAY_NAMES[a]}** | {_pm(a, 'valid_niches_v5_tight', 1)} | {_pm(a, 'valid_text_clusters_v5_tight', 1)} | {_pm(a, 'eval_r_nat_tight_zero_pct', 1)} | {_pm(a, 'mean_nll', 2)} "
             f"| `{s['max_u_detail_v5_tight']['mean']:.3f}` / `{s['top8_u_detail_v5_tight']['mean']:.3f}` / `{s['top16_u_detail_v5_tight']['mean']:.3f}` "
             f"| {_pm(a, 'rbf_gram_erank', 1)} | {_pm(a, 'vendi_cosine', 1)} | {_pm(a, 'koleo_entropy', 3)} | {_pm(a, 'lag10_revisit_rate', 3)} "
             f"| {casc_str} | `{int(round(s['total_evals']['mean']))}` (`{int(round(s['total_view_forward_passes']['mean']))}`) |"
@@ -2793,6 +2803,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for mk, mlbl, dec in [
             ("valid_niches_v5_tight", "Valid V5 Niches (Tight 4.2)", 2),
+            ("valid_text_clusters_v5_tight", "Distinct Text Clusters V5 (Tight 4.2)", 2),
             ("max_u_detail_v5_tight", "Max u_detail_v5 (Tight 4.2)", 3),
             ("top8_u_detail_v5_tight", "Top-8 u_detail_v5 (Tight 4.2)", 3),
             ("top16_u_detail_v5_tight", "Top-16 u_detail_v5 (Tight 4.2)", 3),
@@ -2821,15 +2832,15 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append("## 2. Experiment B — Tier-2 `Gemma-2-2B` (`L20`, Trunc `21L`) Matryoshka `32k` vs. JumpReLU `16k` (`ddof=1`)")
     lines.append("")
     lines.append(
-        "| Arm (`llm_mut_cascading_efe`) | Valid Niches V5 (`nu_hi=4.0`) | Valid Niches V5 (`ref 4.2`) | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 | Bursts / Ret. / Outer Casc. | Total Evals (`V=2` Fwds) |"
+        "| Arm (`llm_mut_cascading_efe`) | Valid Niches V5 (`nu_hi=4.0`) | Distinct Text Clusters V5 (`nu_hi=4.0`, Jaccard 0.7) | Valid Niches V5 (`ref 4.2`) | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 | Bursts / Ret. / Outer Casc. | Total Evals (`V=2` Fwds) |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for a in EXP_B_ARMS:
         if a not in asum:
             continue
         s = asum[a]
         lines.append(
-            f"| **{ARM_DISPLAY_NAMES[a]}** | {_pm(a, 'valid_niches_v5_tight', 1)} | {_pm(a, 'valid_niches_v5_ref42', 1)} "
+            f"| **{ARM_DISPLAY_NAMES[a]}** | {_pm(a, 'valid_niches_v5_tight', 1)} | {_pm(a, 'valid_text_clusters_v5_tight', 1)} | {_pm(a, 'valid_niches_v5_ref42', 1)} "
             f"| {_pm(a, 'eval_r_nat_tight_zero_pct', 1)} | {_pm(a, 'mean_nll', 2)} "
             f"| `{s['max_u_detail_v5_tight']['mean']:.3f}` / `{s['top8_u_detail_v5_tight']['mean']:.3f}` / `{s['top16_u_detail_v5_tight']['mean']:.3f}` "
             f"| {_pm(a, 'rbf_gram_erank', 1)} | {_pm(a, 'vendi_cosine', 1)} | {_pm(a, 'koleo_entropy', 3)} | {_pm(a, 'lag10_revisit_rate', 3)} "
@@ -2847,6 +2858,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for mk, mlbl, dec in [
             ("valid_niches_v5_tight", "Valid V5 Niches (Tight 4.0)", 2),
+            ("valid_text_clusters_v5_tight", "Distinct Text Clusters V5 (Tight 4.0)", 2),
             ("max_u_detail_v5_tight", "Max u_detail_v5 (Tight 4.0)", 3),
             ("top8_u_detail_v5_tight", "Top-8 u_detail_v5 (Tight 4.0)", 3),
             ("top16_u_detail_v5_tight", "Top-16 u_detail_v5 (Tight 4.0)", 3),
@@ -3096,6 +3108,13 @@ def main() -> None:
     parser.add_argument("--aggregate-only", action="store_true")
     parser.add_argument("--skip-audits", action="store_true")
     parser.add_argument("--blind-audit-json", type=str, default=None)
+    parser.add_argument(
+        "--export-blind-audit",
+        nargs="?",
+        const="",
+        default=None,
+        help="Write the blinded Top-k elite audit files for every arm and seed (default dir: <out-dir>/blind_audit).",
+    )
     args = parser.parse_args()
 
     t_all = time.perf_counter()
@@ -3691,6 +3710,25 @@ def main() -> None:
         "exp_a": _check_pair_parity("llm_mut_cascading_3600", "llm_mut_flat_3600"),
         "exp_b": _check_pair_parity("gemma2_2b_matryoshka_32k", "gemma2_2b_jumprelu_16k"),
     }
+
+    # Stage 2 control 4: blinded human audit export (labels removed; key and rubric written separately).
+    be_cfg = dict((cfg["audit"].get("blind_export") or {}))
+    if args.export_blind_audit is not None or bool(be_cfg.get("enabled", False)):
+        b_dir = Path(args.export_blind_audit) if args.export_blind_audit else (out_dir / "blind_audit")
+        if not b_dir.is_absolute():
+            b_dir = (REPO_ROOT / b_dir).resolve()
+        b_info = export_blinded_audit(
+            {a: {s: runs_by_arm[a][s].get("top_elites", []) for s in seeds if s in runs_by_arm[a]} for a in runs_by_arm},
+            b_dir,
+            shuffle_seed=int(be_cfg.get("shuffle_seed", 20261209)),
+            top_k=int(be_cfg.get("top_k", cfg["audit"]["blind_audit_top_k"])),
+            extra={
+                "script": Path(__file__).name,
+                "seeds": seeds,
+                "elites_recorded": {a: {str(s): len(m.get("top_elites", [])) for s, m in sm.items()} for a, sm in runs_by_arm.items()},
+            },
+        )
+        print(f"[blind export] {b_info['num_items']} items -> {b_dir.as_posix()}", flush=True)
 
     blind_seed = int(cfg["audit"]["blind_audit_seed"])
     seed42_top16 = {

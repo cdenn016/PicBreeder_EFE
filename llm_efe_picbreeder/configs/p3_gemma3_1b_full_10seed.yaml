@@ -1,0 +1,110 @@
+# Stage 2 preset: identical to p3_gemma3_1b_full.yaml except for 10 seeds (and the experiment name).
+# The four P3 scripts write to their hardcoded output directories, so a 10-seed run overwrites the
+# 5-seed outputs unless they are moved first. Suite B needs Suite A checkpoints for all 10 seeds.
+
+# Paper 3 Tier-1 Primary Full 5-Seed Configuration:
+# google/gemma-3-1b-pt (L17 -> L18..L25) + Gemma Scope 2 (16k, apply_b_dec=False)
+# Aligned to 00_MASTER_PLAN.md & 04_systems_and_benchmark_design.md (Tables 1-5).
+
+experiment:
+  name: p3_gemma3_1b_full_10seed
+  seeds: [42, 137, 256, 512, 1024, 2048, 3141, 4096, 5555, 8192]
+  output_dir: llm_efe_picbreeder/outputs/p3_gemma3_1b_full
+  phase0_artifacts: llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma3_1b_artifacts.pt
+  num_threads: 6
+  num_interop_threads: 1
+  cpu_bf16: true
+  local_files_only: true
+  use_wikitext: true
+
+model:
+  model_id: google/gemma-3-1b-pt
+  hook_layer: 17
+  hook_site: resid_post
+  deeper_layer: 22
+  sae_loader: gemma_scope2
+  sae_repo_id: google/gemma-scope-2-1b-pt
+  sae_width: "16k"
+  sae_l0: medium
+  apply_b_dec_to_input: false
+  center_input_mean: false
+  auditors:
+    - EleutherAI/pythia-160m
+    - openai-community/gpt2
+
+graft:
+  r_graft: 16
+  d_deeper: 64
+  num_skills: 8
+  tau_gate: 0.15
+  delta_dz: 0.05
+  tau_margin: 0.10
+  rho: 0.15
+  gamma_tilde: 0.15
+  cap_mode: smooth
+  leaky_ste_eps_coldstart: 0.05
+  layerize_atol: 1.0e-5
+
+observer:
+  delta_0: 0.25
+  n_null: 64
+  num_features: 1024
+  lengthscales: [0.4, 0.8, 1.4]
+  prior_precision: 1.0
+  sigma0_sq: 0.05
+  alpha_jit: 1.0
+  lambda_kl: 2.0
+  lambda_conn: 0.0015
+  s_lift: 2.0
+  min_floor_weight: 0.18
+  boltzmann_beta: 2.0
+
+suite_a:
+  pop_size: 24
+  num_generations: 60
+  num_parents: 8
+  elitism: 2
+  eval_batch_size: 32
+  max_length: 32
+  last_k: 4
+  init_hidden_nodes: 4
+  max_nodes: 36
+  max_conns: 72
+  recruit_interval: 6
+  rho_ablation_grid: [0.05, 0.10, 0.15, 0.20, 0.25]
+  baseline_train_steps: 120
+  gen_max_new_tokens: 48
+  gen_batch_size: 8
+
+suite_b1:
+  steps: 60
+  batch_size: 16
+  max_length: 32
+  last_k: 4
+  lr_adam: 0.005
+  lr_sgd: 0.05
+  lambda_dorm: 1.0
+  twin_distill_steps: 1800
+
+suite_b2:
+  t0_warmstart_steps: 120
+  steps_per_task: 50
+  batch_size: 16
+  max_length: 32
+  last_k: 4
+  lr_adam: 0.005
+  lr_sgd: 0.05
+  lr_loreft: 0.002
+  lr_lora: 0.001
+  lambda_dorm: 1.0
+  lambda_off_kl: 1.0
+  lambda_olora_orth: 0.5
+  lora_rank: 4
+  lora_alpha: 8.0
+  loreft_ranks: [4, 1]
+  gen_max_new_tokens: 48
+
+stats:
+  bootstrap_resamples: 10000
+  seed_ddof: 1
+  eot_ddof: 0

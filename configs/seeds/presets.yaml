@@ -1,0 +1,8 @@
+# Named seed lists for multi-seed experiment scripts (select with --seed-preset NAME).
+#
+# dev5 is the list every headline comparison has used so far; it was also used during
+# development, so results on it are not a fresh test. fresh10 shares no seed with dev5.
+# dev5_plus_fresh5 keeps the five historical seeds and adds five fresh ones.
+dev5: [42, 137, 256, 512, 1024]
+fresh10: [2027, 3141, 4243, 5501, 6067, 7121, 8191, 9241, 10007, 11003]
+dev5_plus_fresh5: [42, 137, 256, 512, 1024, 2027, 3141, 4243, 5501, 6067]
