@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from efe_picbreeder.cppn.activations import NUM_ACTIVATIONS, get_activation_fns
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeKind
 from efe_picbreeder.cppn.renderer import CPPNRenderer
+from efe_picbreeder.diagnostics.twin_parity import compute_image_r2
 from efe_picbreeder.encoder.base import BaseEncoder
 
 
@@ -633,7 +634,7 @@ def train_sgd_twin(
     lr: float = 0.02,
     render_size: int | None = None,
     seed: int = 42,
-    target_psnr: float = 30.0,
+    target_psnr: float = 40.0,
     max_restarts: int = 3,
     weight_init_std: float = 1.0,
     bias_init_std: float = 0.5,
@@ -651,20 +652,23 @@ def train_sgd_twin(
         lr: Initial Adam learning rate (default 0.02, cosine annealed to ``0.05 * lr``).
         render_size: Optional training resolution (defaults to ``renderer.cfg.render_size``).
         seed: Base random seed for fresh parameter initialization.
-        target_psnr: Early-stop restart threshold in dB (default 30.0 dB).
+        target_psnr: Early-stop restart threshold in dB (default 40.0 dB, above the 38 dB parity bar).
         max_restarts: Maximum independent random restarts if ``target_psnr`` is not met.
         weight_init_std: Initial weight std for fresh randomization.
         bias_init_std: Initial bias std for fresh randomization.
 
     Returns:
-        ``(twin_genome, info_dict)`` where ``info_dict`` reports verified ``psnr``,
-        ``mse``, ``steps``, ``restarts_used``, and ``loss_history``.
+        ``(twin_genome, info_dict)`` where ``info_dict`` reports verified ``psnr``, ``r2``
+        (pixel $R^2$ on the same reconstruction, for the twin-parity rule in
+        :mod:`efe_picbreeder.diagnostics.twin_parity`), ``mse``, ``steps``, ``restarts_used``,
+        and ``loss_history``.
     """
     size = renderer.cfg.render_size if render_size is None else render_size
     with torch.no_grad():
         target_img = renderer.render_batch([target_genome], render_size=size).detach()
 
     best_psnr = -float("inf")
+    best_r2 = -float("inf")
     best_mse = float("inf")
     best_genome: Genome | None = None
     best_history: list[float] = []
@@ -719,9 +723,11 @@ def train_sgd_twin(
             recon_img = renderer.render_batch([candidate], render_size=size)
             mse = float(F.mse_loss(recon_img, target_img).item())
             psnr = compute_psnr(recon_img, target_img)
+            r2 = compute_image_r2(recon_img, target_img)
 
         if psnr > best_psnr:
             best_psnr = psnr
+            best_r2 = r2
             best_mse = mse
             best_genome = candidate
             best_history = history
@@ -732,6 +738,7 @@ def train_sgd_twin(
     assert best_genome is not None
     return best_genome, {
         "psnr": best_psnr,
+        "r2": float(best_r2),
         "mse": best_mse,
         "steps": steps,
         "restarts_used": restarts_used,

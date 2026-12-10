@@ -7,6 +7,15 @@ Probes evolved final-generation winner genomes from:
   4. Baseline A: Pixel Surprisal (RGB, Gen 99)
   5. Randomly-initialized matched-topology CPPN (HSV, matched to Hero)
 
+Twin parity (stage 2 rule shared with Paper 2, thresholds in
+``efe_picbreeder.diagnostics.twin_parity``): each SGD twin is the single required twin (K = 1) of its
+evolved genome. A twin with R^2 < 0.99 or PSNR < 38 dB on the evolved image (both from the same
+reconstruction) is kept in ``summary.json`` with ``excluded_from_comparison: true`` and is left out
+of ``weight_space_metrics.png``, so no EFE-versus-twin weight-sweep comparison rests on it. The
+filmstrip is still drawn and its title carries the parity verdict. ``summary.json`` reports the
+excluded count and every twin's R^2 and PSNR under ``twin_parity``. The twins are still trained
+toward the historical 30 dB restart target; parity is judged afterwards.
+
 Produces publication-grade artifacts in ``outputs/weight_space/``:
   - ``efe_vs_sgd_weight_sweep.png``
   - ``hero_weight_articulation.gif``
@@ -45,6 +54,7 @@ from efe_picbreeder.diagnostics.weight_space import (
     sweep_single_weight,
     train_sgd_twin,
 )
+from efe_picbreeder.diagnostics.twin_parity import genome_parity_record, parity_criterion, summarize_parity
 from efe_picbreeder.encoder.dinov2 import DINOv2Encoder
 
 
@@ -124,6 +134,7 @@ def save_efe_vs_sgd_filmstrip(
     save_path: Path,
     num_weights: int = 4,
     frame_size: int = 160,
+    sgd_parity_note: str = "",
 ) -> None:
     """Create side-by-side filmstrips sweeping top-4 weights of EFE Hero vs. SGD Twin."""
     deltas = torch.linspace(-2.0, 2.0, steps=7)
@@ -157,7 +168,7 @@ def save_efe_vs_sgd_filmstrip(
     )
 
     fig.suptitle(
-        f"Single-Weight Sweep Disentanglement: Automated EFE-Picbreeder Hero vs. Exact-Topology SGD Twin (PSNR = {sgd_psnr:.2f} dB)",
+        f"Single-Weight Sweep Disentanglement: Automated EFE-Picbreeder Hero vs. Exact-Topology SGD Twin (PSNR = {sgd_psnr:.2f} dB{sgd_parity_note})",
         fontsize=14,
         fontweight="bold",
         color="white",
@@ -345,9 +356,13 @@ def save_metrics_comparison_figure(
         ("random_matched_cppn", "Random CPPN\n(Hero DAG)", "#8b949e"),
     ]
 
-    labels = [lbl for key, lbl, _ in order if key in results]
-    colors = [col for key, _, col in order if key in results]
-    keys = [key for key, _, _ in order if key in results]
+    def _shown(key: str) -> bool:
+        # Twins that miss parity are not compared (stage 2 twin-parity rule).
+        return key in results and not bool(results[key].get("excluded_from_comparison", False))
+
+    labels = [lbl for key, lbl, _ in order if _shown(key)]
+    colors = [col for key, _, col in order if _shown(key)]
+    keys = [key for key, _, _ in order if _shown(key)]
 
     straightness = [results[k]["report"]["mean_path_straightness"] for k in keys]
     axis_erank = [results[k]["report"]["axis_effective_rank"] for k in keys]
@@ -439,15 +454,22 @@ def main() -> None:
     print("  Training exact-topology SGD Twin for EFE Hero (1500 steps, lr=0.02)...")
     t_sgd = time.perf_counter()
     hero_sgd_genome, hero_sgd_info = train_sgd_twin(
-        hero_genome, hero_renderer, steps=1500, lr=0.02, render_size=112, seed=42, target_psnr=30.0, max_restarts=3
+        hero_genome, hero_renderer, steps=1500, lr=0.02, render_size=112, seed=42, target_psnr=40.0, max_restarts=3
     )
     print(f"  Hero SGD Twin: PSNR={hero_sgd_info['psnr']:.2f} dB, restarts={hero_sgd_info['restarts_used']} ({time.perf_counter()-t_sgd:.1f}s)")
     hero_sgd_report = analyze_genome_weight_space(
         hero_sgd_genome, hero_renderer, encoder, deltas=deltas, top_k=8, render_size=112
     )
+    hero_parity = genome_parity_record({"sgd_twin": hero_sgd_info})
+    print(
+        f"  Hero SGD Twin parity: R^2={hero_sgd_info['r2']:.4f}, PSNR={hero_sgd_info['psnr']:.2f} dB -> "
+        f"{'included' if hero_parity['genome_ok'] else 'EXCLUDED from comparison'}"
+    )
     results["sgd_twin_hero_hsv"] = {
-        "meta": {**hero_meta, "source": "sgd_twin", "sgd_psnr": hero_sgd_info["psnr"], "sgd_mse": hero_sgd_info["mse"], "sgd_restarts": hero_sgd_info["restarts_used"]},
+        "meta": {**hero_meta, "source": "sgd_twin", "sgd_psnr": hero_sgd_info["psnr"], "sgd_r2": hero_sgd_info["r2"], "sgd_mse": hero_sgd_info["mse"], "sgd_restarts": hero_sgd_info["restarts_used"]},
         "report": hero_sgd_report.to_dict(),
+        "twin_parity": hero_parity,
+        "excluded_from_comparison": not hero_parity["genome_ok"],
     }
     print(
         f"  Hero SGD Twin metrics: Range={hero_sgd_report.mean_semantic_range:.3f}, "
@@ -477,15 +499,22 @@ def main() -> None:
     print("  Training exact-topology SGD Twin for EFE Ablation (1500 steps, lr=0.02)...")
     t_sgd = time.perf_counter()
     abl_sgd_genome, abl_sgd_info = train_sgd_twin(
-        abl_genome, abl_renderer, steps=1500, lr=0.02, render_size=112, seed=42, target_psnr=30.0, max_restarts=3
+        abl_genome, abl_renderer, steps=1500, lr=0.02, render_size=112, seed=42, target_psnr=40.0, max_restarts=3
     )
     print(f"  Ablation SGD Twin: PSNR={abl_sgd_info['psnr']:.2f} dB, restarts={abl_sgd_info['restarts_used']} ({time.perf_counter()-t_sgd:.1f}s)")
     abl_sgd_report = analyze_genome_weight_space(
         abl_sgd_genome, abl_renderer, encoder, deltas=deltas, top_k=8, render_size=112
     )
+    abl_parity = genome_parity_record({"sgd_twin": abl_sgd_info})
+    print(
+        f"  Ablation SGD Twin parity: R^2={abl_sgd_info['r2']:.4f}, PSNR={abl_sgd_info['psnr']:.2f} dB -> "
+        f"{'included' if abl_parity['genome_ok'] else 'EXCLUDED from comparison'}"
+    )
     results["sgd_twin_ablation_rgb"] = {
-        "meta": {**abl_meta, "source": "sgd_twin", "sgd_psnr": abl_sgd_info["psnr"], "sgd_mse": abl_sgd_info["mse"], "sgd_restarts": abl_sgd_info["restarts_used"]},
+        "meta": {**abl_meta, "source": "sgd_twin", "sgd_psnr": abl_sgd_info["psnr"], "sgd_r2": abl_sgd_info["r2"], "sgd_mse": abl_sgd_info["mse"], "sgd_restarts": abl_sgd_info["restarts_used"]},
         "report": abl_sgd_report.to_dict(),
+        "twin_parity": abl_parity,
+        "excluded_from_comparison": not abl_parity["genome_ok"],
     }
     print(
         f"  Ablation SGD Twin metrics: Range={abl_sgd_report.mean_semantic_range:.3f}, "
@@ -556,6 +585,10 @@ def main() -> None:
         sgd_report=hero_sgd_report,
         renderer=hero_renderer,
         sgd_psnr=hero_sgd_info["psnr"],
+        sgd_parity_note=(
+            f", R^2 = {hero_sgd_info['r2']:.4f}"
+            + ("" if hero_parity["genome_ok"] else "; misses twin parity, excluded from the comparison")
+        ),
         save_path=out_dir / "efe_vs_sgd_weight_sweep.png",
     )
 
@@ -576,8 +609,14 @@ def main() -> None:
     )
 
     wall_s = time.perf_counter() - t_start
+    twin_keys = ("sgd_twin_hero_hsv", "sgd_twin_ablation_rgb")
+    parity_summary = summarize_parity([results[k]["twin_parity"] for k in twin_keys])
+    parity_summary["per_twin_condition"] = {k: results[k]["twin_parity"] for k in twin_keys}
+    parity_summary["excluded_conditions"] = [k for k in twin_keys if results[k]["excluded_from_comparison"]]
+    print(f"[Parity] excluded {parity_summary['num_excluded']}/{parity_summary['num_genomes']} twin comparisons {parity_summary['excluded_conditions']}")
     summary = {
         "experiment": "phase6_weight_space_disentanglement",
+        "twin_parity": {"criterion": parity_criterion(), **parity_summary},
         "encoder": "facebook/dinov2-small (cls)",
         "sweep_deltas": [-2.0, 2.0, 21],
         "top_k": 8,

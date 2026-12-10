@@ -248,24 +248,29 @@ def _pack(runner: _StubRunner, h: torch.Tensor, tgt: torch.Tensor) -> dict[str, 
     }
 
 
-def test_suite_a_gemma2_trained_arm_records_selected_step_and_restores_when_training_hurts_val() -> None:
-    mod = _load_script("run_p3_suite_a_gemma2")
+def test_suite_a_trained_arm_records_selected_step_and_restores_when_training_hurts_val() -> None:
+    # Unified Suite A protocol (both models): every trained arm runs under the library stopper by default.
+    from llm_efe_picbreeder.grafting import p3_suite_a_protocol as proto_mod
+
     torch.manual_seed(0)
     d, V, B = 4, 3, 6
     runner = _StubRunner(torch.eye(d)[:, :V].clone())
     h = 0.1 * torch.randn(B, 2, d, dtype=torch.float32)
-    train_pack = _pack(runner, h, torch.zeros(B, 1, dtype=torch.long))  # train pushes token 0 up
-    val_pack = _pack(runner, h.clone(), torch.ones(B, 1, dtype=torch.long))  # val wants token 1: training hurts val
+
+    def _pk(hh: torch.Tensor, tgt: torch.Tensor) -> dict[str, Any]:
+        p = _pack(runner, hh, tgt)
+        return {"cache": p["cache"], "pp": p["pred_pos"], "pv": p["pred_valid"], "tgt": p["target_ids"], "base_logits": p["base_logits"]}
+
+    train_pack = _pk(h, torch.zeros(B, 1, dtype=torch.long))  # train pushes token 0 up
+    val_pack = _pk(h.clone(), torch.ones(B, 1, dtype=torch.long))  # val wants token 1: training hurts val
     ctl = _BiasControl(d)
-    stopper = mod._suite_a_stopper(runner, {"a_val": val_pack}, ctl, {"every": 1, "patience": 2}, 8)
-    assert stopper is not None
-    assert mod._suite_a_stopper(runner, {"a_val": val_pack}, ctl, None, 8) is None  # flag off -> no selection
-    out = mod.train_unconstrained_soft_prompt(ctl, runner, train_pack, steps=8, batch_size=B, lr=0.5, clip=5.0, seed=1, stopper=stopper)
+    stopper = ValidationEarlyStopper(ctl.parameters(), proto_mod._suite_a_val_score_fn(runner, val_pack, ctl, criterion="lift"), every=1, patience=2, budget=8)
+    out = proto_mod.train_baseline_arm("unconstrained_soft_prompt", ctl, runner, train_pack, None, lr=0.5, steps=8, batch_size=B, seed=1, stopper=stopper)
     sel = out["val_selection"]
     assert sel["enabled"] and sel["selected_step"] == 0 and sel["stopped_early"] and sel["budget"] == 8
     assert torch.equal(ctl.b.detach(), torch.zeros(d))  # update 0 ("do not train") restored
-    off = mod.train_unconstrained_soft_prompt(_BiasControl(d), runner, train_pack, steps=3, batch_size=B, lr=0.5, clip=5.0, seed=1)
-    assert off["val_selection"] == {"enabled": False, "reason": "flag_off"}
+    off = proto_mod.train_baseline_arm("unconstrained_soft_prompt", _BiasControl(d), runner, train_pack, None, lr=0.5, steps=3, batch_size=B, seed=1)
+    assert off["val_selection"] == {"enabled": False, "reason": "fixed_steps"}
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,1456 @@
+r"""Shared Paper 3 Suite B protocol for the Gemma-2 and Gemma-3 runners (stage 2 decisions 9 to 12, 2026-12-09).
+
+Both ``scripts/run_p3_suite_b_gemma2.py`` and ``scripts/run_p3_suite_b_gemma3.py`` import every protocol
+choice from this module, so that the two models run one Suite B protocol and differ only in the
+model-specific (category i) items: hook layer and tail depth, the Gemma-2 logit softcap (and its check
+during training), and the SAE geometry. The decisions implemented here are recorded in
+``docs/stage2-decisions_2026-12-09.md``:
+
+* decision 9: Suite B1 60 steps and Suite B2 50 steps per task (code defaults, overridable from YAML);
+* decision 10: a 2 x 2 Suite B1 ablation of the dormancy margin (fixed ``tau_margin`` or the per-channel
+  zero-gradient margin) and the cold-start straight-through estimator (global or selective), with a
+  pre-specified headline cell that Suite B2 uses: the per-channel margin capped below ``tau_gate`` with the
+  selective STE (confirmed by the author from Theorem 4). An explicit ``"undecided"`` value makes every
+  verdict that depends on the headline refuse;
+* decision 11: one evaluation-guard threshold set (the former Gemma-2 set) and trigger counts;
+* decision 12a: P3-H4 from per-seed forgetting-KL ratios counted against the registered 4/5 bars, with a
+  paired test on log ratios;
+* decision 12b: P3-H5 on the Adam Sparse-DAG arm only, with the registered thresholds;
+* the stage 2 baseline tuning procedure for the Suite B2 trained baselines (three-point learning-rate grid
+  selected on each task's ``val`` split with ``ValidationEarlyStopper``).
+
+The per-channel dormancy margin follows Theorem 4, Eq. (4.3) of the Paper 3 theory, which requires
+$\max_{D_{\mathrm{off}}} |f^{(0)}_k| < \tau_{\mathrm{margin}} < \tau_{\mathrm{gate}}$. The margin is therefore
+clamped below $\tau_{\mathrm{gate}}$ and the channels whose initial off-topic activation leaves no room for
+it are counted (condition C1 violations), never dropped.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+import argparse
+from typing import Any, Callable, Iterable, Mapping, Sequence
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from efe_picbreeder.stats import paired_comparison
+from llm_efe_picbreeder.diagnostics.layerize_dag import LayerizedDAG
+from llm_efe_picbreeder.grafting.benchmark_suites import compute_kl_divergence
+from llm_efe_picbreeder.grafting.sae_span_graft import (
+    SAESpanResidualGraft,
+    compute_dormancy_hinge,
+    measure_layerized_off_support_awakening,
+)
+from llm_efe_picbreeder.grafting.stage2_controls import ValidationEarlyStopper, interpolate_at_lift
+
+PROTOCOL_VERSION = "p3_suite_b_protocol/2026-12-09-v1"
+
+# ---------------------------------------------------------------------------
+# 1. Protocol constants (decision 9 and shared category ii choices)
+# ---------------------------------------------------------------------------
+
+B1_STEPS_DEFAULT = 60
+B2_STEPS_PER_TASK_DEFAULT = 50
+TAU_MARGIN_DEFAULT = 0.10
+LEAKY_STE_EPS_DEFAULT = 0.05
+PER_CHANNEL_MARGIN_OFFSET = 0.01  # tau_k = max_off_0 + 0.01 (Theorem 4, Eq. 4.3 construction)
+TAU_GATE_HEADROOM = 0.01  # tau_k <= tau_gate - 0.01, so tau_margin < tau_gate holds strictly
+GRAD_CLIP_DEFAULT = 2.0
+AWAKENING_UNCLIPPED_STEPS = 2  # steps 0 and 1 are left unclipped only while awakening is measured
+CE_PROBE_SIZE = 16  # fixed training-slice probe for the CE drop (row B12)
+MIN_SUITE_A_CKPT_VERSION = 2  # Suite A checkpoints written after the G9 pad fix (row B19)
+
+LR_GRID_MULTS: tuple[float, ...] = (1.0 / 3.0, 1.0, 3.0)
+B2_LR_GRID_ARMS: tuple[str, ...] = (
+    "loreft_r1",
+    "loreft_r4",
+    "continual_lora_qv",
+    "continual_olora_qv",
+    "dense_mlp_1216",
+    "dense_mlp_9220",
+)
+
+# ---------------------------------------------------------------------------
+# 2. Dormancy cells (decision 10)
+# ---------------------------------------------------------------------------
+
+MARGIN_FIXED = "fixed"
+MARGIN_PER_CHANNEL = "per_channel"
+STE_GLOBAL = "global"
+STE_SELECTIVE = "selective"
+DORMANCY_MARGIN_MODES: tuple[str, ...] = (MARGIN_FIXED, MARGIN_PER_CHANNEL)
+STE_MODES: tuple[str, ...] = (STE_GLOBAL, STE_SELECTIVE)
+HEADLINE_UNDECIDED = "undecided"
+
+
+class HeadlineUndecidedError(RuntimeError):
+    """Raised when a step needs the headline dormancy cell and the config still says ``"undecided"``."""
+
+
+@dataclass(frozen=True)
+class DormancyCell:
+    """One cell of the Suite B1 dormancy ablation: margin mode x cold-start STE mode."""
+
+    margin: str
+    ste: str
+
+    def __post_init__(self) -> None:
+        if self.margin not in DORMANCY_MARGIN_MODES:
+            raise ValueError(f"margin must be one of {DORMANCY_MARGIN_MODES}, got {self.margin!r}")
+        if self.ste not in STE_MODES:
+            raise ValueError(f"ste must be one of {STE_MODES}, got {self.ste!r}")
+
+    @property
+    def name(self) -> str:
+        return f"margin_{self.margin}__ste_{self.ste}"
+
+
+B1_DORMANCY_CELLS: tuple[DormancyCell, ...] = tuple(
+    DormancyCell(m, s) for m in DORMANCY_MARGIN_MODES for s in STE_MODES
+)
+B1_DORMANCY_CELL_NAMES: tuple[str, ...] = tuple(c.name for c in B1_DORMANCY_CELLS)
+# Headline confirmed by the author on 2026-12-09 from Theorem 4 (Eq. 4.3): per-channel margin capped below
+# tau_gate with the selective leaky STE. Suite B2 runs this cell; Suite B1 still runs and reports all four.
+HEADLINE_DORMANCY_CELL_DEFAULT = DormancyCell(MARGIN_PER_CHANNEL, STE_SELECTIVE).name
+
+
+def parse_dormancy_cell(name: str) -> DormancyCell:
+    """Inverse of ``DormancyCell.name``; raises ``ValueError`` on anything else (including ``"undecided"``)."""
+    for c in B1_DORMANCY_CELLS:
+        if c.name == str(name):
+            return c
+    raise ValueError(f"unknown dormancy cell {name!r}; valid: {B1_DORMANCY_CELL_NAMES} (or {HEADLINE_UNDECIDED!r} for the headline)")
+
+
+def resolve_headline_cell(value: Any) -> str:
+    """Validate a ``headline_dormancy_cell`` value: a cell name, or the explicit placeholder ``"undecided"``.
+
+    ``None`` means the default headline (``HEADLINE_DORMANCY_CELL_DEFAULT``); any other string that is not
+    a cell name raises ``ValueError``. An explicit ``"undecided"`` makes every headline-dependent verdict refuse.
+    """
+    v = HEADLINE_DORMANCY_CELL_DEFAULT if value is None else str(value).strip()
+    if v == HEADLINE_UNDECIDED:
+        return v
+    return parse_dormancy_cell(v).name
+
+
+def require_headline_cell(value: Any, *, purpose: str) -> DormancyCell:
+    """Return the headline cell or raise ``HeadlineUndecidedError`` naming the step that needed it."""
+    v = resolve_headline_cell(value)
+    if v == HEADLINE_UNDECIDED:
+        raise HeadlineUndecidedError(
+            f"{purpose} needs the headline dormancy cell, but suite_b1.headline_dormancy_cell is "
+            f"{HEADLINE_UNDECIDED!r}. Fix it from the theory (03_math_grafting_theory.md, Theorem 4) to one of "
+            f"{B1_DORMANCY_CELL_NAMES} before running, or pass --headline-dormancy-cell."
+        )
+    return parse_dormancy_cell(v)
+
+
+def read_protocol_config(cfg: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Read the Suite B protocol keys from a P3 YAML dict, falling back to the decision defaults.
+
+    Keys read (all optional): ``suite_b1.steps``, ``suite_b1.dormancy_cells``,
+    ``suite_b1.headline_dormancy_cell``, ``suite_b2.steps_per_task``, ``suite_b2.lr_grid``,
+    ``suite_b2.lr_grid_mults``, ``suite_b2.lr_grid_arms``, ``graft.tau_margin``,
+    ``graft.leaky_ste_eps_coldstart``.
+    """
+    cfg = cfg or {}
+    sb1 = cfg.get("suite_b1", {}) or {}
+    sb2 = cfg.get("suite_b2", {}) or {}
+    gr = cfg.get("graft", {}) or {}
+    cells_raw = sb1.get("dormancy_cells")
+    cells = list(B1_DORMANCY_CELL_NAMES) if cells_raw is None else [parse_dormancy_cell(c).name for c in cells_raw]
+    if not cells:
+        raise ValueError("suite_b1.dormancy_cells must name at least one cell")
+    return {
+        "b1_steps": int(sb1.get("steps", B1_STEPS_DEFAULT)),
+        "b2_steps_per_task": int(sb2.get("steps_per_task", B2_STEPS_PER_TASK_DEFAULT)),
+        "b1_dormancy_cells": cells,
+        "headline_dormancy_cell": resolve_headline_cell(sb1.get("headline_dormancy_cell")),
+        "b2_lr_grid": bool(sb2.get("lr_grid", True)),
+        "b2_lr_grid_mults": [float(m) for m in sb2.get("lr_grid_mults", LR_GRID_MULTS)],
+        "b2_lr_grid_arms": [str(a) for a in sb2.get("lr_grid_arms", B2_LR_GRID_ARMS)],
+        "tau_margin": float(gr.get("tau_margin", TAU_MARGIN_DEFAULT)),
+        "leaky_ste_eps": float(gr.get("leaky_ste_eps_coldstart", LEAKY_STE_EPS_DEFAULT)),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 3. Dormancy margin (Theorem 4, Eq. 4.3)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DormancyMargin:
+    r"""Margin used by the off-topic dormancy hinge $\mathcal{L}_{\mathrm{dorm}}$ for one task.
+
+    ``tau_margin_vec`` has shape ``(K,)``. ``n_c1_violations`` counts channels whose initial off-topic
+    activation violates condition C1 of Theorem 4 ($\max_{D_{\mathrm{off}}} |f^{(0)}_k| < \tau_k < \tau_{\mathrm{gate}}$):
+    for the per-channel margin, channels with $\max|f^{(0)}_k| + 0.01 > \tau_{\mathrm{gate}} - 0.01$ (the clamp
+    binds, so $\tau_k$ is not above the initial activation by the intended offset); for the fixed margin,
+    channels with $\max|f^{(0)}_k| \ge \tau_{\mathrm{margin}}$.
+    """
+
+    mode: str
+    tau_margin_vec: torch.Tensor  # (K,)
+    max_off_0: torch.Tensor  # (K,)
+    tau_margin: float
+    tau_gate: float
+    n_c1_violations: int
+    c1_violation_channels: list[int]
+    n_hinge_active_at_init: int
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "tau_margin": float(self.tau_margin),
+            "tau_gate": float(self.tau_gate),
+            "tau_margin_per_channel": [float(x) for x in self.tau_margin_vec.tolist()],
+            "max_off_abs_f0_per_channel": [float(x) for x in self.max_off_0.tolist()],
+            "n_c1_violations": int(self.n_c1_violations),
+            "c1_violation_channels": list(self.c1_violation_channels),
+            "n_hinge_active_at_init": int(self.n_hinge_active_at_init),
+        }
+
+
+@torch.no_grad()
+def compute_dormancy_margin(
+    f_off_0: torch.Tensor,
+    content_mask: torch.Tensor,
+    *,
+    mode: str,
+    tau_margin: float,
+    tau_gate: float,
+) -> DormancyMargin:
+    r"""Margin for the dormancy hinge from the initial router outputs on $D_{\mathrm{off}}^{\mathrm{train}}$.
+
+    ``f_off_0``: ``(B, S, K)`` router outputs at $\theta^{(0)}$; ``content_mask``: ``(B, S)``.
+
+    * ``"fixed"``: $\tau_k = \tau_{\mathrm{margin}}$ for every channel.
+    * ``"per_channel"``: $\tau_k = \mathrm{clamp}(\max_{t}|f^{(0)}_{k}(u_t)| + 0.01,
+      \min=\tau_{\mathrm{margin}}, \max=\tau_{\mathrm{gate}} - 0.01)$. Where the upper clamp does not bind,
+      $\mathcal{L}_{\mathrm{dorm}}(\theta^{(0)}) = 0$ and $\nabla\mathcal{L}_{\mathrm{dorm}}(\theta^{(0)}) = 0$.
+    """
+    if mode not in DORMANCY_MARGIN_MODES:
+        raise ValueError(f"mode must be one of {DORMANCY_MARGIN_MODES}, got {mode!r}")
+    tm, tg = float(tau_margin), float(tau_gate)
+    cap = tg - TAU_GATE_HEADROOM
+    if not (0.0 <= tm <= cap):
+        raise ValueError(f"need 0 <= tau_margin <= tau_gate - {TAU_GATE_HEADROOM}, got tau_margin={tm}, tau_gate={tg}")
+    cm = content_mask.to(device=f_off_0.device).unsqueeze(-1).float()  # (B, S, 1)
+    max_off_0 = (f_off_0.detach().float().abs() * cm).amax(dim=(0, 1))  # (K,)
+    if mode == MARGIN_FIXED:
+        tau_vec = torch.full_like(max_off_0, tm)
+        viol = max_off_0 >= tm
+    else:
+        tau_vec = torch.clamp(max_off_0 + PER_CHANNEL_MARGIN_OFFSET, min=tm, max=cap)
+        viol = (max_off_0 + PER_CHANNEL_MARGIN_OFFSET) > cap
+    active = max_off_0 > tau_vec
+    return DormancyMargin(
+        mode=mode,
+        tau_margin_vec=tau_vec.detach(),
+        max_off_0=max_off_0.detach(),
+        tau_margin=tm,
+        tau_gate=tg,
+        n_c1_violations=int(viol.sum().item()),
+        c1_violation_channels=[int(i) for i in torch.nonzero(viol, as_tuple=False).reshape(-1).tolist()],
+        n_hinge_active_at_init=int(active.sum().item()),
+    )
+
+
+def dormancy_hinge_loss(f_off: torch.Tensor, content_mask: torch.Tensor, margin: DormancyMargin) -> torch.Tensor:
+    r"""$\mathcal{L}_{\mathrm{dorm}} = \mathbb{E}_b\big[\frac{1}{|T_b|}\sum_{t\in T_b}\sum_k \mathrm{ReLU}(|f_k(u_t)| - \tau_k)^2\big]$.
+
+    The fixed margin goes through ``compute_dormancy_hinge``; the per-channel margin uses the same
+    normalization (mean over content tokens per sample, then over the batch) with ``tau_k`` per channel.
+    ``f_off``: ``(B, S, K)``; ``content_mask``: ``(B, S)``.
+    """
+    if margin.mode == MARGIN_FIXED:
+        return compute_dormancy_hinge(f_off, content_mask, tau_margin=float(margin.tau_margin))
+    tau = margin.tau_margin_vec.to(device=f_off.device, dtype=f_off.dtype).view(*([1] * (f_off.ndim - 1)), -1)
+    per_tok = F.relu(f_off.abs() - tau).pow(2).sum(dim=-1)  # (B, S)
+    m = content_mask.to(device=per_tok.device, dtype=per_tok.dtype)
+    return ((per_tok * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)).mean()
+
+
+# ---------------------------------------------------------------------------
+# 4. Cold-start straight-through estimator (global or selective)
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def detect_coldstart_channels(
+    f_train: torch.Tensor,
+    content_mask: torch.Tensor,
+    primary_skills: Sequence[int],
+    tau_gate: float,
+) -> list[int]:
+    """Primary-skill channels dormant on the training pack: ``max |f_k| <= tau_gate`` over content tokens."""
+    f_cm = f_train[content_mask.to(device=f_train.device, dtype=torch.bool)]  # (N_content, K)
+    k = int(f_train.shape[-1])
+    out: list[int] = []
+    for ch in primary_skills:
+        c = int(ch)
+        if 0 <= c < k and (f_cm.numel() == 0 or float(f_cm[:, c].abs().max().item()) <= float(tau_gate) + 1e-4):
+            out.append(c)
+    return out
+
+
+def ste_channel_mask(mode: str, num_channels: int, coldstart_channels: Sequence[int]) -> torch.Tensor:
+    """``(K,)`` bool mask of channels that receive the backward-only leaky STE."""
+    if mode == STE_GLOBAL:
+        return torch.ones((int(num_channels),), dtype=torch.bool)
+    if mode == STE_SELECTIVE:
+        m = torch.zeros((int(num_channels),), dtype=torch.bool)
+        for c in coldstart_channels:
+            if 0 <= int(c) < int(num_channels):
+                m[int(c)] = True
+        return m
+    raise ValueError(f"ste mode must be one of {STE_MODES}, got {mode!r}")
+
+
+def forward_graft_with_ste(
+    graft: SAESpanResidualGraft,
+    h_at_hook: torch.Tensor,
+    content_mask: torch.Tensor,
+    *,
+    u_coords: torch.Tensor | None,
+    h_norm: torch.Tensor | None,
+    ste_mask: torch.Tensor | None,
+    eps: float,
+) -> torch.Tensor:
+    r"""Graft forward with the exact $C^1$ deadzone and a backward-only leaky STE on ``ste_mask`` channels.
+
+    Forward is bitwise identical to ``graft(h, cm)``: inside the deadzone $|f_k| \le \tau_{\mathrm{gate}}$ the
+    gated value is $\epsilon (f_k - \mathrm{sg}(f_k)) = 0$, whose derivative is $\epsilon$ on masked channels and
+    $0$ elsewhere. Outside the deadzone the exact deadzone map is used on every channel.
+    """
+    if ste_mask is None or float(eps) <= 0.0 or not bool(ste_mask.any().item()):
+        return graft(h_at_hook, content_mask, u_coords=u_coords, h_norm=h_norm)
+    orig_dtype, orig_device = h_at_hook.dtype, h_at_hook.device
+    f_out = graft.compute_router_outputs(h_at_hook, u_coords=u_coords)  # (B, S, K) float32
+    gated_exact = graft.cap.apply_deadzone(f_out, leaky_ste_eps=0.0)  # (B, S, K)
+    in_dz = f_out.abs() <= float(graft.tau_gate)
+    mask = in_dz & ste_mask.to(device=f_out.device).view(*([1] * (f_out.ndim - 1)), -1)
+    gated = torch.where(mask, float(eps) * (f_out - f_out.detach()), gated_exact)
+    coeffs = gated * graft.gamma_tilde.to(device=gated.device, dtype=gated.dtype)  # (B, S, K)
+    v_tilde = torch.matmul(coeffs, graft.atom_basis.to(device=gated.device, dtype=gated.dtype))  # (B, S, d)
+    hn = (
+        torch.linalg.vector_norm(h_at_hook.detach().float(), dim=-1, keepdim=True)
+        if h_norm is None
+        else h_norm.detach().float()
+    ).to(device=v_tilde.device, dtype=v_tilde.dtype)
+    h_base = (
+        h_at_hook.detach().to(device=v_tilde.device, dtype=v_tilde.dtype) if graft.cap_mode == "spherical_lock" else None
+    )
+    dh = graft.cap.apply_radial_cap(v_tilde, hn, h_base=h_base)
+    dh = dh * content_mask.to(device=dh.device, dtype=dh.dtype).unsqueeze(-1)
+    return h_at_hook + dh.to(device=orig_device, dtype=orig_dtype)
+
+
+# ---------------------------------------------------------------------------
+# 5. Training-step guards (rows B9, B11)
+# ---------------------------------------------------------------------------
+
+# Decision 11: ONE threshold set for both models (the former Gemma-2 set). ``softcap_slack`` and
+# ``train_softcap_slack`` only apply where the model defines a logit softcap (Gemma-2).
+GUARD_THRESHOLDS: dict[str, float] = {
+    "row_max_abs_lift": 1.5,
+    "row_max_kl": 0.35,
+    "row_max_kl_consensus": 0.12,
+    "outer_pair_forget_kl": 0.05,
+    "outer_pair_abs_mean_lift": 1.0,
+    "outer_wiki_kl": 0.035,
+    "outer_wiki_ppl_hi": 1.15,
+    "outer_wiki_ppl_lo": 0.85,
+    "softcap_slack": 0.25,
+    "train_softcap_slack": 0.5,
+}
+
+
+def train_logits_skip_reason(logits: torch.Tensor, *, softcap: float | None) -> str | None:
+    """Reason to skip a training step from its logits: non-finite, or (softcapped models) above the cap."""
+    lg = logits.detach()
+    if not bool(torch.isfinite(lg).all().item()):
+        return "nonfinite_logits"
+    if softcap is not None and float(softcap) > 0.0:
+        if float(lg.abs().max().item()) > float(softcap) + GUARD_THRESHOLDS["train_softcap_slack"]:
+            return "softcap_exceeded"
+    return None
+
+
+def clip_max_norm_for_step(step: int, grad_clip: float | None, *, tracking_awakening: bool) -> float:
+    """Clip norm for ``step``: ``inf`` (no clip) when disabled, or on steps 0 and 1 while awakening is measured."""
+    if grad_clip is None or float(grad_clip) <= 0.0:
+        return float("inf")
+    if tracking_awakening and int(step) < AWAKENING_UNCLIPPED_STEPS:
+        return float("inf")
+    return float(grad_clip)
+
+
+class SkipCounter:
+    """Counts skipped training steps by reason (skips are reported, never silent)."""
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.reasons: dict[str, int] = {}
+
+    def add(self, reason: str) -> None:
+        self.n += 1
+        self.reasons[reason] = int(self.reasons.get(reason, 0)) + 1
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"skipped_steps": int(self.n), "skipped_reasons": dict(self.reasons)}
+
+
+def guarded_optimizer_step(
+    loss: torch.Tensor,
+    params: Sequence[nn.Parameter],
+    opt: torch.optim.Optimizer,
+    skips: SkipCounter,
+    *,
+    step: int,
+    grad_clip: float | None,
+    tracking_awakening: bool = False,
+) -> bool:
+    """Backward, clip and step, skipping (and counting) a non-finite loss or gradient norm. Returns ``True`` if applied."""
+    if not bool(torch.isfinite(loss.detach()).all().item()):
+        skips.add("nonfinite_loss")
+        opt.zero_grad(set_to_none=True)
+        return False
+    loss.backward()
+    plist = [p for p in params if p.grad is not None]
+    max_norm = clip_max_norm_for_step(step, grad_clip, tracking_awakening=tracking_awakening)
+    gnorm = torch.nn.utils.clip_grad_norm_(plist, max_norm=max_norm) if plist else torch.zeros(())
+    if not bool(torch.isfinite(gnorm).all().item()):
+        skips.add("nonfinite_grad_norm")
+        opt.zero_grad(set_to_none=True)
+        return False
+    opt.step()
+    return True
+
+
+# ---------------------------------------------------------------------------
+# 6. Shared SAE-span training loop (decision 10, rows B7 to B12)
+# ---------------------------------------------------------------------------
+
+
+def _pick(pack: Mapping[str, Any], *keys: str) -> Any:
+    for k in keys:
+        if k in pack and pack[k] is not None:
+            return pack[k]
+    raise KeyError(f"pack has none of {keys}")
+
+
+def pack_view(pack: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize the two scripts' pack key families (``pred_pos``/``pp``, ``target_ids``/``tgt``, ...)."""
+    out: dict[str, Any] = {"cache": pack["cache"]}
+    for name, keys in (
+        ("pp", ("pred_pos", "pp")),
+        ("pv", ("pred_valid", "pv")),
+        ("tgt", ("target_ids", "tgt")),
+        ("u", ("u_coords", "u")),
+    ):
+        try:
+            out[name] = _pick(pack, *keys)
+        except KeyError:
+            out[name] = None
+    return out
+
+
+def _masked_ce(lg: torch.Tensor, tgt: torch.Tensor, pv: torch.Tensor) -> torch.Tensor:
+    """Mean token CE over valid targets. ``lg``: ``(B, k, V)``; ``tgt``, ``pv``: ``(B, k)``."""
+    ce = F.cross_entropy(lg.reshape(-1, lg.shape[-1]), tgt.reshape(-1), reduction="none").reshape_as(tgt)
+    m = pv.to(device=ce.device).float()
+    return (ce * m).sum() / m.sum().clamp_min(1.0)
+
+
+def _awakening_record(
+    graft: SAESpanResidualGraft,
+    w0: list[torch.Tensor],
+    edited_channel: int,
+    lr: float | None,
+    applied: bool,
+) -> dict[str, Any]:
+    """Step-1/2 off-support awakening of a ``LayerizedDAG`` router (edited row, every row, upstream layers)."""
+    router = graft.router
+    w_now = [lyr.weight.detach().clone() for lyr in router.layers]
+    aw = dict(measure_layerized_off_support_awakening(w0, w_now, router.support_masks, edited_channel=int(edited_channel), lr=lr))
+    w_last_d = (w_now[-1].detach().cpu().float() - w0[-1].detach().cpu().float()).abs()
+    off_all = ~router.support_masks[-1].detach().cpu().bool()
+    if bool(off_all.any().item()):
+        d = w_last_d[off_all]
+        aw["all_rows_off_awaken_frac"] = float((d > aw["threshold"]).float().mean().item())
+        aw["all_rows_off_mean_delta"] = float(d.mean().item())
+    else:
+        aw["all_rows_off_awaken_frac"] = 0.0
+        aw["all_rows_off_mean_delta"] = 0.0
+    per_row = [
+        float(measure_layerized_off_support_awakening(w0, w_now, router.support_masks, edited_channel=ch, lr=lr)["row_j_off_awaken_frac"])
+        for ch in range(int(graft.num_atoms))
+    ]
+    aw["max_row_off_awaken_frac"] = float(max(per_row)) if per_row else 0.0
+    aw["mean_all_rows_off_awaken_frac"] = float(sum(per_row) / len(per_row)) if per_row else 0.0
+    aw["per_row_off_awaken_frac"] = per_row
+    aw["step_applied"] = bool(applied)
+    return aw
+
+
+def _probe_ce(graft: SAESpanResidualGraft, runner: Any, view: Mapping[str, Any], idx: torch.Tensor) -> float:
+    cache = view["cache"]
+    sub = cache.slice_batch(idx)
+    u = view["u"].index_select(0, idx) if view["u"] is not None else None
+    with torch.no_grad():
+        h = graft(sub.hidden_at_hook, sub.content_mask, u_coords=u, h_norm=sub.h_norm)
+        lg = runner.forward_tail(h, sub, position_indices=view["pp"].index_select(0, idx)).logits.float()
+        return float(_masked_ce(lg, view["tgt"].index_select(0, idx), view["pv"].index_select(0, idx)).item())
+
+
+def train_sae_span_graft(
+    graft: SAESpanResidualGraft,
+    runner: Any,
+    opt: torch.optim.Optimizer,
+    train_pack: Mapping[str, Any],
+    off_dorm_pack: Mapping[str, Any],
+    *,
+    cell: DormancyCell,
+    primary_skills: Sequence[int],
+    steps: int,
+    batch_size: int = 16,
+    lambda_dorm: float = 1.0,
+    tau_margin: float = TAU_MARGIN_DEFAULT,
+    leaky_ste_eps: float = LEAKY_STE_EPS_DEFAULT,
+    seed: int = 42,
+    grad_clip: float | None = GRAD_CLIP_DEFAULT,
+    track_awakening_channel: int | None = None,
+    lr_for_awaken: float | None = None,
+    stopper: ValidationEarlyStopper | None = None,
+    n_probe: int = CE_PROBE_SIZE,
+) -> dict[str, Any]:
+    r"""Live frozen-tail training of an SAE-span graft: $\mathcal{L} = \mathrm{CE} + \lambda_{\mathrm{dorm}}\mathcal{L}_{\mathrm{dorm}}$.
+
+    One loop for both models and every arm; ``cell`` selects the dormancy margin and the cold-start STE.
+    Shared choices: a step is skipped (and counted) on non-finite logits, a logit above the softcap (models
+    with a softcap), a non-finite loss or a non-finite gradient norm; gradients are clipped to ``grad_clip``
+    except on steps 0 and 1 while awakening is measured; the CE drop is measured on a fixed probe of the
+    first ``n_probe`` training items before and after training. Leaky STE is backward-only and is off at
+    evaluation (``graft.cap.leaky_ste_eps`` is left at 0).
+    """
+    t0 = time.perf_counter()
+    tv = pack_view(train_pack)
+    ov = pack_view(off_dorm_pack)
+    cache, off_cache = tv["cache"], ov["cache"]
+    n_tr = int(cache.batch_size)
+    softcap = getattr(runner, "final_logit_softcapping", None)
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    graft.cap.leaky_ste_eps = 0.0
+
+    with torch.no_grad():
+        f_tr0 = graft.compute_router_outputs(cache.hidden_at_hook, u_coords=tv["u"])  # (B, S, K)
+        cold = detect_coldstart_channels(f_tr0, cache.content_mask, primary_skills, graft.tau_gate)
+        f_off0 = graft.compute_router_outputs(off_cache.hidden_at_hook, u_coords=ov["u"])  # (B_off, S, K)
+        margin = compute_dormancy_margin(f_off0, off_cache.content_mask, mode=cell.margin, tau_margin=tau_margin, tau_gate=graft.tau_gate)
+        init_dorm = float(dormancy_hinge_loss(f_off0, off_cache.content_mask, margin).item())
+    ste_mask = ste_channel_mask(cell.ste, int(graft.num_atoms), cold)
+
+    probe_idx = torch.arange(0, min(int(n_probe), n_tr), dtype=torch.long)
+    init_ce = _probe_ce(graft, runner, tv, probe_idx)
+
+    tracking = track_awakening_channel is not None and isinstance(graft.router, LayerizedDAG)
+    w0 = [lyr.weight.detach().clone() for lyr in graft.router.layers] if tracking else []
+    params = [p for p in graft.parameters() if p.requires_grad]
+    skips = SkipCounter()
+    step_aw: dict[str, dict[str, Any]] = {}
+    ce_curve: list[float] = []
+    last_dorm = init_dorm
+    n_updates = 0
+    if stopper is not None:
+        stopper.start()
+
+    for st in range(int(steps)):
+        idx = torch.randperm(n_tr, generator=gen)[: min(int(batch_size), n_tr)]
+        sub = cache.slice_batch(idx)
+        opt.zero_grad(set_to_none=True)
+        u_sub = tv["u"].index_select(0, idx) if tv["u"] is not None else None
+        h_g = forward_graft_with_ste(
+            graft, sub.hidden_at_hook, sub.content_mask, u_coords=u_sub, h_norm=sub.h_norm, ste_mask=ste_mask, eps=leaky_ste_eps
+        )
+        lg = runner.forward_tail(h_g, sub, position_indices=tv["pp"].index_select(0, idx)).logits.float()
+        applied = False
+        bad = train_logits_skip_reason(lg, softcap=softcap)
+        if bad is not None:
+            skips.add(bad)
+            opt.zero_grad(set_to_none=True)
+        else:
+            loss_ce = _masked_ce(lg, tv["tgt"].index_select(0, idx), tv["pv"].index_select(0, idx))
+            f_off = graft.compute_router_outputs(off_cache.hidden_at_hook, u_coords=ov["u"])
+            l_dorm = dormancy_hinge_loss(f_off, off_cache.content_mask, margin)
+            loss = loss_ce + float(lambda_dorm) * l_dorm
+            applied = guarded_optimizer_step(
+                loss, params, opt, skips, step=st, grad_clip=grad_clip, tracking_awakening=tracking
+            )
+            if applied:
+                ce_curve.append(float(loss_ce.item()))
+                last_dorm = float(l_dorm.item())
+        if tracking and st < AWAKENING_UNCLIPPED_STEPS:
+            step_aw[f"step{st + 1}"] = _awakening_record(graft, w0, int(track_awakening_channel), lr_for_awaken, applied)
+        if applied:
+            n_updates += 1
+            if stopper is not None and stopper.after_update(n_updates):
+                break
+
+    val_info = stopper.finish(n_updates) if stopper is not None else None
+    graft.cap.leaky_ste_eps = 0.0
+    final_ce = _probe_ce(graft, runner, tv, probe_idx)
+    out: dict[str, Any] = {
+        "dormancy_cell": cell.name,
+        "dormancy_margin": margin.summary(),
+        "init_dorm_loss": init_dorm,
+        "train_dorm_end": last_dorm,
+        "coldstart_channels": list(cold),
+        "coldstart_ste_used": bool(float(leaky_ste_eps) > 0.0 and bool(ste_mask.any().item())),
+        "ste_mode": cell.ste,
+        "ste_channels": [int(i) for i in torch.nonzero(ste_mask, as_tuple=False).reshape(-1).tolist()],
+        "init_ce": init_ce,
+        "final_ce": final_ce,
+        "ce_drop": float(init_ce - final_ce),
+        "probe_ce_drop": float(init_ce - final_ce),
+        "train_ce_start": float(ce_curve[0]) if ce_curve else 0.0,
+        "train_ce_end": float(ce_curve[-1]) if ce_curve else 0.0,
+        "train_ce_drop": float(ce_curve[0] - ce_curve[-1]) if ce_curve else 0.0,
+        "train_ce_curve": ce_curve,
+        "n_updates": int(n_updates),
+        "step1_awakening": step_aw.get("step1", {}),
+        "step2_awakening": step_aw.get("step2", {}),
+        "awakening": step_aw,
+        **skips.as_dict(),
+        "wall_time_s": float(time.perf_counter() - t0),
+    }
+    if val_info is not None:
+        out["val_selection"] = val_info
+        out["val_selected_step"] = int(val_info["selected_step"])
+        out["val_early_stop"] = {**val_info, "chosen_step": int(val_info["selected_step"])}
+    else:
+        out["val_early_stop"] = {"enabled": False, "chosen_step": int(n_updates)}
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 7. Evaluation guard (decision 11, rows B14 and B15)
+# ---------------------------------------------------------------------------
+
+
+def guard_row_reason(
+    logits: torch.Tensor,
+    *,
+    softcap: float | None,
+    ref_logits: torch.Tensor | None = None,
+    target_ids: torch.Tensor | None = None,
+    pred_valid: torch.Tensor | None = None,
+    valid_mask: torch.Tensor | None = None,
+    force_consensus: bool = False,
+) -> str:
+    r"""Arm-independent anomaly rule for one evaluation pass; ``""`` when the pass looks clean.
+
+    ``logits``: ``(B, k, V)``. With targets: max per-row $|$lift$|$ above ``row_max_abs_lift`` or max per-row
+    $\mathrm{KL}(p_{\mathrm{ref}} \| p)$ above ``row_max_kl`` (``row_max_kl_consensus`` under forced consensus).
+    Without targets: max per-row KL over ``valid_mask`` above ``row_max_kl``.
+    """
+    th = GUARD_THRESHOLDS
+    lg = logits.detach().float()
+    if not bool(torch.isfinite(lg).all().item()):
+        return "nonfinite"
+    if softcap is not None and float(softcap) > 0.0:
+        mx = float(lg.abs().max().item())
+        if mx > float(softcap) + th["softcap_slack"]:
+            return f"softcap_exceeded({mx:.2f})"
+    if ref_logits is None:
+        return ""
+    if target_ids is not None and pred_valid is not None:
+        b_lp = F.log_softmax(ref_logits.detach().float(), dim=-1)  # (B, k, V)
+        g_lp = F.log_softmax(lg, dim=-1)  # (B, k, V)
+        tgt = target_ids.to(g_lp.device).long()
+        mv = pred_valid.to(g_lp.device).float()  # (B, k)
+        b_tok = torch.gather(b_lp, -1, tgt.unsqueeze(-1)).squeeze(-1)  # (B, k)
+        g_tok = torch.gather(g_lp, -1, tgt.unsqueeze(-1)).squeeze(-1)  # (B, k)
+        lifts = ((g_tok - b_tok) * mv).sum(dim=1) / mv.sum(dim=1).clamp_min(1.0)  # (B,)
+        mx_l = float(lifts.abs().max().item())
+        if not math.isfinite(mx_l) or mx_l > th["row_max_abs_lift"]:
+            return f"outlier_lift({mx_l:.3f}>{th['row_max_abs_lift']})"
+        kl_max = float(compute_kl_divergence(ref_logits, lg, pred_valid)["max_kl"])
+        lim = th["row_max_kl_consensus"] if force_consensus else th["row_max_kl"]
+        if not math.isfinite(kl_max) or kl_max > lim:
+            return f"outlier_pair_kl({kl_max:.3f}>{lim})"
+        return ""
+    kl_max = float(compute_kl_divergence(ref_logits, lg, valid_mask)["max_kl"])
+    if not math.isfinite(kl_max) or kl_max > th["row_max_kl"]:
+        return f"outlier_kl({kl_max:.3f}>{th['row_max_kl']})"
+    return ""
+
+
+def outer_pair_reason(forget_kl: float | None, mean_lift: float) -> str:
+    """Outer re-measure rule for a paired evaluation (forgetting KL and mean lift); ``""`` when clean."""
+    fkl = 0.0 if forget_kl is None else float(forget_kl)
+    lift = float(mean_lift)
+    if not (math.isfinite(fkl) and math.isfinite(lift)):
+        return "outer_pair_nonfinite"
+    if fkl > GUARD_THRESHOLDS["outer_pair_forget_kl"] or abs(lift) > GUARD_THRESHOLDS["outer_pair_abs_mean_lift"]:
+        return f"outer_pair_anomaly(fkl={fkl:.4f},lift={lift:+.4f})"
+    return ""
+
+
+def outer_wiki_reason(wiki_kl: float, ppl_ratio: float) -> str:
+    """Outer re-measure rule for held-out WikiText KL and PPL ratio; ``""`` when clean."""
+    wk, pr = float(wiki_kl), float(ppl_ratio)
+    if not (math.isfinite(wk) and math.isfinite(pr)):
+        return "outer_wiki_nonfinite"
+    th = GUARD_THRESHOLDS
+    if wk > th["outer_wiki_kl"] or pr > th["outer_wiki_ppl_hi"] or pr < th["outer_wiki_ppl_lo"]:
+        return f"outer_wiki_anomaly(kl={wk:.4f},ppl={pr:.4f}x)"
+    return ""
+
+
+@dataclass
+class GuardTriggerCounts:
+    """Guard trigger counts in one schema for both models (reported in every summary)."""
+
+    row_triggers: int = 0
+    outer_pair_triggers: int = 0
+    outer_wiki_triggers: int = 0
+    fp32_anomalies_accepted: int = 0
+    remeasures: int = 0
+    remeasure_mismatches: int = 0
+    reasons: dict[str, int] = field(default_factory=dict)
+
+    def add(self, kind: str, reason: str) -> None:
+        setattr(self, kind, int(getattr(self, kind)) + 1)
+        key = reason.split("(", 1)[0]
+        self.reasons[key] = int(self.reasons.get(key, 0)) + 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "row_triggers": int(self.row_triggers),
+            "outer_pair_triggers": int(self.outer_pair_triggers),
+            "outer_wiki_triggers": int(self.outer_wiki_triggers),
+            "fp32_anomalies_accepted": int(self.fp32_anomalies_accepted),
+            "remeasures": int(self.remeasures),
+            "remeasure_mismatches": int(self.remeasure_mismatches),
+            "reasons": dict(self.reasons),
+        }
+
+    def merge_dict(self, d: Mapping[str, Any] | None) -> None:
+        for k in ("row_triggers", "outer_pair_triggers", "outer_wiki_triggers", "fp32_anomalies_accepted", "remeasures", "remeasure_mismatches"):
+            setattr(self, k, int(getattr(self, k)) + int((d or {}).get(k, 0)))
+        for k, v in ((d or {}).get("reasons", {}) or {}).items():
+            self.reasons[k] = int(self.reasons.get(k, 0)) + int(v)
+
+
+def guard_policy(fp32_head: bool) -> dict[str, Any]:
+    """Description of the guard behavior recorded in summaries (identical for both models)."""
+    return {
+        "thresholds": dict(GUARD_THRESHOLDS),
+        "fp32_lm_head": bool(fp32_head),
+        "behavior": (
+            "FP32 final norm and lm_head is the only pass; row and outer anomalies are counted and the value is accepted"
+            if fp32_head
+            else "BF16 head: a triggered row gets a second pass and an FP32-head fallback when the passes disagree; "
+            "a triggered outer rule re-measures once with forced consensus"
+        ),
+        "protocol_version": PROTOCOL_VERSION,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 8. Baseline learning-rate grid (stage 2 tuning procedure)
+# ---------------------------------------------------------------------------
+
+
+def lr_grid(base_lr: float, mults: Sequence[float] = LR_GRID_MULTS) -> list[float]:
+    """Learning rates ``base_lr * m`` for the grid multipliers (default x1/3, x1, x3)."""
+    return [float(base_lr) * float(m) for m in mults]
+
+
+def run_lr_grid(
+    params: Iterable[nn.Parameter],
+    base_lr: float,
+    train_fn: Callable[[float], tuple[dict[str, Any], float]],
+    *,
+    mults: Sequence[float] = LR_GRID_MULTS,
+    buffers: Iterable[torch.Tensor] = (),
+) -> dict[str, Any]:
+    r"""Train one task once per grid learning rate from the same start and keep the best ``val`` score.
+
+    ``train_fn(lr)`` trains from the current parameters (it should use a ``ValidationEarlyStopper`` on the
+    task's ``val`` split, which restores the best step within the per-task budget) and returns
+    ``(train_info, val_score)`` with ``val_score`` higher is better. Every candidate starts from the same
+    parameters; the winner's parameters are restored at the end. Ties go to the multiplier closest to 1
+    (in $|\log m|$). Returns the winner's ``train_info`` with an ``lr_grid`` record.
+    """
+    tensors = [p for p in params] + [b for b in buffers]
+    start = [t.detach().clone() for t in tensors]
+    mult_list = [float(m) for m in mults]
+    if not mult_list:
+        raise ValueError("lr grid needs at least one multiplier")
+    results: list[dict[str, Any]] = []
+    for m in mult_list:
+        with torch.no_grad():
+            for t, s in zip(tensors, start):
+                t.copy_(s)
+        info, score = train_fn(float(base_lr) * m)
+        sc = float(score) if score is not None and math.isfinite(float(score)) else -math.inf
+        results.append({"mult": m, "lr": float(base_lr) * m, "val_score": sc, "info": info, "end": [t.detach().clone() for t in tensors]})
+    order = sorted(range(len(results)), key=lambda i: (-results[i]["val_score"], abs(math.log(results[i]["mult"]))))
+    win = results[order[0]]
+    with torch.no_grad():
+        for t, s in zip(tensors, win["end"]):
+            t.copy_(s)
+    info_out = dict(win["info"])
+    info_out["lr_grid"] = {
+        "base_lr": float(base_lr),
+        "mults": mult_list,
+        "candidates": [{"mult": r["mult"], "lr": r["lr"], "val_score": (r["val_score"] if math.isfinite(r["val_score"]) else None)} for r in results],
+        "selected_mult": float(win["mult"]),
+        "selected_lr": float(win["lr"]),
+        "selection_split": "val",
+    }
+    return info_out
+
+
+# ---------------------------------------------------------------------------
+# 9. Canonical record schema (rows B25, B27)
+# ---------------------------------------------------------------------------
+
+
+def b1_cell_key(regime: str, optimizer: str, arch: str) -> str:
+    return f"{regime}__{optimizer}__{arch}"
+
+
+CANONICAL_B2_FIELDS: tuple[str, ...] = (
+    "cur_top1_t1_t6",
+    "cur_lift_t1_t6",
+    "bwt_top1_incl_t0",
+    "bwt_lift_incl_t0",
+    "forget_kl_incl_t0",
+    "wiki_kl_t6",
+    "max_wiki_ppl_ratio_t1_t6",
+    "min_integrity_delta_t1_t6",
+    "integrity_delta_t6",
+    "orth_leak_bf16_realized_t6",
+    "orth_leak_fp32_design_t6",
+)
+
+
+def canonical_b2_arm_summary(
+    *,
+    cur_top1_t1_t6: float,
+    cur_lift_t1_t6: float,
+    bwt_top1_incl_t0: float,
+    bwt_lift_incl_t0: float,
+    forget_kl_incl_t0: float,
+    wiki_kl_per_step: Sequence[float],
+    wiki_ppl_per_step: Sequence[float],
+    integrity_delta_per_step: Sequence[float],
+    orth_leak_bf16_realized_t6: float | None,
+    orth_leak_fp32_design_t6: float | None,
+) -> dict[str, Any]:
+    """One B2 arm summary in the shared schema. Per-step lists have 7 entries (``T_0`` to ``T_6``)."""
+    if len(wiki_kl_per_step) != 7 or len(wiki_ppl_per_step) != 7 or len(integrity_delta_per_step) != 7:
+        raise ValueError("per-step lists must cover T_0..T_6 (7 entries)")
+    return {
+        "cur_top1_t1_t6": float(cur_top1_t1_t6),
+        "cur_lift_t1_t6": float(cur_lift_t1_t6),
+        "bwt_top1_incl_t0": float(bwt_top1_incl_t0),
+        "bwt_lift_incl_t0": float(bwt_lift_incl_t0),
+        "forget_kl_incl_t0": float(forget_kl_incl_t0),
+        "wiki_kl_t6": float(wiki_kl_per_step[6]),
+        "max_wiki_ppl_ratio_t1_t6": float(max(float(x) for x in wiki_ppl_per_step[1:])),
+        "min_integrity_delta_t1_t6": float(min(float(x) for x in integrity_delta_per_step[1:])),
+        "integrity_delta_t6": float(integrity_delta_per_step[6]),
+        "orth_leak_bf16_realized_t6": None if orth_leak_bf16_realized_t6 is None else float(orth_leak_bf16_realized_t6),
+        "orth_leak_fp32_design_t6": None if orth_leak_fp32_design_t6 is None else float(orth_leak_fp32_design_t6),
+    }
+
+
+def check_suite_a_ckpt_version(ck: Mapping[str, Any], seed: int, *, allow_legacy: bool, suite_a_script: str) -> dict[str, Any]:
+    """Refuse a Suite A checkpoint without ``suite_a_ckpt_version >= 2`` unless ``allow_legacy`` (row B19)."""
+    ver = int(ck.get("suite_a_ckpt_version", 0) or 0)
+    fp = (ck.get("fingerprint") or {}).get("sha256") if isinstance(ck.get("fingerprint"), Mapping) else None
+    if ver < MIN_SUITE_A_CKPT_VERSION:
+        msg = (
+            f"Suite A checkpoint seed_{int(seed)}.pt has suite_a_ckpt_version={ver} < required {MIN_SUITE_A_CKPT_VERSION}. "
+            f"Re-run {suite_a_script} so it writes a current checkpoint, or pass --allow-legacy-suite-a-ckpt to warm-start from it anyway."
+        )
+        if not allow_legacy:
+            raise RuntimeError(msg)
+        print(f"  [WARN] {msg} -- continuing because --allow-legacy-suite-a-ckpt was given", flush=True)
+    return {"suite_a_ckpt_version": ver, "suite_a_ckpt_fingerprint_sha256": fp, "legacy_allowed": bool(ver < MIN_SUITE_A_CKPT_VERSION)}
+
+
+# ---------------------------------------------------------------------------
+# 10. P3-H4 scoring (decision 12a)
+# ---------------------------------------------------------------------------
+
+H4_THRESHOLDS: dict[str, float] = {
+    "port_atol": 1.0e-5,
+    "go_ratio_vs_dense": 5.0,
+    "go_step1_awaken": 0.90,
+    "go_adam_over_sgd": 3.0,
+    "go_incompat_over_compat": 3.0,
+    "kill_ratio_vs_dense_ufr": 2.0,
+    "kill_adam_over_sgd": 1.5,
+    # Not in the registered plan: the floor below which Sparse-DAG "stays low" on the incompatible control.
+    # 2.0 is the value the Gemma-2 script used; the author should confirm it.
+    "kill_incompat_floor": 2.0,
+    "win_fraction": 0.8,
+    "kill_win_fraction_h5": 0.6,
+}
+_EPS_KL = 1.0e-12
+
+H4_ARCHS: tuple[str, ...] = ("sparse_dag_ufr", "dense_ufr_x", "random_sparse_mask", "dense_mlp_1216")
+
+
+def seeds_needed(n: int, fraction: float) -> int:
+    """Smallest seed count meeting ``fraction`` of ``n`` (4 of 5 at 0.8, 3 of 5 at 0.6)."""
+    return max(1, int(math.ceil(float(fraction) * int(n) - 1e-9)))
+
+
+def h4_seed_inputs(cells: Mapping[str, Mapping[str, Any]], *, port_max_diff: float) -> dict[str, Any]:
+    """Per-seed H4 inputs from one dormancy cell's records keyed ``regime__optimizer__arch``.
+
+    Each record must carry ``untouched_forgetting_kl`` and ``probe_ce_drop``; the Adam and SGD
+    ``dense_ufr_x`` records must carry ``step1_awakening`` with ``row_j_off_awaken_frac``. Optional
+    ``forget_kl_curve`` and ``ce_drop_curve`` lists enable matching at equal CE drop.
+    """
+    out: dict[str, Any] = {"port_max_diff": float(port_max_diff), "fkl": {}, "ce_drop": {}, "curves": {}}
+    for k, rec in cells.items():
+        out["fkl"][k] = float(rec["untouched_forgetting_kl"])
+        out["ce_drop"][k] = float(rec.get("probe_ce_drop", rec.get("ce_drop", math.nan)))
+        if rec.get("forget_kl_curve") is not None and rec.get("ce_drop_curve") is not None:
+            out["curves"][k] = {"forget_kl": list(rec["forget_kl_curve"]), "ce_drop": list(rec["ce_drop_curve"])}
+    for opt in ("adam", "sgd"):
+        aw = (cells.get(b1_cell_key("compatible", opt, "dense_ufr_x"), {}) or {}).get("step1_awakening", {}) or {}
+        out[f"step1_row_j_awaken_{opt}"] = float(aw.get("row_j_off_awaken_frac", math.nan))
+        out[f"step1_all_rows_awaken_{opt}"] = float(aw.get("all_rows_off_awaken_frac", math.nan))
+    return out
+
+
+def _ratio(num: float, den: float) -> float:
+    return float(num) / max(_EPS_KL, float(den))
+
+
+def _log_paired(num: Sequence[float], den: Sequence[float]) -> dict[str, Any]:
+    """Paired test on $\\log$ forgetting KL: ``a = log(num)``, ``b = log(den)``, higher ``a`` is the predicted direction."""
+    a = [math.log(max(_EPS_KL, float(x))) for x in num]
+    b = [math.log(max(_EPS_KL, float(x))) for x in den]
+    if len(a) < 1:
+        return {"n": 0}
+    res = paired_comparison(a, b, higher_is_better=True)
+    res["statistic"] = "log(numerator forgetting KL) - log(Sparse-DAG or denominator forgetting KL)"
+    return res
+
+
+def _matched_ce(per_seed: Sequence[Mapping[str, Any]], key_cmp: str, key_sp: str) -> dict[str, Any]:
+    """Comparator forgetting KL read at Sparse-DAG's final CE drop from logged per-step curves (if any)."""
+    vals: list[float | None] = []
+    for s in per_seed:
+        cv = s.get("curves", {})
+        if key_cmp not in cv or key_sp not in cv:
+            return {"possible": False, "reason": "per-step forgetting-KL and CE-drop curves were not logged; CE drops are reported beside the ratios"}
+        pts = [{"lift": c, "forget_kl": f} for c, f in zip(cv[key_cmp]["ce_drop"], cv[key_cmp]["forget_kl"])]
+        target = float(s["ce_drop"][key_sp])
+        v = interpolate_at_lift(pts, target, metric="forget_kl")
+        vals.append(None if not math.isfinite(v) else _ratio(v, s["fkl"][key_sp]))
+    return {"possible": True, "ratio_at_matched_ce_drop_per_seed": vals}
+
+
+def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Registered P3-H4 checks and kill rules on one dormancy cell; no verdict string (see ``score_p3_h4``)."""
+    n = len(per_seed)
+    if n == 0:
+        raise ValueError("no seeds")
+    need = seeds_needed(n, H4_THRESHOLDS["win_fraction"])
+    th = H4_THRESHOLDS
+    k = b1_cell_key
+    sp, du, dm, rs = (k("compatible", "adam", a) for a in ("sparse_dag_ufr", "dense_ufr_x", "dense_mlp_1216", "random_sparse_mask"))
+    du_sgd = k("compatible", "sgd", "dense_ufr_x")
+    sp_inc = k("incompatible", "adam", "sparse_dag_ufr")
+
+    def col(key: str) -> list[float]:
+        return [float(s["fkl"][key]) for s in per_seed]
+
+    r_du = [_ratio(a, b) for a, b in zip(col(du), col(sp))]
+    r_dm = [_ratio(a, b) for a, b in zip(col(dm), col(sp))]
+    sp_beats_rs = [b < a for a, b in zip(col(rs), col(sp))]
+    r_adam_sgd = [_ratio(a, b) for a, b in zip(col(du), col(du_sgd))]
+    r_incompat = [_ratio(a, b) for a, b in zip(col(sp_inc), col(sp))]
+    aw = [float(s["step1_row_j_awaken_adam"]) for s in per_seed]
+    ports = [float(s["port_max_diff"]) for s in per_seed]
+
+    def cnt(xs: Sequence[bool]) -> int:
+        return int(sum(1 for x in xs if x))
+
+    counts = {
+        "port_ok": cnt([p <= th["port_atol"] for p in ports]),
+        "ratio_vs_dense_ufr_ge_5": cnt([r >= th["go_ratio_vs_dense"] for r in r_du]),
+        "ratio_vs_dense_mlp_ge_5": cnt([r >= th["go_ratio_vs_dense"] for r in r_dm]),
+        "beats_random_sparse": cnt(sp_beats_rs),
+        "step1_awaken_ge_90pct": cnt([math.isfinite(a) and a >= th["go_step1_awaken"] for a in aw]),
+        "adam_over_sgd_ge_3": cnt([r >= th["go_adam_over_sgd"] for r in r_adam_sgd]),
+        "incompat_over_compat_ge_3": cnt([r >= th["go_incompat_over_compat"] for r in r_incompat]),
+        "ratio_vs_dense_ufr_ge_2": cnt([r >= th["kill_ratio_vs_dense_ufr"] for r in r_du]),
+        "adam_over_sgd_ge_1_5": cnt([r >= th["kill_adam_over_sgd"] for r in r_adam_sgd]),
+        "incompat_over_compat_ge_floor": cnt([r >= th["kill_incompat_floor"] for r in r_incompat]),
+    }
+    checks = {
+        "lossless_port_le_1e5_all_seeds": counts["port_ok"] == n,
+        "sparse_5x_below_dense_ufr_adam": counts["ratio_vs_dense_ufr_ge_5"] >= need,
+        "sparse_5x_below_dense_mlp_adam": counts["ratio_vs_dense_mlp_ge_5"] >= need,
+        "sparse_beats_random_sparse_mask": counts["beats_random_sparse"] >= need,
+        "adam_step1_awakens_ge_90pct_dense_ufr": counts["step1_awaken_ge_90pct"] >= need,
+        "adam_forgets_3x_sgd_dense_ufr": counts["adam_over_sgd_ge_3"] >= need,
+        "incompat_raises_sparse_forgetting_3x": counts["incompat_over_compat_ge_3"] >= need,
+    }
+    kills = {
+        "sparse_fails_2x_vs_dense_ufr_adam": counts["ratio_vs_dense_ufr_ge_2"] < need,
+        "sparse_fails_to_beat_random_sparse_mask": counts["beats_random_sparse"] < need,
+        "adam_fails_1_5x_sgd_dense_ufr": counts["adam_over_sgd_ge_1_5"] < need,
+        "sparse_stays_low_on_incompat": counts["incompat_over_compat_ge_floor"] < need,
+    }
+    return {
+        "n_seeds": n,
+        "seeds_needed": need,
+        "counts": counts,
+        "checks": checks,
+        "kills": kills,
+        "all_go": bool(all(checks.values())),
+        "any_kill": bool(any(kills.values())),
+        "per_seed": {
+            "port_max_diff": ports,
+            "ratio_dense_ufr_over_sparse_adam": r_du,
+            "ratio_dense_mlp_1216_over_sparse_adam": r_dm,
+            "sparse_below_random_sparse_adam": sp_beats_rs,
+            "ratio_dense_ufr_adam_over_sgd": r_adam_sgd,
+            "ratio_sparse_incompat_over_compat_adam": r_incompat,
+            "step1_row_j_awaken_dense_ufr_adam": aw,
+            "step1_all_rows_awaken_dense_ufr_adam": [float(s["step1_all_rows_awaken_adam"]) for s in per_seed],
+            "ce_drop": {key: [float(s["ce_drop"].get(key, math.nan)) for s in per_seed] for key in (sp, du, dm, rs, du_sgd, sp_inc)},
+        },
+        "paired_log_ratio_tests": {
+            "dense_ufr_over_sparse_adam": _log_paired(col(du), col(sp)),
+            "dense_mlp_1216_over_sparse_adam": _log_paired(col(dm), col(sp)),
+            "random_sparse_over_sparse_adam": _log_paired(col(rs), col(sp)),
+            "dense_ufr_adam_over_sgd": _log_paired(col(du), col(du_sgd)),
+            "sparse_incompat_over_compat_adam": _log_paired(col(sp_inc), col(sp)),
+        },
+        "matched_ce_drop": {
+            "dense_ufr_over_sparse_adam": _matched_ce(per_seed, du, sp),
+            "dense_mlp_1216_over_sparse_adam": _matched_ce(per_seed, dm, sp),
+        },
+        "thresholds": dict(H4_THRESHOLDS),
+    }
+
+
+VERDICT_GO = "GO"
+VERDICT_PARTIAL = "PARTIAL"
+VERDICT_NOGO = "NO-GO (REFUTED)"
+VERDICT_REFUSED = "NO VERDICT (headline_dormancy_cell undecided)"
+
+
+def score_p3_h4(per_seed_by_cell: Mapping[str, Sequence[Mapping[str, Any]]], *, headline_cell: Any) -> dict[str, Any]:
+    """P3-H4 over all dormancy cells; the verdict comes from the pre-specified headline cell only.
+
+    NO-GO when any registered kill rule fires; otherwise GO when every registered check holds; PARTIAL otherwise.
+    With the headline ``"undecided"`` the function scores every cell's checks but refuses a verdict.
+    """
+    head = resolve_headline_cell(headline_cell)
+    cells = {name: score_h4_cell(ps) for name, ps in per_seed_by_cell.items()}
+    out: dict[str, Any] = {"headline_dormancy_cell": head, "cells": cells, "protocol_version": PROTOCOL_VERSION}
+    if head == HEADLINE_UNDECIDED:
+        out.update(
+            {
+                "verdict": VERDICT_REFUSED,
+                "verdict_refused": True,
+                "reason": "suite_b1.headline_dormancy_cell is 'undecided'; the author fixes it from Theorem 4 before results are read. "
+                "Per-cell checks are reported for description only.",
+            }
+        )
+        return out
+    if head not in cells:
+        raise ValueError(f"headline cell {head!r} was not run; cells present: {sorted(cells)}")
+    hc = cells[head]
+    verdict = VERDICT_NOGO if hc["any_kill"] else (VERDICT_GO if hc["all_go"] else VERDICT_PARTIAL)
+    out.update({"verdict": verdict, "verdict_refused": False, "checks": hc["checks"], "kills": hc["kills"]})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 11. P3-H5 scoring (decision 12b)
+# ---------------------------------------------------------------------------
+
+H5_PRIMARY_ARM = "ufr_efe_graft_adam"
+H5_DESCRIPTIVE_ARMS: tuple[str, ...] = ("ufr_efe_graft_sgd",)
+H5_COMPARATORS: tuple[str, ...] = ("continual_lora_qv", "continual_olora_qv", "loreft_r4", "loreft_r1", "dense_mlp_1216")
+H5_ACC_REFS: tuple[str, ...] = ("loreft_r4", "loreft_r1", "continual_olora_qv")
+H5_KILL_DOMINATORS: tuple[str, ...] = ("loreft_r4", "loreft_r1", "continual_olora_qv")
+H5_THRESHOLDS: dict[str, float] = {
+    "go_acc_ratio": 0.90,
+    "kill_acc_ratio": 0.80,
+    "go_max_wiki_ppl": 1.05,
+    "kill_wiki_ppl": 1.10,
+    "me_ppl_collapse": 1.0e3,
+    "integrity_tolerance": 1.0e-6,
+    "win_fraction": 0.8,
+    "kill_win_fraction": 0.6,
+}
+H5_FIELDS: tuple[str, ...] = ("cur_top1_t1_t6", "cur_lift_t1_t6", "bwt_top1_incl_t0", "wiki_kl_t6", "max_wiki_ppl_ratio_t1_t6", "min_integrity_delta_t1_t6")
+
+
+def _arm_cols(arms: Mapping[str, Sequence[Mapping[str, Any]]], arm: str) -> dict[str, list[float]]:
+    return {f: [float(s[f]) for s in arms[arm]] for f in H5_FIELDS}
+
+
+def _matched_dominance(
+    sp: Mapping[str, list[float]],
+    cmp: Mapping[str, list[float]],
+    *,
+    sp_lifts: Sequence[float],
+    cmp_points_by_seed: Sequence[Sequence[Mapping[str, Any]]] | None,
+) -> dict[str, Any]:
+    """Seeds where the comparator matches or beats Sparse-DAG on both BWT and WikiText KL.
+
+    With Pareto sweep points (keys ``lift``, ``neg_bwt_top1``, ``collateral_kl``) the comparator's values are
+    read at Sparse-DAG's trained current-task lift; a seed outside the swept range falls back to the
+    trained point and is counted in ``n_trained_point_fallback``.
+    """
+    n = len(sp["bwt_top1_incl_t0"])
+    dom: list[bool] = []
+    fallback = 0
+    for i in range(n):
+        c_bwt, c_kl = cmp["bwt_top1_incl_t0"][i], cmp["wiki_kl_t6"][i]
+        if cmp_points_by_seed is not None:
+            pts = cmp_points_by_seed[i]
+            nb = interpolate_at_lift(pts, float(sp_lifts[i]), metric="neg_bwt_top1")
+            kl = interpolate_at_lift(pts, float(sp_lifts[i]), metric="collateral_kl")
+            if math.isfinite(nb) and math.isfinite(kl):
+                c_bwt, c_kl = -float(nb), float(kl)
+            else:
+                fallback += 1
+        dom.append(bool(c_bwt >= sp["bwt_top1_incl_t0"][i] and c_kl <= sp["wiki_kl_t6"][i]))
+    return {
+        "dominated_seeds": dom,
+        "n_dominated": int(sum(dom)),
+        "mode": "matched_current_task_lift" if cmp_points_by_seed is not None else "trained_point",
+        "n_trained_point_fallback": int(fallback if cmp_points_by_seed is not None else n),
+    }
+
+
+def score_p3_h5(
+    arms_per_seed: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    me_ppl_max_per_seed: Sequence[float] | None,
+    b2_dormancy_cell: Any,
+    pareto_points_by_arm: Mapping[str, Sequence[Sequence[Mapping[str, Any]]]] | None = None,
+) -> dict[str, Any]:
+    """P3-H5 on the pre-specified Adam Sparse-DAG arm with the registered thresholds; SGD reported without a verdict.
+
+    ``arms_per_seed[arm]`` is a list (one entry per seed, same seed order for every arm) of canonical B2
+    summaries (``canonical_b2_arm_summary``). ``me_ppl_max_per_seed`` is the largest ME-PPL over the audited
+    generations of the primary arm per seed (or one overall value). ``pareto_points_by_arm[arm]`` (stage 2
+    sweep) is a per-seed list of sweep points, used to compare at matched current-task lift.
+    """
+    if resolve_headline_cell(b2_dormancy_cell) == HEADLINE_UNDECIDED:
+        return {"verdict": VERDICT_REFUSED, "verdict_refused": True, "reason": "Suite B2 has no headline dormancy cell"}
+    if H5_PRIMARY_ARM not in arms_per_seed:
+        raise ValueError(f"missing primary arm {H5_PRIMARY_ARM}")
+    th = H5_THRESHOLDS
+    sp = _arm_cols(arms_per_seed, H5_PRIMARY_ARM)
+    n = len(sp["cur_top1_t1_t6"])
+    need = seeds_needed(n, th["win_fraction"])
+    need_kill = seeds_needed(n, th["kill_win_fraction"])
+    comps = [c for c in H5_COMPARATORS if c in arms_per_seed]
+    missing = [c for c in H5_COMPARATORS if c not in arms_per_seed]
+    refs = [c for c in H5_ACC_REFS if c in arms_per_seed]
+    cols = {c: _arm_cols(arms_per_seed, c) for c in set(comps) | set(refs)}
+
+    acc_ratio = {r: [sp["cur_top1_t1_t6"][i] / max(1e-12, cols[r]["cur_top1_t1_t6"][i]) for i in range(n)] for r in refs}
+    seed_ok: list[bool] = []
+    per_comp: dict[str, Any] = {}
+    for c in comps:
+        bwt_w = [sp["bwt_top1_incl_t0"][i] > cols[c]["bwt_top1_incl_t0"][i] for i in range(n)]
+        kl_w = [sp["wiki_kl_t6"][i] < cols[c]["wiki_kl_t6"][i] for i in range(n)]
+        ppl_w = [sp["max_wiki_ppl_ratio_t1_t6"][i] < cols[c]["max_wiki_ppl_ratio_t1_t6"][i] for i in range(n)]
+        per_comp[c] = {
+            "bwt_wins": int(sum(bwt_w)),
+            "wiki_kl_wins": int(sum(kl_w)),
+            "max_wiki_ppl_wins": int(sum(ppl_w)),
+            "per_seed_all_three": [a and b and d for a, b, d in zip(bwt_w, kl_w, ppl_w)],
+            "paired_bwt": paired_comparison(sp["bwt_top1_incl_t0"], cols[c]["bwt_top1_incl_t0"], higher_is_better=True),
+            "paired_wiki_kl": paired_comparison(sp["wiki_kl_t6"], cols[c]["wiki_kl_t6"], higher_is_better=False),
+        }
+    for i in range(n):
+        ok = all(acc_ratio[r][i] >= th["go_acc_ratio"] for r in refs)
+        ok = ok and all(per_comp[c]["per_seed_all_three"][i] for c in comps)
+        ok = ok and sp["max_wiki_ppl_ratio_t1_t6"][i] <= th["go_max_wiki_ppl"]
+        seed_ok.append(bool(ok))
+
+    me_vals = [float(x) for x in (me_ppl_max_per_seed or [])]
+    me_ok = bool(me_vals) and all(math.isfinite(v) and v < th["me_ppl_collapse"] for v in me_vals)
+    integ_ok = all(v >= -th["integrity_tolerance"] for v in sp["min_integrity_delta_t1_t6"])
+    checks = {
+        "per_seed_conjunction_ge_need": int(sum(seed_ok)) >= need,
+        "all_comparators_present": not missing,
+        "zero_me_ppl_collapse": me_ok,
+        "zero_integrity_drop_all_steps": bool(integ_ok),
+    }
+
+    sp_lifts = sp["cur_lift_t1_t6"]
+    dominance = {
+        c: _matched_dominance(
+            sp, cols[c], sp_lifts=sp_lifts, cmp_points_by_seed=(pareto_points_by_arm or {}).get(c)
+        )
+        for c in H5_KILL_DOMINATORS
+        if c in cols
+    }
+    mean_acc_ratio = {
+        r: float(np.mean(sp["cur_top1_t1_t6"])) / max(1e-12, float(np.mean(cols[r]["cur_top1_t1_t6"]))) for r in refs
+    }
+    mean_max_ppl = float(np.mean(sp["max_wiki_ppl_ratio_t1_t6"]))
+    kills = {
+        "loreft_or_olora_dominates_ge_kill_bar": any(d["n_dominated"] >= need_kill for d in dominance.values()),
+        "acc_below_80pct_of_loreft_or_olora": any(v < th["kill_acc_ratio"] for v in mean_acc_ratio.values()),
+        "wiki_ppl_collapse_gt_10pct": mean_max_ppl > th["kill_wiki_ppl"],
+    }
+    all_go = bool(all(checks.values()))
+    any_kill = bool(any(kills.values()))
+    verdict = VERDICT_NOGO if any_kill else (VERDICT_GO if all_go else VERDICT_PARTIAL)  # a kill rule overrides GO
+
+    descriptive: dict[str, Any] = {}
+    for arm in H5_DESCRIPTIVE_ARMS:
+        if arm in arms_per_seed:
+            d = _arm_cols(arms_per_seed, arm)
+            descriptive[arm] = {
+                "verdict": "DESCRIPTIVE (no verdict; P3-H5 is scored on the Adam arm only)",
+                "acc_ratio_per_seed": {r: [d["cur_top1_t1_t6"][i] / max(1e-12, cols[r]["cur_top1_t1_t6"][i]) for i in range(n)] for r in refs},
+                "per_seed": d,
+            }
+    return {
+        "verdict": verdict,
+        "verdict_refused": False,
+        "primary_arm": H5_PRIMARY_ARM,
+        "b2_dormancy_cell": resolve_headline_cell(b2_dormancy_cell),
+        "n_seeds": n,
+        "seeds_needed": need,
+        "seeds_needed_kill": need_kill,
+        "checks": checks,
+        "kills": kills,
+        "per_seed_conjunction": seed_ok,
+        "acc_ratio_per_seed": acc_ratio,
+        "mean_acc_ratio": mean_acc_ratio,
+        "mean_of_max_wiki_ppl": mean_max_ppl,
+        "per_comparator": per_comp,
+        "dominance": dominance,
+        "missing_comparators": missing,
+        "me_ppl_max_per_seed": me_vals,
+        "primary_per_seed": sp,
+        "descriptive_arms": descriptive,
+        "thresholds": dict(th),
+        "interpretation": {
+            "go_conjunction": "per seed: >= 90% of every present LoReFT and O-LoRA current-task top-1, and strictly higher BWT, "
+            "strictly lower T6 WikiText KL and strictly lower max WikiText PPL ratio than every comparator, and max PPL ratio <= 1.05 over T1..T6",
+            "integrity": "zero drop at every step T1..T6 (tolerance 1e-6)",
+            "acc_kill": "ratio of seed means (the registered kill gives no seed count)",
+            "ppl_kill": "mean over seeds of the per-seed max PPL ratio over T1..T6 (no seed count registered)",
+            "matched_accuracy": "dominance kill uses the stage 2 sweep at the Sparse-DAG trained lift when sweep points exist, else the trained point",
+        },
+        "protocol_version": PROTOCOL_VERSION,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 12. Scoring from per-seed payloads (one schema for both scripts)
+# ---------------------------------------------------------------------------
+
+
+def score_h4_from_payloads(b1_payloads: Sequence[Mapping[str, Any]], *, headline_cell: Any) -> dict[str, Any]:
+    """P3-H4 from per-seed ``suite_b1`` payloads carrying ``dormancy_cells[cell]["cells"]`` and ``port_max_diff``.
+
+    A payload written before the unified protocol (no ``dormancy_cells``) yields a refused verdict.
+    """
+    if not b1_payloads or any("dormancy_cells" not in p for p in b1_payloads):
+        return {
+            "verdict": "NO VERDICT (Suite B1 payload predates the unified protocol)",
+            "verdict_refused": True,
+            "reason": "re-run Suite B1 with the current script",
+            "protocol_version": PROTOCOL_VERSION,
+        }
+    names = [n for n in b1_payloads[0]["dormancy_cells"] if all(n in p["dormancy_cells"] for p in b1_payloads)]
+    per_cell = {
+        n: [h4_seed_inputs(p["dormancy_cells"][n]["cells"], port_max_diff=float(p["port_max_diff"])) for p in b1_payloads]
+        for n in names
+    }
+    out = score_p3_h4(per_cell, headline_cell=headline_cell)
+    out["n_c1_violations_by_cell"] = {
+        n: [int(p["dormancy_cells"][n].get("n_c1_violations_total", 0)) for p in b1_payloads] for n in names
+    }
+    return out
+
+
+def pareto_points_per_seed(
+    pareto_by_arm: Mapping[str, Mapping[str, Sequence[Mapping[str, Any]]]] | None, seeds: Sequence[Any]
+) -> dict[str, list[list[Mapping[str, Any]]]] | None:
+    """Reshape ``{arm: {str(seed): [points]}}`` (stage 2 aggregate) into ``{arm: [points per seed in order]}``."""
+    if not pareto_by_arm:
+        return None
+    out: dict[str, list[list[Mapping[str, Any]]]] = {}
+    for arm, by_seed in pareto_by_arm.items():
+        if all(str(s) in by_seed for s in seeds) and all(
+            all("neg_bwt_top1" in pt for pt in by_seed[str(s)]) for s in seeds
+        ):
+            out[arm] = [list(by_seed[str(s)]) for s in seeds]
+    return out or None
+
+
+def score_h5_from_payloads(
+    b2_payloads: Sequence[Mapping[str, Any]],
+    *,
+    me_ppl_max_per_seed: Sequence[float] | None,
+    pareto_by_arm: Mapping[str, Mapping[str, Sequence[Mapping[str, Any]]]] | None = None,
+    seeds: Sequence[Any] | None = None,
+) -> dict[str, Any]:
+    """P3-H5 from per-seed ``suite_b2`` payloads carrying ``b2_dormancy_cell`` and ``arms[arm]["canonical"]``."""
+    if not b2_payloads or any("b2_dormancy_cell" not in p for p in b2_payloads):
+        return {
+            "verdict": "NO VERDICT (Suite B2 payload predates the unified protocol)",
+            "verdict_refused": True,
+            "reason": "re-run Suite B2 with the current script",
+            "protocol_version": PROTOCOL_VERSION,
+        }
+    cells = {str(p["b2_dormancy_cell"]) for p in b2_payloads}
+    if len(cells) != 1:
+        raise ValueError(f"Suite B2 seeds ran different dormancy cells: {sorted(cells)}")
+    arms = [a for a in b2_payloads[0]["arms"] if all("canonical" in (p["arms"].get(a) or {}) for p in b2_payloads)]
+    arms_per_seed = {a: [p["arms"][a]["canonical"] for p in b2_payloads] for a in arms}
+    pts = pareto_points_per_seed(pareto_by_arm, seeds) if seeds is not None else None
+    return score_p3_h5(
+        arms_per_seed, me_ppl_max_per_seed=me_ppl_max_per_seed, b2_dormancy_cell=cells.pop(), pareto_points_by_arm=pts
+    )
+
+
+# ---------------------------------------------------------------------------
+# 13. Protocol record
+# ---------------------------------------------------------------------------
+
+
+def protocol_record(
+    *,
+    b1_steps: int,
+    b2_steps_per_task: int,
+    b1_dormancy_cells: Sequence[str],
+    headline_dormancy_cell: str,
+    tau_margin: float,
+    leaky_ste_eps: float,
+    fp32_head: bool,
+    lr_grid_enabled: bool,
+    lr_grid_mults: Sequence[float],
+    lr_grid_arms: Sequence[str],
+) -> dict[str, Any]:
+    """Settings that define the shared Suite B protocol, stored in summaries and run fingerprints."""
+    return {
+        "protocol_version": PROTOCOL_VERSION,
+        "b1_steps": int(b1_steps),
+        "b2_steps_per_task": int(b2_steps_per_task),
+        "b1_dormancy_cells": list(b1_dormancy_cells),
+        "headline_dormancy_cell": resolve_headline_cell(headline_dormancy_cell),
+        "tau_margin": float(tau_margin),
+        "per_channel_margin": f"clamp(max_off_0 + {PER_CHANNEL_MARGIN_OFFSET}, min=tau_margin, max=tau_gate - {TAU_GATE_HEADROOM})",
+        "leaky_ste_eps": float(leaky_ste_eps),
+        "grad_clip": GRAD_CLIP_DEFAULT,
+        "clip_schedule": "steps 0 and 1 unclipped only while awakening is measured",
+        "nonfinite_step_rule": "skip and count on non-finite logits, softcap excess (softcapped models), non-finite loss or gradient norm",
+        "ce_drop": f"fixed {CE_PROBE_SIZE}-prompt training-slice probe before and after training",
+        "guard": guard_policy(fp32_head),
+        "b2_lr_grid": {"enabled": bool(lr_grid_enabled), "mults": [float(m) for m in lr_grid_mults], "arms": list(lr_grid_arms), "selection": "ValidationEarlyStopper on each task's val split"},
+        "orth_leak_headline": "realized BF16 (h + dh) - h; FP32 design recomputation reported beside it",
+        "intruder_coverage": "every adapted layer at every step",
+        "min_suite_a_ckpt_version": MIN_SUITE_A_CKPT_VERSION,
+    }
+
+
+def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_triggers: Mapping[str, Any] | None) -> list[str]:
+    """Markdown section shared by both reports: per-cell P3-H4 checks, the verdicts, and guard trigger counts."""
+    lines = ["", "## Shared Suite B protocol: dormancy cells, verdicts and guard triggers", ""]
+    lines.append(f"- Protocol: `{PROTOCOL_VERSION}`; headline dormancy cell `{h4.get('headline_dormancy_cell', 'n/a')}`.")
+    lines.append(f"- P3-H4 verdict: `{h4.get('verdict')}`. P3-H5 verdict (Adam Sparse-DAG arm, pre-specified): `{h5.get('verdict')}`.")
+    cells = h4.get("cells", {}) or {}
+    if cells:
+        lines += [
+            "",
+            "| Dormancy cell | Port ok | >=5x vs Dense UFR+X | >=5x vs Dense MLP | beats Random Sparse | Step-1 awaken >=90% | Adam/SGD >=3x | Incompat >=3x | C1 violations (per seed) |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+        c1 = h4.get("n_c1_violations_by_cell", {}) or {}
+        for name, c in cells.items():
+            k = c["counts"]
+            n = c["n_seeds"]
+            lines.append(
+                f"| `{name}` | {k['port_ok']}/{n} | {k['ratio_vs_dense_ufr_ge_5']}/{n} | {k['ratio_vs_dense_mlp_ge_5']}/{n} | "
+                f"{k['beats_random_sparse']}/{n} | {k['step1_awaken_ge_90pct']}/{n} | {k['adam_over_sgd_ge_3']}/{n} | "
+                f"{k['incompat_over_compat_ge_3']}/{n} | {c1.get(name, 'n/a')} |"
+            )
+        lines.append("")
+        lines.append("Counts are seeds meeting each registered threshold; GO needs every column at the 4/5 bar (port 5/5). Only the headline cell carries the verdict.")
+    if guard_triggers:
+        lines.append("")
+        lines.append(
+            "- Guard triggers (one threshold set for both models): "
+            + ", ".join(f"`{k}={v}`" for k, v in guard_triggers.items() if k != "reasons")
+            + f"; reasons `{dict(guard_triggers.get('reasons', {}) or {})}`."
+        )
+    return lines
+
+
+def add_protocol_args(parser: argparse.ArgumentParser) -> None:
+    """Shared Suite B protocol flags, identical in the Gemma-2 and Gemma-3 scripts."""
+    parser.add_argument("--b1-dormancy-cells", type=str, nargs="+", default=None, choices=list(B1_DORMANCY_CELL_NAMES), help="Decision 10: Suite B1 dormancy cells (YAML suite_b1.dormancy_cells, default all four)")
+    parser.add_argument("--headline-dormancy-cell", type=str, default=None, help=f"Decision 10: cell Suite B2 runs and P3-H4 is scored on (YAML suite_b1.headline_dormancy_cell, default {HEADLINE_DORMANCY_CELL_DEFAULT})")
+    parser.add_argument("--b2-lr-grid", dest="b2_lr_grid", action="store_true", default=None, help="Baseline tuning: x1/3, x1, x3 lr grid on val for the Suite B2 trained baselines (default on)")
+    parser.add_argument("--no-b2-lr-grid", dest="b2_lr_grid", action="store_false")
+
+
+def resolve_protocol_args(args: argparse.Namespace, cfg: Mapping[str, Any] | None, *, leaky_ste_eps: float, fp32_head: bool) -> None:
+    """CLI, then YAML, then the decision defaults; sets ``args.protocol_b`` (the same record in both scripts).
+
+    Sets ``b1_steps``, ``b2_steps_per_task`` (when unset), ``b1_dormancy_cells``, ``headline_dormancy_cell``,
+    ``b2_lr_grid``, ``b2_lr_grid_mults``, ``b2_lr_grid_arms``. Reads ``args.tau_margin``.
+    """
+    pc = read_protocol_config(cfg)
+    if getattr(args, "b1_steps", None) is None:
+        args.b1_steps = int(pc["b1_steps"])
+    if getattr(args, "b2_steps_per_task", None) is None:
+        b2_cli = getattr(args, "b2_steps", None)
+        args.b2_steps_per_task = int(b2_cli) if b2_cli is not None else int(pc["b2_steps_per_task"])
+    args.b1_dormancy_cells = list(args.b1_dormancy_cells) if args.b1_dormancy_cells else list(pc["b1_dormancy_cells"])
+    args.headline_dormancy_cell = resolve_headline_cell(
+        args.headline_dormancy_cell if args.headline_dormancy_cell is not None else pc["headline_dormancy_cell"]
+    )
+    if args.b2_lr_grid is None:
+        args.b2_lr_grid = bool(pc["b2_lr_grid"])
+    args.b2_lr_grid_mults = list(pc["b2_lr_grid_mults"])
+    args.b2_lr_grid_arms = list(pc["b2_lr_grid_arms"])
+    args.protocol_b = protocol_record(
+        b1_steps=int(args.b1_steps),
+        b2_steps_per_task=int(args.b2_steps_per_task),
+        b1_dormancy_cells=args.b1_dormancy_cells,
+        headline_dormancy_cell=args.headline_dormancy_cell,
+        tau_margin=float(args.tau_margin),
+        leaky_ste_eps=float(leaky_ste_eps),
+        fp32_head=bool(fp32_head),
+        lr_grid_enabled=bool(args.b2_lr_grid),
+        lr_grid_mults=args.b2_lr_grid_mults,
+        lr_grid_arms=args.b2_lr_grid_arms,
+    )

@@ -12,6 +12,16 @@ Runs all 4 diagnostics per seed on both EFE Hero and SGD Twin:
   3. Probe 2: Hidden-Layer vs. Output-Image Bilateral Symmetry Energy
   4. Probe 3: Masked Cyclic Fine-Tuning Catastrophic Forgetting (Adam lr=5e-3, 150 steps, M: x > 0)
 
+Seeds: ``--seeds`` / ``--seed-preset`` (``efe_picbreeder.seeds``); default ``[42, 137, 256]``.
+
+Twin parity (stage 2 rule shared with Paper 2, thresholds in
+``efe_picbreeder.diagnostics.twin_parity``): each seed's hero has K = 1 required twin, the
+exact-topology SGD twin. If its R^2 < 0.99 or PSNR < 38 dB on the hero image (both computed from the
+same reconstruction), the seed is excluded from the Probe 3 forgetting aggregates and forgetting
+panels of both conditions; sweep and symmetry aggregates use every seed. The twin is still trained
+toward the historical 30 dB restart target; parity is judged afterwards. ``summary.json`` reports the
+excluded count and the twin R^2 and PSNR per seed under ``twin_parity``.
+
 Outputs:
   - ``outputs/ufr_forgetting/summary.json``
   - ``outputs/ufr_forgetting/ufr_forgetting_results.png``
@@ -49,15 +59,37 @@ from efe_picbreeder.diagnostics.ufr_tests import (
     run_masked_finetuning_forgetting,
     run_random_direction_sweeps,
 )
+from efe_picbreeder.diagnostics.twin_parity import genome_parity_record, parity_criterion, summarize_parity
 from efe_picbreeder.diagnostics.weight_space import (
     analyze_genome_weight_space,
     train_sgd_twin,
 )
 from efe_picbreeder.encoder.dinov2 import DINOv2Encoder
 from efe_picbreeder.engine import EvolutionRunner
+from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds
 
 
-SEEDS = [42, 137, 256]
+DEFAULT_SEEDS: list[int] = [42, 137, 256]
+# Seeds of the current run; ``main`` replaces the contents from ``--seeds`` / ``--seed-preset``.
+SEEDS: list[int] = list(DEFAULT_SEEDS)
+# Probe 3 aggregate keys restricted to twin-parity seeds.
+PARITY_FILTERED_KEYS: frozenset[str] = frozenset(
+    {
+        "probe3_held_out_mse",
+        "probe3_held_out_psnr",
+        "probe3_dinov2_cosine_drift",
+        "probe3_in_mask_mse_initial",
+        "probe3_in_mask_mse_final",
+        "probe3_in_mask_adaptation_ratio",
+    }
+)
+_MARKER_CYCLE = ("o", "s", "^", "D", "v", "P", "X", "*", "<", ">", "h", "p")
+
+
+def _seed_marker(seed: int) -> str:
+    """Marker of a seed: the historical ones for 42/137/256, a cycle otherwise."""
+    idx = SEEDS.index(seed) if seed in SEEDS else 0
+    return {42: "o", 137: "s", 256: "^"}.get(int(seed), _MARKER_CYCLE[idx % len(_MARKER_CYCLE)])
 NEW_RUN_GENERATIONS = 150
 NUM_RANDOM_DIRS = 12
 SWEEP_STEPS = 17
@@ -221,7 +253,7 @@ def fit_high_psnr_sgd_twin(
     renderer: CPPNRenderer,
     seed: int,
     render_size: int = 112,
-    target_psnr: float = 30.0,
+    target_psnr: float = 40.0,
 ) -> tuple[Genome, dict[str, Any]]:
     """Fit an exact-topology SGD twin achieving PSNR >= target_psnr."""
     twin, info = train_sgd_twin(
@@ -320,8 +352,13 @@ def save_publication_figure(
     agg: dict[str, Any],
     visuals: dict[int, dict[str, np.ndarray]],
     save_path: Path,
+    parity_seeds: list[int] | None = None,
 ) -> None:
-    """Create a crisp 3-panel publication figure (+ visual masked fine-tuning strips)."""
+    """Create a crisp 3-panel publication figure (+ visual masked fine-tuning strips).
+
+    The forgetting panels use ``parity_seeds`` only (``None``: every seed).
+    """
+    par_seeds = list(SEEDS) if parity_seeds is None else [s for s in SEEDS if s in set(parity_seeds)]
     plt.rcParams.update(
         {
             "font.family": "DejaVu Sans",
@@ -332,7 +369,6 @@ def save_publication_figure(
 
     efe_color = "#1b9e77"  # colorblind-safe teal-green
     sgd_color = "#d95f02"  # colorblind-safe orange-red
-    seed_markers = {42: "o", 137: "s", 256: "^"}
 
     fig = plt.figure(figsize=(16.5, 9.6), dpi=180)
     fig.patch.set_facecolor("white")
@@ -341,7 +377,7 @@ def save_publication_figure(
     outer_gs = fig.add_gridspec(2, 1, height_ratios=[1.12, 1.05], hspace=0.38, left=0.055, right=0.98, top=0.835, bottom=0.04)
 
     fig.suptitle(
-        "Phase 7A: Basis-Agnostic UFR & Catastrophic Forgetting — Automated EFE-Picbreeder vs. Exact-Topology SGD Twins (3 Seeds)",
+        f"Phase 7A: Basis-Agnostic UFR & Catastrophic Forgetting — Automated EFE-Picbreeder vs. Exact-Topology SGD Twins ({len(SEEDS)} Seeds)",
         fontsize=13.5,
         fontweight="bold",
         color="#111111",
@@ -358,7 +394,17 @@ def save_publication_figure(
         ylabel: str,
         fmt: str,
         ylim_top: float | None = None,
+        seeds: list[int] | None = None,
     ) -> None:
+        panel_seeds = list(SEEDS) if seeds is None else list(seeds)
+        if not panel_seeds:
+            ax.set_title(title, fontsize=9.0, fontweight="bold", pad=6)
+            ax.text(0.5, 0.5, "every seed excluded\n(twin parity)", ha="center", va="center", transform=ax.transAxes)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return
+        if len(panel_seeds) != len(SEEDS):
+            title = f"{title} [{len(panel_seeds)}/{len(SEEDS)} seeds]"
         e_m, e_s = mean_std(efe_vals)["mean"], mean_std(efe_vals)["std"]
         s_m, s_s = mean_std(sgd_vals)["mean"], mean_std(sgd_vals)["std"]
         xs = np.array([0.0, 1.0])
@@ -377,12 +423,12 @@ def save_publication_figure(
             error_kw={"elinewidth": 1.1, "ecolor": "#222222"},
         )
         # Overlay individual seed dots
-        jitter_offsets = [-0.09, 0.0, 0.09]
-        for idx, sd in enumerate(SEEDS):
+        jitter_offsets = np.linspace(-0.09, 0.09, len(panel_seeds)) if len(panel_seeds) > 1 else np.zeros(1)
+        for idx, sd in enumerate(panel_seeds):
             ax.scatter(
                 [xs[0] + jitter_offsets[idx]],
                 [efe_vals[idx]],
-                marker=seed_markers[sd],
+                marker=_seed_marker(sd),
                 s=28,
                 color="white",
                 edgecolor="#111111",
@@ -392,7 +438,7 @@ def save_publication_figure(
             ax.scatter(
                 [xs[1] + jitter_offsets[idx]],
                 [sgd_vals[idx]],
-                marker=seed_markers[sd],
+                marker=_seed_marker(sd),
                 s=28,
                 color="white",
                 edgecolor="#111111",
@@ -471,12 +517,13 @@ def save_publication_figure(
         x_grp + w / 2, s_means, yerr=s_stds, capsize=4, width=w,
         color=sgd_color, alpha=0.88, edgecolor="#222222", linewidth=0.8, label="SGD Twin"
     )
+    sym_offsets = np.linspace(-0.06, 0.06, len(SEEDS)) if len(SEEDS) > 1 else np.zeros(1)
     for idx, sd in enumerate(SEEDS):
-        off = (idx - 1) * 0.06
-        ax_p2.scatter([x_grp[0] - w / 2 + off], [efe_sym_h[idx]], marker=seed_markers[sd], s=26, color="white", edgecolor="#111111", linewidth=0.9, zorder=5)
-        ax_p2.scatter([x_grp[0] + w / 2 + off], [sgd_sym_h[idx]], marker=seed_markers[sd], s=26, color="white", edgecolor="#111111", linewidth=0.9, zorder=5)
-        ax_p2.scatter([x_grp[1] - w / 2 + off], [efe_sym_o[idx]], marker=seed_markers[sd], s=26, color="white", edgecolor="#111111", linewidth=0.9, zorder=5)
-        ax_p2.scatter([x_grp[1] + w / 2 + off], [sgd_sym_o[idx]], marker=seed_markers[sd], s=26, color="white", edgecolor="#111111", linewidth=0.9, zorder=5)
+        off = float(sym_offsets[idx])
+        ax_p2.scatter([x_grp[0] - w / 2 + off], [efe_sym_h[idx]], marker=_seed_marker(sd), s=26, color="white", edgecolor="#111111", linewidth=0.9, zorder=5)
+        ax_p2.scatter([x_grp[0] + w / 2 + off], [sgd_sym_h[idx]], marker=_seed_marker(sd), s=26, color="white", edgecolor="#111111", linewidth=0.9, zorder=5)
+        ax_p2.scatter([x_grp[1] - w / 2 + off], [efe_sym_o[idx]], marker=_seed_marker(sd), s=26, color="white", edgecolor="#111111", linewidth=0.9, zorder=5)
+        ax_p2.scatter([x_grp[1] + w / 2 + off], [sgd_sym_o[idx]], marker=_seed_marker(sd), s=26, color="white", edgecolor="#111111", linewidth=0.9, zorder=5)
 
     y_hi_sym = max(max(efe_sym_h + sgd_sym_h + efe_sym_o + sgd_sym_o) * 1.34, 0.5)
     ax_p2.set_ylim(0.0, y_hi_sym)
@@ -519,15 +566,15 @@ def save_publication_figure(
     ax_p3a = fig.add_subplot(p3_gs[0, 0])
     ax_p3b = fig.add_subplot(p3_gs[0, 1])
 
-    efe_f_mse = [per_seed[s]["efe_hero"]["probe3_forgetting"]["held_out_mse"] for s in SEEDS]
-    sgd_f_mse = [per_seed[s]["sgd_twin"]["probe3_forgetting"]["held_out_mse"] for s in SEEDS]
-    efe_f_drift = [per_seed[s]["efe_hero"]["probe3_forgetting"]["dinov2_cosine_drift"] for s in SEEDS]
-    sgd_f_drift = [per_seed[s]["sgd_twin"]["probe3_forgetting"]["dinov2_cosine_drift"] for s in SEEDS]
+    efe_f_mse = [per_seed[s]["efe_hero"]["probe3_forgetting"]["held_out_mse"] for s in par_seeds]
+    sgd_f_mse = [per_seed[s]["sgd_twin"]["probe3_forgetting"]["held_out_mse"] for s in par_seeds]
+    efe_f_drift = [per_seed[s]["efe_hero"]["probe3_forgetting"]["dinov2_cosine_drift"] for s in par_seeds]
+    sgd_f_drift = [per_seed[s]["sgd_twin"]["probe3_forgetting"]["dinov2_cosine_drift"] for s in par_seeds]
     efe_in_fin = agg["efe_hero"]["probe3_in_mask_mse_final"]["mean"]
     sgd_in_fin = agg["sgd_twin"]["probe3_in_mask_mse_final"]["mean"]
 
-    _bar_pair(ax_p3a, efe_f_mse, sgd_f_mse, "Held-Out MSE on ~M (↓)", "Pixel MSE (x <= 0)", "{:.4f}")
-    _bar_pair(ax_p3b, efe_f_drift, sgd_f_drift, "DINOv2 Drift (↓)", "1 - cos(z_after, z_0)", "{:.4f}")
+    _bar_pair(ax_p3a, efe_f_mse, sgd_f_mse, "Held-Out MSE on ~M (↓)", "Pixel MSE (x <= 0)", "{:.4f}", seeds=par_seeds)
+    _bar_pair(ax_p3b, efe_f_drift, sgd_f_drift, "DINOv2 Drift (↓)", "1 - cos(z_after, z_0)", "{:.4f}", seeds=par_seeds)
     fig.text(
         0.835,
         0.902,
@@ -540,7 +587,7 @@ def save_publication_figure(
     )
 
     # --- Bottom Row: Visual Before / Target / After strips for all 3 seeds ---
-    vis_gs = outer_gs[1].subgridspec(1, 3, wspace=0.14)
+    vis_gs = outer_gs[1].subgridspec(1, len(SEEDS), wspace=0.14)
     fig.text(
         0.515,
         0.425,
@@ -557,9 +604,10 @@ def save_publication_figure(
         efe_f = per_seed[sd]["efe_hero"]["probe3_forgetting"]
         sgd_f = per_seed[sd]["sgd_twin"]["probe3_forgetting"]
         psnr = per_seed[sd]["sgd_twin_psnr"]
+        parity_tag = "" if sd in par_seeds else " [twin misses parity]"
 
         tiles = [
-            (0, 0, v["base"], f"Seed {sd} Base (PSNR={psnr:.1f} dB)", "#333333"),
+            (0, 0, v["base"], f"Seed {sd} Base (PSNR={psnr:.1f} dB){parity_tag}", "#333333"),
             (0, 1, v["target"], "Target Edit (M: x > 0)", "#555555"),
             (1, 0, v["efe_after"], f"EFE After | ~M MSE={efe_f['held_out_mse']:.4f}", efe_color),
             (1, 1, v["sgd_after"], f"SGD After | ~M MSE={sgd_f['held_out_mse']:.4f}", sgd_color),
@@ -581,7 +629,12 @@ def save_publication_figure(
     fig.text(
         0.515,
         0.008,
-        "Seed markers overlaid on bars:  ● Seed 42 (Hero, G199)   ■ Seed 137 (G149)   ▲ Seed 256 (G149)   |   Error bars = 3-seed mean ± std",
+        (
+            "Seed markers overlaid on bars:  ● Seed 42 (Hero, G199)   ■ Seed 137 (G149)   ▲ Seed 256 (G149)   |   Error bars = 3-seed mean ± std"
+            if list(SEEDS) == DEFAULT_SEEDS
+            else f"One marker per seed ({len(SEEDS)} seeds)   |   Error bars = mean ± std over the seeds in each panel"
+        )
+        + "   |   Forgetting panels: twin-parity seeds only",
         ha="center",
         fontsize=8.4,
         color="#444444",
@@ -592,10 +645,18 @@ def save_publication_figure(
     plt.close(fig)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Phase 7A: 3-Seed UFR & Catastrophic Forgetting Experiment")
+def build_parser() -> argparse.ArgumentParser:
+    """CLI of the Phase 7A run (``--seeds`` / ``--seed-preset`` select the hero seeds)."""
+    parser = argparse.ArgumentParser(description="Phase 7A: multi-seed UFR & Catastrophic Forgetting Experiment")
     parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
-    args = parser.parse_args()
+    parser.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS), help="Hero seeds (default: 42 137 256).")
+    add_seed_preset_argument(parser)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
+    SEEDS[:] = resolve_seeds(args.seeds, args.seed_preset, DEFAULT_SEEDS)
 
     t_start = time.perf_counter()
     device = resolve_device(args.device)
@@ -621,14 +682,19 @@ def main() -> None:
             f"E={hero_meta['num_enabled_conns']}, D={hero_meta['max_depth']}"
         )
 
-        print(f"  [Seed {seed}] Fitting exact-topology SGD Twin (target PSNR >= 30.0 dB)...")
+        print(f"  [Seed {seed}] Fitting exact-topology SGD Twin (target PSNR >= 40.0 dB)...")
         t_sgd = time.perf_counter()
         sgd_genome, sgd_info = fit_high_psnr_sgd_twin(
-            hero_genome, hero_renderer, seed=seed, render_size=112, target_psnr=30.0
+            hero_genome, hero_renderer, seed=seed, render_size=112, target_psnr=40.0
         )
         print(
             f"  [Seed {seed}] SGD Twin ready: PSNR={sgd_info['psnr']:.2f} dB, "
             f"MSE={sgd_info['mse']:.6f}, restarts={sgd_info['restarts_used']} ({time.perf_counter() - t_sgd:.1f}s)"
+        )
+        twin_parity = genome_parity_record({"sgd_twin": sgd_info})
+        print(
+            f"  [Seed {seed}] Twin parity: R^2={sgd_info['r2']:.4f}, PSNR={sgd_info['psnr']:.2f} dB -> "
+            f"{'included' if twin_parity['genome_ok'] else 'EXCLUDED from forgetting aggregates'}"
         )
 
         efe_eval, efe_ft_genome = evaluate_condition(
@@ -642,7 +708,9 @@ def main() -> None:
             "seed": seed,
             "meta": hero_meta,
             "sgd_twin_psnr": float(sgd_info["psnr"]),
+            "sgd_twin_r2": float(sgd_info["r2"]),
             "sgd_twin_mse": float(sgd_info["mse"]),
+            "twin_parity": twin_parity,
             "sgd_twin_restarts": int(sgd_info["restarts_used"]),
             "efe_hero": efe_eval,
             "sgd_twin": sgd_eval,
@@ -663,9 +731,17 @@ def main() -> None:
                 "sgd_after": tensor_to_uint8(sgd_after[0]),
             }
 
-    # Aggregate 3-seed statistics
+    # Aggregate statistics; Probe 3 forgetting keys use twin-parity seeds only.
+    parity_seeds = [s for s in SEEDS if per_seed_results[s]["twin_parity"]["genome_ok"]]
+    parity_summary = summarize_parity([per_seed_results[s]["twin_parity"] for s in SEEDS])
+    parity_summary["required_twins"] = ["sgd_twin"]
+    parity_summary["filtered_keys"] = sorted(PARITY_FILTERED_KEYS)
+    parity_summary["included_seeds"] = parity_seeds
+    parity_summary["excluded_seeds"] = [s for s in SEEDS if s not in parity_seeds]
+    parity_summary["per_seed"] = {str(s): per_seed_results[s]["twin_parity"] for s in SEEDS}
+
     def _agg_cond(cond_key: str) -> dict[str, dict[str, float]]:
-        return {
+        out = {
             "coord_path_straightness": mean_std([per_seed_results[s][cond_key]["coord_sweep"]["mean_path_straightness"] for s in SEEDS]),
             "coord_mid_sweep_jitter": mean_std([per_seed_results[s][cond_key]["coord_sweep"]["mean_mid_sweep_jitter"] for s in SEEDS]),
             "coord_semantic_range": mean_std([per_seed_results[s][cond_key]["coord_sweep"]["mean_semantic_range"] for s in SEEDS]),
@@ -684,22 +760,29 @@ def main() -> None:
             "probe3_in_mask_mse_final": mean_std([per_seed_results[s][cond_key]["probe3_forgetting"]["in_mask_mse_final"] for s in SEEDS]),
             "probe3_in_mask_adaptation_ratio": mean_std([per_seed_results[s][cond_key]["probe3_forgetting"]["in_mask_adaptation_ratio"] for s in SEEDS]),
         }
+        for key in PARITY_FILTERED_KEYS:
+            field = key[len("probe3_"):]
+            out[key] = mean_std([per_seed_results[s][cond_key]["probe3_forgetting"][field] for s in parity_seeds])
+            out[key]["n_seeds"] = len(parity_seeds)
+        return out
 
     aggregate = {
         "sgd_twin_psnr": mean_std([per_seed_results[s]["sgd_twin_psnr"] for s in SEEDS]),
+        "sgd_twin_r2": mean_std([per_seed_results[s]["sgd_twin_r2"] for s in SEEDS]),
         "efe_hero": _agg_cond("efe_hero"),
         "sgd_twin": _agg_cond("sgd_twin"),
     }
 
     print("\n[Visuals] Generating ufr_forgetting_results.png...")
     fig_path = out_dir / "ufr_forgetting_results.png"
-    save_publication_figure(per_seed_results, aggregate, visuals, fig_path)
+    save_publication_figure(per_seed_results, aggregate, visuals, fig_path, parity_seeds=parity_seeds)
 
     wall_s = time.perf_counter() - t_start
     summary = {
         "experiment": "phase7a_ufr_and_catastrophic_forgetting",
-        "seeds": SEEDS,
+        "seeds": list(SEEDS),
         "device": str(device),
+        "twin_parity": {"criterion": parity_criterion(), **parity_summary},
         "encoder": "facebook/dinov2-small (cls)",
         "protocol": {
             "num_random_directions": NUM_RANDOM_DIRS,
@@ -717,6 +800,10 @@ def main() -> None:
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     print(f"\n[Done] Phase 7A complete in {wall_s:.1f}s -> {out_dir}")
+    print(
+        f"[Parity] excluded {parity_summary['num_excluded']}/{parity_summary['num_genomes']} seeds "
+        f"{parity_summary['excluded_seeds']} from the forgetting aggregates"
+    )
     print("\n=== 3-SEED SUMMARY (EFE Hero vs. SGD Twin) ===")
     for k in [
         "coord_path_straightness",

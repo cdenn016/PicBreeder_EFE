@@ -13,6 +13,13 @@ masked forgetting) on each genome and on ``--num-twins`` independently seeded SG
 Statistics use seeds as the unit and go through :mod:`efe_picbreeder.stats`; every cached artifact
 carries a provenance record from :mod:`efe_picbreeder.provenance`.
 
+Twin parity (stage 2 rule shared with Paper 2): a genome is excluded from the novel-map and forgetting
+comparisons if any of its K dense twins (sparse twins, for sparse forgetting) misses parity, that is
+has R^2 < 0.99 or PSNR < 38 dB on the evolved image (thresholds in
+:mod:`efe_picbreeder.diagnostics.twin_parity`). ``summary.json`` reports the excluded counts per arm
+and twin family and the R^2 and PSNR of every twin under ``statistics.parity``. The
+``--*twin-target-psnr`` flags only steer twin training restarts.
+
 Only the observer, encoder and (for the uniform arm) selection mode differ between arms; NEAT, CPPN,
 Boltzmann temperature, population, parents and generations are copied from the EFE config.
 
@@ -53,6 +60,7 @@ import torch  # noqa: E402
 
 from efe_picbreeder.config import ExperimentConfig, load_config, resolve_device  # noqa: E402
 from efe_picbreeder.cppn import CPPNRenderer, Genome  # noqa: E402
+from efe_picbreeder.diagnostics.twin_parity import parity_criterion  # noqa: E402
 from efe_picbreeder.diagnostics.selector_ufr import (  # noqa: E402
     REFERENCE_ARM,
     SELECTOR_ARM_BY_NAME,
@@ -310,6 +318,7 @@ def run_selector_ablated_ufr(
             "genomes_per_seed": int(args.genomes_per_seed),
             "target_hidden": args.target_hidden,
             "audit": audit_kw,
+            "twin_parity": parity_criterion(),
         },
         "size_matching": match_reports,
         "statistics": stats,
@@ -326,6 +335,12 @@ def run_selector_ablated_ufr(
             upstream=evo_shas,
         ),
     )
+    for arm_name, fams in stats["parity"]["per_arm"].items():
+        for fam, fs in fams.items():
+            print(
+                f"[selector-ufr] parity {arm_name} {fam} twins: excluded {fs['num_excluded']}/{fs['num_genomes']} genomes",
+                flush=True,
+            )
     print(f"[selector-ufr] wrote {summary_path}", flush=True)
     return summary
 
@@ -347,12 +362,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-twins", type=int, default=3, help="Independently seeded SGD twins per genome (K).")
     p.add_argument("--twin-steps", type=int, default=6000)
     p.add_argument("--twin-lr", type=float, default=3e-3)
-    p.add_argument("--twin-target-psnr", type=float, default=38.0)
+    p.add_argument("--twin-target-psnr", type=float, default=40.0)
     p.add_argument("--twin-max-restarts", type=int, default=3)
     p.add_argument("--no-sparse", action="store_true", help="Skip the sparse-DAG twins and sparse forgetting.")
     p.add_argument("--sparse-twin-steps", type=int, default=1500)
     p.add_argument("--sparse-twin-lr", type=float, default=0.02)
-    p.add_argument("--sparse-twin-target-psnr", type=float, default=35.0)
+    p.add_argument("--sparse-twin-target-psnr", type=float, default=40.0)
     p.add_argument("--num-sweeps", type=int, default=16)
     p.add_argument("--forget-steps", type=int, default=150)
     p.add_argument("--forget-lr", type=float, default=3e-3)

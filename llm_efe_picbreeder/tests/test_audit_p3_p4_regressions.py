@@ -1585,30 +1585,8 @@ def test_g9_gemma3_scripts_off_ppl_ratio_never_scores_pad_target():
         assert only_pad == 1.0, which
 
 
-def test_g6_gemma3_diverged_soft_prompt_control_cannot_grant_h1_beats_sp_3x():
-    import inspect
-
-    m = _load_p3_gemma3_script("a")
-    # Audit case: control fluency-cond lift -1.61, PPL 1.71x, UFR +0.0174.
-    bad = m.p3_h1_symmetric_verdict(0.0174, -1.61, 1.71, True, float("nan"), wins=5, n_seeds=5)
-    assert bad["h1_beats_sp_3x"] is False and bad["control_valid"] is False
-    assert not bad["verdict"].startswith("GO")
-    # A negative-lift control with a (meaningless) huge raw ratio must still never grant GO
-    neg = m.p3_h1_symmetric_verdict(0.5, -0.2, 1.0, False, 999999.0, wins=5, n_seeds=5)
-    assert neg["h1_beats_sp_3x"] is False and not neg["verdict"].startswith("GO")
-    zero = m.p3_h1_symmetric_verdict(0.5, 0.0, 1.0, False, 999999.0, wins=5, n_seeds=5)
-    assert zero["h1_beats_sp_3x"] is False and not zero["verdict"].startswith("GO")
-    nonfluent = m.p3_h1_symmetric_verdict(0.9, 0.1, 1.40, False, 9.0, wins=5, n_seeds=5)
-    assert nonfluent["h1_beats_sp_3x"] is False and nonfluent["control_fluent"] is False
-    ok = m.p3_h1_symmetric_verdict(0.6, 0.15, 1.02, False, 4.0, wins=5, n_seeds=5)
-    assert ok["h1_beats_sp_3x"] is True and ok["verdict"] == "GO (CONFIRMED)"
-    weak = m.p3_h1_symmetric_verdict(0.3, 0.2, 1.02, False, 1.5, wins=5, n_seeds=5)
-    assert weak["h1_beats_sp_3x"] is False
-    # 4/5 wins on a valid control is not 5/5 -> no GO
-    assert m.p3_h1_symmetric_verdict(0.6, 0.15, 1.02, False, 4.0, wins=4, n_seeds=5)["h1_beats_sp_3x"] is False
-    assert list(inspect.signature(m.p3_h1_symmetric_verdict).parameters)[:5] == [
-        "ufr_lift_mean", "control_lift_mean", "control_ppl_ratio", "control_diverged", "raw_float_ratio",
-    ]
+# The G6 symmetric soft-prompt rule (p3_h1_symmetric_verdict) was replaced by the P3-H1 gated-lift rule of decision 7
+# (docs/stage2-decisions_2026-12-09.md); its tests live in tests/test_p3_suite_a_unified.py (score_p3_h1).
 
 
 def test_g7_gemma3_guard_thresholds_symmetric_and_skipped_steps_counted():
@@ -1882,13 +1860,17 @@ def test_g2_g11_gemma3_fingerprint_ckpt_version_and_yaml_wiring(monkeypatch):
 
     monkeypatch.setattr(sys, "argv", ["prog"])
     a_args = ma.parse_args()
-    sa = cfg.get("suite_a", {})
-    assert a_args.dense_steps == int(sa.get("dense_steps", ma._SUITE_A_DEFAULTS["dense_steps"]))
-    assert a_args.pop_size == int(sa.get("pop_size", ma._SUITE_A_DEFAULTS["pop_size"]))
-    assert a_args.runtime_cfg["observer"]["lambda_kl"] == float(cfg["observer"]["lambda_kl"])  # observer block is now live
-    assert ma._RT["graft"]["tau_gate"] == float(cfg["graft"]["tau_gate"])
-    monkeypatch.setattr(sys, "argv", ["prog", "--dense-steps", "3"])
-    assert ma.parse_args().dense_steps == 3
+    sa = cfg["suite_a"]
+    # Unified Suite A protocol: budget, baselines and observer come from the YAML (no hardcoded fallbacks)
+    assert a_args.protocol.outer_generations == int(sa["outer_generations"])
+    assert a_args.protocol.population_size == int(sa["population_size"])
+    assert a_args.protocol.baselines["dense_mlp_1216"].budget == int(sa["baselines"]["dense_mlp"]["budget"])
+    assert a_args.runtime_cfg["observer"]["lambda_kl"] == float(cfg["observer"]["lambda_kl"])  # observer block is live
+    from llm_efe_picbreeder.grafting import p3_suite_a_protocol as _proto
+
+    assert _proto._RT["graft"]["tau_gate"] == float(cfg["graft"]["tau_gate"])
+    monkeypatch.setattr(sys, "argv", ["prog", "--outer-gens", "3"])
+    assert ma.parse_args().protocol.outer_generations == 3
 
 
 # ===========================================================================
@@ -1942,6 +1924,7 @@ def test_g9_gemma2_off_ppl_ratio_masks_pad_next_token(script: str) -> None:
     from llm_efe_picbreeder.grafting.atom_curator import _score_off_topic_kl_and_nll
 
     mod = _load_p3_gemma2_script(script)
+    score_fn = getattr(mod, "_score_off_ppl_ratio", None) or mod._off_ppl_ratio  # Suite A: shared protocol helper
     V = 6
     # row 0: full length 4; row 1: only 2 real tokens, positions 2,3 are PAD (token 0)
     input_ids = torch.tensor([[1, 2, 3, 4], [1, 2, 0, 0]])
@@ -1951,8 +1934,8 @@ def test_g9_gemma2_off_ppl_ratio_masks_pad_next_token(script: str) -> None:
     base = torch.zeros(2, 2, V)
     graft = torch.zeros(2, 2, V)
     graft[1, 1, 0] = -30.0  # graft assigns ~zero probability to PAD: scoring it would explode the ratio
-    no_mask = mod._score_off_ppl_ratio(base, graft, input_ids, pos, valid)
-    masked = mod._score_off_ppl_ratio(base, graft, input_ids, pos, valid, attention_mask=attn)
+    no_mask = score_fn(base, graft, input_ids, pos, valid)
+    masked = score_fn(base, graft, input_ids, pos, valid, attention_mask=attn)
     assert no_mask > 1.5, "legacy behaviour scores the pad target"
     assert masked == pytest.approx(1.0, abs=1e-6), masked
     _kl, lib_ratio = _score_off_topic_kl_and_nll(base, graft, input_ids, pos, valid, attention_mask=attn)
@@ -2209,8 +2192,8 @@ def test_g9_gemma2_suite_a_off_ppl_ratio_never_scores_pad_target():
     graft = torch.zeros(1, 2, vocab)
     graft[0, 0, 5] = 1.0  # position 2 -> true target token 5 (ids[3]) gets MORE mass
     graft[0, 1, 0] = -8.0  # position 3 -> PAD target (id 0) is heavily penalised; must NOT be scored
-    with_mask = m._score_off_ppl_ratio(base, graft, input_ids, pos, valid, attention_mask=attn)
-    no_mask = m._score_off_ppl_ratio(base, graft, input_ids, pos, valid)
+    with_mask = m._off_ppl_ratio(base, graft, input_ids, pos, valid, attention_mask=attn)
+    no_mask = m._off_ppl_ratio(base, graft, input_ids, pos, valid)
     b_lp = F.log_softmax(base, dim=-1)
     g_lp = F.log_softmax(graft, dim=-1)
     expected = math.exp(float(-g_lp[0, 0, 5] + b_lp[0, 0, 5]))  # only the single non-pad target
@@ -2218,111 +2201,14 @@ def test_g9_gemma2_suite_a_off_ppl_ratio_never_scores_pad_target():
     assert with_mask < 1.0  # graft improves the only real target
     assert no_mask > with_mask + 1e-3  # legacy behaviour leaks the pad target into the ratio
     # every next-token is pad -> nothing to score -> neutral ratio
-    only_pad = m._score_off_ppl_ratio(base, graft, input_ids, torch.tensor([[3, 4]]), valid, attention_mask=attn)
+    only_pad = m._off_ppl_ratio(base, graft, input_ids, torch.tensor([[3, 4]]), valid, attention_mask=attn)
     assert only_pad == 1.0
 
 
-def test_g6_gemma2_diverged_soft_prompt_control_cannot_grant_h1_beats_sp_3x():
-    m = _load_p3_suite_a_gemma2()
-    # Audit case: control fluency-cond lift -1.61, PPL 1.71x, UFR +0.0174.
-    bad = m.p3_h1_symmetric_verdict(0.0174, -1.61, 1.71, True, float("nan"), wins=5, n_seeds=5)
-    assert bad["h1_beats_sp_3x"] is False
-    assert bad["control_valid"] is False
-    assert not bad["verdict"].startswith("GO")
-    # non-positive lift alone (finite, fluent, not diverged) is also invalid
-    zero = m.p3_h1_symmetric_verdict(0.5, 0.0, 1.0, False, 999999.0, wins=5, n_seeds=5)
-    assert zero["h1_beats_sp_3x"] is False and not zero["verdict"].startswith("GO")
-    # fluency check failed (ppl > 1.15) with positive lift: invalid
-    nonfluent = m.p3_h1_symmetric_verdict(0.9, 0.1, 1.40, False, 9.0, wins=5, n_seeds=5)
-    assert nonfluent["h1_beats_sp_3x"] is False
-    # healthy control: valid, ratio >= 3, 5/5 wins => True / GO
-    ok = m.p3_h1_symmetric_verdict(0.6, 0.15, 1.02, False, 4.0, wins=5, n_seeds=5)
-    assert ok["h1_beats_sp_3x"] is True and ok["verdict"] == "GO (CONFIRMED)"
-    # healthy control but ratio < 3 => not beaten
-    weak = m.p3_h1_symmetric_verdict(0.3, 0.2, 1.02, False, 1.5, wins=5, n_seeds=5)
-    assert weak["h1_beats_sp_3x"] is False
-    # signature must stay compatible with the Gemma-3 helper
-    import inspect
-
-    assert list(inspect.signature(m.p3_h1_symmetric_verdict).parameters)[:5] == [
-        "ufr_lift_mean", "control_lift_mean", "control_ppl_ratio", "control_diverged", "raw_float_ratio",
-    ]
-
-
-def test_g6_gemma2_cross_family_rule_requires_both_auditors_on_same_statistic():
-    m = _load_p3_suite_a_gemma2()
-
-    def t(pf, pp, gf, gp, pc=1.0, gc=1.0):
-        return {
-            "pythia_160m": {"on_full": {"lift_mean": pf, "p_one_sided": pp}, "on_cont": {"lift_mean": 1.0, "p_one_sided": pc}},
-            "gpt2": {"on_full": {"lift_mean": gf, "p_one_sided": gp}, "on_cont": {"lift_mean": 1.0, "p_one_sided": gc}},
-        }
-
-    assert m.p3_h1_cross_family_rule(t(0.5, 0.03, 0.4, 0.06))["ok"] is True
-    # one auditor failing (old OR-over-four-tests rule would pass via any single test)
-    assert m.p3_h1_cross_family_rule(t(0.5, 0.03, 0.4, 0.5, pc=0.01, gc=0.01))["ok"] is False
-    assert m.p3_h1_cross_family_rule(t(0.5, 0.03, -0.1, 0.01))["ok"] is False
-
-
-def test_g7_gemma2_training_counts_skipped_nonfinite_steps():
-    import types
-
-    import torch
-    import torch.nn as nn
-
-    m = _load_p3_suite_a_gemma2()
-    n, k, vocab = 8, 2, 5
-
-    class _Control(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.w = nn.Parameter(torch.ones(1))
-
-        def forward(self, h, content_mask):
-            return h * self.w
-
-    class _Cache:
-        batch_size = n
-
-        def slice_batch(self, idx):
-            return types.SimpleNamespace(
-                hidden_at_hook=torch.ones(len(idx), 3, 4), content_mask=torch.ones(len(idx), 3, dtype=torch.bool)
-            )
-
-    class _Runner:
-        calls = 0
-
-        def forward_tail(self, h, sub, position_indices=None, **kw):
-            type(self).calls += 1
-            logits = h.sum(dim=(1, 2)).reshape(-1, 1, 1).expand(-1, k, vocab) * 0.01
-            if type(self).calls in (1, 3):  # inject non-finite logits at steps 0 and 2
-                logits = logits + float("nan")
-            return types.SimpleNamespace(logits=logits)
-
-    pack = {
-        "cache": _Cache(),
-        "pred_pos": torch.zeros(n, k, dtype=torch.long),
-        "pred_valid": torch.ones(n, k, dtype=torch.bool),
-        "target_ids": torch.zeros(n, k, dtype=torch.long),
-    }
-    ctl = _Control()
-    res = m.train_unconstrained_soft_prompt(ctl, _Runner(), pack, steps=6, batch_size=4, seed=1)
-    assert res["skipped_steps"] == 2
-    assert torch.isfinite(ctl.w).all()  # skipped steps never touched the parameters
-    assert res["init_ce"] == res["init_ce"] and res["final_ce"] == res["final_ce"]  # finite (not NaN)
-
-
-def test_g2_gemma2_run_fingerprint_changes_with_hparams_config_commit_and_version():
-    m = _load_p3_suite_a_gemma2()
-    base = m.compute_run_fingerprint({"a": 1}, {"baseline_steps": 45}, git_commit="abc")
-    assert base == m.compute_run_fingerprint({"a": 1}, {"baseline_steps": 45}, git_commit="abc")
-    assert base != m.compute_run_fingerprint({"a": 1}, {"baseline_steps": 100}, git_commit="abc")
-    assert base != m.compute_run_fingerprint({"a": 2}, {"baseline_steps": 45}, git_commit="abc")
-    assert base != m.compute_run_fingerprint({"a": 1}, {"baseline_steps": 45}, git_commit="def")
-    assert base != m.compute_run_fingerprint({"a": 1}, {"baseline_steps": 45}, git_commit="abc", script_version="v2")
-    assert m._resolve_opt(None, 100, 45, int) == (100, "yaml")
-    assert m._resolve_opt(None, None, 45, int) == (45, "default")
-    assert m._resolve_opt(7, 100, 45, int) == (7, "cli")
+# The Gemma-2 Suite A G6 (symmetric soft-prompt rule, cross-family OR rule), G7 (skipped non-finite steps) and G2
+# (config fingerprint) tests moved with the protocol: Suite A Gemma-2 is now a thin wrapper over
+# llm_efe_picbreeder.grafting.p3_suite_a_protocol, tested in tests/test_p3_suite_a_unified.py (score_p3_h1,
+# train_baseline_arm) and by test_g2_g11_gemma3_fingerprint_ckpt_version_and_yaml_wiring (shared fingerprint).
 
 
 # ===========================================================================

@@ -17,6 +17,14 @@ $\Delta_g = m(g) - \bar m_{\mathrm{twin}}(g)$ with $\bar m_{\mathrm{twin}} = K^{
 twin spread is the sample standard deviation $s_{\mathrm{twin}}(g)$ over the $K$ twins. A seed-level
 value averages over that seed's genomes; tests use seeds as the unit, because genomes within one
 seed share an evolutionary run and are not independent.
+
+Twin parity (the stage 2 rule shared with Paper 2, :mod:`efe_picbreeder.diagnostics.twin_parity`): a
+twin reaches parity when $R^2 \ge 0.99$ and PSNR $\ge 38$ dB on the evolved image. For the metrics in
+:data:`PARITY_FILTERED_METRICS` (novel maps and forgetting) a genome is excluded from every seed-level
+value and every comparison if any of its $K$ required twins misses parity: the dense twins for the
+dense metrics and the sparse twins for the sparse forgetting metrics. Hidden symmetry and column
+sweeps use every genome, as in Paper 2. Excluded counts and per-twin $R^2$/PSNR are in the
+``parity`` block of :func:`aggregate_selector_ufr`.
 """
 
 from __future__ import annotations
@@ -29,8 +37,15 @@ import numpy as np
 import torch
 
 from efe_picbreeder.cppn import CPPNRenderer, Genome
+from efe_picbreeder.diagnostics.twin_parity import (
+    PSNR_MIN,
+    R2_MIN,
+    genome_parity_record,
+    paired_comparison_finite,
+    summarize_parity,
+)
 from efe_picbreeder.encoder.base import BaseEncoder
-from efe_picbreeder.stats import holm_adjust, paired_comparison, sample_sd
+from efe_picbreeder.stats import holm_adjust, sample_sd
 
 
 @dataclass(frozen=True)
@@ -69,6 +84,24 @@ UFR_METRICS: tuple[str, ...] = (
     "sparse_forget_held_out_mse",
     "sparse_forget_dinov2_drift",
 )
+
+# Metrics whose genome set is restricted to twin-parity genomes (novel maps and forgetting).
+PARITY_FILTERED_METRICS: frozenset[str] = frozenset(
+    {
+        "num_novel_maps",
+        "novel_map_fraction",
+        "num_structural_novel",
+        "dense_forget_held_out_mse",
+        "dense_forget_dinov2_drift",
+        "sparse_forget_held_out_mse",
+        "sparse_forget_dinov2_drift",
+    }
+)
+
+
+def twin_family(metric: str) -> str:
+    """``"sparse"`` for the sparse forgetting metrics (sparse twins), ``"dense"`` otherwise."""
+    return "sparse" if metric.startswith("sparse_") else "dense"
 
 
 def canonicalize_for_renderer(genome: Genome) -> Genome:
@@ -286,13 +319,13 @@ def audit_genome_against_twins(
     edit_type: str = "warm_shift",
     dense_twin_steps: int = 6000,
     dense_twin_lr: float = 3e-3,
-    dense_twin_target_psnr: float = 38.0,
+    dense_twin_target_psnr: float = 40.0,
     dense_twin_max_restarts: int = 3,
     dense_twin_polish_steps: int = 0,
     include_sparse: bool = True,
     sparse_twin_steps: int = 1500,
     sparse_twin_lr: float = 0.02,
-    sparse_twin_target_psnr: float = 35.0,
+    sparse_twin_target_psnr: float = 40.0,
     sparse_twin_max_restarts: int = 2,
 ) -> dict[str, Any]:
     """Structural-only UFR audit of ``genome`` against ``num_twins`` independently seeded SGD twins.
@@ -300,8 +333,11 @@ def audit_genome_against_twins(
     Dense twins are LeCun-initialized copies of the layerized architecture trained to the evolved
     image (:func:`train_layerized_sgd_twin`); sparse twins keep the NEAT topology with fresh weights
     (:func:`train_sgd_twin`). Twin ``k`` uses seed ``twin_seed_base + 7919 k``. Every twin is
-    reported with its reconstruction PSNR; a twin below its target is kept and flagged, because
-    dropping under-fit twins would bias the spread.
+    reported with its reconstruction $R^2$ and PSNR and a parity flag (:data:`R2_MIN`,
+    :data:`PSNR_MIN`). The audit keeps every twin; the exclusion is applied at the genome level by
+    :func:`aggregate_selector_ufr`, which drops the genome from the novel-map and forgetting
+    comparisons if any of its $K$ dense (or, for sparse metrics, sparse) twins misses parity.
+    ``*_twin_target_psnr`` only steer training restarts; they are not the parity threshold.
     """
     from efe_picbreeder.diagnostics.layerize import (
         LayerizedCPPN,
@@ -351,8 +387,11 @@ def audit_genome_against_twins(
             "twin_index": k,
             "twin_seed": t_seed,
             "dense_twin_psnr": float(dense_info["psnr"]),
-            "dense_twin_below_target": bool(float(dense_info["psnr"]) < dense_twin_target_psnr),
+            "dense_twin_r2": float(dense_info["r2"]),
         }
+        rec["dense_twin_meets_parity"] = genome_parity_record(
+            {"t": {"r2": rec["dense_twin_r2"], "psnr": rec["dense_twin_psnr"]}}
+        )["genome_ok"]
         rec.update(_structural_metrics(dense_model, renderer, encoder, specs, **common))
         if include_sparse:
             sparse_genome, sparse_info = train_sgd_twin(
@@ -366,7 +405,10 @@ def audit_genome_against_twins(
                 max_restarts=sparse_twin_max_restarts,
             )
             rec["sparse_twin_psnr"] = float(sparse_info["psnr"])
-            rec["sparse_twin_below_target"] = bool(float(sparse_info["psnr"]) < sparse_twin_target_psnr)
+            rec["sparse_twin_r2"] = float(sparse_info["r2"])
+            rec["sparse_twin_meets_parity"] = genome_parity_record(
+                {"t": {"r2": rec["sparse_twin_r2"], "psnr": rec["sparse_twin_psnr"]}}
+            )["genome_ok"]
             rec.update(_sparse_forgetting(sparse_genome, renderer, encoder, **sparse_kw))
         twins.append(rec)
 
@@ -385,7 +427,50 @@ def audit_genome_against_twins(
         "evolved": evolved,
         "twins": twins,
         "twin_spread": spread,
+        "parity": audit_parity(twins, include_sparse=include_sparse),
     }
+
+
+def audit_parity(
+    twins: Sequence[Mapping[str, Any]],
+    *,
+    include_sparse: bool = True,
+    r2_min: float = R2_MIN,
+    psnr_min: float = PSNR_MIN,
+) -> dict[str, Any]:
+    """Per-family parity records (``"dense"``, ``"sparse"``) of one genome from its twin records.
+
+    Every one of the $K$ twins of a family is required, so one twin missing parity excludes the
+    genome from that family's metrics. Twin records without ``*_twin_r2`` (written before $R^2$ was
+    logged) fail parity. A family absent from the twin records gets ``None``.
+    """
+    out: dict[str, Any] = {}
+    for fam in ("dense", "sparse"):
+        if fam == "sparse" and not include_sparse:
+            out[fam] = None
+            continue
+        have = [t for t in twins if f"{fam}_twin_psnr" in t]
+        if not have:
+            out[fam] = None
+            continue
+        out[fam] = genome_parity_record(
+            {
+                f"{fam}_{int(t.get('twin_index', i))}": {"r2": t.get(f"{fam}_twin_r2"), "psnr": t.get(f"{fam}_twin_psnr")}
+                for i, t in enumerate(have)
+            },
+            r2_min=r2_min,
+            psnr_min=psnr_min,
+        )
+    return out
+
+
+def _genome_included(record: Mapping[str, Any], metric: str, r2_min: float, psnr_min: float) -> bool:
+    """Whether ``record``'s genome enters ``metric`` (always, unless the metric is parity-filtered)."""
+    if metric not in PARITY_FILTERED_METRICS:
+        return True
+    audit = record["audit"]
+    fam_rec = audit_parity(audit.get("twins", []), r2_min=r2_min, psnr_min=psnr_min).get(twin_family(metric))
+    return bool(fam_rec is not None and fam_rec["genome_ok"])
 
 
 def _seed_level(
@@ -393,19 +478,64 @@ def _seed_level(
     seeds: Sequence[int],
     metric: str,
     field: str,
+    *,
+    r2_min: float = R2_MIN,
+    psnr_min: float = PSNR_MIN,
 ) -> list[float] | None:
-    """Average ``twin_spread[metric][field]`` over genomes per seed; None if a seed has no finite value."""
+    """Average ``twin_spread[metric][field]`` over a seed's included genomes.
+
+    A seed with no included finite value gets NaN (it is dropped from paired tests and listed);
+    ``None`` when no seed has a value.
+    """
     out: list[float] = []
     for s in seeds:
         vals = [
             float(r["audit"]["twin_spread"][metric][field])
             for r in records
-            if int(r["seed"]) == int(s) and metric in r["audit"]["twin_spread"]
+            if int(r["seed"]) == int(s)
+            and metric in r["audit"]["twin_spread"]
+            and _genome_included(r, metric, r2_min, psnr_min)
         ]
         vals = [v for v in vals if math.isfinite(v)]
-        if not vals:
-            return None
-        out.append(float(np.mean(vals)))
+        out.append(float(np.mean(vals)) if vals else math.nan)
+    if not any(math.isfinite(v) for v in out):
+        return None
+    return out
+
+
+def selector_parity_block(
+    records_by_arm: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    r2_min: float = R2_MIN,
+    psnr_min: float = PSNR_MIN,
+) -> dict[str, Any]:
+    """Excluded counts per arm and twin family, and the per-genome, per-twin $R^2$/PSNR table."""
+    out: dict[str, Any] = {
+        "r2_min": float(r2_min),
+        "psnr_min_db": float(psnr_min),
+        "filtered_metrics": sorted(PARITY_FILTERED_METRICS),
+        "rule": "a genome is excluded from the filtered metrics of a twin family (dense or sparse) if any "
+        "of its K twins of that family has R^2 < r2_min or PSNR < psnr_min_db",
+        "per_arm": {},
+        "genomes": [],
+    }
+    for arm, recs in records_by_arm.items():
+        fam_recs: dict[str, list[dict[str, Any]]] = {"dense": [], "sparse": []}
+        for r in recs:
+            par = audit_parity(r["audit"].get("twins", []), r2_min=r2_min, psnr_min=psnr_min)
+            for fam, fr in par.items():
+                if fr is not None:
+                    fam_recs[fam].append(fr)
+            out["genomes"].append(
+                {
+                    "arm": arm,
+                    "seed": int(r["seed"]),
+                    "rank": int(r.get("rank", 0)),
+                    "genome_id": r["audit"].get("genome_id"),
+                    "parity": par,
+                }
+            )
+        out["per_arm"][arm] = {fam: summarize_parity(v, r2_min=r2_min, psnr_min=psnr_min) for fam, v in fam_recs.items() if v}
     return out
 
 
@@ -414,29 +544,43 @@ def aggregate_selector_ufr(
     seeds: Sequence[int],
     *,
     reference_arm: str = REFERENCE_ARM,
+    r2_min: float = R2_MIN,
+    psnr_min: float = PSNR_MIN,
 ) -> dict[str, Any]:
-    """Seed-level statistics per arm and between the reference arm and each other arm.
+    r"""Seed-level statistics per arm and between the reference arm and each other arm.
 
     ``records_by_arm[arm]`` holds ``{"seed": s, "audit": audit_genome_against_twins(...)}`` dicts.
     Per arm and metric: the evolved-versus-twin paired comparison over seeds, and the mean twin SD
     beside the mean absolute effect, so that an effect smaller than twin-retraining variance shows.
     Between arms: paired comparisons over seeds of the evolved value and of the evolved-minus-twin
     effect, with Holm adjustment across the non-reference arms for each metric.
+
+    For :data:`PARITY_FILTERED_METRICS` a genome enters only if all $K$ twins of the metric's family
+    meet parity ($R^2 \ge$ ``r2_min`` and PSNR $\ge$ ``psnr_min``); a seed left with no genome is
+    dropped from that metric's paired tests (``seeds_dropped``). Exclusion counts are in ``parity``.
     """
+
+    def _lvl(recs: Sequence[Mapping[str, Any]], m: str, field: str) -> list[float] | None:
+        return _seed_level(recs, seeds, m, field, r2_min=r2_min, psnr_min=psnr_min)
+
     per_arm: dict[str, Any] = {}
     for arm, recs in records_by_arm.items():
         arm_out: dict[str, Any] = {"num_genomes": len(recs)}
         for m in UFR_METRICS:
-            ev = _seed_level(recs, seeds, m, "evolved")
-            tw = _seed_level(recs, seeds, m, "twin_mean")
+            ev = _lvl(recs, m, "evolved")
+            tw = _lvl(recs, m, "twin_mean")
             if ev is None or tw is None:
                 continue
-            g_abs = [abs(float(r["audit"]["twin_spread"][m]["diff"])) for r in recs if m in r["audit"]["twin_spread"]]
-            g_sd = [float(r["audit"]["twin_spread"][m]["twin_sd"]) for r in recs if m in r["audit"]["twin_spread"]]
+            inc = [r for r in recs if m in r["audit"]["twin_spread"] and _genome_included(r, m, r2_min, psnr_min)]
+            g_abs = [abs(float(r["audit"]["twin_spread"][m]["diff"])) for r in inc]
+            g_sd = [float(r["audit"]["twin_spread"][m]["twin_sd"]) for r in inc]
             g_abs = [v for v in g_abs if math.isfinite(v)]
             g_sd = [v for v in g_sd if math.isfinite(v)]
             entry: dict[str, Any] = {
-                "evolved_vs_twin": paired_comparison(ev, tw, higher_is_better=True),
+                "parity_filtered": m in PARITY_FILTERED_METRICS,
+                "num_genomes_included": len(inc),
+                "num_genomes_excluded": sum(1 for r in recs if m in r["audit"]["twin_spread"]) - len(inc),
+                "evolved_vs_twin": paired_comparison_finite(ev, tw, higher_is_better=True, seeds=seeds),
                 "mean_abs_effect_per_genome": float(np.mean(g_abs)) if g_abs else math.nan,
                 "mean_twin_sd_per_genome": float(np.mean(g_sd)) if g_sd else math.nan,
             }
@@ -456,17 +600,19 @@ def aggregate_selector_ufr(
             p_eff: dict[str, float] = {}
             for arm in others:
                 recs = records_by_arm[arm]
-                ev_r, ev_a = _seed_level(ref, seeds, m, "evolved"), _seed_level(recs, seeds, m, "evolved")
-                d_r, d_a = _seed_level(ref, seeds, m, "diff"), _seed_level(recs, seeds, m, "diff")
+                ev_r, ev_a = _lvl(ref, m, "evolved"), _lvl(recs, m, "evolved")
+                d_r, d_a = _lvl(ref, m, "diff"), _lvl(recs, m, "diff")
                 if ev_r is None or ev_a is None:
                     continue
-                cmp_raw = paired_comparison(ev_r, ev_a, higher_is_better=True)
-                m_out[arm] = {"evolved": cmp_raw}
-                p_raw[arm] = cmp_raw["p_two_sided"]
+                cmp_raw = paired_comparison_finite(ev_r, ev_a, higher_is_better=True, seeds=seeds)
+                m_out[arm] = {"evolved": cmp_raw, "parity_filtered": m in PARITY_FILTERED_METRICS}
+                if cmp_raw["status"] == "ok":
+                    p_raw[arm] = cmp_raw["p_two_sided"]
                 if d_r is not None and d_a is not None:
-                    cmp_eff = paired_comparison(d_r, d_a, higher_is_better=True)
+                    cmp_eff = paired_comparison_finite(d_r, d_a, higher_is_better=True, seeds=seeds)
                     m_out[arm]["effect_vs_twin"] = cmp_eff
-                    p_eff[arm] = cmp_eff["p_two_sided"]
+                    if cmp_eff["status"] == "ok":
+                        p_eff[arm] = cmp_eff["p_two_sided"]
             for arm, p in holm_adjust(p_raw).items():
                 m_out[arm]["evolved"]["p_holm"] = p
             for arm, p in holm_adjust(p_eff).items():
@@ -477,6 +623,7 @@ def aggregate_selector_ufr(
         "unit_of_analysis": "seed (genome values averaged within seed)",
         "seeds": [int(s) for s in seeds],
         "reference_arm": reference_arm,
+        "parity": selector_parity_block(records_by_arm, r2_min=r2_min, psnr_min=psnr_min),
         "per_arm": per_arm,
         "reference_vs_arm": between,
     }

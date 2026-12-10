@@ -99,9 +99,21 @@ fixed_single_concept_targets:
   256: 170
   512: 29
   1024: 110
-  # Seeds 2048, 3141, 4096, 5555 and 7777 have no target yet. Choose one concept per seed from the
-  # curated bank (as for the five above) before running fixed_single_concept with this preset;
-  # the script refuses to start that regime while a seed has no target.
+  # Seeds 2048, 3141, 4096, 5555 and 7777 (stage 2 decision, 2026-12-09): drawn uniformly without
+  # replacement from the curated-bank indices 0..255 not used above, with
+  # numpy.random.default_rng(20261209), one per seed in increasing seed order. Reproduce (and, after
+  # the Phase 0 rebuild, re-check the labels) with llm_efe_picbreeder/scripts/draw_phase3_targets.py --check.
+  # Labels in the Phase 0 artifact of 2026-12-06 (rebuilt in the re-runs; same indices if N stays 256):
+  #   seed 2048 -> idx 33  (sae 2306:  campus / Campus)
+  #   seed 3141 -> idx 191 (sae 6730:  indie / anarchist / Kickstarter)
+  #   seed 4096 -> idx 4   (sae 1152:  dwellers / breezes / dwelling)
+  #   seed 5555 -> idx 68  (sae 10939: Dublin / Irish / Ireland)
+  #   seed 7777 -> idx 190 (sae 2225:  affected / Affected)
+  2048: 33
+  3141: 191
+  4096: 4
+  5555: 68
+  7777: 190
 
 naive_zscore_corpus:
   n_ref: 1024
