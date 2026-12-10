@@ -22,6 +22,12 @@ panels of both conditions; sweep and symmetry aggregates use every seed. The twi
 toward the historical 30 dB restart target; parity is judged afterwards. ``summary.json`` reports the
 excluded count and the twin R^2 and PSNR per seed under ``twin_parity``.
 
+Fit gap (stage 2 addendum of 2026-12-10, ``efe_picbreeder.diagnostics.wide_control.fit_gap_block``):
+``summary.json`` carries a ``fit_gap`` block with, per seed, the best R^2 and PSNR the exact-topology
+sparse twin reached under the fixed schedule (the better of the two ``train_sgd_twin`` calls in
+:func:`fit_high_psnr_sgd_twin`), its parity flag, and the count of seeds with the twin at parity.
+Training is unchanged.
+
 Outputs:
   - ``outputs/ufr_forgetting/summary.json``
   - ``outputs/ufr_forgetting/ufr_forgetting_results.png``
@@ -60,6 +66,7 @@ from efe_picbreeder.diagnostics.ufr_tests import (
     run_random_direction_sweeps,
 )
 from efe_picbreeder.diagnostics.twin_parity import genome_parity_record, parity_criterion, summarize_parity
+from efe_picbreeder.diagnostics.wide_control import fit_gap_block
 from efe_picbreeder.diagnostics.weight_space import (
     analyze_genome_weight_space,
     train_sgd_twin,
@@ -783,6 +790,11 @@ def main(argv: list[str] | None = None) -> None:
         "seeds": list(SEEDS),
         "device": str(device),
         "twin_parity": {"criterion": parity_criterion(), **parity_summary},
+        "fit_gap": fit_gap_block(
+            {str(s): {"sgd_twin": {"psnr": per_seed_results[s]["sgd_twin_psnr"], "r2": per_seed_results[s]["sgd_twin_r2"]}} for s in SEEDS},
+            required_families=["sgd_twin"],
+            twin_kind="exact-topology sparse SGD twin",
+        ),
         "encoder": "facebook/dinov2-small (cls)",
         "protocol": {
             "num_random_directions": NUM_RANDOM_DIRS,

@@ -31,6 +31,8 @@ Artifacts written under the faulty memory are rebuilt before anything that reads
 | Lens and jitter ablation | `scripts/run_phase5_experiments.py` | about 0.25 h | 0.25 h |
 | **Paper 1 total** | | | **about 7.7 h** |
 
+Added 2026-12-10 (stage 2 addendum on the twin fit gap): `run_kumar_alignment.py` and `run_object_ufr_showdown.py` now train wide ReLU twins (2 and 4 times the layerized hidden widths, on the existing ReLU-twin schedule; off with `--no-wide-control`, factors with `--wide-factors`) and write `wide_control` and `fit_gap` blocks to `summary.json`, and `run_ufr_forgetting.py` and `run_weight_space_experiment.py` write a `fit_gap` block with unchanged training. A timing of 30 Adam steps at 112 px on 4 threads gave 1.2 to 1.5 times the matched ReLU twin's step time at width 2 and 1.7 to 2.7 times at width 4, so the two wide twins add about 3 to 4 times the matched ReLU twin's training time per genome: from the recorded 2 to 5 min per hero, about 6 to 20 min of worker time per hero, and from the recorded 2 to 18 min per object, about 6 to 70 min per object (an estimate; the wide twins were not trained on real genomes).
+
 ## Paper 2 (`llm_efe_picbreeder`)
 
 | Manuscript item | Script | Recorded | Estimate |

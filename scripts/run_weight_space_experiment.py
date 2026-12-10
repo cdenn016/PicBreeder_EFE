@@ -16,6 +16,11 @@ filmstrip is still drawn and its title carries the parity verdict. ``summary.jso
 excluded count and every twin's R^2 and PSNR under ``twin_parity``. The twins are still trained
 toward the historical 30 dB restart target; parity is judged afterwards.
 
+Fit gap (stage 2 addendum of 2026-12-10, ``efe_picbreeder.diagnostics.wide_control.fit_gap_block``):
+``summary.json`` carries a ``fit_gap`` block with, per evolved genome (``efe_hero_hsv``,
+``efe_ablation_rgb``), the best R^2 and PSNR its exact-topology sparse twin reached under the fixed
+schedule, the parity flag, and the count of genomes with the twin at parity. Training is unchanged.
+
 Produces publication-grade artifacts in ``outputs/weight_space/``:
   - ``efe_vs_sgd_weight_sweep.png``
   - ``hero_weight_articulation.gif``
@@ -55,6 +60,7 @@ from efe_picbreeder.diagnostics.weight_space import (
     train_sgd_twin,
 )
 from efe_picbreeder.diagnostics.twin_parity import genome_parity_record, parity_criterion, summarize_parity
+from efe_picbreeder.diagnostics.wide_control import fit_gap_block
 from efe_picbreeder.encoder.dinov2 import DINOv2Encoder
 
 
@@ -617,6 +623,14 @@ def main() -> None:
     summary = {
         "experiment": "phase6_weight_space_disentanglement",
         "twin_parity": {"criterion": parity_criterion(), **parity_summary},
+        "fit_gap": fit_gap_block(
+            {
+                "efe_hero_hsv": {"sgd_twin": hero_sgd_info},
+                "efe_ablation_rgb": {"sgd_twin": abl_sgd_info},
+            },
+            required_families=["sgd_twin"],
+            twin_kind="exact-topology sparse SGD twin",
+        ),
         "encoder": "facebook/dinov2-small (cls)",
         "sweep_deltas": [-2.0, 2.0, 21],
         "top_k": 8,
