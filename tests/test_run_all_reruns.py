@@ -301,6 +301,146 @@ def test_stale_outputs_are_refused(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Parallel scheduling (--jobs, --thread-budget)
+# ---------------------------------------------------------------------------
+
+
+def _timed(tmp_path: Path, name: str, *, needs: tuple[str, ...] = (), outputs: tuple[str, ...] = (),
+           sleep: float = 0.2, exit_code: int = 0, threads_pin: int | None = None) -> Any:
+    """A fake step that sleeps and records its own start and end time in ``ev/<name>.txt``."""
+    (tmp_path / "ev").mkdir(exist_ok=True)
+    code = ("import sys, time; from pathlib import Path; t0 = time.time(); "
+            f"time.sleep({sleep}); Path(sys.argv[1]).write_text(f'{{t0}} {{time.time()}}'); sys.exit({exit_code})")
+    return rar.Step(name, "p1", name, raw_command=(sys.executable, "-c", code, str(tmp_path / "ev" / f"{name}.txt")),
+                    needs=needs, outputs=outputs, estimate_h=0.01, threads_pin=threads_pin)
+
+
+def _intervals(tmp_path: Path) -> dict[str, tuple[float, float]]:
+    out = {}
+    for f in (tmp_path / "ev").glob("*.txt"):
+        a, b = f.read_text(encoding="utf-8").split()
+        out[f.stem] = (float(a), float(b))
+    return out
+
+
+def _max_concurrency(iv: dict[str, tuple[float, float]], names: set[str] | None = None) -> int:
+    pts = sorted([(a, 1) for k, (a, _) in iv.items() if names is None or k in names]
+                 + [(b, -1) for k, (_, b) in iv.items() if names is None or k in names], key=lambda p: (p[0], p[1]))
+    cur = best = 0
+    for _, d in pts:
+        cur += d
+        best = max(best, cur)
+    return best
+
+
+def _overlaps(iv: dict[str, tuple[float, float]], x: str, y: str) -> bool:
+    return iv[x][0] < iv[y][1] and iv[y][0] < iv[x][1]
+
+
+def test_parallel_runs_steps_in_dependency_order(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    steps = [
+        _timed(tmp_path, "a"), _timed(tmp_path, "b"), _timed(tmp_path, "c"),
+        _timed(tmp_path, "d", needs=("a", "b")), _timed(tmp_path, "e", needs=("d",)), _timed(tmp_path, "f", needs=("c",)),
+    ]
+    assert _run(tmp_path, ["--jobs", "3"], steps=steps) == 0
+    st = _state(tmp_path)
+    assert all(st["steps"][s.id]["status"] == "completed" for s in steps)
+    iv = _intervals(tmp_path)
+    for s in steps:
+        for d in s.needs:
+            assert iv[d][1] <= iv[s.id][0], (d, s.id)
+    assert 2 <= _max_concurrency(iv) <= 3
+    out = capsys.readouterr().out
+    assert "[start] a" in out and "running [" in out and "[done] e" in out
+    assert st["sessions"][-1]["jobs"] == 3
+
+
+def test_thread_budget_limits_concurrency_and_threads_are_recorded(tmp_path: Path) -> None:
+    steps = [_timed(tmp_path, n, threads_pin=6) for n in ("a", "b", "c", "d")]
+    assert _run(tmp_path, ["--jobs", "4", "--thread-budget", "12"], steps=steps) == 0
+    st = _state(tmp_path)
+    assert all(st["steps"][n]["threads"] == 6 and st["steps"][n]["threads_source"] == "script pin" for n in "abcd")
+    assert _max_concurrency(_intervals(tmp_path)) == 2
+
+
+def test_step_over_the_thread_budget_is_refused_in_parallel_mode(tmp_path: Path) -> None:
+    steps = [_timed(tmp_path, "big", threads_pin=20), _timed(tmp_path, "small")]
+    assert _run(tmp_path, ["--jobs", "2"], steps=steps) == rar.EXIT_REFUSED
+    assert _state(tmp_path)["steps"] == {}
+
+
+def test_step_threads_sources() -> None:
+    steps = {s.id: s for s in rar.default_steps()}
+    cfg = rar.RunConfig()
+    assert rar.step_threads(steps["p1_ablations"], cfg) == (3, "command")
+    assert rar.step_threads(steps["s0_phase0_gemma3"], cfg) == (6, "command")
+    assert rar.step_threads(steps["p1_kumar"], cfg) == (12, "script pin")
+    assert rar.step_threads(steps["p1_hero_run"], cfg) == (rar.UNKNOWN_STEP_THREADS, "unknown")
+    pinned = rar.RunConfig(threads=2)
+    assert rar.step_threads(steps["p1_ablations"], pinned) == (2, "--threads")
+    assert rar.step_threads(steps["p1_kumar"], pinned) == (12, "script pin")
+    assert rar.step_threads(steps["p1_hero_run"], pinned) == (2, "--threads (environment)")
+    extra = rar.RunConfig(extra_args=(("p1_branching_500", ("--threads", "5")),))
+    assert rar.step_threads(steps["p1_branching_500"], extra) == (5, "command")
+
+
+def test_overlapping_outputs_are_never_co_scheduled(tmp_path: Path) -> None:
+    assert rar.outputs_overlap(["outputs/x"], ["outputs/x/sub"]) and rar.outputs_overlap(["outputs/x/"], ["outputs/x"])
+    assert not rar.outputs_overlap(["outputs/x"], ["outputs/xy"])
+    steps = [_timed(tmp_path, "x", outputs=("outputs/x",), sleep=0.4),
+             _timed(tmp_path, "y", outputs=("outputs/x/sub",), sleep=0.4),
+             _timed(tmp_path, "z", outputs=("outputs/z",), sleep=0.4)]
+    assert _run(tmp_path, ["--jobs", "3"], steps=steps) == 0
+    iv = _intervals(tmp_path)
+    assert not _overlaps(iv, "x", "y")
+    assert _overlaps(iv, "x", "z")
+
+
+def test_parallel_failure_blocks_only_its_dependents(tmp_path: Path) -> None:
+    steps = [_timed(tmp_path, "a", exit_code=3, sleep=0.0), _timed(tmp_path, "b", needs=("a",)),
+             _timed(tmp_path, "c", sleep=0.3), _timed(tmp_path, "d", needs=("c",))]
+    assert _run(tmp_path, ["--jobs", "2", "--keep-going"], steps=steps) == rar.EXIT_STEP_FAILED
+    st = _state(tmp_path)["steps"]
+    assert st["a"]["status"] == "failed" and st["a"]["exit_code"] == 3
+    assert "b" not in st
+    assert st["c"]["status"] == "completed" and st["d"]["status"] == "completed"
+
+
+def test_parallel_failure_without_keep_going_lets_running_steps_finish_and_starts_nothing(tmp_path: Path) -> None:
+    steps = [_timed(tmp_path, "a", exit_code=3, sleep=0.0), _timed(tmp_path, "c", sleep=0.6), _timed(tmp_path, "d")]
+    assert _run(tmp_path, ["--jobs", "2"], steps=steps) == rar.EXIT_STEP_FAILED
+    st = _state(tmp_path)["steps"]
+    assert st["a"]["status"] == "failed" and st["c"]["status"] == "completed" and "d" not in st
+
+
+def test_resume_after_an_interrupted_parallel_session(tmp_path: Path) -> None:
+    steps = [_timed(tmp_path, "a"), _timed(tmp_path, "b"), _timed(tmp_path, "c", needs=("a",))]
+    assert _run(tmp_path, [], steps=steps) == 0  # serial session first: state as the serial orchestrator wrote it
+    st = _state(tmp_path)
+    st["steps"]["b"]["status"] = "running"  # a parallel session died with two steps running
+    st["steps"]["c"]["status"] = "running"
+    (tmp_path / "campaign" / "state.json").write_text(json.dumps(st), encoding="utf-8")
+    # --jobs and --thread-budget are scheduling only: no settings-mismatch refusal.
+    assert _run(tmp_path, ["--jobs", "2", "--thread-budget", "8"], steps=steps) == 0
+    st = _state(tmp_path)
+    assert st["steps"]["a"]["attempts"] == 1
+    for n in ("b", "c"):
+        assert st["steps"][n]["status"] == "completed" and st["steps"][n]["attempts"] == 2
+        assert st["steps"][n]["previous_attempts"][-1]["status"] == "interrupted"
+    assert not any(o["flag"] == "--allow-settings-change" for o in st["overrides"])
+
+
+def test_child_processes_get_utf8_stdio(tmp_path: Path) -> None:
+    env = rar.step_env(rar.Step("a", "p1", "a", raw_command=("x",)), rar.RunConfig(), online=False, repo_root=tmp_path, base={})
+    assert env["PYTHONUTF8"] == "1" and env["PYTHONIOENCODING"] == "utf-8"
+    assert "PYTHONUTF8" not in rar.RunConfig().locked_settings()
+    steps = [rar.Step("greek", "p1", "greek", raw_command=(sys.executable, "-c", "print('\\u03b1 \\u03b2 \\u0393')"))]
+    assert _run(tmp_path, [], steps=steps) == 0
+    log = Path(_state(tmp_path)["steps"]["greek"]["log_path"])
+    assert "α β Γ" in log.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
 # Persistence and the device helper
 # ---------------------------------------------------------------------------
 
