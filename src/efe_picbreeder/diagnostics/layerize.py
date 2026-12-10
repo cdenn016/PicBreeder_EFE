@@ -52,6 +52,7 @@ from efe_picbreeder.diagnostics.ufr_tests import (
     make_masked_target_edit,
     make_spatial_mask,
 )
+from efe_picbreeder.diagnostics.twin_parity import compute_image_r2
 from efe_picbreeder.diagnostics.weight_space import (
     compute_psnr,
     compute_sweep_metrics,
@@ -697,8 +698,13 @@ def _train_dense_cppn_fullbatch(
     eta_min_ratio: float = 0.02,
     polish_steps: int = 0,
 ) -> tuple[nn.Module, dict[str, Any]]:
-    """Shared full-batch Adam + cosine decay trainer with early stopping, restarts, and optional warm polish."""
+    """Shared full-batch Adam + cosine decay trainer with early stopping, restarts, and optional warm polish.
+
+    The info dict reports ``psnr`` and pixel ``r2`` of the returned model, both computed from the same
+    reconstruction, for the twin-parity rule in :mod:`efe_picbreeder.diagnostics.twin_parity`.
+    """
     best_psnr = -float("inf")
+    best_r2 = -float("inf")
     best_mse = float("inf")
     best_model: nn.Module | None = None
     best_history: list[float] = []
@@ -711,7 +717,7 @@ def _train_dense_cppn_fullbatch(
         phase_steps: int,
         phase_lr: float,
         phase_eta_ratio: float,
-    ) -> tuple[float, float, list[float], int]:
+    ) -> tuple[float, float, float, list[float], int]:
         params = list(model.parameters())
         optimizer = torch.optim.Adam(params, lr=phase_lr)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -755,15 +761,17 @@ def _train_dense_cppn_fullbatch(
             recon = model(render_size=render_size)
             mse = float(F.mse_loss(recon, target_img).item())
             psnr = compute_psnr(recon, target_img)
-        return psnr, mse, history, steps_run
+            r2 = compute_image_r2(recon, target_img)
+        return psnr, r2, mse, history, steps_run
 
     for restart in range(max(1, max_restarts)):
         restarts_used = restart + 1
         model: nn.Module = make_fresh_model(seed + restart * 997)
-        psnr, mse, history, steps_run = _run_opt_phase(model, steps, lr, eta_min_ratio)
+        psnr, r2, mse, history, steps_run = _run_opt_phase(model, steps, lr, eta_min_ratio)
 
         if psnr > best_psnr:
             best_psnr = psnr
+            best_r2 = r2
             best_mse = mse
             best_model = model
             best_history = history
@@ -774,7 +782,7 @@ def _train_dense_cppn_fullbatch(
 
     # Optional warm continuation polish on the best model if still below target_psnr
     if best_model is not None and polish_steps > 0 and best_psnr < target_psnr:
-        p_psnr, p_mse, p_hist, p_steps = _run_opt_phase(
+        p_psnr, p_r2, p_mse, p_hist, p_steps = _run_opt_phase(
             best_model,
             phase_steps=polish_steps,
             phase_lr=lr * 0.65,
@@ -784,11 +792,13 @@ def _train_dense_cppn_fullbatch(
         best_history = best_history + p_hist
         if p_psnr > best_psnr:
             best_psnr = p_psnr
+            best_r2 = p_r2
             best_mse = p_mse
 
     assert best_model is not None
     return best_model, {
         "psnr": float(best_psnr),
+        "r2": float(best_r2),
         "mse": float(best_mse),
         "steps_max": int(steps),
         "steps_run": int(best_steps_run),

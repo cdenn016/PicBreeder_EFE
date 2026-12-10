@@ -14,11 +14,21 @@ Diagnostics per seed & condition (frozen DINOv2-S/14 @ 112x112):
   - Dense-capacity masked fine-tuning catastrophic forgetting (Lehman & Stanley 2026;
     right-half ``warm_shift``, 150 Adam steps, ``lr=3e-3`` on identical parameter counts)
 
+Seeds: ``--seeds`` / ``--seed-preset`` (``efe_picbreeder.seeds``); default ``[42, 137, 256]``. Seed 42
+uses ``outputs/hero_run``; every other seed uses the run that ``scripts/run_ufr_forgetting.py`` writes,
+``outputs/ufr_forgetting/runs/full_rff_blr_hsv_seed{seed}``.
+
+Twin parity (stage 2 rule shared with Paper 2, thresholds in
+``efe_picbreeder.diagnostics.twin_parity``): each seed's hero has K = 2 required twins (the layerized
+SGD twin and the ReLU MLP). If either has R^2 < 0.99 or PSNR < 38 dB on the hero image, the seed is
+excluded from the novel-map and forgetting aggregates of every condition (so the conditions stay
+paired); symmetry and column-sweep aggregates use every seed. ``summary.json`` reports the excluded
+count and every twin's R^2 and PSNR under ``twin_parity``.
+
 Outputs in ``outputs/kumar_alignment/``:
   - ``summary.json``
-  - ``internal_feature_maps_seed42.png``
-  - ``column_sweeps_seed42.png``
-  - ``kumar_metrics_3seed.png``
+  - ``internal_feature_maps_seed{S}.png`` and ``column_sweeps_seed{S}.png`` (S = 42 if run, else the first seed)
+  - ``kumar_metrics_3seed.png`` (all requested seeds, despite the historical file name)
 """
 
 from __future__ import annotations
@@ -60,8 +70,15 @@ from efe_picbreeder.diagnostics.layerize import (
     train_layerized_sgd_twin,
     train_relu_sgd_twin,
 )
+from efe_picbreeder.diagnostics.twin_parity import (
+    compute_image_r2,
+    genome_parity_record,
+    parity_criterion,
+    summarize_parity,
+)
 from efe_picbreeder.diagnostics.weight_space import compute_psnr
 from efe_picbreeder.encoder.dinov2 import DINOv2Encoder
+from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds
 
 
 MATCHED_GENERATIONS = 150
@@ -71,7 +88,23 @@ HERO_CHECKPOINTS: dict[int, tuple[Path, str]] = {
     137: (ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137", MATCHED_CKPT_NAME),
     256: (ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256", MATCHED_CKPT_NAME),
 }
-SEEDS = [42, 137, 256]
+DEFAULT_SEEDS: list[int] = [42, 137, 256]
+# Seeds of the current run; ``main`` replaces the contents from ``--seeds`` / ``--seed-preset``.
+SEEDS: list[int] = list(DEFAULT_SEEDS)
+# Twins that must all reach parity for a seed's novel-map and forgetting values to be used.
+PARITY_REQUIRED_TWINS: tuple[str, ...] = ("layerized_sgd", "relu_mlp")
+# Aggregate keys restricted to parity seeds (novel maps and forgetting, as in Paper 2).
+PARITY_FILTERED_KEYS: frozenset[str] = frozenset(
+    {
+        "num_novel_maps",
+        "novel_map_fraction",
+        "num_novel_pca_maps",
+        "forget_held_out_mse",
+        "forget_held_out_psnr",
+        "forget_dinov2_cosine_drift",
+        "forget_in_mask_mse_final",
+    }
+)
 RENDER_SIZE = 112
 TRAIN_STEPS = 6000
 POLISH_STEPS = 4000
@@ -115,12 +148,19 @@ def _cppn_cfg_from_ckpt(ckpt: dict[str, Any]) -> CPPNConfig:
     return CPPNConfig(**{k: v for k, v in raw.items() if k in valid})
 
 
+def hero_checkpoint_location(seed: int) -> tuple[Path, str]:
+    """``(run_dir, ckpt_name)`` of a seed's hero: the table entry, else the ``run_ufr_forgetting`` run."""
+    if int(seed) in HERO_CHECKPOINTS:
+        return HERO_CHECKPOINTS[int(seed)]
+    return ROOT / "outputs" / "ufr_forgetting" / "runs" / f"full_rff_blr_hsv_seed{int(seed)}", MATCHED_CKPT_NAME
+
+
 def load_hero_checkpoint(
     seed: int,
     device: torch.device,
 ) -> tuple[Genome, CPPNRenderer, dict[str, Any]]:
     """Load the highest-scoring final-generation winner genome and renderer for a seed."""
-    run_dir, ckpt_name = HERO_CHECKPOINTS[seed]
+    run_dir, ckpt_name = hero_checkpoint_location(seed)
     ckpt_path = run_dir / "checkpoints" / ckpt_name
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Missing hero checkpoint for seed {seed}: {ckpt_path}")
@@ -384,6 +424,7 @@ def save_internal_feature_maps_figure(
     sgd_psnr: float,
     relu_psnr: float,
     save_path: Path,
+    seed: int = 42,
 ) -> None:
     """Create crisp 4-panel Kumar Fig. 5 / Fig. 21 / Fig. 24 internal representation comparison."""
     plt.rcParams.update({"font.family": "DejaVu Sans"})
@@ -391,8 +432,12 @@ def save_internal_feature_maps_figure(
     fig.patch.set_facecolor("white")
 
     fig.suptitle(
-        "Seed 42 Internal Representations (Kumar et al. 2025 Figs. 5, 21 & 24 Protocol): "
-        "Identical Dense MLP Architecture (12 Hidden Layers, 149 Slots, 2,066 Params)",
+        f"Seed {seed} Internal Representations (Kumar et al. 2025 Figs. 5, 21 & 24 Protocol): "
+        + (
+            "Identical Dense MLP Architecture (12 Hidden Layers, 149 Slots, 2,066 Params)"
+            if seed == 42
+            else "Identical Dense MLP Architecture"
+        ),
         fontsize=14.5,
         fontweight="bold",
         color="#111111",
@@ -499,6 +544,7 @@ def save_column_sweeps_figure(
     save_path: Path,
     num_rows: int = 4,
     frame_size: int = 128,
+    seed: int = 42,
 ) -> None:
     """Create Kumar Fig. 25 style side-by-side filmstrips of paired random-column sweeps."""
     plt.rcParams.update({"font.family": "DejaVu Sans"})
@@ -528,7 +574,7 @@ def save_column_sweeps_figure(
     fig.patch.set_facecolor("white")
 
     fig.suptitle(
-        f"Seed 42 Basis-Agnostic Layer-Column Weight Sweeps (Kumar et al. 2025 App. F Fig. 25): "
+        f"Seed {seed} Basis-Agnostic Layer-Column Weight Sweeps (Kumar et al. 2025 App. F Fig. 25): "
         f"Identical Paired (Layer l, Column j, Unit Vector u) Perturbations in δ ∈ [-{SWEEP_DELTA_MAX:.1f}, +{SWEEP_DELTA_MAX:.1f}]",
         fontsize=13.5,
         fontweight="bold",
@@ -614,11 +660,24 @@ def save_column_sweeps_figure(
 # ---------------------------------------------------------------------------
 
 
+_MARKER_CYCLE = ("o", "s", "^", "D", "v", "P", "X", "*", "<", ">", "h", "p")
+
+
+def _seed_marker(seed: int, idx: int) -> str:
+    """Marker of a seed: the historical ones for 42/137/256, a cycle otherwise."""
+    return {42: "o", 137: "s", 256: "^"}.get(int(seed), _MARKER_CYCLE[idx % len(_MARKER_CYCLE)])
+
+
 def save_metrics_3seed_figure(
     per_seed: dict[int, dict[str, Any]],
     save_path: Path,
+    parity_seeds: list[int] | None = None,
 ) -> None:
-    """Create crisp 2x4 3-seed mean ± std comparison bar chart across all 3 models."""
+    """Create crisp 2x4 seed mean ± std comparison bar chart across all 3 models.
+
+    Novel-map and forgetting panels use ``parity_seeds`` only (seeds whose twins met parity);
+    the other panels use every seed. ``None`` means every seed.
+    """
     plt.rcParams.update(
         {
             "font.family": "DejaVu Sans",
@@ -630,31 +689,42 @@ def save_metrics_3seed_figure(
     colors = ["#1b9e77", "#d95f02", "#7570b3"]
     labels = ["Layerized\nEFE Hero", "Layerized\nSGD Twin", "ReLU MLP\nControl"]
     cond_keys = ["layerized_efe", "layerized_sgd", "relu_mlp"]
-    seed_markers = {42: "o", 137: "s", 256: "^"}
+    par_seeds = list(SEEDS) if parity_seeds is None else [s for s in SEEDS if s in set(parity_seeds)]
 
     fig, axes = plt.subplots(2, 4, figsize=(19.2, 9.6), dpi=160)
     fig.patch.set_facecolor("white")
 
     fig.suptitle(
-        "Phase 8: Kumar et al. (2025) Exact Protocol Alignment — 3-Seed Mean ± Std (Seeds 42, 137, 256; Identical Dense MLP Capacity)",
+        f"Phase 8: Kumar et al. (2025) Exact Protocol Alignment — {len(SEEDS)}-Seed Mean ± Std "
+        f"(Seeds {', '.join(str(s) for s in SEEDS)}; Identical Dense MLP Capacity)",
         fontsize=14.0,
         fontweight="bold",
         color="#111111",
         y=0.968,
     )
 
-    def _vals(getter: Any) -> list[list[float]]:
-        return [[float(getter(per_seed[s], ck)) for s in SEEDS] for ck in cond_keys]
+    def _vals(getter: Any, filtered: bool = False) -> tuple[list[list[float]], list[int]]:
+        seeds_used = par_seeds if filtered else list(SEEDS)
+        return [[float(getter(per_seed[s], ck)) for s in seeds_used] for ck in cond_keys], seeds_used
 
     def _draw_panel(
         ax: plt.Axes,
-        vals_by_cond: list[list[float]],
+        vals_and_seeds: tuple[list[list[float]], list[int]],
         title: str,
         ylabel: str,
         fmt: str,
         ylim_top: float | None = None,
         note_first_bar: str | None = None,
     ) -> None:
+        vals_by_cond, panel_seeds = vals_and_seeds
+        if not panel_seeds:
+            ax.set_title(title, fontsize=9.8, fontweight="bold", pad=8, color="#111111")
+            ax.text(0.5, 0.5, "every seed excluded\n(twin parity)", ha="center", va="center", transform=ax.transAxes)
+            ax.set_xticks([])
+            ax.set_yticks([])
+            return
+        if len(panel_seeds) != len(SEEDS):
+            title = f"{title} [parity seeds: {len(panel_seeds)}/{len(SEEDS)}]"
         xs = np.arange(3, dtype=np.float64)
         means = [mean_std(v)["mean"] for v in vals_by_cond]
         stds = [mean_std(v)["std"] for v in vals_by_cond]
@@ -673,15 +743,15 @@ def save_metrics_3seed_figure(
         )
 
         # Overlay per-seed markers
-        offsets = [-0.11, 0.0, 0.11]
+        offsets = np.linspace(-0.11, 0.11, len(panel_seeds)) if len(panel_seeds) > 1 else np.zeros(1)
         for c_i, vals in enumerate(vals_by_cond):
-            for s_i, sd in enumerate(SEEDS):
+            for s_i, sd in enumerate(panel_seeds):
                 if note_first_bar is not None and c_i == 0:
                     continue
                 ax.scatter(
                     [xs[c_i] + offsets[s_i]],
                     [vals[s_i]],
-                    marker=seed_markers[sd],
+                    marker=_seed_marker(sd, SEEDS.index(sd)),
                     s=30,
                     color="white",
                     edgecolor="#111111",
@@ -728,11 +798,14 @@ def save_metrics_3seed_figure(
             )
 
     # Row 0: PSNR, Novel Latent Maps, Column Sweep Straightness, Column Sweep Jitter
-    psnr_vals = [
-        [0.0, 0.0, 0.0],  # EFE is exact oracle (diff < 1e-5, PSNR = inf)
-        [per_seed[s]["layerized_sgd"]["train_info"]["psnr"] for s in SEEDS],
-        [per_seed[s]["relu_mlp"]["train_info"]["psnr"] for s in SEEDS],
-    ]
+    psnr_vals = (
+        [
+            [0.0] * len(SEEDS),  # EFE is exact oracle (diff < 1e-5, PSNR = inf)
+            [per_seed[s]["layerized_sgd"]["train_info"]["psnr"] for s in SEEDS],
+            [per_seed[s]["relu_mlp"]["train_info"]["psnr"] for s in SEEDS],
+        ],
+        list(SEEDS),
+    )
     _draw_panel(
         axes[0, 0],
         psnr_vals,
@@ -744,7 +817,7 @@ def save_metrics_3seed_figure(
     )
     _draw_panel(
         axes[0, 1],
-        _vals(lambda d, ck: d[ck]["maps_pca"]["num_novel_maps"]),
+        _vals(lambda d, ck: d[ck]["maps_pca"]["num_novel_maps"], filtered=True),
         "(b) Novel Latent Feature Maps (↓)",
         "Unique Maps (|ρ| ≤ 0.98)",
         "{:.1f}",
@@ -783,14 +856,14 @@ def save_metrics_3seed_figure(
     )
     _draw_panel(
         axes[1, 2],
-        _vals(lambda d, ck: d[ck]["masked_forgetting"]["held_out_mse"]),
+        _vals(lambda d, ck: d[ck]["masked_forgetting"]["held_out_mse"], filtered=True),
         "(g) Dense Masked Forgetting MSE (↓)",
         "Held-Out Pixel MSE (~M)",
         "{:.4f}",
     )
     _draw_panel(
         axes[1, 3],
-        _vals(lambda d, ck: d[ck]["masked_forgetting"]["dinov2_cosine_drift"]),
+        _vals(lambda d, ck: d[ck]["masked_forgetting"]["dinov2_cosine_drift"], filtered=True),
         "(h) Dense Masked DINOv2 Drift (↓)",
         "1 - cos(z_after, z_0)",
         "{:.3f}",
@@ -799,9 +872,14 @@ def save_metrics_3seed_figure(
     fig.text(
         0.5,
         0.014,
-        "Seed markers overlaid on bars:   ● Seed 42 (N=33, D=13, 2,066 dense params)    "
-        "■ Seed 137 (N=24, D=15, 1,544 params)    ▲ Seed 256 (N=19, D=9, 725 params)   |   "
-        "Error bars = 3-seed mean ± std",
+        (
+            "Seed markers overlaid on bars:   ● Seed 42 (N=33, D=13, 2,066 dense params)    "
+            "■ Seed 137 (N=24, D=15, 1,544 params)    ▲ Seed 256 (N=19, D=9, 725 params)   |   "
+            "Error bars = 3-seed mean ± std"
+            if list(SEEDS) == DEFAULT_SEEDS
+            else f"One marker per seed ({len(SEEDS)} seeds)   |   Error bars = mean ± std over the seeds in each panel"
+        )
+        + "   |   Novel-map and forgetting panels: twin-parity seeds only",
         ha="center",
         fontsize=8.9,
         color="#444444",
@@ -818,7 +896,8 @@ def save_metrics_3seed_figure(
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """CLI of the Phase 8 run (``--seeds`` / ``--seed-preset`` select the hero seeds)."""
     parser = argparse.ArgumentParser(description="Phase 8 Kumar et al. (2025) Exact Protocol Alignment")
     parser.add_argument(
         "--reuse-models",
@@ -837,7 +916,22 @@ def main() -> None:
         default="auto",
         help="Compute device ('auto', 'cpu', 'cuda').",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=list(DEFAULT_SEEDS),
+        help="Hero seeds (default: 42 137 256). Non-table seeds read outputs/ufr_forgetting/runs/full_rff_blr_hsv_seed{seed}.",
+    )
+    add_seed_preset_argument(parser)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    SEEDS[:] = resolve_seeds(args.seeds, args.seed_preset, DEFAULT_SEEDS)
+    fig_seed = 42 if 42 in SEEDS else SEEDS[0]
 
     t_start = time.perf_counter()
     device = resolve_device(args.device)
@@ -891,7 +985,7 @@ def main() -> None:
     sweep_deltas = torch.linspace(-SWEEP_DELTA_MAX, SWEEP_DELTA_MAX, steps=SWEEP_STEPS)
 
     per_seed_results: dict[int, dict[str, Any]] = {}
-    seed42_bundle: dict[str, Any] = {}
+    seed42_bundle: dict[str, Any] = {}  # bundle of ``fig_seed`` (42 when it is run)
 
     for sd in SEEDS:
         print(f"\n================ SEED {sd} ================", flush=True)
@@ -926,6 +1020,20 @@ def main() -> None:
             relu_psnr_v = compute_psnr(relu_model(RENDER_SIZE), target_img)
             sgd_info["psnr"] = float(sgd_psnr_v)
             relu_info["psnr"] = float(relu_psnr_v)
+            # R^2 from the same reconstructions as the PSNR (cached infos predate R^2 logging).
+            sgd_info["r2"] = compute_image_r2(sgd_model(RENDER_SIZE), target_img)
+            relu_info["r2"] = compute_image_r2(relu_model(RENDER_SIZE), target_img)
+
+        twin_parity = genome_parity_record(
+            {"layerized_sgd": sgd_info, "relu_mlp": relu_info},
+            required_twins=list(PARITY_REQUIRED_TWINS),
+        )
+        print(
+            f"  [Parity] SGD R^2={sgd_info['r2']:.4f} PSNR={sgd_info['psnr']:.2f} | "
+            f"ReLU R^2={relu_info['r2']:.4f} PSNR={relu_info['psnr']:.2f} -> "
+            f"{'included' if twin_parity['genome_ok'] else 'EXCLUDED (' + ', '.join(twin_parity['failed_twins']) + ')'}",
+            flush=True,
+        )
 
         # Shared paired (layer_idx, col_idx, u) specs for exact basis-agnostic comparison
         paired_specs = sample_layer_column_specs(
@@ -940,7 +1048,7 @@ def main() -> None:
             ("relu_mlp", "ReLU MLP", relu_model, relu_info),
         ]
 
-        seed_entry: dict[str, Any] = {"meta": meta}
+        seed_entry: dict[str, Any] = {"meta": meta, "twin_parity": twin_parity}
         for cond_key, label, model, t_info in cond_models:
             t_c = time.perf_counter()
             maps_rep = extract_layer_maps_and_pca(model, renderer, render_size=RENDER_SIZE, corr_threshold=0.98)
@@ -991,7 +1099,7 @@ def main() -> None:
                 "masked_forgetting": fg_rep.to_dict(),
             }
 
-            if sd == 42:
+            if sd == fig_seed:
                 seed42_bundle[cond_key] = {
                     "model": model,
                     "maps_rep": maps_rep,
@@ -1002,7 +1110,15 @@ def main() -> None:
 
         per_seed_results[sd] = seed_entry
 
-    # Stage 3: Aggregate 3-seed statistics
+    # Stage 3: Aggregate statistics. Novel-map and forgetting keys use parity seeds only.
+    parity_seeds = [s for s in SEEDS if per_seed_results[s]["twin_parity"]["genome_ok"]]
+    parity_summary = summarize_parity([per_seed_results[s]["twin_parity"] for s in SEEDS])
+    parity_summary["required_twins"] = list(PARITY_REQUIRED_TWINS)
+    parity_summary["filtered_keys"] = sorted(PARITY_FILTERED_KEYS)
+    parity_summary["included_seeds"] = parity_seeds
+    parity_summary["excluded_seeds"] = [s for s in SEEDS if s not in parity_seeds]
+    parity_summary["per_seed"] = {str(s): per_seed_results[s]["twin_parity"] for s in SEEDS}
+
     def _agg_cond(ck: str) -> dict[str, dict[str, float]]:
         out: dict[str, dict[str, float]] = {
             "num_novel_maps": mean_std([per_seed_results[s][ck]["maps_pca"]["num_novel_maps"] for s in SEEDS]),
@@ -1027,9 +1143,15 @@ def main() -> None:
             "forget_dinov2_cosine_drift": mean_std([per_seed_results[s][ck]["masked_forgetting"]["dinov2_cosine_drift"] for s in SEEDS]),
             "forget_in_mask_mse_final": mean_std([per_seed_results[s][ck]["masked_forgetting"]["in_mask_mse_final"] for s in SEEDS]),
         }
+        for key in PARITY_FILTERED_KEYS:
+            group = "maps_pca" if key in ("num_novel_maps", "novel_map_fraction", "num_novel_pca_maps") else "masked_forgetting"
+            field = key if group == "maps_pca" else key[len("forget_"):]
+            out[key] = mean_std([per_seed_results[s][ck][group][field] for s in parity_seeds])
+            out[key]["n_seeds"] = len(parity_seeds)
         if ck != "layerized_efe":
             out["psnr"] = mean_std([per_seed_results[s][ck]["train_info"]["psnr"] for s in SEEDS])
             out["mse"] = mean_std([per_seed_results[s][ck]["train_info"]["mse"] for s in SEEDS])
+            out["r2"] = mean_std([per_seed_results[s][ck]["train_info"]["r2"] for s in SEEDS])
         return out
 
     aggregate = {
@@ -1046,7 +1168,8 @@ def main() -> None:
         relu_maps=seed42_bundle["relu_mlp"]["maps_rep"],
         sgd_psnr=seed42_bundle["layerized_sgd"]["psnr"],
         relu_psnr=seed42_bundle["relu_mlp"]["psnr"],
-        save_path=out_dir / "internal_feature_maps_seed42.png",
+        save_path=out_dir / f"internal_feature_maps_seed{fig_seed}.png",
+        seed=fig_seed,
     )
     save_column_sweeps_figure(
         efe_model=seed42_bundle["layerized_efe"]["model"],
@@ -1057,20 +1180,23 @@ def main() -> None:
         relu_rep=seed42_bundle["relu_mlp"]["col_rep"],
         sgd_psnr=seed42_bundle["layerized_sgd"]["psnr"],
         relu_psnr=seed42_bundle["relu_mlp"]["psnr"],
-        save_path=out_dir / "column_sweeps_seed42.png",
+        save_path=out_dir / f"column_sweeps_seed{fig_seed}.png",
+        seed=fig_seed,
     )
     save_metrics_3seed_figure(
         per_seed=per_seed_results,
         save_path=out_dir / "kumar_metrics_3seed.png",
+        parity_seeds=parity_seeds,
     )
 
     wall_s = time.perf_counter() - t_start
     summary = {
         "experiment": "phase8_kumar_2025_exact_protocol_alignment",
         "reference": "Kumar, Clune, Lehman & Stanley (2025, arXiv:2505.11581v2) Appendices B, C, E, F",
-        "seeds": SEEDS,
+        "seeds": list(SEEDS),
         "device": str(device),
         "encoder": "facebook/dinov2-small (cls)",
+        "twin_parity": {"criterion": parity_criterion(), **parity_summary},
         "protocol": {
             "render_size": RENDER_SIZE,
             "train_steps": TRAIN_STEPS,
@@ -1096,6 +1222,11 @@ def main() -> None:
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     print(f"\n[Done] Phase 8 complete in {wall_s:.1f}s -> {out_dir}", flush=True)
+    print(
+        f"[Parity] excluded {parity_summary['num_excluded']}/{parity_summary['num_genomes']} seeds "
+        f"{parity_summary['excluded_seeds']} from novel-map and forgetting aggregates",
+        flush=True,
+    )
     print("\n=== 3-SEED SUMMARY (Layerized EFE vs. Layerized SGD vs. ReLU MLP) ===", flush=True)
     print(
         f"  {'Metric':34s} | {'Layerized EFE':>18s} | {'Layerized SGD':>18s} | {'ReLU MLP':>18s}",

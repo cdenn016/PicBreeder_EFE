@@ -484,7 +484,13 @@ def test_twin_spread_and_seed_level_aggregation() -> None:
 
     def _rec(seed: int, shift: float) -> dict:
         spread = {m: twin_spread_summary(shift + rng.normal(), list(rng.normal(size=3))) for m in UFR_METRICS}
-        return {"seed": seed, "audit": {"twin_spread": spread}}
+        # Twins at parity (R^2 >= 0.99, PSNR >= 38 dB) so no genome is excluded here.
+        twins = [
+            {"twin_index": k, "dense_twin_r2": 0.999, "dense_twin_psnr": 45.0,
+             "sparse_twin_r2": 0.999, "sparse_twin_psnr": 45.0}
+            for k in range(3)
+        ]
+        return {"seed": seed, "audit": {"twin_spread": spread, "twins": twins}}
 
     recs = {
         "efe_rff_blr": [_rec(s, 1.0) for s in seeds for _ in range(2)],

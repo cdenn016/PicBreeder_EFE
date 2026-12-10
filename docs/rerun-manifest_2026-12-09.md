@@ -46,13 +46,15 @@ Artifacts written under the faulty memory are rebuilt before anything that reads
 
 ## Paper 3 (`ufr_adapter_grafting`)
 
-| Manuscript item | Script | Recorded | Estimate |
+The scripts now run the unified protocol of `docs/stage2-decisions_2026-12-09.md` (registered budgets, tuned baselines with learning-rate grids, CAA and SAE-clamping strength sweeps, the B1 dormancy 2 x 2 ablation). Estimates come from the implementing agents' pass counts and are rough: Suite A per-pass costs were inferred from old timings and are mutually inconsistent between the models.
+
+| Manuscript item | Script | Recorded | Estimate (early stopping; upper bound) |
 |---|---|---|---|
-| Suite A, Gemma-3-1B | `run_p3_suite_a_gemma3.py` | 1.18 h | 1.6 h |
-| Suite B1/B2, Gemma-3-1B (warm-starts from Suite A) | `run_p3_suite_b_gemma3.py` | 4.81 h | 6.6 h |
-| Suite A, Gemma-2-2B | `run_p3_suite_a_gemma2.py` | 0.96 h | 1.3 h |
-| Suite B1/B2, Gemma-2-2B | `run_p3_suite_b_gemma2.py` | 3.55 h | 4.8 h |
-| **Paper 3 total** | | | **about 14 h** |
+| Suite A, Gemma-3-1B | `run_p3_suite_a_gemma3.py` | 1.18 h | 5.1 h; 7.9 h |
+| Suite B1/B2, Gemma-3-1B (warm-starts from Suite A) | `run_p3_suite_b_gemma3.py` | 4.81 h | under 11 h |
+| Suite A, Gemma-2-2B | `run_p3_suite_a_gemma2.py` | 0.96 h | 4.0 h; 6.0 h |
+| Suite B1/B2, Gemma-2-2B | `run_p3_suite_b_gemma2.py` | 3.55 h | under 10.7 h |
+| **Paper 3 total** | | | **about 25 to 36 h** |
 
 ## Paper 4 (`p4_plasticity_frontier`)
 
@@ -66,13 +68,13 @@ Artifacts written under the faulty memory are rebuilt before anything that reads
 
 ## Total
 
-About 58 hours of sequential compute at 6 to 8 threads, before any stage 2 control arm. Running two scripts at once would shorten that only if each were held to about 4 threads, which roughly doubles each run's time, so the sequential order above is the plan.
+About 70 to 80 hours of sequential compute at 6 to 8 threads with the unified Paper 3 protocol, before the optional stage 2 controls listed below. Running two scripts at once would shorten that only if each were held to about 4 threads, which roughly doubles each run's time, so the sequential order above is the plan.
 
 ## Open before starting
 
 - The stage 2 controls are now implemented (all off by default; see the section below). Their compute is not included in the totals above.
 - Hugging Face model files in the local cache were written to disk while the memory was faulty. Their hashes can be checked against the Hub before the LLM runs.
-- Paper 3's Gemma-2 and Gemma-3 scripts still run different protocols (audit G12); re-running them as they are reproduces that.
+- Paper 3 Suite A is one shared protocol; Suite B shares every protocol choice but keeps two evaluation implementations, sequence lengths, training-seed offsets and T0 LoRA warm-start data that differ between the models. `GRAFTING_README.md` run commands still use removed flags.
 
 ## Stage 2 controls: switches and added cost
 

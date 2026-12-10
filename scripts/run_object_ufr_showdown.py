@@ -15,6 +15,14 @@ Models compared per object (3 x 3 = 9 dense models + 3 sparse-DAG EFE controls):
   3. ReLU-Only Dense-MLP SGD Control (matched depth & widths, Kaiming normal init,
      full-batch Adam MSE targeting >= 40 dB PSNR; Kumar App. E).
 
+Twin parity (stage 2 rule shared with Paper 2, thresholds in
+``efe_picbreeder.diagnostics.twin_parity``): each object has K = 2 required twins (the layerized SGD
+twin and the ReLU MLP). If either has R^2 < 0.99 or PSNR < 38 dB at 112 px (R^2 and PSNR from the same
+reconstruction), the object is excluded from the novel-map and forgetting aggregates of every
+condition, including the sparse-DAG EFE forgetting aggregate that is read against the dense ones;
+symmetry and column-sweep aggregates use every object. ``summary.json`` reports the excluded count
+and each twin's R^2 and PSNR under ``twin_parity``.
+
 Outputs in ``outputs/phase12_object_ufr/``:
   - ``models/{obj}_{layerized_sgd,relu_mlp}.pt``
   - ``object_internal_maps_showdown.png``  (Kumar Figs. 5/14/18/24 across eye, apple, mushroom)
@@ -62,6 +70,12 @@ from efe_picbreeder.diagnostics.layerize import (
     train_relu_sgd_twin,
 )
 from efe_picbreeder.diagnostics.ufr_tests import run_masked_finetuning_forgetting
+from efe_picbreeder.diagnostics.twin_parity import (
+    compute_image_r2,
+    genome_parity_record,
+    parity_criterion,
+    summarize_parity,
+)
 from efe_picbreeder.diagnostics.weight_space import compute_psnr
 from efe_picbreeder.encoder.dinov2 import DINOv2Encoder
 from efe_picbreeder.provenance import build_provenance, file_sha256, run_is_reusable, write_provenance
@@ -70,6 +84,20 @@ OBJECTS: tuple[str, ...] = ("eye", "apple", "mushroom")
 OBJECT_SEEDS: dict[str, int] = {"eye": 1201, "apple": 1202, "mushroom": 1203}
 BURSTS_DIR = ROOT / "outputs" / "phase11_exaptation" / "bursts"
 OUT_DIR = ROOT / "outputs" / "phase12_object_ufr"
+# Twins that must all reach parity for an object's novel-map and forgetting values to be used.
+PARITY_REQUIRED_TWINS: tuple[str, ...] = ("layerized_sgd", "relu_mlp")
+# Aggregate keys restricted to parity objects (novel maps and forgetting, as in Paper 2).
+PARITY_FILTERED_KEYS: frozenset[str] = frozenset(
+    {
+        "num_novel_maps",
+        "novel_map_fraction",
+        "num_novel_pca_maps",
+        "forget_held_out_mse",
+        "forget_held_out_psnr",
+        "forget_dinov2_cosine_drift",
+        "forget_in_mask_mse_final",
+    }
+)
 
 RENDER_SIZE = 112
 TRAIN_STEPS = 6500
@@ -1003,6 +1031,20 @@ def main() -> None:
             # Also check 256x256 continuous resolution generalization PSNR
             sgd_info["psnr_256"] = float(compute_psnr(sgd_model(256), target_256.unsqueeze(0)))
             relu_info["psnr_256"] = float(compute_psnr(relu_model(256), target_256.unsqueeze(0)))
+            # R^2 from the same 112 px reconstructions as the PSNR (cached infos predate R^2 logging).
+            sgd_info["r2"] = compute_image_r2(sgd_pred_112, target_112)
+            relu_info["r2"] = compute_image_r2(relu_pred_112, target_112)
+
+        twin_parity = genome_parity_record(
+            {"layerized_sgd": sgd_info, "relu_mlp": relu_info},
+            required_twins=list(PARITY_REQUIRED_TWINS),
+        )
+        print(
+            f"  [Parity] SGD R^2={sgd_info['r2']:.4f} PSNR={sgd_info['psnr']:.2f} | "
+            f"ReLU R^2={relu_info['r2']:.4f} PSNR={relu_info['psnr']:.2f} -> "
+            f"{'included' if twin_parity['genome_ok'] else 'EXCLUDED (' + ', '.join(twin_parity['failed_twins']) + ')'}",
+            flush=True,
+        )
 
         # Paired basis-agnostic column sweep specs
         paired_specs = sample_layer_column_specs(
@@ -1022,7 +1064,7 @@ def main() -> None:
             ("relu_mlp", "ReLU MLP", relu_model, relu_info),
         ]
 
-        obj_entry: dict[str, Any] = {"meta": meta}
+        obj_entry: dict[str, Any] = {"meta": meta, "twin_parity": twin_parity}
         obj_bundle: dict[str, Any] = {
             "meta": meta,
             "target_256_u8": tensor_to_uint8(target_256),
@@ -1112,7 +1154,15 @@ def main() -> None:
         per_object_results[obj_name] = obj_entry
         vis_bundles[obj_name] = obj_bundle
 
-    # Stage 3: Aggregate across the 3 recognizable objects
+    # Stage 3: Aggregate across the objects. Novel-map and forgetting keys use parity objects only.
+    parity_objects = [o for o in OBJECTS if per_object_results[o]["twin_parity"]["genome_ok"]]
+    parity_summary = summarize_parity([per_object_results[o]["twin_parity"] for o in OBJECTS])
+    parity_summary["required_twins"] = list(PARITY_REQUIRED_TWINS)
+    parity_summary["filtered_keys"] = sorted(PARITY_FILTERED_KEYS) + ["sparse_dag_efe_forgetting.*"]
+    parity_summary["included_objects"] = parity_objects
+    parity_summary["excluded_objects"] = [o for o in OBJECTS if o not in parity_objects]
+    parity_summary["per_object"] = {o: per_object_results[o]["twin_parity"] for o in OBJECTS}
+
     def _agg_cond(ck: str) -> dict[str, dict[str, float]]:
         out: dict[str, dict[str, float]] = {
             "num_novel_maps": mean_std([per_object_results[o][ck]["maps_pca"]["num_novel_maps"] for o in OBJECTS]),
@@ -1137,7 +1187,13 @@ def main() -> None:
             "forget_dinov2_cosine_drift": mean_std([per_object_results[o][ck]["masked_forgetting"]["dinov2_cosine_drift"] for o in OBJECTS]),
             "forget_in_mask_mse_final": mean_std([per_object_results[o][ck]["masked_forgetting"]["in_mask_mse_final"] for o in OBJECTS]),
         }
+        for key in PARITY_FILTERED_KEYS:
+            group = "maps_pca" if key in ("num_novel_maps", "novel_map_fraction", "num_novel_pca_maps") else "masked_forgetting"
+            field = key if group == "maps_pca" else key[len("forget_"):]
+            out[key] = mean_std([per_object_results[o][ck][group][field] for o in parity_objects])
+            out[key]["n_objects"] = len(parity_objects)
         if ck != "layerized_efe":
+            out["r2"] = mean_std([per_object_results[o][ck]["train_info"]["r2"] for o in OBJECTS])
             out["psnr"] = mean_std([per_object_results[o][ck]["train_info"]["psnr"] for o in OBJECTS])
             out["psnr_256"] = mean_std([per_object_results[o][ck]["train_info"]["psnr_256"] for o in OBJECTS])
             out["mse"] = mean_std([per_object_results[o][ck]["train_info"]["mse"] for o in OBJECTS])
@@ -1148,10 +1204,11 @@ def main() -> None:
         "layerized_sgd": _agg_cond("layerized_sgd"),
         "relu_mlp": _agg_cond("relu_mlp"),
         "sparse_dag_efe_forgetting": {
-            "forget_held_out_mse": mean_std([per_object_results[o]["sparse_dag_efe_forgetting"]["held_out_mse"] for o in OBJECTS]),
-            "forget_held_out_psnr": mean_std([per_object_results[o]["sparse_dag_efe_forgetting"]["held_out_psnr"] for o in OBJECTS]),
-            "forget_dinov2_cosine_drift": mean_std([per_object_results[o]["sparse_dag_efe_forgetting"]["dinov2_cosine_drift"] for o in OBJECTS]),
-            "forget_in_mask_mse_final": mean_std([per_object_results[o]["sparse_dag_efe_forgetting"]["in_mask_mse_final"] for o in OBJECTS]),
+            "forget_held_out_mse": mean_std([per_object_results[o]["sparse_dag_efe_forgetting"]["held_out_mse"] for o in parity_objects]),
+            "forget_held_out_psnr": mean_std([per_object_results[o]["sparse_dag_efe_forgetting"]["held_out_psnr"] for o in parity_objects]),
+            "forget_dinov2_cosine_drift": mean_std([per_object_results[o]["sparse_dag_efe_forgetting"]["dinov2_cosine_drift"] for o in parity_objects]),
+            "forget_in_mask_mse_final": mean_std([per_object_results[o]["sparse_dag_efe_forgetting"]["in_mask_mse_final"] for o in parity_objects]),
+            "n_objects": len(parity_objects),
         },
     }
 
@@ -1177,6 +1234,7 @@ def main() -> None:
         "reference": "Kumar, Clune, Lehman & Stanley (2025, arXiv:2505.11581v2) Appendices B, C, E, F + Lehman & Stanley (2026)",
         "objects": list(OBJECTS),
         "device": str(device),
+        "twin_parity": {"criterion": parity_criterion(), **parity_summary},
         "encoder": "facebook/dinov2-small (cls)",
         "protocol": {
             "render_size": RENDER_SIZE,
@@ -1208,6 +1266,11 @@ def main() -> None:
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     print(f"\n[Done] Phase 12A complete in {wall_s:.1f}s -> {OUT_DIR}", flush=True)
+    print(
+        f"[Parity] excluded {parity_summary['num_excluded']}/{parity_summary['num_genomes']} objects "
+        f"{parity_summary['excluded_objects']} from novel-map and forgetting aggregates",
+        flush=True,
+    )
     print("\n=== 3-OBJECT AGGREGATE SUMMARY (eye, apple, mushroom) ===", flush=True)
     print(
         f"  {'Metric':34s} | {'Layerized EFE':>18s} | {'Layerized SGD':>18s} | {'ReLU MLP':>18s}",
