@@ -28,6 +28,13 @@ Outputs in ``--output-dir`` (default ``outputs/factorial_ufr``):
   - ``summary.json``: per-cell metrics, filter counts, every pre-registered test and its verdict;
   - ``report.md``: a short report written from ``summary.json``.
 
+Amendment 1 (fit feasibility). Fixed-target NEAT runs ``--neat-generations`` (2,000) generations with
+scheduled growth; ``--resolution`` (112, or the 32-pixel fallback) sets the render size of targets, fits
+and metrics. ``--pilot`` runs only the fixed-target cells, computes no factoredness metric, and writes
+``pilot.json`` with the kept networks' PSNR and R^2 and the bar B with its verdict (``use_bar``,
+``fallback_32px``, ``not_comparable``). A registered run needs ``--pilot-json`` (bar and resolution from the
+pilot; refused unless the verdict is ``use_bar``) or an explicit ``--fit-bar-db``; the filter is PSNR >= B.
+
 ``--budget-scale`` multiplies generations and Adam steps for smoke runs only; it is recorded in the
 summary, and the report marks a run with a scale other than 1 as not a result of the design.
 """
@@ -88,18 +95,92 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resume", action="store_true", help="Reuse units whose stored fingerprint matches.")
     parser.add_argument("--h4-root", type=str, default=str(ROOT),
                         help="Checkout whose outputs/ holds the H4 source summaries.")
+    parser.add_argument("--neat-generations", type=int, default=fu.FactorialBudget().neat_generations,
+                        help="Generations of the fixed-target NEAT cells (Amendment 1: 2000).")
+    parser.add_argument("--resolution", type=int, default=None,
+                        help="Render size of targets, fits and metrics (112; 32 is the Amendment 1 fallback). "
+                             "Default: the pilot's resolution with --pilot-json, else 112.")
+    parser.add_argument("--pilot", action="store_true",
+                        help="Fit-only pilot (Amendment 1): fixed-target cells only, no factoredness metric; "
+                             "writes pilot.json with the bar B and the verdict.")
+    parser.add_argument("--pilot-json", type=str, default=None,
+                        help="pilot.json whose bar B sets the fit filter of the registered run.")
+    parser.add_argument("--fit-bar-db", type=float, default=None,
+                        help="Fit-filter bar in dB (PSNR >= bar); the registered run needs this or --pilot-json.")
     return parser
 
 
-def load_targets(seeds: list[int], targets_runs_dir: Path, hero42: Path) -> dict[int, dict[str, Any]]:
-    """Target genome, renderer, image and topology per image seed."""
+def resolve_fit_bar(pilot_json: str | None, fit_bar_db: float | None, resolution: int | None) -> tuple[float, int, dict[str, Any]]:
+    """``(bar_db, resolution, record)`` of a registered run; refuses without a bar or with an unusable pilot."""
+    if (pilot_json is None) == (fit_bar_db is None):
+        raise SystemExit("REFUSED: give exactly one of --pilot-json and --fit-bar-db (Amendment 1: the fit bar "
+                         "comes from the pilot; there is no default bar)")
+    if fit_bar_db is not None:
+        return float(fit_bar_db), int(resolution or 112), {"source": "--fit-bar-db", "bar_db": float(fit_bar_db)}
+    path = _resolve(pilot_json)  # type: ignore[arg-type]
+    if not path.exists():
+        raise SystemExit(f"REFUSED: pilot result {path} not found; run the pilot first "
+                         "(scripts/run_factorial_ufr.py --pilot ..., Amendment 1)")
+    pilot = json.loads(path.read_text(encoding="utf-8"))
+    rule = pilot["bar_rule"]
+    if rule["verdict"] != "use_bar":
+        raise SystemExit(f"REFUSED: pilot verdict {rule['verdict']!r} (B = {rule['bar_db']} dB at "
+                         f"{rule['resolution']} px): " + ("rerun the pilot with --resolution 32" if
+                         rule["verdict"] == "fallback_32px" else "the factorial is not comparable; H1-H3 are not tested"))
+    res = int(rule["resolution"])
+    if resolution is not None and int(resolution) != res:
+        raise SystemExit(f"REFUSED: --resolution {resolution} differs from the pilot's {res} px")
+    return float(rule["bar_db"]), res, {"source": str(path), **rule}
+
+
+def run_pilot(cells: list[fu.CellSpec], targets: dict[int, dict[str, Any]], budget: fu.FactorialBudget,
+              coeffs: fu.CostCoefficients, out_dir: Path, *, resolution: int, workers: int, threads: int,
+              resume: bool, commit: str) -> dict[str, Any]:
+    """Amendment 1 fit-only pilot: train the fixed-target cells, keep the best of three, apply the bar rule.
+
+    Computes no factoredness metric. Writes ``pilot.json`` (and ``pilot_<resolution>px.json``).
+    """
+    fixed = [c for c in cells if c.objective == "fixed_target"]
+    train = training_units(fixed, targets, budget, coeffs, out_dir)
+    to_run, reused = fu.pending_units(train, resume=resume, commit=commit)
+    print(f"[pilot] {len(to_run)} units to run, {len(reused)} reused", flush=True)
+    run_units(to_run, workers, threads, "pilot")
+    per_cell: dict[str, dict[str, Any]] = {}
+    kept_psnr: dict[str, dict[str, float]] = {}
+    for c in fixed:
+        per_cell[c.name], kept_psnr[c.name] = {}, {}
+        for s in targets:
+            reps = [fu.read_unit_result(fu.unit_path(out_dir, c.name, s, r)) for r in range(fu.unit_reps(c, budget))]
+            if any(r is None for r in reps):
+                raise RuntimeError(f"missing pilot unit {c.name} image {s}")
+            best = fu.select_best_rep(reps)  # type: ignore[arg-type]
+            per_cell[c.name][str(s)] = {
+                "kept_rep": int(best["rep"]), "psnr": best["info"].get("psnr"), "r2": best["info"].get("r2"),
+                "rep_psnr": [r["info"].get("psnr") for r in reps], "rep_r2": [r["info"].get("r2") for r in reps],  # type: ignore[index]
+                "num_hidden_nodes": best["info"].get("num_hidden_nodes")}
+            kept_psnr[c.name][str(s)] = float(best["info"].get("psnr") or float("nan"))
+    rule = fu.pilot_bar_rule(kept_psnr, resolution)
+    pilot = {"experiment": "factorial_ufr_fit_pilot (Amendment 1)", "preregistration": PREREG,
+             "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"), "git_commit": commit,
+             "seeds": sorted(targets), "resolution": resolution, "budget": budget.to_dict(),
+             "cost_coefficients": coeffs.to_dict(), "per_cell": per_cell, "bar_rule": rule,
+             "factoredness_metrics": "none (fit-only pilot)",
+             "units": {"run": len(to_run), "reused": len(reused)}, "unit_wall_times": unit_walls(out_dir)}
+    fu.write_json_atomic(out_dir / "pilot.json", pilot)
+    fu.write_json_atomic(out_dir / f"pilot_{resolution}px.json", pilot)
+    print(f"[pilot] B = {rule['bar_db']} dB (limiting cell {rule['limiting_cell']}) -> {rule['verdict']}", flush=True)
+    return pilot
+
+
+def load_targets(seeds: list[int], targets_runs_dir: Path, hero42: Path, resolution: int = 112) -> dict[int, dict[str, Any]]:
+    """Target genome, renderer, topology and render size (``resolution``, used for targets, fits and metrics)."""
     out: dict[int, dict[str, Any]] = {}
     for s in seeds:
         run_dir = hero42 if s == 42 else targets_runs_dir / f"full_rff_blr_hsv_seed{s}"
         genome, renderer, meta = fu.load_lineage_winner(run_dir, TARGET_CKPT, "cpu")
         template = fu.enabled_subgraph(genome)
         out[s] = {"genome": genome, "renderer": renderer, "meta": meta, "template": template,
-                  "render_size": int(renderer.cfg.render_size), "cppn": dataclasses.asdict(renderer.cfg),
+                  "render_size": int(resolution), "cppn": dataclasses.asdict(renderer.cfg),
                   "genome_hash": config_hash(genome.to_dict())}
         print(f"[target] seed {s}: genome {meta['genome_id']} from {run_dir}, hidden {len(template.hidden_ids())}, "
               f"edges {template.num_enabled_conns}", flush=True)
@@ -196,7 +277,8 @@ def metric_units(cells: list[fu.CellSpec], targets: dict[int, dict[str, Any]], b
     return units
 
 
-def collect_records(cells: list[fu.CellSpec], seeds: list[int], out_dir: Path) -> dict[str, dict[str, Any]]:
+def collect_records(cells: list[fu.CellSpec], seeds: list[int], out_dir: Path,
+                    bar_db: float | None = None) -> dict[str, dict[str, Any]]:
     records: dict[str, dict[str, Any]] = {}
     for cell in cells:
         records[cell.name] = {}
@@ -205,7 +287,7 @@ def collect_records(cells: list[fu.CellSpec], seeds: list[int], out_dir: Path) -
             if res is None:
                 raise RuntimeError(f"missing run record {cell.name} image {s}")
             m = res["metrics"]
-            ok = fu.passes_fit_filter(m.get("psnr"), m.get("r2")) if cell.fit_filter_applies else True
+            ok = fu.passes_fit_filter(m.get("psnr"), m.get("r2"), bar_db) if cell.fit_filter_applies else True
             records[cell.name][str(s)] = {"fit_ok": bool(ok), "metrics": m}
     return records
 
@@ -248,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     preset = args.seed_preset if (args.seed_preset or args.seeds) else DEFAULT_PRESET
     seeds = resolve_seeds(args.seeds, preset, load_seed_presets()[DEFAULT_PRESET])
     cells = [c for c in fu.CELLS if args.cells is None or c.name in set(args.cells)]
-    budget = fu.FactorialBudget().scaled(args.budget_scale)
+    budget = fu.FactorialBudget(neat_generations=int(args.neat_generations)).scaled(args.budget_scale)
     coeffs = fu.CostCoefficients()
     out_dir = _resolve(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -258,7 +340,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[factorial] seeds {seeds}, cells {[c.name for c in cells]}, budget scale {args.budget_scale}, "
           f"commit {commit[:10]}, output {out_dir}", flush=True)
 
-    targets = load_targets(seeds, _resolve(args.targets_runs_dir), _resolve(args.hero42_run_dir))
+    if args.pilot:
+        resolution = int(args.resolution or 112)
+        targets = load_targets(seeds, _resolve(args.targets_runs_dir), _resolve(args.hero42_run_dir), resolution)
+        run_pilot(cells, targets, budget, coeffs, out_dir, resolution=resolution, workers=args.workers,
+                  threads=args.threads_per_worker, resume=args.resume, commit=commit)
+        return 0
+    bar_db, resolution, bar_record = resolve_fit_bar(args.pilot_json, args.fit_bar_db, args.resolution)
+    print(f"[factorial] fit filter PSNR >= {bar_db} dB at {resolution} px ({bar_record['source']})", flush=True)
+    targets = load_targets(seeds, _resolve(args.targets_runs_dir), _resolve(args.hero42_run_dir), resolution)
 
     train = training_units(cells, targets, budget, coeffs, out_dir)
     to_run, reused = fu.pending_units(train, resume=args.resume, commit=commit)
@@ -270,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[factorial] metric units: {len(m_run)} to run, {len(m_reused)} reused", flush=True)
     run_units(m_run, args.workers, args.threads_per_worker, "metrics")
 
-    records = collect_records(cells, seeds, out_dir)
+    records = collect_records(cells, seeds, out_dir, bar_db)
     h4 = h4_block(Path(args.h4_root))
     analysis = fu.analyze_all(records, h4=h4)
     summary = {
@@ -286,7 +376,8 @@ def main(argv: list[str] | None = None) -> int:
         "budget": budget.to_dict(),
         "cost_coefficients": coeffs.to_dict(),
         "metric_protocol": fu.METRIC_PROTOCOL,
-        "fit_filter": {"r2_min": fu.R2_MIN, "psnr_min": fu.PSNR_MIN,
+        "resolution": resolution,
+        "fit_filter": {"psnr_min_db": bar_db, "r2": "reported, not filtered (Amendment 1)", "bar": bar_record,
                        "not_comparable_rule": "more than half of a cell's networks excluded"},
         "margins": {"novel_map_fraction": fu.NMF_MARGIN, "pca_symmetry_energy_relative_to_neat_mean": fu.PCA_MARGIN_REL},
         "reference_neat_cell": fu.REFERENCE_NEAT_CELL,

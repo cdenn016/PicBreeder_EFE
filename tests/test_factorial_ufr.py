@@ -65,9 +65,9 @@ def test_cells_cover_the_registered_design() -> None:
     assert len(fu.SGD_CELLS) == 4
     assert fu.unit_kind(fu.CELLS_BY_NAME[fu.OPEN_NOCOST_CELL]) == "hero"
     b = fu.FactorialBudget()
-    assert (b.generations, b.pop_size, b.sgd_steps, b.sgd_inits, b.neat_seeds) == (150, 48, 6000, 3, 3)
+    assert (b.generations, b.neat_generations, b.pop_size, b.sgd_steps, b.sgd_inits, b.neat_seeds) == (150, 2000, 48, 6000, 3, 3)
     s = b.scaled(0.02)
-    assert (s.generations, s.sgd_steps, s.pop_size) == (3, 120, 48)
+    assert (s.generations, s.neat_generations, s.sgd_steps, s.pop_size) == (3, 40, 120, 48)
     assert b.scaled(1.0) is b
 
 
@@ -107,7 +107,7 @@ def test_sgd_growth_insertion_is_function_preserving() -> None:
         assert torch.equal(before, after), nid
         # The new node's outgoing edges exist (unmasked) and are zero right after insertion.
         out_idx = [i for i, c in enumerate(model.enabled_conns) if c.in_id == nid]
-        assert all(float(model.edge_weights[i]) == 0.0 for i in out_idx)
+        assert all(float(model.edge_weights[i].detach()) == 0.0 for i in out_idx)
     assert model.fully_grown
     exported = model.to_genome(template)
     with torch.no_grad():
@@ -153,15 +153,93 @@ def test_growth_off_neat_never_changes_topology() -> None:
     assert fu.topology_signature(best) == sig and info["generations"] == 4
 
 
-def test_growth_on_neat_is_capped_at_the_target_node_count() -> None:
-    renderer, g = _tiny(seed=13)
+def test_scheduled_neat_growth_ends_at_the_target_hidden_count() -> None:
+    assert fu.neat_growth_generations(3, 12) == [3, 6, 9]
+    assert fu.neat_growth_generations(3, 2000) == [500, 1000, 1500]
+    assert fu.neat_growth_generations(4, 2) == [0, 1, 1, 1]  # clamped to the last generation
+    renderer, g = _tiny(seed=13, mutations=8)
     template = fu.enabled_subgraph(g)
+    h = len(template.hidden_ids())
+    assert h >= 3
+    gens = 4 * (h + 1)
     target = _target(renderer, g)
     best, info = fu.run_neat_fixed_target(target, template, renderer, NEATConfig(add_node_rate=0.9),
                                           SelectionConfig(num_parents=4), growth=True, edge_cost=1e-3,
-                                          generations=5, pop_size=10, num_parents=4, seed=2)
-    assert best.num_nodes <= info["max_nodes"] == max(template.num_nodes, 4 + 3 + 2)
+                                          generations=gens, pop_size=10, num_parents=4, seed=2)
+    schedule = fu.neat_growth_generations(h, gens)
+    assert info["insertion_generations"] == schedule == [4 * k for k in range(1, h + 1)]
+    assert len(best.hidden_ids()) == info["num_hidden_nodes"] == info["target_hidden_nodes"] == h
+    # Every genome holds exactly the scheduled count in every generation: k nodes from generation t_k on.
+    trace = info["hidden_count_trace"]
+    assert trace[0] == [0, 0, 0]
+    assert [t[0] for t in trace[1:]] == schedule
+    for k, (gen, lo, hi) in enumerate(trace[1:], 1):
+        assert lo == hi == k, (gen, lo, hi)
     assert info["objective"] == pytest.approx(info["mse"] + 1e-3 * best.num_enabled_conns)
+
+
+def test_fit_bar_filter_and_pilot_rule() -> None:
+    assert fu.passes_fit_filter(31.0, 0.5, bar_db=31.0) and not fu.passes_fit_filter(30.99, 1.0, bar_db=31.0)
+    assert not fu.passes_fit_filter(None, 1.0, bar_db=30.0)
+    cells = {"a": {"137": 33.7, "256": 35.2}, "b": {"137": 31.9, "256": 40.0}}  # medians 34.45, 35.95
+    r = fu.pilot_bar_rule(cells, 112)
+    assert (r["bar_db"], r["verdict"], r["limiting_cell"]) == (34.0, "use_bar", "a")
+    assert fu.pilot_bar_rule({"a": {"1": 45.0, "2": 41.0}}, 112)["bar_db"] == 38.0  # capped at 38
+    low = {"a": {"1": 20.3, "2": 25.0}, "b": {"1": 33.0, "2": 34.0}}
+    assert fu.pilot_bar_rule(low, 112)["verdict"] == "fallback_32px"
+    assert fu.pilot_bar_rule(low, 32)["verdict"] == "not_comparable"
+    assert fu.pilot_bar_rule({"a": {"1": 29.5, "2": 30.6}}, 32)["bar_db"] == 30.0  # median 30.05 -> 30, kept
+
+
+def _load_script() -> Any:
+    import importlib.util
+
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location("_factorial_script", root / "scripts" / "run_factorial_ufr.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_pilot_computes_no_factoredness_metric(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = _load_script()
+
+    def _forbidden(*a: Any, **k: Any) -> Any:
+        raise AssertionError("the pilot must not compute factoredness metrics")
+
+    monkeypatch.setattr(fu, "network_metrics", _forbidden)
+    renderer, g = _tiny(seed=19)
+    template = fu.enabled_subgraph(g)
+    targets = {256: {"genome": g, "renderer": renderer, "meta": {}, "template": template, "render_size": SIZE,
+                     "cppn": {"render_size": SIZE, "color_mode": "hsv"}, "genome_hash": "x"}}
+    budget = fu.FactorialBudget(neat_generations=3, pop_size=8, num_parents=4, sgd_steps=12, neat_seeds=2, sgd_inits=2)
+    cells = [fu.CELLS_BY_NAME[n] for n in ("neat_fixed_growth_nocost", "sgd_static_cost", fu.OPEN_NOCOST_CELL)]
+    pilot = script.run_pilot(cells, targets, budget, fu.CostCoefficients(), tmp_path, resolution=SIZE, workers=1,
+                             threads=2, resume=False, commit="c")
+    on_disk = json.loads((tmp_path / "pilot.json").read_text(encoding="utf-8"))
+    assert (tmp_path / f"pilot_{SIZE}px.json").exists() and not (tmp_path / "runs").exists()
+    assert set(on_disk["per_cell"]) == {"neat_fixed_growth_nocost", "sgd_static_cost"}  # open-ended cell skipped
+    for per in on_disk["per_cell"].values():
+        rec = per["256"]
+        assert set(rec) >= {"psnr", "r2", "kept_rep", "rep_psnr"} and len(rec["rep_psnr"]) == 2
+        assert "novel_map_fraction" not in rec
+    assert pilot["bar_rule"]["verdict"] in ("use_bar", "fallback_32px")
+    with pytest.raises(SystemExit, match="exactly one"):
+        script.resolve_fit_bar(None, None, None)
+    for verdict, bar, res in (("use_bar", 34.0, 112), ("fallback_32px", 25.0, 112), ("not_comparable", 22.0, 32)):
+        pj = tmp_path / f"{verdict}.json"
+        pj.write_text(json.dumps({"bar_rule": {"verdict": verdict, "bar_db": bar, "resolution": res}}), encoding="utf-8")
+        if verdict == "use_bar":
+            assert script.resolve_fit_bar(str(pj), None, None)[:2] == (34.0, 112)
+            with pytest.raises(SystemExit, match="differs"):
+                script.resolve_fit_bar(str(pj), None, 32)
+        else:
+            with pytest.raises(SystemExit, match="REFUSED"):
+                script.resolve_fit_bar(str(pj), None, None)
+    with pytest.raises(SystemExit, match="exactly one"):
+        script.resolve_fit_bar(str(tmp_path / "use_bar.json"), 30.0, None)
+    assert script.resolve_fit_bar(None, 33.0, None)[:2] == (33.0, 112)
 
 
 def test_connection_cost_changes_fitness_by_coefficient_times_edges() -> None:

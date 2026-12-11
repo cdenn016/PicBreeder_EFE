@@ -90,15 +90,15 @@ EXIT_STEP_FAILED = 1
 EXIT_PROVENANCE = 3
 EXIT_INTERRUPTED = 130
 POLL_S = 0.5  # how often the scheduler polls its running steps
-# Wall-time estimate of p1x_factorial_ufr, from single-process measurements at 4 threads on the seed-256 hero
-# (18 hidden nodes, 59 edges) on 2026-12-11: see the note.
-FACTORIAL_ESTIMATE_H = 3.5
-FACTORIAL_ESTIMATE_UPPER_H = 5.0
+# Wall-time estimate of p1x_factorial_ufr under Amendment 1 (2,000-generation fixed-target NEAT), from
+# single-process measurements at 4 threads on the seed-256 hero (18 hidden nodes, 59 edges): see the note.
+FACTORIAL_ESTIMATE_H = 5.0
+FACTORIAL_ESTIMATE_UPPER_H = 7.0
 FACTORIAL_ESTIMATE_NOTE = (
-    "estimate: 369 s per 6,000-step SGD fit and 10 s per 150x48 NEAT fixed-target run measured; about 390 s per "
-    "growth fit, 20 s per growth-off NEAT run, 130 s per open-ended run and 10 s per metric evaluation from the "
-    "budget-scaled smoke run; 120 SGD fits, 120 NEAT runs, 10 open-ended runs and 100 metric evaluations make "
-    "13.8 worker-hours, 3.5 h on 4 workers; the upper bound allows 40% for contention and larger heroes"
+    "estimate: 369 s per 6,000-step SGD fit measured, 136 s per 2,000-generation growth NEAT run (10 s measured per "
+    "150 generations, scaled), 267 s per growth-off NEAT run, 130 s per open-ended run and 10 s per metric "
+    "evaluation from the smoke run; 120 SGD fits, 120 NEAT runs, 10 open-ended runs and 100 metric evaluations make "
+    "20.0 worker-hours, 5.0 h on 4 workers; the upper bound allows 40% for contention and larger heroes"
 )
 
 P1 = "scripts"
@@ -312,13 +312,16 @@ def default_steps() -> list[Step]:
              f"{P1}/run_factorial_ufr.py",
              ("--targets-runs-dir", "outputs/ufr_forgetting_10seed/runs", "--hero42-run-dir", "outputs/hero_run",
               "--seed-preset", "dev5_plus_fresh5", "--output-dir", "outputs/factorial_ufr",
+              "--pilot-json", "outputs/factorial_ufr_pilot/pilot.json",
               "--workers", "4", "--threads-per-worker", "4"),
              needs=("p1_hero_run", "p1_ufr_forgetting", "p1_kumar"), outputs=("outputs/factorial_ufr",),
              estimate_h=FACTORIAL_ESTIMATE_H, estimate_upper_h=FACTORIAL_ESTIMATE_UPPER_H, resume_args=("--resume",),
              required_seed_preset="dev5_plus_fresh5",
              notes="targets are the ten-seed heroes of outputs/ufr_forgetting_10seed (docs/prereg-factored-"
                    "representation-factorial_2026-12-11.md); H4 reads kumar_alignment_10seed, kumar_alignment and "
-                   "phase12_object_ufr when present; 4 worker processes x 4 threads; " + FACTORIAL_ESTIMATE_NOTE),
+                   "phase12_object_ufr when present; the fit-only pilot (Amendment 1) must have been run into "
+                   "outputs/factorial_ufr_pilot with verdict use_bar, or the script refuses; 4 worker processes x 4 "
+                   "threads; " + FACTORIAL_ESTIMATE_NOTE),
         # Paper 2 (CPU-only).
         Step("p2_phase1", "p2", "Track 1 (Table 1)", f"{LLM}/run_phase1_track1_ufr.py", ("--force-extract",),
              outputs=(f"{LLM_OUT}/phase1_track1",), estimate_h=0.65, seed_mode="config10",

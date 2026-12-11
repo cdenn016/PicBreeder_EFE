@@ -161,9 +161,14 @@ FIT_GAP_REFERENCE_DB = 100.0  # PSNR of an exact fit under compute_image_psnr (M
 
 @dataclass(frozen=True)
 class FactorialBudget:
-    """Matched budgets of the pre-registration (hero runs and the Kumar twin schedule)."""
+    """Budgets of the pre-registration as amended (Amendment 1).
+
+    ``generations`` is the open-ended EFE budget (the 150-generation hero runs); ``neat_generations``
+    is the fixed-target NEAT budget (2,000 generations under Amendment 1).
+    """
 
     generations: int = 150
+    neat_generations: int = 2000
     pop_size: int = 48
     num_parents: int = 12
     neat_seeds: int = 3
@@ -185,6 +190,7 @@ class FactorialBudget:
         return dataclasses.replace(
             self,
             generations=max(2, int(round(self.generations * s))),
+            neat_generations=max(2, int(round(self.neat_generations * s))),
             sgd_steps=max(20, int(round(self.sgd_steps * s))),
         )
 
@@ -316,6 +322,46 @@ def fit_quality(genome: Genome, renderer: CPPNRenderer, target: torch.Tensor) ->
 # ---------------------------------------------------------------------------
 
 
+def neat_growth_generations(num_hidden: int, generations: int) -> list[int]:
+    r"""Generations of the forced add-node events of scheduled NEAT growth (Amendment 1).
+
+    $t_k = \min(G - 1, \lfloor k G / (H + 1) + \tfrac12 \rfloor)$ for $k = 1, \dots, H$ (rounding half up;
+    the clamp to the last generation matters only for budgets shorter than $H + 1$ generations).
+    """
+    h, g = int(num_hidden), int(generations)
+    if h < 0 or g < 1:
+        raise ValueError(f"need num_hidden >= 0 and generations >= 1, got {h}, {g}")
+    return [min(g - 1, int(math.floor(k * g / (h + 1) + 0.5))) for k in range(1, h + 1)]
+
+
+def force_add_node(genome: Genome, tracker: InnovationTracker, rng: random.Random, cppn_cfg: CPPNConfig) -> bool:
+    """NEAT add-node on ``genome``: split a random enabled connection (any connection if none is enabled).
+
+    The split connection is disabled and replaced by ``in -> new`` (weight 1) and ``new -> out`` (the
+    old weight), as in :func:`efe_picbreeder.cppn.neat.mutate_genome`, with the generation's shared split
+    innovations; a connection whose split node is already in the genome is not split again.
+    Returns False only when the genome has no connection to split.
+    """
+    from efe_picbreeder.cppn.activations import get_activation_ids
+    from efe_picbreeder.cppn.genome import ConnGene, NodeGene
+
+    def _splittable(conns: Iterable[Any]) -> list[Any]:
+        return [c for c in conns if c.innovation_id not in tracker._gen_split_innovs
+                or tracker._gen_split_innovs[c.innovation_id][0] not in genome.nodes]
+
+    cands = _splittable(genome.enabled_connections()) or _splittable(genome.connections.values())
+    if not cands:
+        return False
+    conn = rng.choice(sorted(cands, key=lambda c: c.innovation_id))
+    conn.enabled = False
+    nid, innov_in, innov_out = tracker.get_split_innovation(conn.innovation_id)
+    genome.nodes[nid] = NodeGene(id=nid, kind=NodeKind.HIDDEN,
+                                 activation_id=rng.choice(get_activation_ids(cppn_cfg.activations)), bias=0.0)
+    genome.connections[innov_in] = ConnGene(conn.in_id, nid, 1.0, True, innov_in)
+    genome.connections[innov_out] = ConnGene(nid, conn.out_id, conn.weight, True, innov_out)
+    return True
+
+
 def run_neat_fixed_target(
     target_img: torch.Tensor,
     template: Genome,
@@ -330,42 +376,66 @@ def run_neat_fixed_target(
     num_parents: int,
     seed: int,
 ) -> tuple[Genome, dict[str, Any]]:
-    r"""Evolve toward ``target_img`` with the Paper 1 NEAT operators and selection; return the best genome.
+    r"""Evolve toward ``target_img`` with the Paper 1 NEAT operators and selection; return the kept genome.
 
-    Growth on: the population starts from ``create_initial_genome`` (the Paper 1 initial genome)
-    and grows by add-node and add-connection mutation, with ``max_nodes`` capped at the target
-    topology's node count. Growth off: every genome has ``template``'s topology with weights and
-    biases drawn afresh, and only weights and biases mutate (:func:`static_neat_config`).
-    Selection is the hero runs' Boltzmann Gumbel-top-M on the fitness of
-    :func:`fixed_target_fitness`. The genome with the highest fitness seen in any generation is kept.
+    Growth on (scheduled, Amendment 1): the population starts from the inputs connected directly to
+    the outputs (no hidden node), the stochastic add-node rate is 0, and at each generation of
+    :func:`neat_growth_generations` every genome receives one forced add-node, so that after the last
+    event every genome has exactly the target's $H$ hidden nodes. Crossover is capped at the scheduled
+    node count, and a genome that lost a hidden node in crossover is topped up at the start of the next
+    generation. Add-connection, toggle and activation mutation stay stochastic. The kept genome is the
+    one with the highest fitness at or after the last insertion generation.
+
+    Growth off: every genome has ``template``'s topology with weights and biases drawn afresh, only
+    weights and biases mutate (:func:`static_neat_config`), and the kept genome is the best of any
+    generation. Selection is the hero runs' Boltzmann Gumbel-top-M on :func:`fixed_target_fitness`.
     """
     cppn_cfg = renderer.cfg
     rng = random.Random(int(seed))
     torch_gen = torch.Generator(device="cpu").manual_seed(int(seed) + 101)
-    tracker = InnovationTracker(initial_node_id=cppn_cfg.num_inputs + cppn_cfg.num_outputs)
+    n_io = cppn_cfg.num_inputs + cppn_cfg.num_outputs
+    tracker = InnovationTracker(initial_node_id=n_io)
     sel_cfg = dataclasses.replace(selection_cfg, num_parents=int(num_parents))
+    h_target = len(template.hidden_ids())
+    schedule = neat_growth_generations(h_target, generations) if growth else []
     if growth:
-        base_nodes = cppn_cfg.num_inputs + cppn_cfg.num_outputs + cppn_cfg.init_hidden_nodes
-        ncfg = dataclasses.replace(neat_cfg, max_nodes=max(int(template.num_nodes), base_nodes))
-        population = [create_initial_genome(cppn_cfg, tracker, rng) for _ in range(pop_size)]
+        ncfg = dataclasses.replace(neat_cfg, add_node_rate=0.0, max_nodes=n_io)
+        start_cfg = dataclasses.replace(cppn_cfg, init_hidden_nodes=0)
+        population = [create_initial_genome(start_cfg, tracker, rng) for _ in range(pop_size)]
     else:
         ncfg = static_neat_config(neat_cfg)
         tracker._next_node_id = max(template.nodes) + 1
         population = [reinitialize_weights(template, rng, cppn_cfg, tracker.next_genome_id()) for _ in range(pop_size)]
     speciator = Speciator(ncfg)
     size = int(target_img.shape[-1])
+    keep_from = schedule[-1] if schedule else 0
 
     best: Genome | None = None
     best_fit = -math.inf
     history: list[dict[str, float]] = []
+    hidden_trace: list[tuple[int, int, int]] = []  # (generation, min, max) hidden nodes, at each change
+    scheduled = 0
     log_every = max(1, generations // 15)
     for gen in range(int(generations)):
+        if growth:
+            due = sum(1 for t in schedule if t == gen)
+            for g in population:
+                for _ in range(due):
+                    force_add_node(g, tracker, rng, cppn_cfg)
+            scheduled += due
+            for g in population:  # top up genomes that lost a hidden node in crossover
+                while len(g.hidden_ids()) < scheduled and force_add_node(g, tracker, rng, cppn_cfg):
+                    pass
+            counts = [len(g.hidden_ids()) for g in population]
+            rec = (gen, min(counts), max(counts))
+            if not hidden_trace or hidden_trace[-1][1:] != rec[1:]:
+                hidden_trace.append(rec)
         with torch.no_grad():
             images = renderer.render_batch(population, render_size=size)  # (B, 3, H, W)
         fitness = fixed_target_fitness(images, target_img, population, edge_cost)  # (B,)
         fitness = torch.nan_to_num(fitness, nan=-math.inf)  # a non-finite render is never selected
         i_best = int(torch.argmax(fitness).item())
-        if float(fitness[i_best]) > best_fit:
+        if gen >= keep_from and float(fitness[i_best]) > best_fit:
             best_fit = float(fitness[i_best])
             best = population[i_best].clone()
         if gen % log_every == 0 or gen == generations - 1:
@@ -373,9 +443,10 @@ def run_neat_fixed_target(
         sel = boltzmann_select(fitness, sel_cfg, generator=torch_gen)
         speciator.speciate(population, rng)
         if gen < generations - 1:
+            gen_cfg = dataclasses.replace(ncfg, max_nodes=n_io + scheduled) if growth else ncfg
             population = reproduce_population(
                 population=population, scores=fitness.tolist(), parent_indices=sel.parent_indices,
-                pop_size=pop_size, neat_cfg=ncfg, cppn_cfg=cppn_cfg, tracker=tracker, rng=rng,
+                pop_size=pop_size, neat_cfg=gen_cfg, cppn_cfg=cppn_cfg, tracker=tracker, rng=rng,
             )
     assert best is not None
     fq = fit_quality(best, renderer, target_img)
@@ -386,9 +457,11 @@ def run_neat_fixed_target(
         "connection_cost": connection_cost(best, edge_cost),
         "num_enabled_conns": int(best.num_enabled_conns),
         "num_hidden_nodes": len(best.hidden_ids()),
+        "target_hidden_nodes": h_target,
+        "insertion_generations": schedule,
+        "hidden_count_trace": [list(t) for t in hidden_trace],
         "generations": int(generations),
         "pop_size": int(pop_size),
-        "max_nodes": int(ncfg.max_nodes),
         "history": history,
     }
     return best, info
@@ -923,7 +996,7 @@ def execute_unit(unit: Mapping[str, Any]) -> dict[str, Any]:
         template = Genome.from_dict(unit["template_genome"])
         genome, info = run_neat_fixed_target(
             target_img, template, renderer, cfg.neat, cfg.selection, growth=bool(unit["growth"]),
-            edge_cost=float(unit["edge_cost"]), generations=int(budget["generations"]),
+            edge_cost=float(unit["edge_cost"]), generations=int(budget["neat_generations"]),
             pop_size=int(budget["pop_size"]), num_parents=int(budget["num_parents"]), seed=int(unit["seed"]),
         )
         result = {"genome": genome.to_dict(), "info": info}
@@ -985,9 +1058,51 @@ def select_best_rep(results: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def passes_fit_filter(psnr: float | None, r2: float | None) -> bool:
-    """The twin parity rule: R^2 at least 0.99 and PSNR at least 38 dB."""
-    return twin_meets_parity(r2, psnr)
+def passes_fit_filter(psnr: float | None, r2: float | None, bar_db: float | None = None) -> bool:
+    """Fit filter. ``bar_db=None``: the twin parity rule (R^2 at least 0.99, PSNR at least 38 dB).
+
+    With ``bar_db`` (Amendment 1, the pilot's bar $B$): PSNR at least ``bar_db``; R^2 is reported, not filtered.
+    """
+    if bar_db is None:
+        return twin_meets_parity(r2, psnr)
+    try:
+        v = float(psnr)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return bool(math.isfinite(v) and v >= float(bar_db))
+
+
+PILOT_BAR_MIN_DB = 30.0
+PILOT_BAR_CAP_DB = 38.0
+PILOT_FALLBACK_RESOLUTION = 32
+
+
+def pilot_bar_rule(kept_psnr: Mapping[str, Mapping[str, float]], resolution: int) -> dict[str, Any]:
+    r"""The Amendment 1 bar $B = \min(38, \lfloor \min_c \operatorname{median}_i \mathrm{PSNR}_{c,i} \rfloor)$.
+
+    ``kept_psnr[cell][image]`` is the PSNR of the network each fixed-target cell keeps (best of three by
+    the registered rule). Verdict: ``"use_bar"`` when $B \ge 30$; otherwise ``"fallback_32px"`` at any
+    resolution other than 32, and ``"not_comparable"`` at 32.
+    """
+    medians: dict[str, float] = {}
+    for cell, per in kept_psnr.items():
+        vals = [float(v) for v in per.values() if v is not None and math.isfinite(float(v))]
+        medians[cell] = float(np.median(vals)) if vals else -math.inf
+    if not medians:
+        raise ValueError("no pilot cells")
+    worst = min(medians, key=lambda c: medians[c])
+    raw = medians[worst]
+    bar = min(PILOT_BAR_CAP_DB, float(math.floor(raw))) if math.isfinite(raw) else -math.inf
+    if bar >= PILOT_BAR_MIN_DB:
+        verdict = "use_bar"
+    elif int(resolution) != PILOT_FALLBACK_RESOLUTION:
+        verdict = "fallback_32px"
+    else:
+        verdict = "not_comparable"
+    return {"bar_db": bar, "verdict": verdict, "cell_medians_db": medians, "limiting_cell": worst,
+            "resolution": int(resolution),
+            "rule": "B = min(38, floor(min over cells of the median over images of the kept network's PSNR)); "
+                    "use_bar if B >= 30, else fall back to 32 px, else not comparable"}
 
 
 def cell_filter_summary(cell: str, cell_records: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
