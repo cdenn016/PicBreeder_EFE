@@ -481,6 +481,7 @@ TEN_SEED_P1_STEPS: tuple[str, ...] = (
 )
 SUPPLEMENTARY_STEPS: tuple[str, ...] = (
     *TEN_SEED_P1_STEPS, "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched", "p1_sanity_checks", "p2_phase1",
+    "p1x_factorial_ufr",
 )
 
 
@@ -665,6 +666,34 @@ def test_supplementary_dry_run_lists_only_ten_seed_paper1_folders(tmp_path: Path
         if sid in TEN_SEED_P1_STEPS:
             for o in (p.strip() for p in line.split(",")):
                 assert not any(_nested(o, r) for r in registered), (sid, o)
+
+
+def test_factorial_step_runs_only_under_the_ten_seed_preset(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    steps = {s.id: s for s in rar.default_steps()}
+    fac = steps["p1x_factorial_ufr"]
+    ten = rar.RunConfig(seed_preset="dev5_plus_fresh5", with_controls=True, threads=8)
+    cmd = rar.build_command(fac, ten)
+    assert cmd[1] == "scripts/run_factorial_ufr.py" and "--device" not in cmd
+    assert cmd[cmd.index("--targets-runs-dir") + 1] == "outputs/ufr_forgetting_10seed/runs"
+    assert cmd[cmd.index("--seed-preset") + 1] == "dev5_plus_fresh5"
+    assert cmd[cmd.index("--output-dir") + 1] == "outputs/factorial_ufr"
+    assert rar.build_command(fac, ten, resume=True)[-1] == "--resume"
+    assert rar.step_outputs(fac, ten) == ("outputs/factorial_ufr",)
+    assert "p1_ufr_forgetting" in rar.step_needs(fac, ten)
+    assert rar.step_threads(fac, ten) == (16, "script pin")
+    assert fac.estimate_h is not None
+    order = [s.id for s in rar.default_steps()]
+    assert all(order.index(d) < order.index("p1x_factorial_ufr") for d in fac.needs)
+    for preset in ("registered", "dev5", "fresh10"):
+        with pytest.raises(ValueError, match="runs only under --seed-preset dev5_plus_fresh5"):
+            rar.build_command(fac, rar.RunConfig(seed_preset=preset))
+        sel = rar.select_steps(rar.default_steps(), with_controls=True, seed_preset=preset)
+        assert "p1x_factorial_ufr" not in {s.id for s in sel}
+    assert "p1x_factorial_ufr" in {s.id for s in rar.select_steps(rar.default_steps(), seed_preset="dev5_plus_fresh5")}
+    # Named in --only under another preset: the campaign is refused with the reason.
+    code = rar.run(["--dry-run", "--device", "cpu", "--state-file", str(tmp_path / "s.json"), "--only", "p1x_factorial_ufr"])
+    assert code == rar.EXIT_REFUSED
+    assert "runs only under --seed-preset dev5_plus_fresh5" in capsys.readouterr().err
 
 
 def test_phase5_multiseed_aggregate_pools_seeds_and_compares_with_the_reference() -> None:
