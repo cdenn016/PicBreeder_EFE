@@ -303,9 +303,90 @@ def reinitialize_weights(template: Genome, rng: random.Random, cppn_cfg: CPPNCon
 
 
 def static_neat_config(neat_cfg: NEATConfig) -> NEATConfig:
-    """NEAT configuration of the growth-off cells: weight and bias mutation only."""
-    return dataclasses.replace(neat_cfg, add_conn_rate=0.0, add_node_rate=0.0, toggle_conn_rate=0.0,
-                               activation_mutate_rate=0.0)
+    """NEAT configuration of the growth-off cells (Amendment 2): weight and bias mutation and connection toggling.
+
+    Add-node, add-connection and activation mutation are off, so the node set and the connection set
+    never change; toggling (at ``neat_cfg.toggle_conn_rate``, the hero rate 0.05) disables and re-enables
+    existing connections, so the edge-count cost can act.
+    """
+    return dataclasses.replace(neat_cfg, add_conn_rate=0.0, add_node_rate=0.0, activation_mutate_rate=0.0)
+
+
+def structure_signature(genome: Genome) -> tuple[Any, ...]:
+    """Node ids with kinds and activations, and every stored connection (enabled or not).
+
+    Unchanged under weight, bias and toggle mutation; any added node or connection changes it.
+    """
+    nodes = tuple(sorted((nid, int(n.kind), int(n.activation_id)) for nid, n in genome.nodes.items()))
+    conns = tuple(sorted((k, c.in_id, c.out_id) for k, c in genome.connections.items()))
+    return nodes, conns
+
+
+@dataclass(frozen=True)
+class NeatOperators:
+    r"""Fitting operators of the fixed-target NEAT cells (Amendment 2).
+
+    Every weight and every non-input bias is perturbed with probability ``perturb_prob`` by
+    $N(0, \sigma^2)$, $\sigma$ = ``perturb_std``; no weight or bias is ever replaced; elitism ``elitism``.
+    Activation mutation is 0 in static cells (:func:`static_neat_config`) and keeps the base rate in
+    growth cells.
+    """
+
+    perturb_prob: float
+    perturb_std: float
+    elitism: int = 4
+
+    def apply(self, base: NEATConfig) -> NEATConfig:
+        return dataclasses.replace(
+            base, weight_mutate_rate=float(self.perturb_prob), weight_mutate_power=float(self.perturb_std),
+            weight_replace_rate=0.0, bias_mutate_rate=float(self.perturb_prob),
+            bias_mutate_power=float(self.perturb_std), bias_replace_rate=0.0, elitism=int(self.elitism))
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> NeatOperators:
+        return cls(float(d["perturb_prob"]), float(d["perturb_std"]), int(d.get("elitism", 4)))
+
+
+TUNING_GRID: tuple[NeatOperators, ...] = tuple(NeatOperators(p, s) for p in (0.1, 0.3) for s in (0.05, 0.1))
+TUNING_SEEDS = 2
+
+
+def select_tuning_point(entries: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """The grid point with the highest best-of-two PSNR; ties go to the smaller std, then the smaller probability.
+
+    Each entry carries ``perturb_prob``, ``perturb_std`` and ``best_psnr``; a non-finite PSNR ranks last.
+    """
+    if not entries:
+        raise ValueError("no tuning entries")
+
+    def key(e: Mapping[str, Any]) -> tuple[float, float, float]:
+        try:
+            v = float(e["best_psnr"])
+        except (TypeError, ValueError):
+            v = math.nan
+        return (-v if math.isfinite(v) else math.inf, float(e["perturb_std"]), float(e["perturb_prob"]))
+
+    return min(entries, key=key)
+
+
+def enforce_edge_cap(genome: Genome, cap: int, rng: random.Random, protect: Iterable[int] = ()) -> int:
+    """Disable randomly chosen enabled connections (never those in ``protect``) until at most ``cap`` are enabled.
+
+    Returns the number disabled. Used by growth-on NEAT (Amendment 2): the excess comes from
+    add-connection, a re-enabling toggle, crossover, or a forced add-node at the cap.
+    """
+    keep = set(protect)
+    n = 0
+    while genome.num_enabled_conns > cap:
+        cands = sorted(k for k, c in genome.connections.items() if c.enabled and k not in keep)
+        if not cands:
+            break
+        genome.connections[rng.choice(cands)].enabled = False
+        n += 1
+    return n
 
 
 def fit_quality(genome: Genome, renderer: CPPNRenderer, target: torch.Tensor) -> dict[str, float]:
@@ -334,13 +415,14 @@ def neat_growth_generations(num_hidden: int, generations: int) -> list[int]:
     return [min(g - 1, int(math.floor(k * g / (h + 1) + 0.5))) for k in range(1, h + 1)]
 
 
-def force_add_node(genome: Genome, tracker: InnovationTracker, rng: random.Random, cppn_cfg: CPPNConfig) -> bool:
+def force_add_node(genome: Genome, tracker: InnovationTracker, rng: random.Random,
+                   cppn_cfg: CPPNConfig) -> tuple[int, int] | None:
     """NEAT add-node on ``genome``: split a random enabled connection (any connection if none is enabled).
 
     The split connection is disabled and replaced by ``in -> new`` (weight 1) and ``new -> out`` (the
     old weight), as in :func:`efe_picbreeder.cppn.neat.mutate_genome`, with the generation's shared split
     innovations; a connection whose split node is already in the genome is not split again.
-    Returns False only when the genome has no connection to split.
+    Returns the innovation ids of the two new connections, or None when there is nothing to split.
     """
     from efe_picbreeder.cppn.activations import get_activation_ids
     from efe_picbreeder.cppn.genome import ConnGene, NodeGene
@@ -351,7 +433,7 @@ def force_add_node(genome: Genome, tracker: InnovationTracker, rng: random.Rando
 
     cands = _splittable(genome.enabled_connections()) or _splittable(genome.connections.values())
     if not cands:
-        return False
+        return None
     conn = rng.choice(sorted(cands, key=lambda c: c.innovation_id))
     conn.enabled = False
     nid, innov_in, innov_out = tracker.get_split_innovation(conn.innovation_id)
@@ -359,7 +441,7 @@ def force_add_node(genome: Genome, tracker: InnovationTracker, rng: random.Rando
                                  activation_id=rng.choice(get_activation_ids(cppn_cfg.activations)), bias=0.0)
     genome.connections[innov_in] = ConnGene(conn.in_id, nid, 1.0, True, innov_in)
     genome.connections[innov_out] = ConnGene(nid, conn.out_id, conn.weight, True, innov_out)
-    return True
+    return innov_in, innov_out
 
 
 def run_neat_fixed_target(
@@ -375,20 +457,27 @@ def run_neat_fixed_target(
     pop_size: int,
     num_parents: int,
     seed: int,
+    operators: NeatOperators | None = None,
 ) -> tuple[Genome, dict[str, Any]]:
-    r"""Evolve toward ``target_img`` with the Paper 1 NEAT operators and selection; return the kept genome.
+    r"""Evolve toward ``target_img`` with NEAT and the hero runs' selection; return the kept genome.
+
+    ``operators`` (Amendment 2, chosen by the tuning run) replaces the weight and bias mutation and
+    the elitism of ``neat_cfg``; ``None`` keeps ``neat_cfg`` as given.
 
     Growth on (scheduled, Amendment 1): the population starts from the inputs connected directly to
     the outputs (no hidden node), the stochastic add-node rate is 0, and at each generation of
     :func:`neat_growth_generations` every genome receives one forced add-node, so that after the last
     event every genome has exactly the target's $H$ hidden nodes. Crossover is capped at the scheduled
     node count, and a genome that lost a hidden node in crossover is topped up at the start of the next
-    generation. Add-connection, toggle and activation mutation stay stochastic. The kept genome is the
-    one with the highest fitness at or after the last insertion generation.
+    generation. Add-connection, toggle and activation mutation stay stochastic. Enabled connections are
+    capped at the target's enabled-edge count (Amendment 2) by :func:`enforce_edge_cap`, applied to every
+    offspring and after every forced insertion (the two new connections protected), so no evaluated
+    genome exceeds it. The kept genome is the one with the highest fitness at or after the last
+    insertion generation.
 
-    Growth off: every genome has ``template``'s topology with weights and biases drawn afresh, only
-    weights and biases mutate (:func:`static_neat_config`), and the kept genome is the best of any
-    generation. Selection is the hero runs' Boltzmann Gumbel-top-M on :func:`fixed_target_fitness`.
+    Growth off: every genome has ``template``'s topology with weights and biases drawn afresh; weights
+    and biases mutate and connections toggle (:func:`static_neat_config`), nothing else changes; the
+    kept genome is the best of any generation. Selection is the hero runs' Boltzmann Gumbel-top-M on :func:`fixed_target_fitness`.
     """
     cppn_cfg = renderer.cfg
     rng = random.Random(int(seed))
@@ -398,12 +487,14 @@ def run_neat_fixed_target(
     sel_cfg = dataclasses.replace(selection_cfg, num_parents=int(num_parents))
     h_target = len(template.hidden_ids())
     schedule = neat_growth_generations(h_target, generations) if growth else []
+    edge_cap = int(template.num_enabled_conns)
+    base_cfg = operators.apply(neat_cfg) if operators is not None else neat_cfg
     if growth:
-        ncfg = dataclasses.replace(neat_cfg, add_node_rate=0.0, max_nodes=n_io)
+        ncfg = dataclasses.replace(base_cfg, add_node_rate=0.0, max_nodes=n_io)
         start_cfg = dataclasses.replace(cppn_cfg, init_hidden_nodes=0)
         population = [create_initial_genome(start_cfg, tracker, rng) for _ in range(pop_size)]
     else:
-        ncfg = static_neat_config(neat_cfg)
+        ncfg = static_neat_config(base_cfg)
         tracker._next_node_id = max(template.nodes) + 1
         population = [reinitialize_weights(template, rng, cppn_cfg, tracker.next_genome_id()) for _ in range(pop_size)]
     speciator = Speciator(ncfg)
@@ -415,21 +506,27 @@ def run_neat_fixed_target(
     history: list[dict[str, float]] = []
     hidden_trace: list[tuple[int, int, int]] = []  # (generation, min, max) hidden nodes, at each change
     scheduled = 0
+    max_enabled_seen = 0
     log_every = max(1, generations // 15)
     for gen in range(int(generations)):
         if growth:
             due = sum(1 for t in schedule if t == gen)
-            for g in population:
-                for _ in range(due):
-                    force_add_node(g, tracker, rng, cppn_cfg)
             scheduled += due
-            for g in population:  # top up genomes that lost a hidden node in crossover
-                while len(g.hidden_ids()) < scheduled and force_add_node(g, tracker, rng, cppn_cfg):
-                    pass
+            for g in population:
+                new: list[int] = []
+                for _ in range(due):
+                    new.extend(force_add_node(g, tracker, rng, cppn_cfg) or ())
+                while len(g.hidden_ids()) < scheduled:  # top up genomes that lost a hidden node in crossover
+                    added = force_add_node(g, tracker, rng, cppn_cfg)
+                    if added is None:
+                        break
+                    new.extend(added)
+                enforce_edge_cap(g, edge_cap, rng, protect=new)
             counts = [len(g.hidden_ids()) for g in population]
             rec = (gen, min(counts), max(counts))
             if not hidden_trace or hidden_trace[-1][1:] != rec[1:]:
                 hidden_trace.append(rec)
+        max_enabled_seen = max(max_enabled_seen, max(g.num_enabled_conns for g in population))
         with torch.no_grad():
             images = renderer.render_batch(population, render_size=size)  # (B, 3, H, W)
         fitness = fixed_target_fitness(images, target_img, population, edge_cost)  # (B,)
@@ -448,6 +545,9 @@ def run_neat_fixed_target(
                 population=population, scores=fitness.tolist(), parent_indices=sel.parent_indices,
                 pop_size=pop_size, neat_cfg=gen_cfg, cppn_cfg=cppn_cfg, tracker=tracker, rng=rng,
             )
+            if growth:
+                for g in population:
+                    enforce_edge_cap(g, edge_cap, rng)
     assert best is not None
     fq = fit_quality(best, renderer, target_img)
     info = {
@@ -460,11 +560,38 @@ def run_neat_fixed_target(
         "target_hidden_nodes": h_target,
         "insertion_generations": schedule,
         "hidden_count_trace": [list(t) for t in hidden_trace],
+        "edge_cap": edge_cap if growth else None,
+        "max_enabled_conns_seen": int(max_enabled_seen),
+        "operators": operators.to_dict() if operators is not None else None,
         "generations": int(generations),
         "pop_size": int(pop_size),
         "history": history,
     }
     return best, info
+
+
+def load_object_genome(pt_path: Path, render_size: int = 112) -> tuple[Genome, CPPNRenderer, dict[str, Any]]:
+    """An object genome of the Paper 1 object experiments, as ``run_object_ufr_showdown.load_phase11_object`` loads it.
+
+    ``outputs/phase11_exaptation/bursts/<object>.pt`` (a trusted local result file, unpickled as the
+    showdown script does): the final snapshot's genome with duplicate enabled edges merged
+    (:func:`efe_picbreeder.diagnostics.selector_ufr.canonicalize_for_renderer`) and the burst's CPPN settings.
+    """
+    from efe_picbreeder.diagnostics.selector_ufr import canonicalize_for_renderer
+
+    res = torch.load(Path(pt_path), map_location="cpu", weights_only=False)
+    snap = res.final_snapshot
+    genome = canonicalize_for_renderer(snap.genome)
+    cfg = res.config
+    cppn_cfg = CPPNConfig(render_size=int(render_size), color_mode=str(getattr(cfg, "color_mode", "hsv")),
+                          activation_preset=str(getattr(cfg, "activation_preset", "default")),
+                          radial_scale=float(getattr(cfg, "radial_scale", 1.0)),
+                          activations=list(getattr(cfg, "activations", CPPNConfig().activations)))
+    renderer = CPPNRenderer(cppn_cfg, device=torch.device("cpu"))
+    meta = {"source_pt": Path(pt_path).as_posix(), "genome_id": int(genome.genome_id),
+            "generation": int(snap.generation), "num_hidden_nodes": len(genome.hidden_ids()),
+            "num_enabled_conns": int(genome.num_enabled_conns)}
+    return genome, renderer, meta
 
 
 # ---------------------------------------------------------------------------
@@ -998,6 +1125,7 @@ def execute_unit(unit: Mapping[str, Any]) -> dict[str, Any]:
             target_img, template, renderer, cfg.neat, cfg.selection, growth=bool(unit["growth"]),
             edge_cost=float(unit["edge_cost"]), generations=int(budget["neat_generations"]),
             pop_size=int(budget["pop_size"]), num_parents=int(budget["num_parents"]), seed=int(unit["seed"]),
+            operators=NeatOperators.from_dict(unit["operators"]) if unit.get("operators") else None,
         )
         result = {"genome": genome.to_dict(), "info": info}
     elif kind == "sgd":

@@ -678,7 +678,8 @@ def test_factorial_step_runs_only_under_the_ten_seed_preset(tmp_path: Path, caps
     assert cmd[cmd.index("--seed-preset") + 1] == "dev5_plus_fresh5"
     assert cmd[cmd.index("--output-dir") + 1] == "outputs/factorial_ufr"
     assert cmd[cmd.index("--pilot-json") + 1] == "outputs/factorial_ufr_pilot/pilot.json"
-    assert not rar.outputs_overlap(rar.step_outputs(fac, ten), ["outputs/factorial_ufr_pilot"])
+    assert cmd[cmd.index("--neat-tuning-json") + 1] == "outputs/factorial_ufr_tuning/tuning.json"
+    assert not rar.outputs_overlap(rar.step_outputs(fac, ten), ["outputs/factorial_ufr_pilot", "outputs/factorial_ufr_tuning"])
     assert rar.build_command(fac, ten, resume=True)[-1] == "--resume"
     assert rar.step_outputs(fac, ten) == ("outputs/factorial_ufr",)
     assert "p1_ufr_forgetting" in rar.step_needs(fac, ten)
