@@ -123,3 +123,17 @@ Toggling in the growth-off cells. Growth-off cells allow connection toggling (di
 The pilot again. After the tuning run, the fit-only pilot of Amendment 1 is rerun from scratch with the chosen operators, on the same two images. The Amendment 1 bar rule and its 32-pixel fallback are unchanged. The pilot and the registered run refuse to start without the tuning result. Every NEAT unit records the chosen operators in its fingerprint, and the pilot and summary files record the tuning result.
 
 Implementation. `scripts/run_factorial_ufr.py --neat-tuning` runs the grid on the apple genome (`--tuning-object-pt`) and writes `tuning.json` with the PSNR of every run, the best-of-two PSNR per point and the chosen point per growth level. `--neat-tuning-json` passes that file to the pilot and the registered run.
+
+## Pilot outcome (2026-12-11)
+
+Recorded from the output files, before any factoredness metric of the design was computed; none was computed at any point. Medians are over the two pilot images (seeds 137 and 256) of each cell's kept network's PSNR.
+
+First pilot, Amendment 1, 112 pixels, hero NEAT operators (commit 8cc9a1e, archived at `outputs/_archive/factorial_ufr_pilot_amendment1_hero_ops`, not used for the bar after Amendment 2). Cell medians: NEAT growth without and with cost 16.55 and 16.61 dB, NEAT static 18.31 and 18.31 dB, SGD growth 23.98 and 25.61 dB, SGD static 28.69 and 28.91 dB; B = 16 dB, verdict fallback to 32 pixels. The flat mean-color images of the two targets score 16.67 and 19.66 dB, so every NEAT cell was at the level of a constant image, which led to Amendment 2.
+
+Deviation from Amendment 2 (d). Amendment 2 changed only the NEAT cells. The SGD code and seeds were unchanged and the runs are deterministic on this machine, so a rerun at 112 pixels would have reproduced the SGD growth cell's median of 23.98 dB, below the 30 dB floor, and with it the fallback to 32 pixels whatever the tuned NEAT cells reached. The rerun pilot was therefore run directly at 32 pixels. This skips a run whose verdict was already fixed and changes no rule.
+
+Tuning, Amendment 2 (commit f6a0756, `outputs/factorial_ufr_tuning/tuning.json`), apple genome, best-of-two PSNR at 112 pixels. Growth on: 21.84, 22.01, 22.06 and 21.72 dB at (probability, std) = (0.1, 0.05), (0.1, 0.1), (0.3, 0.05) and (0.3, 0.1). Growth off: 22.57, 23.14, 23.23 and 22.59 dB at the same points. Chosen for both growth levels: probability 0.3, std 0.05, elitism 4.
+
+Second pilot, 32 pixels, tuned operators (commit f6a0756, `outputs/factorial_ufr_pilot/pilot_32px.json`). Cell medians: NEAT growth without and with cost 18.78 and 18.60 dB, NEAT static 22.96 and 23.65 dB, SGD growth 25.99 and 24.22 dB, SGD static 27.65 and 27.45 dB. B = 18 dB, limiting cell NEAT growth with cost. Since B is below 30 dB at 32 pixels, the rule of Amendment 1 gives the verdict not comparable: H1 to H3 are not tested and the registered run is not made. No cell, including SGD at the exact target topology, reached 30 dB at either resolution.
+
+H4 does not depend on the fixed-target cells (it uses the fit gaps and novel-map fractions of the existing Kumar and object runs) and can still be computed from those summaries once the ten-seed Kumar run exists.
