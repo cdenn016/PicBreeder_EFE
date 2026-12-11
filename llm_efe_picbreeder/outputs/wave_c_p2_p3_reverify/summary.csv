@@ -1,0 +1,98 @@
+paper,finding,component,metric,pre_fix,post_fix,note
+Paper 2,LC-02,Track 1 gemma3_1b_l17,0-step max held_out_mse,0.005636,0.0,exact 0.0000 at 0 steps
+Paper 2,LC-02,Track 1 gemma3_1b_l17,Compat Adam SGD_Twin/Sparse ratio,"1.733x (5/5, p1=0.03125)","1.315x (4/5, p1=0.09375)",Sparse=0.00600+/-0.00255 vs Twin=0.00790+/-0.00158
+Paper 2,LC-02,Track 1 gemma3_1b_l17,Compat Adam UFR+X/Sparse ratio,"1.564x (5/5, p1=0.03125)","1.226x (3/5, p1=0.12500)",Sparse=0.00600+/-0.00255 vs Twin=0.00736+/-0.00171
+Paper 2,LC-02,Track 1 gemma3_1b_l17,Compat Adam ReLU_Twin/Sparse ratio,"2.354x (5/5, p1=0.03125)","1.516x (4/5, p1=0.06250)",Sparse=0.00600+/-0.00255 vs Twin=0.00910+/-0.00252
+Paper 2,LC-02,Track 1 gemma3_1b_l17,Compat Adam SAE-Drift SGD/Sparse ratio,"1.868x (5/5, p1=0.03125)","1.238x (5/5, p1=0.03125)",Sparse=0.05469+/-0.02809 vs Twin=0.06772+/-0.02818
+Paper 2,LC-02,Track 1 gemma2_2b_l20_matryoshka,0-step max held_out_mse,0.001215,0.0,exact 0.0000 at 0 steps
+Paper 2,LC-02,Track 1 gemma2_2b_l20_matryoshka,Compat Adam SGD_Twin/Sparse ratio,"3.223x (5/5, p1=0.03125)","2.046x (4/5, p1=0.12500)",Sparse=0.00300+/-0.00295 vs Twin=0.00613+/-0.00382
+Paper 2,LC-02,Track 1 gemma2_2b_l20_matryoshka,Compat Adam UFR+X/Sparse ratio,"2.568x (5/5, p1=0.03125)","2.515x (5/5, p1=0.03125)",Sparse=0.00300+/-0.00295 vs Twin=0.00754+/-0.00606
+Paper 2,LC-02,Track 1 gemma2_2b_l20_matryoshka,Compat Adam ReLU_Twin/Sparse ratio,"4.679x (5/5, p1=0.03125)","3.118x (4/5, p1=0.06250)",Sparse=0.00300+/-0.00295 vs Twin=0.00934+/-0.00627
+Paper 2,LC-02,Track 1 gemma2_2b_l20_matryoshka,Compat Adam SAE-Drift SGD/Sparse ratio,"2.732x (5/5, p1=0.03125)","1.840x (4/5, p1=0.09375)",Sparse=0.04237+/-0.03576 vs Twin=0.07795+/-0.03946
+Paper 2,LC-02,Track 1 algo_mod_p17,0-step max held_out_mse,0.119384,0.0,exact 0.0000 at 0 steps
+Paper 2,LC-02,Track 1 algo_mod_p17,Compat Adam SGD_Twin/Sparse ratio,"15.482x (3/5, p1=0.18750)","9.002x (4/5, p1=0.12500)",Sparse=0.00185+/-0.00044 vs Twin=0.01665+/-0.02767
+Paper 2,LC-02,Track 1 algo_mod_p17,Compat Adam UFR+X/Sparse ratio,"0.761x (3/5, p1=0.56250)","1.164x (4/5, p1=0.15625)",Sparse=0.00185+/-0.00044 vs Twin=0.00215+/-0.00048
+Paper 2,LC-02,Track 1 algo_mod_p17,Compat Adam ReLU_Twin/Sparse ratio,"20.587x (4/5, p1=0.06250)","10.667x (5/5, p1=0.03125)",Sparse=0.00185+/-0.00044 vs Twin=0.01974+/-0.02704
+Paper 2,LC-02,Track 1 algo_mod_p17,Compat Adam SAE-Drift SGD/Sparse ratio,"2.516x (4/5, p1=0.09375)","1.493x (5/5, p1=0.03125)",Sparse=0.03865+/-0.02742 vs Twin=0.05771+/-0.03215
+Paper 2,LS-03,Track 2B AST-DAG,Compressed node compression ratio,2.306x +/- 0.662,2.306x +/- 0.662,Node expansion already recursive
+Paper 2,LS-03,Track 2B AST-DAG,Compressed MDL savings (bits),975.8 +/- 691.3,1080.2 +/- 833.8,raw_invariance_err=0.00e+00
+Paper 2,LS-03,Track 2B AST-DAG,Live MDL savings (bits),940.2 +/- 710.0,897.7 +/- 808.1,Subtracted len(m.arg_slots) recursively
+Paper 2,LS-06/LS-04,Track 3 Shared Bridge,Compat Adam Other-7 UFR+X/Sparse,"49.51x (5/5, p1=0.03125)","35.46x (5/5, p1=0.03125)",a=0.00165+/-0.00365 b=0.05847+/-0.04583
+Paper 2,LS-06/LS-04,Track 3 Shared Bridge,Compat Adam Other-7 SGD_Twin/Sparse,"18.31x (5/5, p1=0.03125)","17.96x (5/5, p1=0.03125)",a=0.00165+/-0.00365 b=0.02962+/-0.01582
+Paper 2,LS-06/LS-04,Track 3 Shared Bridge,Compat Adam Other-7 LoRA/Sparse,"7.09x (4/5, p1=0.06250)","22.43x (5/5, p1=0.03125)",a=0.00165+/-0.00365 b=0.03699+/-0.06981
+Paper 2,LS-06/LS-04,Track 3 Shared Bridge,Seq-3 Untouched-5 LoRA/Sparse,"4.75x (5/5, p1=0.03125)","5.92x (5/5, p1=0.03125)",a=0.00502+/-0.00509 b=0.02975+/-0.02599
+Paper 2,LS-06/LS-04,Track 3 Shared Bridge,Incompat XOR adapt dissociation,"8.48x (5/5, p1=0.03125)","4.30x (5/5, p1=0.03125)",a=0.98592+/-0.01527 b=0.22953+/-0.20657
+Paper 2,LS-06,Track 3 Shared Bridge,Incompat XOR other_channels_forgetting_mse (unswapped),0.00064 (val=0.00334),0.00091 (val=0.00078),same_channel_outside=0.00043
+Paper 2,LC-05,NaiveZScoreSaeScorer,All-zero dead input u_broad / max_z,-0.0751 / +0.0000,-0.1420 / -0.0313,real 80 elites changed >1e-4: 0/80
+Paper 2,LC-04,Track 2A 5B llm_mut_cascading_3600,5-step ISTA verified rate,100.0%,100.0%,top0 > eps
+Paper 2,LG-16,Track 2A 5B llm_mut_cascading_3600,Zero-overlap Pythia-160M AUROC,N/A,0.876,z=N/A
+Paper 2,LG-16,Track 2A 5B llm_mut_cascading_3600,Zero-overlap GPT-2 AUROC,N/A,0.918,z=N/A
+Paper 2,LC-04,Track 2A 5B llm_mut_flat_3600,5-step ISTA verified rate,100.0%,100.0%,top0 > eps
+Paper 2,LG-16,Track 2A 5B llm_mut_flat_3600,Zero-overlap Pythia-160M AUROC,N/A,0.910,z=N/A
+Paper 2,LG-16,Track 2A 5B llm_mut_flat_3600,Zero-overlap GPT-2 AUROC,N/A,0.935,z=N/A
+Paper 2,LC-04,Track 2A 5B gemma2_2b_matryoshka_32k,5-step ISTA verified rate,100.0%,100.0%,top0 > eps
+Paper 2,LG-16,Track 2A 5B gemma2_2b_matryoshka_32k,Zero-overlap Pythia-160M AUROC,N/A,0.868,z=N/A
+Paper 2,LG-16,Track 2A 5B gemma2_2b_matryoshka_32k,Zero-overlap GPT-2 AUROC,N/A,0.844,z=N/A
+Paper 2,LC-04,Track 2A 5B gemma2_2b_jumprelu_16k,5-step ISTA verified rate,95.0%,95.0%,top0 > eps
+Paper 2,LG-16,Track 2A 5B gemma2_2b_jumprelu_16k,Zero-overlap Pythia-160M AUROC,N/A,0.883,z=N/A
+Paper 2,LG-16,Track 2A 5B gemma2_2b_jumprelu_16k,Zero-overlap GPT-2 AUROC,N/A,0.903,z=N/A
+Paper 2,LC-04,Track 2B cascading_ast_stitch,5-step ISTA verified rate,98.2%,100.0%,top0 > eps
+Paper 2,LG-16,Track 2B cascading_ast_stitch,Zero-overlap+Whitened Pythia-160M AUROC,0.526,0.648,
+Paper 2,LG-16,Track 2B cascading_ast_stitch,Zero-overlap+Whitened GPT-2 AUROC,0.624,0.689,
+Paper 2,LC-04,Track 2B flat_ast_branching,5-step ISTA verified rate,100.0%,100.0%,top0 > eps
+Paper 2,LG-16,Track 2B flat_ast_branching,Zero-overlap+Whitened Pythia-160M AUROC,0.429,0.584,
+Paper 2,LG-16,Track 2B flat_ast_branching,Zero-overlap+Whitened GPT-2 AUROC,0.559,0.644,
+Paper 2,LC-04,Track 2B direct_goal_ast,5-step ISTA verified rate,100.0%,100.0%,top0 > eps
+Paper 2,LG-16,Track 2B direct_goal_ast,Zero-overlap+Whitened Pythia-160M AUROC,0.743,0.747,
+Paper 2,LG-16,Track 2B direct_goal_ast,Zero-overlap+Whitened GPT-2 AUROC,0.693,0.731,
+Paper 2,LC-04,Track 2B random_ast_null,5-step ISTA verified rate,100.0%,100.0%,top0 > eps
+Paper 2,LG-16,Track 2B random_ast_null,Zero-overlap+Whitened Pythia-160M AUROC,0.614,0.798,
+Paper 2,LG-16,Track 2B random_ast_null,Zero-overlap+Whitened GPT-2 AUROC,0.637,0.705,
+Paper 3,LG-01,Suite B2 Gemma-3-1B continual_olora_qv,Cur Top-1 (T1..T6),0.8076 +/- 0.0146,0.3961 +/- 0.0103,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-3-1B continual_olora_qv,Final Top-1 (T0..T6),0.3966 +/- 0.0050,0.3019 +/- 0.0132,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-3-1B continual_olora_qv,BWT Top-1 (T0..T5),-0.3718 +/- 0.0166,-0.0683 +/- 0.0216,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-3-1B continual_olora_qv,Forget KL (T0..T5),1.9476 +/- 0.0818,1.7318 +/- 0.4004,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-3-1B continual_olora_qv,T6 WikiText KL,0.0764 +/- 0.0066,0.2174 +/- 0.0136,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-3-1B continual_olora_qv,Max Wiki PPL Ratio,1.1833 +/- 0.0286,1.7499 +/- 0.1690,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-3-1B continual_olora_qv,T6 Integrity-32 Acc,0.4875 +/- 0.0171,0.5750 +/- 0.0280,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-3-1B continual_olora_qv,T6 Intruder Count,0.1125 +/- 0.0280,2.1500 +/- 0.1630,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B static_caa,Cur Top-1 (T1..T6),0.2552 +/- 0.0000,0.2318 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B static_caa,Final Top-1 (T0..T6),0.2347 +/- 0.0000,0.2137 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B static_caa,BWT Top-1 (T0..T5),-0.0068 +/- 0.0000,-0.0078 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B static_caa,Forget KL (T0..T5),0.0402 +/- 0.0000,0.0321 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B static_caa,T6 WikiText KL,0.0163 +/- 0.0000,0.0162 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B static_caa,Max Wiki PPL Ratio,1.0586 +/- 0.0004,1.0505 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B static_caa,T6 Integrity-32 Acc,0.5938 +/- 0.0000,0.5938 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B static_caa,T6 Intruder Count,0.0000 +/- 0.0000,0.0000 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B loreft_r4,Cur Top-1 (T1..T6),0.5297 +/- 0.0165,0.3799 +/- 0.0095,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B loreft_r4,Final Top-1 (T0..T6),0.3215 +/- 0.0216,0.1762 +/- 0.0143,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B loreft_r4,BWT Top-1 (T0..T5),-0.1791 +/- 0.0243,-0.1988 +/- 0.0195,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B loreft_r4,Forget KL (T0..T5),1.0389 +/- 0.1270,6.1449 +/- 0.4742,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B loreft_r4,T6 WikiText KL,0.2274 +/- 0.0272,0.2543 +/- 0.0360,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B loreft_r4,Max Wiki PPL Ratio,1.2196 +/- 0.0970,1.4649 +/- 0.1516,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B loreft_r4,T6 Integrity-32 Acc,0.5437 +/- 0.0356,0.5500 +/- 0.0171,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-3-1B loreft_r4,T6 Intruder Count,4.2000 +/- 0.4472,0.0000 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-2-2B continual_olora_qv,Cur Top-1 (T1..T6),0.8453 +/- 0.0167,0.4013 +/- 0.0115,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-2-2B continual_olora_qv,Final Top-1 (T0..T6),0.4198 +/- 0.0159,0.3086 +/- 0.0203,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-2-2B continual_olora_qv,BWT Top-1 (incl T0),-0.3882 +/- 0.0335,-0.0745 +/- 0.0166,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-2-2B continual_olora_qv,Forget KL (incl T0),2.6155 +/- 0.2437,1.4998 +/- 0.2268,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-2-2B continual_olora_qv,T6 WikiText KL,0.0833 +/- 0.0064,0.1779 +/- 0.0094,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-2-2B continual_olora_qv,Max Wiki PPL Ratio,1.2467 +/- 0.1035,0.9678 +/- 0.1216,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-2-2B continual_olora_qv,T6 Integrity-32 Acc,0.7312 +/- 0.0171,0.7875 +/- 0.0140,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-01,Suite B2 Gemma-2-2B continual_olora_qv,T6 Intruder Dim Frac,0.0875 +/- 0.0198,0.6025 +/- 0.0437,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B static_caa,Cur Top-1 (T1..T6),0.2542 +/- 0.0006,0.2401 +/- 0.0007,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B static_caa,Final Top-1 (T0..T6),0.2435 +/- 0.0005,0.2221 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B static_caa,BWT Top-1 (incl T0),0.0001 +/- 0.0001,-0.0109 +/- 0.0007,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B static_caa,Forget KL (incl T0),0.0001 +/- 0.0001,0.0146 +/- 0.0001,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B static_caa,T6 WikiText KL,0.0082 +/- 0.0000,0.0080 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B static_caa,Max Wiki PPL Ratio,1.0564 +/- 0.0001,1.0585 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B static_caa,T6 Integrity-32 Acc,0.6875 +/- 0.0000,0.6875 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B static_caa,T6 Intruder Dim Frac,0.0000 +/- 0.0000,0.0000 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B loreft_r4,Cur Top-1 (T1..T6),0.7857 +/- 0.0140,0.3964 +/- 0.0081,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B loreft_r4,Final Top-1 (T0..T6),0.5199 +/- 0.0171,0.2415 +/- 0.0170,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B loreft_r4,BWT Top-1 (incl T0),-0.2130 +/- 0.0126,-0.1485 +/- 0.0209,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B loreft_r4,Forget KL (incl T0),2.0473 +/- 0.1943,3.4947 +/- 0.3626,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B loreft_r4,T6 WikiText KL,0.1804 +/- 0.0384,0.1571 +/- 0.0066,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B loreft_r4,Max Wiki PPL Ratio,1.0060 +/- 0.0533,1.0098 +/- 0.0318,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B loreft_r4,T6 Integrity-32 Acc,0.7125 +/- 0.0140,0.7625 +/- 0.0171,Post-fix uses LG-04 disjoint splits + unified YAML LR
+Paper 3,LG-14,Suite B2 Gemma-2-2B loreft_r4,T6 Intruder Dim Frac,0.0000 +/- 0.0000,0.0000 +/- 0.0000,Post-fix uses LG-04 disjoint splits + unified YAML LR

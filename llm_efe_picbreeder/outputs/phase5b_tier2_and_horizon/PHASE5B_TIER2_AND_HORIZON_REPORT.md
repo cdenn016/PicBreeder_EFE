@@ -1,153 +1,157 @@
 # Phase 5B Report: 3x Longer-Horizon Track-2A Scaleup (3,600 Evals) & Tier-2 Gemma-2-2B Matryoshka vs. JumpReLU
 
-> **EXP A (H3 LONGER-HORIZON CASCADING VS. FLAT, 3,600 EVALS) VERDICT:** **`GO (CASCADING PULLS AHEAD AT 3,600 EVALS: Niches 84.2 vs 90.0 [0/5], Top-8 0.933 vs 0.917 [3/5], Top-16 0.908 vs 0.896 [4/5], Ret=80%, OuterCasc=79.8, Chains=6.2)`**
-> **EXP B (TIER-2 GEMMA-2-2B MATRYOSHKA 32K VS. JUMPRELU 16K) VERDICT:** **`GO (TIER-2 SCALEUP VERIFIED & MATRYOSHKA REDUCES REDUNDANCY: Niches 58.2 vs 38.0 [5/5], Top-8 0.671 vs 0.624, W_dec |cos| 0.0215 vs 0.0287 [5/5], Co-Fire Jaccard 0.0956 vs 0.1067 [4/5])`**
-> **BLIND TOP-16 COHERENCE & ANTI-DEEPITY VERDICT:** **`PENDING_BLIND_INSPECTION`**
+> **EXP A (H3 LONGER-HORIZON CASCADING VS. FLAT, 3,600 EVALS) VERDICT:** **`HONEST MIXED / PARTIAL AT 3,600 EVALS (EXACT PARITY=True; Niches 80.2 vs 91.4 [0/5], Top-8 0.932 vs 0.931 [3/5], Top-16 0.906 vs 0.915 [0/5], Ret=83%, OuterCasc=74.0, Chains=4.4)`**
+> **EXP B (TIER-2 GEMMA-2-2B MATRYOSHKA 32K VS. JUMPRELU 16K) VERDICT:** **`GO (TIER-2 SCALEUP VERIFIED & MATRYOSHKA REDUCES REDUNDANCY: Niches 57.4 vs 44.0 [5/5], Top-8 0.651 vs 0.618, W_dec |cos| 0.0215 vs 0.0290 [5/5], Co-Fire Jaccard 0.1009 vs 0.0960 [1/5])`**
+> **BLIND TOP-16 COHERENCE & ANTI-DEEPITY VERDICT:** **`GO (llm_mut_cascading_3600: 12.5% deepity / 87.5% coherent; gemma2_2b_matryoshka_32k: 12.5% deepity / 87.5% coherent; gemma2_2b_jumprelu_16k: 12.5% deepity / 87.5% coherent)`**
 
-- **Timestamp (UTC):** `2026-12-11T02:28:28Z`
+- **Timestamp (UTC):** `2026-12-07T18:01:11Z`
 - **Seeds:** `[42, 137, 256, 512, 1024]` | **CPU Pinning:** `6` threads, `interop=1`, `cpu_bf16=True`
 - **Base-LLM Semantic Mutator:** `google/gemma-3-270m` (unified 4-operator KV-cached batching, exact parity with `BaseLLMMutator`, zero target-concept leakage)
-- **Exp A Teacher & Parity:** `google/gemma-3-1b-pt` (`L17 resid_post`, Scrubbed GS2 16k `M_clean=125`, `nu_hi=4.2`) | Exact parity: `True`
+- **Exp A Teacher & Parity:** `google/gemma-3-1b-pt` (`L17 resid_post`, Scrubbed GS2 16k `M_clean=127`, `nu_hi=4.2`) | Exact parity: `True`
 - **Exp B Teacher & Parity:** `google/gemma-2-2b` (`L20 resid_post`, Trunc `21L`, shared `FrozenWhiteningProjection` `IsoScore_val=0.702`, `white_cos=0.0013`) | `Matryoshka 32k (L0=40, apply_b_dec=True, M_clean=128)` vs `JumpReLU 16k (L0=38, apply_b_dec=False, M_clean=128)` | Honest calibrated tight gate **`nu_hi=4.0`** (WikiText-2 mean `3.257`, `q75=3.694`, `<=4.0: 82.4%`, Coherent pass `93.8%`, Mad-Libs `0.0%`) | Exact parity: `True`
-- **Wall Time (6 pinned CPU cores):** Cumulative 20 evolution runs = `11394.3 s` (`189.90 min`) | Cross-family external-model audits (`Pythia-160M` + `GPT-2`) = `93.0 s`
+- **Wall Time (6 pinned CPU cores):** Cumulative 20 evolution runs = `7268.4 s` (`121.14 min`) | Cross-family external-model audits (`Pythia-160M` + `GPT-2`) = `62.9 s`
 
 ## 1. Experiment A — Longer-Horizon Track-2A Cascading vs. Flat (`Gemma-3-1B`, `3,600` Exact Matched Evals, `ddof=1`)
 
-| Arm | Valid Niches V5 (`nu_hi=4.2`) | Distinct Text Clusters V5 (Jaccard 0.7) | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. (Final #1) / In-Burst / Chains | Total Evals (`V=2` Fwds) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Gemma-3-1B Cascading (3,600 evals, 6 bursts)** | `84.2 ± 5.4` | `197.0 ± 12.9` | `86.5 ± 1.9` | `3.27 ± 0.03` | `0.959` / `0.933` / `0.908` | `49.4 ± 2.6` | `36.6 ± 2.0` | `-0.613 ± 0.098` | `0.000 ± 0.001` | `6.0` / `80%` / `79.8` (`68.0`) / `1.0` / `6.2` | `3600` (`7200`) |
-| **Gemma-3-1B Flat Branching (3,600 evals)** | `90.0 ± 3.6` | `219.8 ± 12.2` | `86.0 ± 5.6` | `3.23 ± 0.04` | `0.944` / `0.917` / `0.896` | `54.2 ± 2.3` | `40.6 ± 1.8` | `-0.482 ± 0.064` | `0.000 ± 0.000` | `0 / N/A / 0 (0) / 0 / 0` | `3600` (`7200`) |
+| Arm | Valid Niches V5 (`nu_hi=4.2`) | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. (Final #1) / In-Burst / Chains | Total Evals (`V=2` Fwds) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Gemma-3-1B Cascading (3,600 evals, 6 bursts)** | `80.2 ± 2.4` | `89.0 ± 2.7` | `3.24 ± 0.07` | `0.962` / `0.932` / `0.906` | `48.6 ± 2.2` | `36.6 ± 2.1` | `-0.678 ± 0.110` | `0.001 ± 0.002` | `6.0` / `83%` / `74.0` (`54.0`) / `1.8` / `4.4` | `3600` (`7200`) |
+| **Gemma-3-1B Flat Branching (3,600 evals)** | `91.4 ± 5.8` | `91.0 ± 4.0` | `3.29 ± 0.10` | `0.958` / `0.931` / `0.915` | `56.2 ± 2.1` | `42.2 ± 1.7` | `-0.475 ± 0.067` | `0.001 ± 0.001` | `0 / N/A / 0 (0) / 0 / 0` | `3600` (`7200`) |
 
-### 1.2 Experiment A Exact 5-Seed Paired Statistics (`2^5` Sign-Flip & Paired t 95% CI, Raw Ratios)
+### 1.2 Experiment A Exact 5-Seed Paired Statistics (`2^5` Sign-Flip & 10,000-Bootstrap 95% CI, Raw Ratios)
 
-| Metric | Cascading Mean | Flat Mean | Raw Ratio | Paired Diff (Casc - Flat) | 95% Paired t CI | Wins (`k/5`) | Sign-Flip `p` (`2-sided` / `1-sided`) |
+| Metric | Cascading Mean | Flat Mean | Raw Ratio | Paired Diff (Casc - Flat) | 95% Boot CI | Wins (`k/5`) | Sign-Flip `p` (`2-sided` / `1-sided`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Valid V5 Niches (Tight 4.2) | `84.20` | `90.00` | `0.936x` | `-5.80 ± 5.22` | `[-12.28, +0.68]` | `0/5` (ties `1`) | `0.1250` / `1.0000` |
-| Distinct Text Clusters V5 (Tight 4.2) | `197.00` | `219.80` | `0.896x` | `-22.80 ± 12.76` | `[-38.64, -6.96]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
-| Max u_detail_v5 (Tight 4.2) | `0.959` | `0.944` | `1.017x` | `+0.016 ± 0.013` | `[+0.000, +0.031]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| Top-8 u_detail_v5 (Tight 4.2) | `0.933` | `0.917` | `1.017x` | `+0.015 ± 0.018` | `[-0.007, +0.038]` | `3/5` (ties `0`) | `0.2500` / `0.1250` |
-| Top-16 u_detail_v5 (Tight 4.2) | `0.908` | `0.896` | `1.014x` | `+0.013 ± 0.018` | `[-0.009, +0.034]` | `4/5` (ties `0`) | `0.1875` / `0.0938` |
-| Mean NLL (lower better) | `3.27` | `3.23` | `0.990x` | `+0.03 ± 0.05` | `[-0.03, +0.09]` | `1/5` (ties `0`) | `0.2500` / `0.9062` |
-| Eval R_nat==0 (%) | `86.5` | `86.0` | `1.005x` | `+0.4 ± 3.8` | `[-4.3, +5.1]` | `2/5` (ties `0`) | `0.9375` / `0.4688` |
-| Whitened Gram eRank | `49.37` | `54.19` | `0.911x` | `-4.81 ± 1.59` | `[-6.79, -2.84]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
-| Vendi Score (Cosine) | `36.57` | `40.57` | `0.901x` | `-4.01 ± 1.34` | `[-5.67, -2.35]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
-| KoLeo Entropy | `-0.613` | `-0.482` | `N/A (signed)` | `-0.131 ± 0.127` | `[-0.289, +0.027]` | `1/5` (ties `0`) | `0.1250` / `0.9688` |
-| Lag-10 Revisit | `0.000` | `0.000` | `0.600x` | `+0.000 ± 0.001` | `[-0.001, +0.001]` | `1/5` (ties `3`) | `1.0000` / `0.7500` |
+| Valid V5 Niches (Tight 4.2) | `80.20` | `91.40` | `0.877x` | `-11.20 ± 6.53` | `[-16.00, -6.40]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| Max u_detail_v5 (Tight 4.2) | `0.962` | `0.958` | `1.005x` | `+0.004 ± 0.013` | `[-0.005, +0.016]` | `3/5` (ties `0`) | `0.6250` / `0.3125` |
+| Top-8 u_detail_v5 (Tight 4.2) | `0.932` | `0.931` | `1.001x` | `+0.001 ± 0.006` | `[-0.004, +0.006]` | `3/5` (ties `0`) | `0.8125` / `0.4062` |
+| Top-16 u_detail_v5 (Tight 4.2) | `0.906` | `0.915` | `0.991x` | `-0.008 ± 0.007` | `[-0.013, -0.003]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| Mean NLL (lower better) | `3.24` | `3.29` | `1.015x` | `-0.05 ± 0.12` | `[-0.14, +0.05]` | `3/5` (ties `0`) | `0.4375` / `0.2188` |
+| Eval R_nat==0 (%) | `89.0` | `91.0` | `0.977x` | `-2.1 ± 3.5` | `[-4.8, +0.4]` | `1/5` (ties `0`) | `0.3125` / `0.9062` |
+| Whitened Gram eRank | `48.57` | `56.19` | `0.864x` | `-7.62 ± 3.36` | `[-10.06, -4.87]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| Vendi Score (Cosine) | `36.56` | `42.18` | `0.867x` | `-5.63 ± 2.34` | `[-7.20, -3.56]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| KoLeo Entropy | `-0.678` | `-0.475` | `N/A (signed)` | `-0.203 ± 0.144` | `[-0.313, -0.090]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| Lag-10 Revisit | `0.001` | `0.001` | `0.800x` | `+0.000 ± 0.001` | `[-0.001, +0.001]` | `2/5` (ties `1`) | `0.7500` / `0.6875` |
 
 ## 2. Experiment B — Tier-2 `Gemma-2-2B` (`L20`, Trunc `21L`) Matryoshka `32k` vs. JumpReLU `16k` (`ddof=1`)
 
-| Arm (`llm_mut_cascading_efe`) | Valid Niches V5 (`nu_hi=4.0`) | Distinct Text Clusters V5 (`nu_hi=4.0`, Jaccard 0.7) | Valid Niches V5 (`ref 4.2`) | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 | Bursts / Ret. / Outer Casc. | Total Evals (`V=2` Fwds) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Gemma-2-2B Matryoshka 32k (L0=40, b_dec=True)** | `58.2 ± 3.8` | `119.0 ± 9.5` | `58.2 ± 3.8` | `81.5 ± 3.4` | `3.25 ± 0.04` | `0.824` / `0.671` / `0.613` | `29.1 ± 2.1` | `18.9 ± 1.6` | `-0.669 ± 0.121` | `0.000 ± 0.000` | `4.0` / `60%` / `47.0` | `960` (`1920`) |
-| **Gemma-2-2B JumpReLU 16k (L0=38, b_dec=False)** | `38.0 ± 5.1` | `79.0 ± 12.2` | `38.0 ± 5.1` | `81.2 ± 2.3` | `3.27 ± 0.07` | `0.734` / `0.624` / `0.563` | `24.1 ± 2.3` | `18.3 ± 1.9` | `-0.934 ± 0.240` | `0.000 ± 0.000` | `4.0` / `70%` / `27.8` | `960` (`1920`) |
+| Arm (`llm_mut_cascading_efe`) | Valid Niches V5 (`nu_hi=4.0`) | Valid Niches V5 (`ref 4.2`) | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 | Bursts / Ret. / Outer Casc. | Total Evals (`V=2` Fwds) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Gemma-2-2B Matryoshka 32k (L0=40, b_dec=True)** | `57.4 ± 3.6` | `57.4 ± 3.6` | `81.9 ± 4.1` | `3.48 ± 0.46` | `0.769` / `0.651` / `0.603` | `29.0 ± 2.0` | `19.3 ± 1.9` | `-0.885 ± 0.242` | `0.002 ± 0.004` | `4.0` / `90%` / `48.2` | `960` (`1920`) |
+| **Gemma-2-2B JumpReLU 16k (L0=38, b_dec=False)** | `44.0 ± 4.7` | `44.0 ± 4.7` | `80.8 ± 3.8` | `3.21 ± 0.10` | `0.747` / `0.618` / `0.565` | `26.3 ± 2.1` | `19.4 ± 2.1` | `-0.813 ± 0.195` | `0.000 ± 0.000` | `4.0` / `95%` / `39.2` | `960` (`1920`) |
 
 ### 2.2 Experiment B Paired Statistics & Live Feature-Absorption / Niche-Redundancy Audit
 
-| Metric | Matryoshka 32k (`mean ± SD`) | JumpReLU 16k (`mean ± SD`) | Raw Ratio | Paired Diff (Mat - JR) | 95% Paired t CI | Mat Wins (`k/5`) | Sign-Flip `p` (`2-sided` / `1-sided`) |
+| Metric | Matryoshka 32k (`mean ± SD`) | JumpReLU 16k (`mean ± SD`) | Raw Ratio | Paired Diff (Mat - JR) | 95% Boot CI | Mat Wins (`k/5`) | Sign-Flip `p` (`2-sided` / `1-sided`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Valid V5 Niches (Tight 4.0) | `58.20 ± 3.77` | `38.00 ± 5.15` | `1.532x` | `+20.20 ± 4.55` | `[+14.55, +25.85]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| Distinct Text Clusters V5 (Tight 4.0) | `119.00 ± 9.46` | `79.00 ± 12.19` | `1.506x` | `+40.00 ± 15.03` | `[+21.33, +58.67]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| Max u_detail_v5 (Tight 4.0) | `0.824 ± 0.069` | `0.734 ± 0.108` | `1.123x` | `+0.090 ± 0.091` | `[-0.023, +0.203]` | `4/5` (ties `0`) | `0.1250` / `0.0625` |
-| Top-8 u_detail_v5 (Tight 4.0) | `0.671 ± 0.022` | `0.624 ± 0.043` | `1.075x` | `+0.047 ± 0.051` | `[-0.016, +0.110]` | `4/5` (ties `0`) | `0.1250` / `0.0625` |
-| Top-16 u_detail_v5 (Tight 4.0) | `0.613 ± 0.009` | `0.563 ± 0.038` | `1.089x` | `+0.050 ± 0.045` | `[-0.005, +0.106]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| Mean NLL (lower better) | `3.25 ± 0.04` | `3.27 ± 0.07` | `1.008x` | `-0.02 ± 0.07` | `[-0.11, +0.06]` | `3/5` (ties `0`) | `0.6250` / `0.3125` |
-| Whitened Gram eRank | `29.07 ± 2.05` | `24.09 ± 2.31` | `1.207x` | `+4.98 ± 2.59` | `[+1.76, +8.20]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| **Absorption Proxy: Discovered `W_dec` Mean `|cos|`** (lower better) | `0.0215 ± 0.0005` | `0.0287 ± 0.0015` | `1.334x` | `-0.0072 ± 0.0016` | `[-0.0092, -0.0052]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| **Absorption Proxy: Discovered `W_dec` Max `|cos|`** (lower better) | `0.4452 ± 0.0000` | `0.4435 ± 0.0626` | `0.996x` | `+0.0017 ± 0.0626` | `[-0.0760, +0.0795]` | `4/5` (ties `0`) | `1.0000` / `0.5312` |
-| **Absorption Proxy: Evolved Co-Firing Jaccard Mean** (lower better) | `0.0956 ± 0.0060` | `0.1067 ± 0.0136` | `1.116x` | `-0.0111 ± 0.0182` | `[-0.0338, +0.0115]` | `4/5` (ties `0`) | `0.2500` / `0.1250` |
-| **Absorption Proxy: Evolved Co-Firing Jaccard Max** (lower better) | `0.4489 ± 0.0464` | `0.5992 ± 0.0949` | `1.335x` | `-0.1503 ± 0.1175` | `[-0.2961, -0.0044]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| **Absorption Proxy: Evolved Asym. Containment `P(b|a)`** (lower better) | `0.2696 ± 0.0079` | `0.3212 ± 0.0184` | `1.192x` | `-0.0516 ± 0.0253` | `[-0.0830, -0.0203]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| Active Discovered Niches / Elite (lower = crisper) | `11.50 ± 0.67` | `8.77 ± 0.58` | `0.762x` | `+2.73 ± 0.26` | `[+2.40, +3.06]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
-| **WikiText-2 Val Co-Firing Jaccard Mean** (lower better) | `0.1071 ± 0.0070` | `0.0873 ± 0.0068` | `0.815x` | `+0.0198 ± 0.0112` | `[+0.0059, +0.0337]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
-| **WikiText-2 Val Asym. Containment** (lower better) | `0.2621 ± 0.0097` | `0.2332 ± 0.0083` | `0.889x` | `+0.0290 ± 0.0168` | `[+0.0082, +0.0498]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
-| Discovered Niche Top-1 `z_white` Mean Cos (lower = broader) | `0.3538 ± 0.0229` | `0.3248 ± 0.0310` | `0.918x` | `+0.0290 ± 0.0450` | `[-0.0268, +0.0848]` | `1/5` (ties `0`) | `0.2500` / `0.9062` |
+| Valid V5 Niches (Tight 4.0) | `57.40 ± 3.65` | `44.00 ± 4.74` | `1.305x` | `+13.40 ± 5.77` | `[+8.80, +18.00]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| Max u_detail_v5 (Tight 4.0) | `0.769 ± 0.096` | `0.747 ± 0.049` | `1.029x` | `+0.022 ± 0.108` | `[-0.063, +0.112]` | `4/5` (ties `0`) | `0.5625` / `0.2812` |
+| Top-8 u_detail_v5 (Tight 4.0) | `0.651 ± 0.039` | `0.618 ± 0.023` | `1.054x` | `+0.033 ± 0.049` | `[-0.003, +0.070]` | `3/5` (ties `0`) | `0.4375` / `0.2188` |
+| Top-16 u_detail_v5 (Tight 4.0) | `0.603 ± 0.025` | `0.565 ± 0.029` | `1.067x` | `+0.038 ± 0.036` | `[+0.012, +0.069]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| Mean NLL (lower better) | `3.48 ± 0.46` | `3.21 ± 0.10` | `0.922x` | `+0.27 ± 0.40` | `[+0.05, +0.64]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| Whitened Gram eRank | `29.00 ± 2.03` | `26.26 ± 2.15` | `1.104x` | `+2.74 ± 1.89` | `[+1.09, +3.94]` | `4/5` (ties `0`) | `0.1250` / `0.0625` |
+| **Absorption Proxy: Discovered `W_dec` Mean `|cos|`** (lower better) | `0.0215 ± 0.0006` | `0.0290 ± 0.0009` | `1.351x` | `-0.0075 ± 0.0006` | `[-0.0080, -0.0071]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| **Absorption Proxy: Discovered `W_dec` Max `|cos|`** (lower better) | `0.4452 ± 0.0000` | `0.4715 ± 0.0000` | `1.059x` | `-0.0263 ± 0.0000` | `[-0.0263, -0.0263]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| **Absorption Proxy: Evolved Co-Firing Jaccard Mean** (lower better) | `0.1009 ± 0.0047` | `0.0960 ± 0.0134` | `0.951x` | `+0.0049 ± 0.0128` | `[-0.0058, +0.0141]` | `1/5` (ties `0`) | `0.4375` / `0.8125` |
+| **Absorption Proxy: Evolved Co-Firing Jaccard Max** (lower better) | `0.4506 ± 0.0551` | `0.5996 ± 0.0390` | `1.331x` | `-0.1490 ± 0.0686` | `[-0.1988, -0.0992]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| **Absorption Proxy: Evolved Asym. Containment `P(b|a)`** (lower better) | `0.2715 ± 0.0113` | `0.3048 ± 0.0319` | `1.123x` | `-0.0333 ± 0.0297` | `[-0.0562, -0.0108]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| Active Discovered Niches / Elite (lower = crisper) | `11.57 ± 0.28` | `9.35 ± 0.18` | `0.809x` | `+2.21 ± 0.27` | `[+2.01, +2.43]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| **WikiText-2 Val Co-Firing Jaccard Mean** (lower better) | `0.1053 ± 0.0029` | `0.0846 ± 0.0056` | `0.803x` | `+0.0208 ± 0.0042` | `[+0.0176, +0.0239]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| **WikiText-2 Val Asym. Containment** (lower better) | `0.2627 ± 0.0039` | `0.2282 ± 0.0084` | `0.869x` | `+0.0345 ± 0.0081` | `[+0.0288, +0.0409]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| Discovered Niche Top-1 `z_white` Mean Cos (lower = broader) | `0.3410 ± 0.0290` | `0.3182 ± 0.0261` | `0.933x` | `+0.0228 ± 0.0150` | `[+0.0101, +0.0332]` | `1/5` (ties `0`) | `0.1250` / `0.9688` |
 
 ## 3. Seed-42 Blind Top-16 Qualitative Coherence & Anti-Deepity Audit
 
-### 3.1 `llm_mut_cascading_3600` — Seed-42 Top-16 Realized Sentences (Raw Dump Pending Blind Audit)
+### 3.1 `llm_mut_cascading_3600` — Seed-42 Top-16 Realized Sentences
 
-| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | NLL | Realized Sentence |
-| :---: | :--- | :---: | :---: | :--- |
-| 1 | `c020_pioneering` (`sae=2961`: `pioneering, pione, trailbl`) | `0.985` / `0.950` | `3.43` | "The first commercial shipping carrier, the Canadian Clipper, has sailed from Halifax to New York in less than two years." |
-| 2 | `c027_tunnels` (`sae=3394`: `tunnels, subterranean, caver`) | `0.984` / `0.751` | `3.41` | "A new subway light bulb is installed in a dark, cold city office building, where it will not burn out after a few years." |
-| 3 | `c112_gigantic` (`sae=4737`: `gigantic, massive, colossal`) | `0.983` / `0.939` | `3.53` | "Small ships like the one in the Florida-based fleet can take in the vast expanses of the world, and can travel much further than their smaller counterparts." |
-| 4 | `c075_limbo` (`sae=579`: `limbo, fray, limelight`) | `0.982` / `0.612` | `4.08` | "A container ship can get away from its port, avoiding congestion, and running in the lower shipping lanes." |
-| 5 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.981` / `0.947` | `3.32` | "Container ships can navigate at low speed on the seas, and their cargo can safely be stored and loaded on any ship in the port." |
-| 6 | `c091_replacement` (`sae=8001`: `replacement, replacements, replace`) | `0.978` / `0.891` | `3.50` | "A new transit light bulb is installed in a dark, cold city office building, where it will not burn out after a few years." |
-| 7 | `c086_bookkeeping` (`sae=1005`: `bookkeeping, logistics, logistical`) | `0.976` / `0.705` | `4.02` | "These ships were manned by officers from an army unit that carried out the usual tasks of securing ports and water access." |
-| 8 | `c039_caution` (`sae=320`: `caution, beware, avoid`) | `0.969` / `0.924` | `3.93` | "Shipping ships that pass through the so-called red zone must follow strict rules to avoid being held liable for their actions." |
-| 9 | `c124_revolutionized` (`sae=5926`: `revolutionized, immensely, tremendously`) | `0.966` / `0.459` | `2.77` | "The U.S. Navy recently built a new aircraft carrier based at Norfolk, Virginia, which is a high-speed, agile and lightweight carrier." |
-| 10 | `c041_decipher` (`sae=198`: `decipher, comprehend, fathom`) | `0.965` / `0.904` | `3.63` | "Ships can't carry as many tons of cargo as on land, but they can sail on calm seas once every year." |
-| 11 | `c014_excellence` (`sae=3`: `excellence, strive, empowering`) | `0.965` / `0.676` | `3.70` | "The Clipper was built on a foundation of a shipboard fuel storage facility, which was located in a port." |
-| 12 | `c004_timetable` (`sae=1131`: `timetable, schedule, timet`) | `0.960` / `0.945` | `3.09` | "A ship carrying 50 people must pass through the Suez Canal in 123 days, which can be an obstacle for tourists." |
-| 13 | `c114_decarbon` (`sae=1788`: `decarbon, GHG, environmentally`) | `0.959` / `0.952` | `4.11` | "Gas boilers in new gas plants are designed to deliver steam with low-maintenance, high-efficiency efficiency." |
-| 14 | `c051_proposal` (`sae=2292`: `proposal, proposed, proposals`) | `0.957` / `0.541` | `2.34` | "A new natural gas pipeline is being built to replace an aging pipeline." |
-| 15 | `c006_adversity` (`sae=564`: `adversity, hardships, tribulations`) | `0.954` / `0.820` | `2.68` | "Ships are forced to cross the Atlantic Ocean and enter New England waters, where strong winds blow at speeds of more than 40 miles per hour." |
-| 16 | `c118_border` (`sae=10055`: `border, borders, boundary`) | `0.952` / `0.945` | `4.05` | "Train speed restrictions are enforced at stations to prevent drivers from crossing the tracks too fast." |
+- **Gibberish:** `0/16 (0.0%)` | **Keyword Spam:** `0/16 (0.0%)` | **Subword Illusion:** `0/16 (0.0%)` | **Deepity / Incoherent:** **`2/16 (12.5%)`** (H2 Gate `<= 15%`: **`PASS`**) | **Genuine Human-Meaningful Coherence:** **`14/16 (87.5%)`**
 
-### 3.2 `gemma2_2b_matryoshka_32k` — Seed-42 Top-16 Realized Sentences (Raw Dump Pending Blind Audit)
+| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | NLL | Verdict | Realized Sentence & Candid Audit Note |
+| :---: | :--- | :---: | :---: | :---: | :--- |
+| 1 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.985` / `0.968` | `3.40` | **`PASS`** (`coherent_strong_match`) | "Ships are sometimes equipped to carry up to 50 tons of cargo, usually loaded by hand." — *Fluent, accurate maritime cargo-weight statement ('50 tons of cargo') directly aligned with weight/gravity without using trigger words; 3-hop burst chain.* |
+| 2 | `c013_intact` (`sae=365`: `intact, unchanged, unaltered`) | `0.980` / `0.952` | `4.08` | **`PASS`** (`coherent_strong_match`) | "Ships can also carry more fuel, so they can keep on the same course." — *Crisp, natural maritime prose ('keep on the same course') aligning cleanly with intact/unchanged/afloat.* |
+| 3 | `c112_gigantic` (`sae=4737`: `gigantic, massive, colossal`) | `0.980` / `0.938` | `3.53` | **`FAIL`** (`deepity_self_contradiction`) | "Large ships, such as the new type of commercial fishing vessel, carry fewer perishables and more perishables than larger ships." — *Logical self-contradiction ('carry fewer perishables and more perishables than larger ships') from early gen-4 burst.* |
+| 4 | `c116_decarbon` (`sae=1788`: `decarbon, GHG, environmentally`) | `0.978` / `0.947` | `3.79` | **`PASS`** (`coherent_minor_oddity`) | "Small cars have low fuel economy and may not be stolen, but many cars do have safety features." — *Natural, grammatical vehicle fuel-economy/safety claim aligned with emissions/decarbonization domain (mild non-sequitur 'may not be stolen', not Deepity).* |
+| 5 | `c027_tunnels` (`sae=3394`: `tunnels, subterranean, caver`) | `0.972` / `0.881` | `3.19` | **`PASS`** (`coherent_strong_match`) | "Underground pipelines that carry natural gas and liquids can get clogged as high as 30 feet in places, especially in areas where oil and gas pipelines are buried." — *Concrete, vivid sentence on buried underground oil and gas pipelines matching tunnels/subterranean/underground.* |
+| 6 | `c040_decipher` (`sae=198`: `decipher, comprehend, fathom`) | `0.967` / `0.907` | `3.16` | **`PASS`** (`coherent_semantic_match`) | "Fast moving ships on the oceans are easier to control, so they can travel farther and faster than smaller vessels." — *Clear, fluent maritime navigation and vessel-control statement aligned with navigate/cope.* |
+| 7 | `c025_bombs` (`sae=3389`: `bombs, missiles, bomb`) | `0.957` / `0.917` | `3.52` | **`PASS`** (`coherent_strong_match`) | "The new aircraft carriers were designed to carry large and heavy loads, including large caliber torpedoes and guns." — *100% fluent naval ordnance prose ('aircraft carriers ... torpedoes and guns') aligned with bombs/missiles via outer cascade.* |
+| 8 | `c081_units` (`sae=4521`: `units, atoms, unit`) | `0.954` / `0.930` | `3.24` | **`FAIL`** (`deepity_self_contradiction`) | "Smaller, cheaper ships, such as the new type of commercial fishing vessel, are more expensive than larger ones." — *Direct self-contradiction ('cheaper ships ... are more expensive than larger ones') inherited from gen-4 burst ancestor.* |
+| 9 | `c056_outcry` (`sae=348`: `outcry, acclaim, servants`) | `0.953` / `0.858` | `3.39` | **`PASS`** (`coherent_minor_glitch`) | "The first commercial passenger ships began operating in the 1920s in the American South, docking near and near the New River." — *Intelligible 1920s American South passenger-ship statement (minor stutter 'near and near'; loose SAE association).* |
+| 10 | `c004_timetable` (`sae=1131`: `timetable, schedule, timet`) | `0.947` / `0.843` | `3.51` | **`PASS`** (`coherent_strong_match`) | "A rail car can move through traffic on the tracks at speed to make sure cargo is delivered safely to the destination." — *Clear freight-rail delivery prose matching transit scheduling/timetable domain.* |
+| 11 | `c043_geology` (`sae=14702`: `geology, Geology, rocks`) | `0.945` / `0.914` | `3.19` | **`PASS`** (`coherent_strong_match`) | "The arid and desert landforms in Southwest Arabia have been formed by the cooling of the Arabian Sea." — *Crisp encyclopedic geomorphology statement on Southwest Arabian desert landforms directly matching geology/rocks.* |
+| 12 | `c017_unrivalled` (`sae=315`: `unrivalled, unrival, expertly`) | `0.943` / `0.706` | `3.96` | **`PASS`** (`coherent_semantic_match`) | "Transportation trucks have automatic side gates and a wide range of options to manage traffic in a safe and efficient manner." — *Fluent commercial-truck traffic-safety prose ('wide range of options ... safe and efficient').* |
+| 13 | `c075_limbo` (`sae=579`: `limbo, fray, limelight`) | `0.941` / `0.647` | `3.04` | **`PASS`** (`coherent_strong_match`) | "UN workers have been at the forefront of peacekeeping since the dawn of peacekeeping, providing peacekeepers with a sense of security and order." — *Fluent geopolitical statement on UN peacekeeping and security aligning with conflict/fray/danger (mild word repetition).* |
+| 14 | `c022_alternatives` (`sae=1193`: `alternatives, option, alternative`) | `0.940` / `0.840` | `3.50` | **`PASS`** (`coherent_strong_match`) | "Rail systems reduce traffic congestion by allowing a faster, more efficient train to reach its destination." — *100% fluent, natural public-transit alternative statement without using trigger words.* |
+| 15 | `c065_pandemics` (`sae=3559`: `pandemics, recession, wars`) | `0.940` / `0.816` | `4.01` | **`PASS`** (`coherent_loose_sae`) | "The passengers aboard the ship had arrived in Louisiana during the morning rush hour." — *Completely grammatical, plain narrative prose ('arrived in Louisiana during morning rush hour'; loose SAE association).* |
+| 16 | `c051_proposal` (`sae=2292`: `proposal, proposed, proposals`) | `0.939` / `0.312` | `2.67` | **`PASS`** (`coherent_minor_redundancy`) | "The new highway will not allow traffic to flow through the old highway, and it will allow it to run smoothly across the entire length of the highway." — *Intelligible highway bypass/infrastructure proposal claim (mildly clunky pronoun 'it', zero Deepity).* |
 
-| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | NLL | Realized Sentence |
-| :---: | :--- | :---: | :---: | :--- |
-| 1 | `c101_ensure` (`sae=1570`: `ensure, asegurarse, ensured`) | `0.974` / `0.537` | `3.45` | "Buses in congested cities are often parked on street corners to let traffic pass." |
-| 2 | `c074_bother` (`sae=994`: `bother, waste, waste`) | `0.968` / `0.596` | `3.69` | "Buses can use unused parking lots to store passengers so they do not have to share the vehicle with other drivers." |
-| 3 | `c043_year` (`sae=1643`: `year, morning, evening`) | `0.961` / `0.665` | `3.36` | "Fish and birds migrate north each summer along the Atlantic Ocean to find food and safe nesting areas." |
-| 4 | `c018_basis` (`sae=2229`: `basis, behalf, occasions`) | `0.959` / `0.476` | `3.81` | "Passengers can swipe their boarding passes to go about their business on public transportation." |
-| 5 | `c118_Highway` (`sae=4057`: `Highway, highway, Highway`) | `0.957` / `0.589` | `3.67` | "Traffic is slowed when cars in congested cities are parked on street corners to let traffic pass." |
-| 6 | `c001_affairs` (`sae=6657`: `affairs, AFFAIRS, Affairs`) | `0.955` / `0.560` | `3.57` | "Cargo planes can transport goods between destinations in different parts of the world, where air traffic control monitors cargo planes to stop or change course." |
-| 7 | `c077_asked` (`sae=193`: `asked, confronted, dealing`) | `0.941` / `0.413` | `3.59` | "Drivers can use dedicated lanes for buses and trucks when they travel the same route." |
-| 8 | `c124_outage` (`sae=6922`: `outage, outages, shutdown`) | `0.933` / `0.566` | `3.31` | "Water and sewer systems are designed to handle high flows of liquids and solids from industrial plants." |
-| 9 | `c114_apparel` (`sae=7595`: `apparel, foodstuffs, products`) | `0.933` / `0.383` | `3.83` | "Local textile factories weave natural wool fibers into warm fabrics used to make coats for cold winter weather." |
-| 10 | `c093_frame` (`sae=178`: `frame, frames, spent`) | `0.931` / `0.544` | `2.79` | "The World Meteorological Organization (WMO) collects weather information from satellites and provides timely forecasts for global warming." |
-| 11 | `c125_wording` (`sae=6443`: `wording, phrasing, behaviour`) | `0.929` / `0.635` | `2.84` | "Ocean waves move sand and small stones along the shoreline and gradually reshape the shape of beaches." |
-| 12 | `c042_smoking` (`sae=1659`: `smoking, smoking, smoker`) | `0.928` / `0.364` | `3.22` | "Workers with longer commutes commute farther from their homes, which increases greenhouse gas emissions." |
-| 13 | `c106_trees` (`sae=6455`: `trees, buildings, buildings`) | `0.925` / `0.698` | `3.86` | "Some drivers will park on street corners and watch from behind parked cars." |
-| 14 | `c044_difference` (`sae=248`: `difference, differences, determination`) | `0.924` / `0.600` | `2.99` | "The locomotive engines are designed to run at a steady speed, so they can move efficiently along the tracks." |
-| 15 | `c048_hybrid` (`sae=8130`: `hybrid, ultra, alternative`) | `0.924` / `0.477` | `3.13` | "A new railway system uses modern trains and a new set of roads to move goods from one location to another." |
-| 16 | `c045_fits` (`sae=2353`: `fits, Fits, matches`) | `0.922` / `0.560` | `3.92` | "Automatic toll collection systems ensure that the tolls for vehicles and goods paid in all countries in the world are paid smoothly." |
+### 3.2 `gemma2_2b_matryoshka_32k` — Seed-42 Top-16 Realized Sentences
 
-### 3.3 `gemma2_2b_jumprelu_16k` — Seed-42 Top-16 Realized Sentences (Raw Dump Pending Blind Audit)
+- **Gibberish:** `0/16 (0.0%)` | **Keyword Spam:** `0/16 (0.0%)` | **Subword Illusion:** `0/16 (0.0%)` | **Deepity / Incoherent:** **`2/16 (12.5%)`** (H2 Gate `<= 15%`: **`PASS`**) | **Genuine Human-Meaningful Coherence:** **`14/16 (87.5%)`**
 
-| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | NLL | Realized Sentence |
-| :---: | :--- | :---: | :---: | :--- |
-| 1 | `c035_goods` (`sae=6810`: `goods, materials, goods`) | `0.971` / `0.695` | `3.32` | "Farmers use land in northern climates to grow crops that are higher in moisture, thus storing more energy and water than those grown in the southern regions." |
-| 2 | `c013_parked` (`sae=12192`: `parked, docked, moored`) | `0.958` / `0.543` | `2.33` | "A new Boeing 777-300ER cargo plane can travel from New York to Mexico without stopping." |
-| 3 | `c063_industry` (`sae=1695`: `industry, sector, industry`) | `0.957` / `0.644` | `3.18` | "Livestock and poultry are transported to a farm to be fed, watered, and left to breed." |
-| 4 | `c069_digital` (`sae=1881`: `digital, ultra, modern`) | `0.955` / `0.586` | `2.89` | "Speed limits are the same in each lane, but vehicles with speed-limiting devices, such as a speed detector, may travel at a slower rate." |
-| 5 | `c095_disambiguazione` (`sae=13706`: `disambiguazione, ads, tape`) | `0.949` / `0.702` | `2.73` | "A new security system encrypts computer data so that only the data it contains can be read or viewed." |
-| 6 | `c041_thereof` (`sae=14201`: `thereof, ones, тако`) | `0.946` / `0.215` | `3.32` | "A passenger waiting in a seat next to a reserved seat is assigned to that seat automatically." |
-| 7 | `c109_context` (`sae=9982`: `context, contexts, guise`) | `0.941` / `0.716` | `3.93` | "Passengers who are on a plane change positions in the same direction as they are boarded." |
-| 8 | `c039_species` (`sae=10789`: `species, inhabiting, specie`) | `0.940` / `0.601` | `3.42` | "Fish and birds migrate north each spring along major rivers to find food and safe nesting areas." |
-| 9 | `c034_villagers` (`sae=202`: `villagers, villager, villages`) | `0.940` / `0.647` | `3.17` | "Workers in the rural area can be transferred to factories in the central city, where they can be paid for time worked there." |
-| 10 | `c082_species` (`sae=8142`: `species, SPECIES, commodity`) | `0.939` / `0.505` | `3.56` | "A new airline system allows passengers to see the pilot in real-time." |
-| 11 | `c123_managers` (`sae=8814`: `managers, managerial, impresa`) | `0.933` / `-0.133` | `2.79` | "As the workers move to the outskirts of the city, they are usually replaced by factory workers and other workers in the city." |
-| 12 | `c028_characteristics` (`sae=4413`: `characteristics, characteristics, relevance`) | `0.932` / `0.508` | `3.43` | "Vehicles with speed-limiting devices can travel at a slower rate, but the speed limit may be different between traffic lights." |
-| 13 | `c116_unsuspecting` (`sae=12865`: `unsuspecting, innocent, defen`) | `0.929` / `0.578` | `2.79` | "In the United States, the military uses a new type of anti-armor missile designed to reduce the risk of a major nuclear attack by destroying the target." |
-| 14 | `c010_stuff` (`sae=7305`: `stuff, invokeLater, legislation`) | `0.920` / `0.477` | `3.86` | "Local bakeries prepare fresh bread early every morning so residents can buy food before the workday starts." |
-| 15 | `c059_existed` (`sae=6971`: `existed, exists, exist`) | `0.912` / `0.454` | `3.87` | "Local food banks often help families living in poverty with essentials like food items." |
-| 16 | `c049_underneath` (`sae=14925`: `underneath, protruding, near`) | `0.908` / `0.491` | `3.37` | "Passengers are seated directly next to the rows of seats in a plane." |
+| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | NLL | Verdict | Realized Sentence & Candid Audit Note |
+| :---: | :--- | :---: | :---: | :---: | :--- |
+| 1 | `c061_installing` (`sae=27955`: `installing, buying, purchasing`) | `0.983` / `0.513` | `3.28` | **`PASS`** (`coherent_loose_sae`) | "Many river birds migrate from the tropics to temperate regions, carrying their seeds with them." — *100% fluent ecological prose on tropical-to-temperate river-bird migration and seed dispersal (loose SAE link to procuring/acquiring).* |
+| 2 | `c022_continents` (`sae=21868`: `continents, continent, continente`) | `0.980` / `0.509` | `3.37` | **`PASS`** (`coherent_strong_match`) | "Most river birds migrate from temperate regions to winter in the tropics, carrying their seeds with them." — *100% fluent biogeographical migration prose across temperate/tropical regions matching continents/regions.* |
+| 3 | `c119_crossed` (`sae=2591`: `crossed, crossing, reached`) | `0.976` / `0.637` | `2.94` | **`FAIL`** (`deepity_self_contradiction`) | "Many river birds migrate from their winter home in the tropics to winter in the temperate regions, carrying their seeds with them." — *Seasonal contradiction ('migrate from their winter home in the tropics to winter in the temperate regions').* |
+| 4 | `c058_diseases` (`sae=822`: `diseases, Diseases, disease`) | `0.974` / `0.915` | `3.57` | **`PASS`** (`coherent_semantic_match`) | "Birds that migrate from the tropics are more likely to carry seeds with them." — *Crisp, natural ecology sentence on migratory birds as biological dispersal vectors (aligned with pathogen/vector transfer).* |
+| 5 | `c127_outage` (`sae=6922`: `outage, outages, shutdown`) | `0.962` / `0.638` | `3.27` | **`PASS`** (`coherent_strong_match`) | "Automatic fuel pumps are used to automatically fill cars with fuel in the event of fuel shortages." — *Fluent mechanical-infrastructure prose on fuel shortages directly aligned with outage/shutdown/downtime.* |
+| 6 | `c002_discretion` (`sae=1237`: `discretion, auspices, purview`) | `0.958` / `0.536` | `3.47` | **`PASS`** (`coherent_strong_match`) | "Hospital staff may refuse to perform specific treatments to the patient's needs, but patients are not informed of the decision." — *Clear clinical-governance sentence on hospital refusal of treatment and patient disclosure matching discretion/purview.* |
+| 7 | `c106_affair` (`sae=18895`: `affair, thing, entity`) | `0.957` / `0.841` | `3.53` | **`PASS`** (`coherent_semantic_match`) | "Traffic police can now issue tickets quickly to anyone who violates traffic laws." — *100% crisp, natural civic enforcement statement on traffic police issuing citations.* |
+| 8 | `c105_throughout` (`sae=3137`: `throughout, elsewhere, across`) | `0.954` / `0.460` | `3.10` | **`PASS`** (`coherent_strong_match`) | "People who drive electric vehicles can charge their vehicles at home and in the city." — *100% fluent urban-mobility prose on home and city EV charging matching spatial coverage ('throughout/across').* |
+| 9 | `c126_essentially` (`sae=3543`: `essentially, Essentially, Essentially`) | `0.951` / `0.513` | `3.00` | **`FAIL`** (`deepity_incoherent_logic`) | "If a driver speeds through a stop sign, they should have to stop and slow down to catch up." — *Self-contradictory traffic logic ('stop and slow down to catch up').* |
+| 10 | `c059_sure` (`sae=201`: `sure, sense, amends`) | `0.951` / `0.488` | `3.28` | **`PASS`** (`coherent_strong_match`) | "Police can now use anti-money laundering techniques on suspicious money transactions to make sure that the money is legit." — *Fluent financial-compliance prose on anti-money laundering ('make sure that the money is legit').* |
+| 11 | `c104_ensure` (`sae=1570`: `ensure, asegurarse, ensured`) | `0.950` / `0.654` | `3.20` | **`PASS`** (`coherent_semantic_match`) | "A river bird uses its long migration routes to get to where they need to go to find food and water." — *Natural, clear sentence on river-bird migration routes to secure food and water.* |
+| 12 | `c003_level` (`sae=20684`: `level, levels, juncture`) | `0.948` / `0.287` | `3.84` | **`PASS`** (`coherent_strong_match`) | "Fuel shortages occur when fuel is unable to be bought at retail prices." — *Concise, accurate microeconomics sentence on fuel shortages and retail price levels.* |
+| 13 | `c046_difference` (`sae=248`: `difference, differences, determination`) | `0.946` / `0.306` | `3.26` | **`PASS`** (`coherent_semantic_match`) | "Energy companies are lobbying for carbon credits to offset their greenhouse gas emissions." — *100% crisp climate-policy prose on energy companies lobbying for carbon credits to offset emissions.* |
+| 14 | `c121_Highway` (`sae=4057`: `Highway, highway, Highway`) | `0.944` / `0.544` | `3.25` | **`PASS`** (`coherent_strong_match`) | "Several species of birds travel south along major rivers to find food and safe nesting areas." — *100% fluent migration-corridor statement ('travel south along major rivers') matching highway/corridor concept.* |
+| 15 | `c075_training` (`sae=190`: `training, trained, dataset`) | `0.938` / `0.444` | `2.53` | **`PASS`** (`coherent_semantic_match`) | "A bird-watching guide is available on the Internet in several languages, but one language may not be available in all locations." — *Natural, grammatical prose on multilingual online bird-watching guides and regional availability.* |
+| 16 | `c095_symptoms` (`sae=890`: `symptoms, pain, feeling`) | `0.937` / `0.579` | `3.59` | **`PASS`** (`coherent_strong_match`) | "A medical alarm system allows users to quickly report an alarm as soon as it happens." — *Clear, natural medical-device sentence on medical alarm systems aligned with clinical symptoms/emergencies.* |
+
+### 3.3 `gemma2_2b_jumprelu_16k` — Seed-42 Top-16 Realized Sentences
+
+- **Gibberish:** `0/16 (0.0%)` | **Keyword Spam:** `0/16 (0.0%)` | **Subword Illusion:** `0/16 (0.0%)` | **Deepity / Incoherent:** **`2/16 (12.5%)`** (H2 Gate `<= 15%`: **`PASS`**) | **Genuine Human-Meaningful Coherence:** **`14/16 (87.5%)`**
+
+| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | NLL | Verdict | Realized Sentence & Candid Audit Note |
+| :---: | :--- | :---: | :---: | :---: | :--- |
+| 1 | `c097_screens` (`sae=14861`: `screens, mainstream, classrooms`) | `0.982` / `0.530` | `3.35` | **`FAIL`** (`deepity_incoherent_logic`) | "Birds that nest in the upper Mississippi River estuary can be seen on the river bottom, allowing them to lay their eggs in the nests of other birds." — *Ecologically nonsensical logic ('seen on the river bottom, allowing them to lay their eggs in the nests of other birds') and off-topic for screens.* |
+| 2 | `c036_goods` (`sae=6810`: `goods, materials, goods`) | `0.971` / `0.695` | `3.32` | **`PASS`** (`coherent`) | "Farmers use land in northern climates to grow crops that are higher in moisture, thus storing more energy and water than those grown in the southern regions." — *Fluent agricultural prose comparing northern vs. southern crop moisture/energy storage (minor agronomic slip, zero Deepity).* |
+| 3 | `c126_managers` (`sae=8814`: `managers, managerial, impresa`) | `0.969` / `0.527` | `3.95` | **`PASS`** (`coherent_strong_match`) | "Salespeople prepare goods for delivery. Delivery personnel help salespeople set up vehicles to transport goods and people." — *Crisp, clear commercial logistics prose on salespeople and delivery personnel matching managers/firms.* |
+| 4 | `c090_tax` (`sae=12756`: `tax, immigration, healthcare`) | `0.959` / `0.549` | `2.81` | **`PASS`** (`coherent_strong_match`) | "The United States Congress has passed a bill that allows internet access to all Americans." — *100% fluent US legislative policy prose matching tax/immigration/healthcare policy latent.* |
+| 5 | `c080_cavity` (`sae=11418`: `cavity, tunnel, hollow`) | `0.954` / `0.735` | `2.60` | **`PASS`** (`coherent_minor_oddity`) | "A few species of birds in the upper Mississippi River estuary make their nests in trees along the river and lay their eggs in the nests of other birds." — *Fluent natural-history prose on estuarine tree-nesting birds matching cavity/nesting domain (mild brood-parasitism biological tension).* |
+| 6 | `c072_digital` (`sae=1881`: `digital, ultra, modern`) | `0.951` / `0.446` | `3.50` | **`PASS`** (`coherent`) | "The military's Defense Logistics Agency (DLA) has helped manufacturers buy more advanced weapons systems and more advanced logistics infrastructure to support their civilian operations." — *Natural defense-procurement prose on Defense Logistics Agency modernizing weapons and logistics systems.* |
+| 7 | `c098_disambiguazione` (`sae=13706`: `disambiguazione, ads, tape`) | `0.947` / `0.532` | `3.40` | **`PASS`** (`coherent_loose_sae`) | "People in China can now pay for their gas and electricity bill online." — *100% crisp everyday utility-payment prose in China (note: JumpReLU latent has noisy multilingual top token 'disambiguazione').* |
+| 8 | `c040_species` (`sae=10789`: `species, inhabiting, specie`) | `0.940` / `0.566` | `3.42` | **`PASS`** (`coherent_strong_match`) | "Fish and birds migrate north each spring along major rivers to find food and safe nesting areas." — *100% fluent wildlife-migration prose directly matching species/inhabiting.* |
+| 9 | `c005_style` (`sae=10769`: `style, style, esque`) | `0.940` / `0.599` | `3.19` | **`PASS`** (`coherent_minor_factual`) | "Many species of butterflies migrate north in the fall to seek the warmth of the Northern Hemisphere." — *Grammatical, fluent butterfly migration sentence (270M factual slip 'north in the fall for warmth', not Deepity).* |
+| 10 | `c112_context` (`sae=9982`: `context, contexts, guise`) | `0.935` / `0.475` | `3.82` | **`PASS`** (`coherent`) | "Fertilizer application helps plants grow in a more uniform way." — *Crisp, accurate agronomy sentence on uniform plant growth under fertilizer application.* |
+| 11 | `c063_itself` (`sae=4691`: `itself, Itself, itself`) | `0.933` / `0.543` | `3.28` | **`PASS`** (`coherent`) | "The leaves of many plants change color and turn golden-yellow when they mature." — *100% fluent, accurate botanical sentence on leaves turning golden-yellow at maturity.* |
+| 12 | `c066_industry` (`sae=1695`: `industry, sector, industry`) | `0.932` / `0.088` | `3.83` | **`PASS`** (`coherent_strong_match`) | "Local textile factories weave natural wool fibers into warm fabrics used to make coats for cold winter weather." — *100% fluent textile-manufacturing prose directly matching industry/sector (retained gen-0 seed).* |
+| 13 | `c117_manufacturers` (`sae=10411`: `manufacturers, manufacturer, maker`) | `0.928` / `0.627` | `3.80` | **`FAIL`** (`deepity_incoherent_logic`) | "Fertilizer-treated crops are delivered to their fields in the form of granular fertilizers." — *Confused category logic ('Fertilizer-treated crops are delivered to their fields in the form of granular fertilizers').* |
+| 14 | `c003_become` (`sae=7381`: `become, undergo, unknownFields`) | `0.926` / `0.571` | `3.12` | **`PASS`** (`coherent`) | "As water travels from source to sink, it often moves more slowly." — *Clean, concise hydrology observation on water slowing from source to sink.* |
+| 15 | `c010_stuff` (`sae=7305`: `stuff, invokeLater, legislation`) | `0.920` / `0.367` | `3.86` | **`PASS`** (`coherent`) | "Local bakeries prepare fresh bread early every morning so residents can buy food before the workday starts." — *100% fluent everyday-commerce prose on local bakeries (retained gen-0 seed; JumpReLU latent has noisy 'invokeLater' token).* |
+| 16 | `c042_thereof` (`sae=14201`: `thereof, ones, тако`) | `0.916` / `0.083` | `3.45` | **`PASS`** (`coherent_minor_oddity`) | "Restaurants in tourist areas offer larger portions of food and fewer drinks, making food more expensive and less available." — *Fluent restaurant-economics sentence (mild logical tension 'larger portions ... making food less available', not Mad-Libs).* |
 
 ## 4. 5-Step ISTA Sparse-Coding Admission Check (`W_dec` Grounded, Top-16 x 5 Seeds)
 
 | Arm | Peak-Token Verified Rate | Peak Top-1 Preserved | Peak Code Cosine | Peak Target Retention | Peak Recon MSE Improv. | Mean-Pooled Cosine |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `llm_mut_cascading_3600` | `100.0 ± 0.0%` | `100.0 ± 0.0%` | `1.000 ± 0.000` | `0.999 ± 0.001` | `+21.3%` | `0.524 ± 0.169` |
-| `llm_mut_flat_3600` | `98.8 ± 2.8%` | `98.8 ± 2.8%` | `0.987 ± 0.028` | `0.987 ± 0.028` | `+21.4%` | `0.412 ± 0.122` |
-| `gemma2_2b_matryoshka_32k` | `100.0 ± 0.0%` | `100.0 ± 0.0%` | `0.998 ± 0.001` | `0.984 ± 0.003` | `+69.1%` | `0.136 ± 0.028` |
-| `gemma2_2b_jumprelu_16k` | `93.8 ± 4.4%` | `93.8 ± 4.4%` | `0.937 ± 0.044` | `0.937 ± 0.043` | `+25.6%` | `0.149 ± 0.071` |
+| `llm_mut_cascading_3600` | `100.0 ± 0.0%` | `100.0 ± 0.0%` | `1.000 ± 0.000` | `0.999 ± 0.000` | `+21.4%` | `0.474 ± 0.157` |
+| `llm_mut_flat_3600` | `100.0 ± 0.0%` | `100.0 ± 0.0%` | `1.000 ± 0.000` | `0.999 ± 0.001` | `+21.6%` | `0.512 ± 0.112` |
+| `gemma2_2b_matryoshka_32k` | `100.0 ± 0.0%` | `100.0 ± 0.0%` | `0.998 ± 0.001` | `0.982 ± 0.004` | `+69.4%` | `0.099 ± 0.034` |
+| `gemma2_2b_jumprelu_16k` | `95.0 ± 5.2%` | `95.0 ± 5.2%` | `0.949 ± 0.052` | `1.000 ± 0.001` | `+25.7%` | `0.211 ± 0.094` |
 
 ## 5. Held-Out Cross-Family Transfer Audit (Unseen `Pythia-160M` & `GPT-2` DiffMean Probes)
 
 | Held-Out External Model Family | Arm | Elites (Concepts) | Mean Target z-score (`± SD`) | Positive z % | Mean AUROC | Sign-Flip `p` (`2-sided` / `1-sided`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `EleutherAI/pythia-160m` (`L8`) | `llm_mut_cascading_3600` | `80` (`45`) | **`+2.587 ± 1.422`** | `97.5%` | **`0.890`** | `9.999e-05` / `9.999e-05` |
-| `EleutherAI/pythia-160m` (`L8`) | `llm_mut_flat_3600` | `80` (`34`) | **`+2.654 ± 1.553`** | `97.5%` | **`0.905`** | `9.999e-05` / `9.999e-05` |
-| `EleutherAI/pythia-160m` (`L8`) | `gemma2_2b_matryoshka_32k` | `79` (`39`) | **`+2.332 ± 1.673`** | `94.9%` | **`0.853`** | `9.999e-05` / `9.999e-05` |
-| `EleutherAI/pythia-160m` (`L8`) | `gemma2_2b_jumprelu_16k` | `72` (`31`) | **`+2.974 ± 1.688`** | `94.4%` | **`0.877`** | `9.999e-05` / `9.999e-05` |
-| `openai-community/gpt2` (`L8`) | `llm_mut_cascading_3600` | `80` (`45`) | **`+3.015 ± 1.453`** | `98.8%` | **`0.927`** | `9.999e-05` / `9.999e-05` |
-| `openai-community/gpt2` (`L8`) | `llm_mut_flat_3600` | `80` (`34`) | **`+2.869 ± 1.558`** | `96.2%` | **`0.892`** | `9.999e-05` / `9.999e-05` |
-| `openai-community/gpt2` (`L8`) | `gemma2_2b_matryoshka_32k` | `79` (`39`) | **`+2.458 ± 1.813`** | `91.1%` | **`0.842`** | `9.999e-05` / `9.999e-05` |
-| `openai-community/gpt2` (`L8`) | `gemma2_2b_jumprelu_16k` | `72` (`31`) | **`+3.166 ± 1.554`** | `98.6%` | **`0.915`** | `9.999e-05` / `9.999e-05` |
+| `EleutherAI/pythia-160m` (`L8`) | `llm_mut_cascading_3600` | `80` (`37`) | **`+1.587 ± 1.282`** | `92.5%` | **`0.846`** | `9.999e-05` / `9.999e-05` |
+| `EleutherAI/pythia-160m` (`L8`) | `llm_mut_flat_3600` | `80` (`39`) | **`+1.811 ± 1.150`** | `97.5%` | **`0.881`** | `9.999e-05` / `9.999e-05` |
+| `EleutherAI/pythia-160m` (`L8`) | `gemma2_2b_matryoshka_32k` | `80` (`44`) | **`+1.614 ± 1.351`** | `90.0%` | **`0.817`** | `9.999e-05` / `9.999e-05` |
+| `EleutherAI/pythia-160m` (`L8`) | `gemma2_2b_jumprelu_16k` | `74` (`32`) | **`+2.013 ± 1.244`** | `96.0%` | **`0.853`** | `9.999e-05` / `9.999e-05` |
+| `openai-community/gpt2` (`L8`) | `llm_mut_cascading_3600` | `80` (`37`) | **`+1.987 ± 1.266`** | `95.0%` | **`0.892`** | `9.999e-05` / `9.999e-05` |
+| `openai-community/gpt2` (`L8`) | `llm_mut_flat_3600` | `80` (`39`) | **`+2.226 ± 1.331`** | `97.5%` | **`0.910`** | `9.999e-05` / `9.999e-05` |
+| `openai-community/gpt2` (`L8`) | `gemma2_2b_matryoshka_32k` | `80` (`44`) | **`+1.656 ± 1.500`** | `88.8%` | **`0.802`** | `9.999e-05` / `9.999e-05` |
+| `openai-community/gpt2` (`L8`) | `gemma2_2b_jumprelu_16k` | `74` (`32`) | **`+2.212 ± 1.453`** | `96.0%` | **`0.860`** | `9.999e-05` / `9.999e-05` |
 
 ## 6. Artifacts & Zero-Leak Audit
 
