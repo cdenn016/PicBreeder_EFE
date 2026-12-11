@@ -1,5 +1,5 @@
 arm,valid_niches_v5_tight42_mean,valid_niches_v5_tight42_sd,valid_niches_v5_loose65_mean,archive_yield_v5_tight42_pct_mean,eval_r_nat_tight42_zero_pct_mean,mean_nll_mean,mean_nll_sd,max_u_detail_v5_tight42_mean,top8_u_detail_v5_tight42_mean,top8_u_detail_v5_tight42_sd,rbf_gram_erank_mean,vendi_cosine_mean,koleo_entropy_mean,lag10_revisit_rate_mean,num_bursts_mean,burst_top1_retention_mean,outer_cascades_all_time_mean,outer_cascades_final_top1_mean,total_evals_mean,total_view_forward_passes_mean
-madlibs_loose_ref,0.0,0.0,11.6,0.0,0.0,5.9318,0.1189,0.0,0.0,0.0,8.2169,4.6845,-1.2365,0.0175,0.0,0.0,0.0,0.0,1200.0,2400.0
-madlibs_tight_nll,1.8,2.49,3.0,57.3333,21.5933,4.8651,1.0884,0.3543,0.3031,0.3037,2.3713,1.7607,-3.8293,0.295,0.0,0.0,0.0,0.0,1200.0,2400.0
-llm_mut_flat_efe,68.4,2.9665,68.4,96.0649,88.3333,3.2322,0.0475,0.9481,0.8948,0.0225,43.192,33.5828,-0.4807,0.0,0.0,0.0,0.0,0.0,1200.0,2400.0
-llm_mut_cascading_efe,61.2,2.8636,61.2,95.4313,87.7083,3.3049,0.0676,0.9465,0.8887,0.0214,37.7612,30.8845,-0.7288,0.0025,4.0,0.8,46.4,31.8,1200.0,2400.0
+madlibs_loose_ref,0.0,0.0,11.4,0.0,0.0,5.9984,0.0738,0.0,0.0,0.0,8.3475,4.8419,-1.1731,0.0175,0.0,0.0,0.0,0.0,1200.0,2400.0
+madlibs_tight_nll,0.0,0.0,4.6,0.0,0.0,6.0229,0.6624,0.0,0.0,0.0,5.8826,3.6456,-1.1176,0.47313,0.0,0.0,0.0,0.0,1200.0,2400.0
+llm_mut_flat_efe,68.6,3.7815,68.6,96.493,85.4167,3.2951,0.0599,0.9389,0.8972,0.017,42.3034,32.6917,-0.519,0.00125,0.0,0.0,0.0,0.0,1200.0,2400.0
+llm_mut_cascading_efe,58.4,1.6733,58.4,95.808,87.5,3.3412,0.0614,0.9505,0.8807,0.0206,36.6018,29.4312,-0.5835,0.0,4.0,0.7,44.4,30.0,1200.0,2400.0
