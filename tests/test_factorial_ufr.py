@@ -132,25 +132,87 @@ def test_growth_schedule_and_sgd_runner_end_at_the_target_topology() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_growth_off_neat_never_changes_topology() -> None:
+def test_growth_off_neat_never_adds_nodes_or_edges_but_can_toggle() -> None:
     renderer, g = _tiny(seed=11, mutations=8)
     template = fu.enabled_subgraph(g)
-    sig = fu.topology_signature(template)
+    sig = fu.structure_signature(template)
     cfg = renderer.cfg
     rng = random.Random(0)
     tracker = InnovationTracker(initial_node_id=max(template.nodes) + 1)
-    ncfg = fu.static_neat_config(NEATConfig())
+    ncfg = fu.static_neat_config(fu.NeatOperators(0.3, 0.1).apply(NEATConfig(toggle_conn_rate=0.5, add_conn_rate=0.9,
+                                                                               add_node_rate=0.9)))
+    assert (ncfg.add_conn_rate, ncfg.add_node_rate, ncfg.activation_mutate_rate, ncfg.toggle_conn_rate) == (0.0, 0.0, 0.0, 0.5)
     pop = [fu.reinitialize_weights(template, rng, cfg, tracker.next_genome_id()) for _ in range(10)]
     speciator = Speciator(ncfg)
-    for _ in range(6):
+    toggled = False
+    for _ in range(8):
         scores = [rng.random() for _ in pop]
         speciator.speciate(pop, rng)
         pop = reproduce_population(pop, scores, list(range(5)), 10, ncfg, cfg, tracker, rng)
-        assert all(fu.topology_signature(p) == sig for p in pop)
+        assert all(fu.structure_signature(q) == sig for q in pop)
+        toggled = toggled or any(q.num_enabled_conns != template.num_enabled_conns for q in pop)
+    assert toggled
     target = _target(renderer, g)
     best, info = fu.run_neat_fixed_target(target, template, renderer, NEATConfig(), SelectionConfig(num_parents=4),
-                                          growth=False, edge_cost=0.0, generations=4, pop_size=10, num_parents=4, seed=1)
-    assert fu.topology_signature(best) == sig and info["generations"] == 4
+                                          growth=False, edge_cost=0.0, generations=4, pop_size=10, num_parents=4, seed=1,
+                                          operators=fu.NeatOperators(0.1, 0.05))
+    assert fu.structure_signature(best) == sig and info["operators"]["perturb_prob"] == 0.1
+
+
+def test_edge_cost_changes_selection_in_static_cells() -> None:
+    renderer, g = _tiny(seed=11, mutations=8)
+    a = fu.enabled_subgraph(g)
+    innov = sorted(a.connections)[0]
+    a.connections[innov].weight = 0.0  # the edge contributes nothing to the image
+    b = a.clone()
+    b.connections[innov].enabled = False  # b differs from a only by this disabled edge
+    with torch.no_grad():
+        imgs = renderer.render_batch([a, b], render_size=SIZE)
+    assert torch.equal(imgs[0], imgs[1])
+    target = _target(renderer, g)
+    f0 = fu.fixed_target_fitness(imgs, target, [a, b], 0.0)
+    f1 = fu.fixed_target_fitness(imgs, target, [a, b], 1e-5)
+    assert float(f0[0]) == float(f0[1])
+    assert float(f1[1]) > float(f1[0]) and float(f1[1] - f1[0]) == pytest.approx(1e-5)
+
+
+def test_neat_operators_and_tuning_selection_rule() -> None:
+    cfg = fu.NeatOperators(0.3, 0.05).apply(NEATConfig())
+    assert (cfg.weight_mutate_rate, cfg.weight_mutate_power, cfg.weight_replace_rate) == (0.3, 0.05, 0.0)
+    assert (cfg.bias_mutate_rate, cfg.bias_mutate_power, cfg.bias_replace_rate, cfg.elitism) == (0.3, 0.05, 0.0, 4)
+    assert cfg.activation_mutate_rate == NEATConfig().activation_mutate_rate  # growth cells keep it
+    assert {(o.perturb_prob, o.perturb_std) for o in fu.TUNING_GRID} == {(0.1, 0.05), (0.1, 0.1), (0.3, 0.05), (0.3, 0.1)}
+
+    def e(p: float, sd: float, psnr: float) -> dict[str, float]:
+        return {"perturb_prob": p, "perturb_std": sd, "best_psnr": psnr}
+
+    assert fu.select_tuning_point([e(0.1, 0.05, 20.0), e(0.3, 0.1, 25.0), e(0.1, 0.1, 24.0)]) == e(0.3, 0.1, 25.0)
+    tie = [e(0.3, 0.1, 25.0), e(0.3, 0.05, 25.0), e(0.1, 0.1, 25.0)]
+    assert fu.select_tuning_point(tie) == e(0.3, 0.05, 25.0)  # smaller std first
+    tie2 = [e(0.3, 0.05, 25.0), e(0.1, 0.05, 25.0)]
+    assert fu.select_tuning_point(tie2) == e(0.1, 0.05, 25.0)  # then smaller probability
+    assert fu.select_tuning_point([e(0.1, 0.05, float("nan")), e(0.3, 0.1, 10.0)])["perturb_prob"] == 0.3
+
+
+def test_growth_on_neat_never_exceeds_the_target_edge_count() -> None:
+    renderer, g = _tiny(seed=13, mutations=8)
+    template = fu.enabled_subgraph(g)
+    target = _target(renderer, g)
+    cap = template.num_enabled_conns
+    h = len(template.hidden_ids())
+    best, info = fu.run_neat_fixed_target(target, template, renderer,
+                                          NEATConfig(add_conn_rate=1.0, toggle_conn_rate=0.5, crossover_rate=0.9),
+                                          SelectionConfig(num_parents=4), growth=True, edge_cost=0.0,
+                                          generations=30, pop_size=10, num_parents=4, seed=4,
+                                          operators=fu.NeatOperators(0.3, 0.1))
+    assert info["edge_cap"] == cap and info["max_enabled_conns_seen"] <= cap
+    assert info["max_enabled_conns_seen"] == cap  # add-connection at rate 1 reaches the cap
+    assert best.num_enabled_conns <= cap and len(best.hidden_ids()) == h
+    rng = random.Random(0)
+    big = g.clone()
+    n = fu.enforce_edge_cap(big, 5, rng, protect=sorted(big.connections)[:2])
+    assert big.num_enabled_conns == 5 and n == g.num_enabled_conns - 5
+    assert all(big.connections[k].enabled for k in sorted(big.connections)[:2] if g.connections[k].enabled)
 
 
 def test_scheduled_neat_growth_ends_at_the_target_hidden_count() -> None:
@@ -176,6 +238,7 @@ def test_scheduled_neat_growth_ends_at_the_target_hidden_count() -> None:
     for k, (gen, lo, hi) in enumerate(trace[1:], 1):
         assert lo == hi == k, (gen, lo, hi)
     assert info["objective"] == pytest.approx(info["mse"] + 1e-3 * best.num_enabled_conns)
+    assert info["max_enabled_conns_seen"] <= info["edge_cap"] == template.num_enabled_conns
 
 
 def test_fit_bar_filter_and_pilot_rule() -> None:
@@ -215,8 +278,14 @@ def test_pilot_computes_no_factoredness_metric(tmp_path: Path, monkeypatch: pyte
                      "cppn": {"render_size": SIZE, "color_mode": "hsv"}, "genome_hash": "x"}}
     budget = fu.FactorialBudget(neat_generations=3, pop_size=8, num_parents=4, sgd_steps=12, neat_seeds=2, sgd_inits=2)
     cells = [fu.CELLS_BY_NAME[n] for n in ("neat_fixed_growth_nocost", "sgd_static_cost", fu.OPEN_NOCOST_CELL)]
+    with pytest.raises(SystemExit, match="neat-tuning-json"):
+        script.run_pilot(cells, targets, budget, fu.CostCoefficients(), tmp_path / "x", resolution=SIZE, workers=1,
+                         threads=2, resume=False, commit="c")
+    ops = {"incremental": fu.NeatOperators(0.3, 0.1), "fixed": fu.NeatOperators(0.1, 0.05)}
     pilot = script.run_pilot(cells, targets, budget, fu.CostCoefficients(), tmp_path, resolution=SIZE, workers=1,
-                             threads=2, resume=False, commit="c")
+                             threads=2, resume=False, commit="c", neat_ops=ops, tuning_record={"chosen": "x"})
+    unit = json.loads(fu.unit_path(tmp_path, "neat_fixed_growth_nocost", 256, 0).read_text(encoding="utf-8"))
+    assert unit["provenance"]["config"]["operators"] == ops["incremental"].to_dict()
     on_disk = json.loads((tmp_path / "pilot.json").read_text(encoding="utf-8"))
     assert (tmp_path / f"pilot_{SIZE}px.json").exists() and not (tmp_path / "runs").exists()
     assert set(on_disk["per_cell"]) == {"neat_fixed_growth_nocost", "sgd_static_cost"}  # open-ended cell skipped
@@ -462,3 +531,31 @@ def test_network_metrics_on_a_tiny_genome() -> None:
         assert k in m and m[k] is not None
     assert 0.0 <= m["novel_map_fraction"] <= 1.0 and m["r2"] == pytest.approx(1.0)
     assert m["layerization_max_abs_diff"] < 1e-4
+
+
+def test_tuning_run_and_refusal_without_tuning_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    script = _load_script()
+
+    def _forbidden(*a: Any, **k: Any) -> Any:
+        raise AssertionError("the tuning run must not compute factoredness metrics")
+
+    monkeypatch.setattr(fu, "network_metrics", _forbidden)
+    renderer, g = _tiny(seed=23)
+    budget = fu.FactorialBudget(neat_generations=3, pop_size=8, num_parents=4)
+    tuning = script.run_tuning(g, renderer, {"object": "tiny"}, budget, tmp_path, workers=1, threads=2,
+                               resume=False, commit="c", resolution=SIZE)
+    on_disk = json.loads((tmp_path / "tuning.json").read_text(encoding="utf-8"))
+    assert on_disk["chosen"] == tuning["chosen"] and set(on_disk["chosen"]) == {"incremental", "fixed"}
+    for growth in ("incremental", "fixed"):
+        pts = on_disk["points"][growth]
+        assert len(pts) == 4 and all(len(p["psnr_per_seed"]) == 2 for p in pts)
+        best = fu.select_tuning_point(pts)
+        assert {k: best[k] for k in ("perturb_prob", "perturb_std")} == \
+            {k: on_disk["chosen"][growth][k] for k in ("perturb_prob", "perturb_std")}
+    ops, rec = script.load_neat_tuning(str(tmp_path / "tuning.json"))
+    assert ops["fixed"] == fu.NeatOperators.from_dict(on_disk["chosen"]["fixed"]) and rec["source"]
+    for missing in (None, str(tmp_path / "absent.json")):
+        with pytest.raises(SystemExit, match="REFUSED"):
+            script.load_neat_tuning(missing)
+    with pytest.raises(SystemExit, match="neat-tuning-json"):
+        script.main(["--seeds", "256", "--fit-bar-db", "30", "--output-dir", str(tmp_path / "reg")])

@@ -313,15 +313,17 @@ def default_steps() -> list[Step]:
              ("--targets-runs-dir", "outputs/ufr_forgetting_10seed/runs", "--hero42-run-dir", "outputs/hero_run",
               "--seed-preset", "dev5_plus_fresh5", "--output-dir", "outputs/factorial_ufr",
               "--pilot-json", "outputs/factorial_ufr_pilot/pilot.json",
+              "--neat-tuning-json", "outputs/factorial_ufr_tuning/tuning.json",
               "--workers", "4", "--threads-per-worker", "4"),
              needs=("p1_hero_run", "p1_ufr_forgetting", "p1_kumar"), outputs=("outputs/factorial_ufr",),
              estimate_h=FACTORIAL_ESTIMATE_H, estimate_upper_h=FACTORIAL_ESTIMATE_UPPER_H, resume_args=("--resume",),
              required_seed_preset="dev5_plus_fresh5",
              notes="targets are the ten-seed heroes of outputs/ufr_forgetting_10seed (docs/prereg-factored-"
                    "representation-factorial_2026-12-11.md); H4 reads kumar_alignment_10seed, kumar_alignment and "
-                   "phase12_object_ufr when present; the fit-only pilot (Amendment 1) must have been run into "
-                   "outputs/factorial_ufr_pilot with verdict use_bar, or the script refuses; 4 worker processes x 4 "
-                   "threads; " + FACTORIAL_ESTIMATE_NOTE),
+                   "phase12_object_ufr when present; the NEAT tuning run (Amendment 2) into outputs/factorial_ufr_tuning "
+                   "and then the fit-only pilot (Amendment 1) into outputs/factorial_ufr_pilot with verdict use_bar "
+                   "must have been run by hand, or the script refuses; 4 worker processes x 4 threads; "
+                   + FACTORIAL_ESTIMATE_NOTE),
         # Paper 2 (CPU-only).
         Step("p2_phase1", "p2", "Track 1 (Table 1)", f"{LLM}/run_phase1_track1_ufr.py", ("--force-extract",),
              outputs=(f"{LLM_OUT}/phase1_track1",), estimate_h=0.65, seed_mode="config10",

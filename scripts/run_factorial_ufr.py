@@ -35,6 +35,10 @@ and metrics. ``--pilot`` runs only the fixed-target cells, computes no factoredn
 ``fallback_32px``, ``not_comparable``). A registered run needs ``--pilot-json`` (bar and resolution from the
 pilot; refused unless the verdict is ``use_bar``) or an explicit ``--fit-bar-db``; the filter is PSNR >= B.
 
+Amendment 2 (NEAT operators). ``--neat-tuning`` runs the operator grid on the apple object genome
+(fit only, no factoredness metric) and writes ``tuning.json``; the pilot and the registered run require
+``--neat-tuning-json`` and put the chosen operators into every NEAT unit's fingerprint.
+
 ``--budget-scale`` multiplies generations and Adam steps for smoke runs only; it is recorded in the
 summary, and the report marks a run with a scale other than 1 as not a result of the design.
 """
@@ -105,6 +109,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "writes pilot.json with the bar B and the verdict.")
     parser.add_argument("--pilot-json", type=str, default=None,
                         help="pilot.json whose bar B sets the fit filter of the registered run.")
+    parser.add_argument("--neat-tuning", action="store_true",
+                        help="Fit-only NEAT operator tuning on an object genome (Amendment 2); writes tuning.json.")
+    parser.add_argument("--tuning-object-pt", type=str, default="outputs/phase11_exaptation/bursts/apple.pt",
+                        help="Object genome of the tuning run (the Paper 1 apple).")
+    parser.add_argument("--neat-tuning-json", type=str, default=None,
+                        help="tuning.json with the chosen NEAT operators; required by the pilot and the registered run.")
     parser.add_argument("--fit-bar-db", type=float, default=None,
                         help="Fit-filter bar in dB (PSNR >= bar); the registered run needs this or --pilot-json.")
     return parser
@@ -135,13 +145,14 @@ def resolve_fit_bar(pilot_json: str | None, fit_bar_db: float | None, resolution
 
 def run_pilot(cells: list[fu.CellSpec], targets: dict[int, dict[str, Any]], budget: fu.FactorialBudget,
               coeffs: fu.CostCoefficients, out_dir: Path, *, resolution: int, workers: int, threads: int,
-              resume: bool, commit: str) -> dict[str, Any]:
+              resume: bool, commit: str, neat_ops: dict[str, fu.NeatOperators] | None = None,
+              tuning_record: dict[str, Any] | None = None) -> dict[str, Any]:
     """Amendment 1 fit-only pilot: train the fixed-target cells, keep the best of three, apply the bar rule.
 
     Computes no factoredness metric. Writes ``pilot.json`` (and ``pilot_<resolution>px.json``).
     """
     fixed = [c for c in cells if c.objective == "fixed_target"]
-    train = training_units(fixed, targets, budget, coeffs, out_dir)
+    train = training_units(fixed, targets, budget, coeffs, out_dir, neat_ops)
     to_run, reused = fu.pending_units(train, resume=resume, commit=commit)
     print(f"[pilot] {len(to_run)} units to run, {len(reused)} reused", flush=True)
     run_units(to_run, workers, threads, "pilot")
@@ -163,13 +174,79 @@ def run_pilot(cells: list[fu.CellSpec], targets: dict[int, dict[str, Any]], budg
     pilot = {"experiment": "factorial_ufr_fit_pilot (Amendment 1)", "preregistration": PREREG,
              "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"), "git_commit": commit,
              "seeds": sorted(targets), "resolution": resolution, "budget": budget.to_dict(),
-             "cost_coefficients": coeffs.to_dict(), "per_cell": per_cell, "bar_rule": rule,
+             "cost_coefficients": coeffs.to_dict(), "neat_tuning": tuning_record,
+             "per_cell": per_cell, "bar_rule": rule,
              "factoredness_metrics": "none (fit-only pilot)",
              "units": {"run": len(to_run), "reused": len(reused)}, "unit_wall_times": unit_walls(out_dir)}
     fu.write_json_atomic(out_dir / "pilot.json", pilot)
     fu.write_json_atomic(out_dir / f"pilot_{resolution}px.json", pilot)
     print(f"[pilot] B = {rule['bar_db']} dB (limiting cell {rule['limiting_cell']}) -> {rule['verdict']}", flush=True)
     return pilot
+
+
+def load_neat_tuning(path: str | None) -> tuple[dict[str, fu.NeatOperators], dict[str, Any]]:
+    """Chosen NEAT operators per growth level from ``tuning.json``; refuses without the file (Amendment 2)."""
+    if not path:
+        raise SystemExit("REFUSED: --neat-tuning-json is required for the pilot and the registered run "
+                         "(Amendment 2: NEAT operators come from the tuning run, --neat-tuning)")
+    f = _resolve(path)
+    if not f.exists():
+        raise SystemExit(f"REFUSED: tuning result {f} not found; run --neat-tuning first (Amendment 2)")
+    data = json.loads(f.read_text(encoding="utf-8"))
+    chosen = data["chosen"]
+    ops = {g: fu.NeatOperators.from_dict(chosen[g]) for g in fu.GROWTH_LEVELS}
+    return ops, {"source": str(f), "chosen": {g: o.to_dict() for g, o in ops.items()},
+                 "object": data.get("object"), "git_commit": data.get("git_commit")}
+
+
+def run_tuning(genome: Any, renderer: Any, meta: dict[str, Any], budget: fu.FactorialBudget, out_dir: Path, *,
+               workers: int, threads: int, resume: bool, commit: str, image_seed: int = 1202,
+               resolution: int = 112) -> dict[str, Any]:
+    """Amendment 2 fit-only NEAT tuning on an object genome: the grid by growth level, two seeds, cost off.
+
+    Computes no factoredness metric; writes ``tuning.json`` with per-point PSNR and the chosen point per
+    growth level (:func:`efe_picbreeder.diagnostics.factorial_ufr.select_tuning_point`).
+    """
+    template = fu.enabled_subgraph(genome)
+    cppn = dataclasses.asdict(renderer.cfg)
+    units: list[dict[str, Any]] = []
+    for growth in fu.GROWTH_LEVELS:
+        for op in fu.TUNING_GRID:
+            name = f"tune_{growth}_p{op.perturb_prob}_s{op.perturb_std}"
+            for r in range(fu.TUNING_SEEDS):
+                units.append({"kind": "neat_fixed", "cell": name, "image_seed": int(image_seed), "rep": r,
+                              "seed": fu.unit_seed("neat_fixed", image_seed, r), "render_size": int(resolution),
+                              "cppn": cppn, "target_genome": genome.to_dict(), "template_genome": template.to_dict(),
+                              "budget": budget.to_dict(), "growth": growth == "incremental", "edge_cost": 0.0,
+                              "operators": op.to_dict(), "out_path": str(fu.unit_path(out_dir, name, image_seed, r))})
+    to_run, reused = fu.pending_units(units, resume=resume, commit=commit)
+    print(f"[tuning] {len(to_run)} units to run, {len(reused)} reused", flush=True)
+    run_units(to_run, workers, threads, "tuning")
+    points: dict[str, list[dict[str, Any]]] = {g: [] for g in fu.GROWTH_LEVELS}
+    for u in units:
+        if int(u["rep"]) != 0:
+            continue
+        res = [fu.read_unit_result(fu.unit_path(out_dir, u["cell"], image_seed, r)) for r in range(fu.TUNING_SEEDS)]
+        if any(x is None for x in res):
+            raise RuntimeError(f"missing tuning unit {u['cell']}")
+        psnrs = [float(x["info"]["psnr"]) for x in res]  # type: ignore[index]
+        g = "incremental" if u["growth"] else "fixed"
+        points[g].append({**u["operators"], "cell": u["cell"], "psnr_per_seed": psnrs, "best_psnr": max(psnrs),
+                          "r2_per_seed": [x["info"].get("r2") for x in res],  # type: ignore[index]
+                          "num_hidden_nodes": [x["info"].get("num_hidden_nodes") for x in res],  # type: ignore[index]
+                          "num_enabled_conns": [x["info"].get("num_enabled_conns") for x in res]})  # type: ignore[index]
+    chosen = {g: {k: v for k, v in fu.select_tuning_point(points[g]).items()
+                  if k in ("perturb_prob", "perturb_std", "elitism")} for g in fu.GROWTH_LEVELS}
+    tuning = {"experiment": "factorial_ufr_neat_tuning (Amendment 2)", "preregistration": PREREG,
+              "generated_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"), "git_commit": commit,
+              "object": meta, "resolution": int(resolution), "budget": budget.to_dict(),
+              "grid": [op.to_dict() for op in fu.TUNING_GRID], "seeds_per_point": fu.TUNING_SEEDS,
+              "rule": "highest best-of-two PSNR; ties: smaller std, then smaller probability",
+              "points": points, "chosen": chosen, "factoredness_metrics": "none (fit-only tuning)",
+              "units": {"run": len(to_run), "reused": len(reused)}, "unit_wall_times": unit_walls(out_dir)}
+    fu.write_json_atomic(out_dir / "tuning.json", tuning)
+    print(f"[tuning] chosen: {chosen}", flush=True)
+    return tuning
 
 
 def load_targets(seeds: list[int], targets_runs_dir: Path, hero42: Path, resolution: int = 112) -> dict[int, dict[str, Any]]:
@@ -188,7 +265,8 @@ def load_targets(seeds: list[int], targets_runs_dir: Path, hero42: Path, resolut
 
 
 def training_units(cells: list[fu.CellSpec], targets: dict[int, dict[str, Any]], budget: fu.FactorialBudget,
-                   coeffs: fu.CostCoefficients, out_dir: Path) -> list[dict[str, Any]]:
+                   coeffs: fu.CostCoefficients, out_dir: Path,
+                   neat_ops: dict[str, fu.NeatOperators] | None = None) -> list[dict[str, Any]]:
     units: list[dict[str, Any]] = []
     for cell in cells:
         kind = fu.unit_kind(cell)
@@ -202,8 +280,11 @@ def training_units(cells: list[fu.CellSpec], targets: dict[int, dict[str, Any]],
                     "budget": budget.to_dict(), "out_path": str(fu.unit_path(out_dir, cell.name, s, r)),
                 }
                 if kind == "neat_fixed":
+                    if neat_ops is None or cell.growth not in neat_ops:
+                        raise SystemExit("REFUSED: NEAT fixed-target units need the operators of the tuning run "
+                                         "(--neat-tuning-json, Amendment 2)")
                     u.update(growth=cell.growth == "incremental", edge_cost=coeffs.neat_edge if cell.cost else 0.0,
-                             template_genome=t["template"].to_dict())
+                             template_genome=t["template"].to_dict(), operators=neat_ops[cell.growth].to_dict())
                 elif kind == "sgd":
                     u.update(growth=cell.growth == "incremental", l1=coeffs.sgd_l1 if cell.cost else 0.0,
                              template_genome=t["template"].to_dict())
@@ -340,17 +421,24 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[factorial] seeds {seeds}, cells {[c.name for c in cells]}, budget scale {args.budget_scale}, "
           f"commit {commit[:10]}, output {out_dir}", flush=True)
 
+    if args.neat_tuning:
+        genome, renderer, meta = fu.load_object_genome(_resolve(args.tuning_object_pt), 112)
+        run_tuning(genome, renderer, meta, budget, out_dir, workers=args.workers, threads=args.threads_per_worker,
+                   resume=args.resume, commit=commit)
+        return 0
+    neat_ops, tuning_record = load_neat_tuning(args.neat_tuning_json)
     if args.pilot:
         resolution = int(args.resolution or 112)
         targets = load_targets(seeds, _resolve(args.targets_runs_dir), _resolve(args.hero42_run_dir), resolution)
         run_pilot(cells, targets, budget, coeffs, out_dir, resolution=resolution, workers=args.workers,
-                  threads=args.threads_per_worker, resume=args.resume, commit=commit)
+                  threads=args.threads_per_worker, resume=args.resume, commit=commit, neat_ops=neat_ops,
+                  tuning_record=tuning_record)
         return 0
     bar_db, resolution, bar_record = resolve_fit_bar(args.pilot_json, args.fit_bar_db, args.resolution)
     print(f"[factorial] fit filter PSNR >= {bar_db} dB at {resolution} px ({bar_record['source']})", flush=True)
     targets = load_targets(seeds, _resolve(args.targets_runs_dir), _resolve(args.hero42_run_dir), resolution)
 
-    train = training_units(cells, targets, budget, coeffs, out_dir)
+    train = training_units(cells, targets, budget, coeffs, out_dir, neat_ops)
     to_run, reused = fu.pending_units(train, resume=args.resume, commit=commit)
     print(f"[factorial] training units: {len(to_run)} to run, {len(reused)} reused", flush=True)
     run_units(to_run, args.workers, args.threads_per_worker, "train")
@@ -375,6 +463,7 @@ def main(argv: list[str] | None = None) -> int:
         "budget_scale": float(args.budget_scale),
         "budget": budget.to_dict(),
         "cost_coefficients": coeffs.to_dict(),
+        "neat_tuning": tuning_record,
         "metric_protocol": fu.METRIC_PROTOCOL,
         "resolution": resolution,
         "fit_filter": {"psnr_min_db": bar_db, "r2": "reported, not filtered (Amendment 1)", "bar": bar_record,
