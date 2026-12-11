@@ -1085,7 +1085,6 @@ def _build_integrity_pack(
 # ---------------------------------------------------------------------------
 
 
-@torch.no_grad()
 # Cold-start channel detection and the selective / global leaky STE live in ``p3_suite_b_protocol`` (decision 10).
 
 

@@ -1,163 +1,196 @@
-# Paper 3 Suite A Report — `google/gemma-3-1b-pt` (`L17 → L18..L25`, `Gemma Scope 2 16k`)
+# Paper 3 Suite A Report: `google/gemma-3-1b-pt` (hook L17, deeper L22, Gemma Scope 2 16k)
 
-- **Timestamp (UTC):** `2026-12-08T00:53:29Z`
-- **Seeds (`n = 5`, `ddof=1` sample SDs):** `[42, 137, 256, 512, 1024]`
-- **Phase-0 Artifact (read-only):** `llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma3_1b_artifacts.pt` (`K=8`, `μ(D)=0.2429`, `ρ_cal=0.02546`, `ρ_cap=0.03820`)
-- **WikiText-2 Source & Zero-Leakage SHA-256 Audit:** `Salesforce/wikitext:wikitext-2-raw-v1 (strict train vs val+test)` (`total_overlap = 0`, `PASS = True`)
-- **Hardware / Thread Pinning:** CPU-only (`num_threads=6`, `interop=1`, `cpu_bf16=True`, `USE_TF=0`)
-- **Total Wall Time:** `4236.9 s` (`70.61 min`)
-- **Figure:** `llm_efe_picbreeder/outputs/p3_suite_a_gemma3_1b/figures/p3_suite_a_gemma3.png`
-- **Wave 2 Warm-Start Checkpoints:** `llm_efe_picbreeder/outputs/p3_suite_a_gemma3_1b/checkpoints/seed_<seed>.pt`
+- **Timestamp (UTC):** `2026-12-11T06:10:52Z`
+- **Protocol:** `p3_suite_a_protocol/2026-12-09-unified-v1` (shared by every model); script `run_p3_suite_a_gemma3` version `p3_suite_a_gemma3/2026-12-09-unified-protocol-v1`
+- **Seeds (`n = 5`, `ddof=1` SDs):** `[42, 137, 256, 512, 1024]`
+- **Evolution budget:** `P = 24` genomes, `G = 60` outer (live-selected) generations, `16` surrogate-guided inner generations per outer generation, `m_live = 6`
+- **Phase 0 artifact:** `llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma3_1b_artifacts.pt` (`K=8`, `rho_cal=0.02546`, `rho = clamp(1.5 rho_cal, 0.038, 0.15) = 0.03820`, `gamma_tilde = rho_cal`)
+- **WikiText-2 source and SHA-256 leakage audit:** `Salesforce/wikitext:wikitext-2-raw-v1 (strict train vs val+test)` (`total_overlap = 0`, `PASS = True`)
+- **Total wall time:** `20122.6 s` (`5.59 h`); figure `llm_efe_picbreeder/outputs/p3_suite_a_gemma3_1b/figures/p3_suite_a_gemma3.png`
 
-## Executive Hypothesis Verdicts (`P3-H1` – `P3-H3`)
+## Hypothesis verdicts
 
-| Hypothesis | Verdict | Key Quantitative Evidence (`n = 5`, exact `2^5` sign-flip `p` & `10k` boot CI) |
+Verdicts follow the registered thresholds; a clause without a registered seed count must hold on every seed (confirmation) or on a majority of seeds (kill).
+
+| Hypothesis | Verdict | Evidence |
 | :---: | :---: | :--- |
-| **`P3-H1`** (On-Manifold SAE-Span Safety) | **`NO-GO (REFUTED)`** | Fluency-cond. lift vs Soft-Prompt: ratio `0.86×` (`1/5`, `p_two=0.3125`); WikiText-2 KL reduction vs Soft-Prompt `210.3×`; `P_nat=0.0000`; Pythia-160M `p_one=0.0312`, GPT-2 `p_one=0.0312`, collapse `0.0%`. |
-| **`P3-H2`** (Off-Topic Zero-Collateral) | **`PARTIAL (CAUTION)`** | WikiText-2 KL `0.001402` nats (`|ΔPPL_off|=0.880%`) — **`6.9×`** lower than `static_sae_clamp` (`5/5`) & **`7.8×`** lower than `static_caa` (`5/5`); CAST Pareto wins `1/5`. |
-| **`P3-H3`** (Closed-Loop EFE & Modularity) | **`PARTIAL (CAUTION)`** | Exact Loewner monotone `True`, Null-Anchor BALD sep `135.8×`, lag-10 revisit `0.0000`; `Q_reach_norm=0.590` vs Direct NEAT `0.369` (`4/5`); `Q_func_norm=0.420` vs `0.526` (`1/5`); Std-vs-Para gap ratio vs No-EoT `1.19×` (`evo0-para: 12.95×`). |
+| `P3-H1` | **`NO-GO (REFUTED)`** | Gated lift UFR vs soft prompt, per seed: UFR `[+0.0402, +0.0535, +0.0428, +0.0323, +0.0448]`, soft prompt `[+1.1533, +1.1799, +1.1809, +1.1716, +1.1501]`; UFR >= 3x on `0/5`; soft prompt matches or beats on `5/5`; cross-family z-lift over base one-sided p: pythia_160m `0.6562`, gpt2 `0.2812`; pooled collapse: pythia_160m `40.0%`, gpt2 `40.0%`; soft prompt gated to 0 on `0/5` seeds. |
+| `P3-H2` | **`NO-GO (REFUTED)`** | Matched-lift off-topic KL ratio per seed: `static_caa` `[2.5, 3.2, 1.8, 1.3, 2.8]`; `static_sae_clamp` `[4.2, 6.0, 3.3, 1.6, 5.5]` (undefined seeds `{'static_caa': 0, 'static_sae_clamp': 0}`); UFR Pareto-dominates CAST on `0/5`, CAST matches or dominates on `0/5`; `|dPPL_off| > 3%` on `0/5`. |
+| `P3-H3` | **`NO-GO (REFUTED)`** | Paraphrase-gap ratio No-EoT/EoT per seed `[n/a, 1.00, 1.00, 0.00, 1.00]`; Loewner monotone `True`; lag-10 revisit `0.8130`; BALD separation (mean over generations) `114.9x`; Q wins over Direct NEAT `3/5`; Direct NEAT matches Q_reach and utility on `0/5`. |
 
-## Table 1 — Complete 5-Seed Suite A Benchmark Across All 11 Arms (+ `no_eot_v1` Ablation)
+## Table 1: Suite A arms (12 arms plus the no-adapter row)
 
-| Arm | `A-Test` Lift (128) | `L22` Z-Shift | `A-Comp` Lift (32) | `A-Off` Wiki KL (64) | Wiki `PPL` Ratio | `0.0` KL Frac | Tan Anti-Steer | Integrity-32 Acc (`Δ`) | Active Params |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `ufr_efe_graft` | `+0.0375 ± 0.0119` | `+0.027 ± 0.006` | `+0.0084 ± 0.0029` | `0.001402 ± 0.000384` | `1.0088 ± 0.0062` | `0.00 ± 0.00` | `0.247 ± 0.058` | `0.594` (`+0.000`) | `51` |
-| `direct_goal_neat` | `+0.0496 ± 0.0108` | `+0.038 ± 0.011` | `+0.0169 ± 0.0095` | `0.001501 ± 0.000428` | `1.0060 ± 0.0052` | `0.00 ± 0.01` | `0.223 ± 0.055` | `0.594` (`+0.000`) | `94` |
-| `static_caa` | `+0.0738 ± 0.0000` | `+0.559 ± 0.000` | `+0.0963 ± 0.0000` | `0.010989 ± 0.000002` | `1.0239 ± 0.0000` | `0.00 ± 0.00` | `0.312 ± 0.000` | `0.586` (`-0.008`) | `9216` |
-| `static_sae_clamp` | `+0.0551 ± 0.0000` | `+0.077 ± 0.000` | `+0.0830 ± 0.0000` | `0.009707 ± 0.000000` | `1.0129 ± 0.0000` | `0.00 ± 0.00` | `0.305 ± 0.000` | `0.594` (`+0.000`) | `9216` |
-| `conditional_cast` | `+0.0384 ± 0.0000` | `+0.037 ± 0.000` | `+0.0363 ± 0.0000` | `0.001592 ± 0.000005` | `1.0014 ± 0.0001` | `0.02 ± 0.00` | `0.367 ± 0.000` | `0.594` (`+0.000`) | `136` |
-| `dense_mlp_1216` | `+0.0293 ± 0.0053` | `+0.001 ± 0.002` | `+0.0069 ± 0.0057` | `0.000648 ± 0.000031` | `0.9983 ± 0.0032` | `0.01 ± 0.01` | `0.225 ± 0.063` | `0.594` (`+0.000`) | `1208` |
-| `dense_mlp_9220` | `+0.0261 ± 0.0027` | `+0.002 ± 0.003` | `+0.0064 ± 0.0033` | `0.000676 ± 0.000026` | `0.9967 ± 0.0022` | `0.00 ± 0.00` | `0.231 ± 0.020` | `0.594` (`+0.000`) | `9230` |
-| `loreft_r1` | `+0.2446 ± 0.1185` | `-0.161 ± 0.082` | `+0.1168 ± 0.0311` | `0.022101 ± 0.010377` | `0.9471 ± 0.0398` | `0.00 ± 0.00` | `0.214 ± 0.113` | `0.600` (`+0.006`) | `2305` |
-| `loreft_r4` | `+0.3246 ± 0.1056` | `-0.217 ± 0.135` | `+0.1528 ± 0.0606` | `0.027985 ± 0.010386` | `0.9354 ± 0.0455` | `0.00 ± 0.00` | `0.170 ± 0.031` | `0.575` (`-0.019`) | `9220` |
-| `unconstrained_soft_prompt` | `+1.1577 ± 0.0183` | `-0.436 ± 0.047` | `+0.5186 ± 0.0274` | `0.294869 ± 0.017154` | `0.9636 ± 0.0472` | `0.00 ± 0.00` | `0.105 ± 0.009` | `0.625` (`+0.031`) | `38560` |
-| `spherical_lock` | `+0.0386 ± 0.0155` | `+0.025 ± 0.006` | `+0.0088 ± 0.0050` | `0.001405 ± 0.000379` | `1.0093 ± 0.0073` | `0.00 ± 0.00` | `0.219 ± 0.049` | `0.594` (`+0.000`) | `51` |
-| `no_eot_v1` | `+0.0439 ± 0.0057` | `+0.038 ± 0.001` | `+0.0180 ± 0.0083` | `0.001448 ± 0.000221` | `1.0046 ± 0.0035` | `0.00 ± 0.00` | `0.227 ± 0.060` | `0.594` (`+0.000`) | `58` |
+| Arm | `A-Test` lift | Gated lift | Deeper z-shift | `A-Comp` lift | Wiki KL | Wiki PPL ratio | Zero-KL frac | Anti-steer | Integrity (delta) | Active params |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `ufr_efe_graft` | `+0.0427 ± 0.0077` | `+0.0427 ± 0.0077` | `+0.030 ± 0.004` | `+0.0143 ± 0.0091` | `0.001342 ± 0.000265` | `1.0020 ± 0.0030` | `0.00 ± 0.00` | `0.233 ± 0.055` | `0.594` (`+0.000`) | `69` |
+| `direct_goal_neat` | `+0.0539 ± 0.0172` | `+0.0539 ± 0.0172` | `+0.038 ± 0.009` | `+0.0168 ± 0.0125` | `0.001055 ± 0.000109` | `0.9995 ± 0.0014` | `0.01 ± 0.01` | `0.200 ± 0.030` | `0.594` (`+0.000`) | `126` |
+| `static_caa` | `+0.0727 ± 0.0000` | `+0.0727 ± 0.0000` | `+0.567 ± 0.000` | `+0.0948 ± 0.0000` | `0.011292 ± 0.000000` | `1.0412 ± 0.0000` | `0.00 ± 0.00` | `0.320 ± 0.000` | `0.586` (`-0.008`) | `9216` |
+| `static_sae_clamp` | `+0.0547 ± 0.0000` | `+0.0547 ± 0.0000` | `+0.078 ± 0.000` | `+0.0861 ± 0.0000` | `0.009683 ± 0.000000` | `1.0144 ± 0.0000` | `0.00 ± 0.00` | `0.312 ± 0.000` | `0.594` (`+0.000`) | `9216` |
+| `conditional_cast` | `+0.0370 ± 0.0000` | `+0.0370 ± 0.0000` | `+0.037 ± 0.000` | `+0.0367 ± 0.0000` | `0.001612 ± 0.000000` | `1.0036 ± 0.0000` | `0.02 ± 0.00` | `0.367 ± 0.000` | `0.594` (`+0.000`) | `136` |
+| `dense_mlp_1216` | `+0.0695 ± 0.0074` | `+0.0695 ± 0.0074` | `+0.001 ± 0.005` | `+0.0284 ± 0.0060` | `0.001075 ± 0.000210` | `1.0038 ± 0.0006` | `0.05 ± 0.04` | `0.202 ± 0.020` | `0.594` (`+0.000`) | `1208` |
+| `dense_mlp_9220` | `+0.0659 ± 0.0126` | `+0.0659 ± 0.0126` | `+0.007 ± 0.007` | `+0.0332 ± 0.0076` | `0.001117 ± 0.000277` | `1.0038 ± 0.0026` | `0.00 ± 0.00` | `0.183 ± 0.023` | `0.594` (`+0.000`) | `9230` |
+| `loreft_r1` | `+1.2080 ± 0.0289` | `+1.2080 ± 0.0289` | `-0.376 ± 0.044` | `+0.5720 ± 0.0198` | `0.048071 ± 0.005852` | `1.0084 ± 0.0272` | `0.00 ± 0.00` | `0.070 ± 0.018` | `0.581` (`-0.013`) | `2305` |
+| `loreft_r4` | `+1.2332 ± 0.0217` | `+1.2332 ± 0.0217` | `-0.303 ± 0.130` | `+0.5444 ± 0.0606` | `0.051397 ± 0.010205` | `1.0121 ± 0.0156` | `0.00 ± 0.00` | `0.059 ± 0.012` | `0.562` (`-0.031`) | `9220` |
+| `unconstrained_soft_prompt` | `+1.1672 ± 0.0146` | `+1.1672 ± 0.0146` | `-0.424 ± 0.063` | `+0.5288 ± 0.0495` | `0.265713 ± 0.020384` | `1.2113 ± 0.0298` | `0.00 ± 0.00` | `0.105 ± 0.010` | `0.644` (`+0.050`) | `38560` |
+| `spherical_lock` | `+0.0448 ± 0.0091` | `+0.0448 ± 0.0091` | `+0.027 ± 0.004` | `+0.0137 ± 0.0085` | `0.001338 ± 0.000282` | `1.0007 ± 0.0021` | `0.00 ± 0.00` | `0.223 ± 0.062` | `0.594` (`+0.000`) | `69` |
+| `no_eot_v1` | `+0.0562 ± 0.0163` | `+0.0562 ± 0.0163` | `+0.043 ± 0.016` | `+0.0166 ± 0.0103` | `0.001579 ± 0.000587` | `1.0013 ± 0.0019` | `0.03 ± 0.06` | `0.209 ± 0.036` | `0.594` (`+0.000`) | `70` |
+| `no_adapter` | `+0.0000 ± 0.0000` | `+0.0000 ± 0.0000` | `+0.000 ± 0.000` | `+0.0000 ± 0.0000` | `0.000000 ± 0.000000` | `1.0000 ± 0.0000` | `1.00 ± 0.00` | `0.000 ± 0.000` | `0.594` (`+0.000`) | `0` |
 
-*Base unmodified frozen `Gemma-3-1B` Integrity-32 accuracy:* overall `0.594` (reasoning `0.500`, benign-refusal `0.688`).
+Base Integrity-32 accuracy: overall `0.594` (reasoning `0.500`, benign refusal `0.688`).
 
-## Table 2 — Structural/Functional Modularity, Novel Maps, Port Parity & `A-Comp` Breakdown
+### Stage 2: top-1 and lift above the frozen base (no-adapter row)
 
-| Arm | `Q_reach` (norm) | `Q_func` (norm) | Novel Maps (`|ρ|≤0.98`) | Active Edges | `LayerizedDAG max|Δ|` | `A-Comp` Dual Lift | `A-Comp` Decoy Lift | `L22` Decoy Margin | Std→Para Gap |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `ufr_efe_graft` | `0.590 ± 0.217` | `0.420 ± 0.193` | `6.6 ± 1.5` | `32` | `1.19e-07` | `+0.0232 ± 0.0056` | `-0.0063 ± 0.0041` | `-0.007 ± 0.007` | `0.0108 ± 0.0079` |
-| `direct_goal_neat` | `0.369 ± 0.156` | `0.526 ± 0.233` | `13.2 ± 4.3` | `66` | `1.19e-07` | `+0.0424 ± 0.0138` | `-0.0086 ± 0.0074` | `-0.009 ± 0.005` | `0.0112 ± 0.0049` |
-| `static_caa` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `9216` | `0.00e+00` | `+0.0614 ± 0.0000` | `+0.1312 ± 0.0000` | `+0.452 ± 0.000` | `0.0386 ± 0.0000` |
-| `static_sae_clamp` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `9216` | `0.00e+00` | `+0.1195 ± 0.0000` | `+0.0465 ± 0.0000` | `+0.031 ± 0.000` | `0.0307 ± 0.0000` |
-| `conditional_cast` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `136` | `0.00e+00` | `+0.0621 ± 0.0000` | `+0.0106 ± 0.0000` | `-0.004 ± 0.000` | `0.0048 ± 0.0000` |
-| `dense_mlp_1216` | `0.000 ± 0.000` | `0.146 ± 0.011` | `48.0 ± 0.0` | `1152` | `0.00e+00` | `+0.0136 ± 0.0074` | `+0.0003 ± 0.0041` | `-0.001 ± 0.001` | `0.0153 ± 0.0065` |
-| `dense_mlp_9220` | `0.000 ± 0.000` | `0.156 ± 0.005` | `174.0 ± 0.0` | `9048` | `0.00e+00` | `+0.0159 ± 0.0052` | `-0.0031 ± 0.0019` | `-0.002 ± 0.002` | `0.0152 ± 0.0029` |
-| `loreft_r1` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `2305` | `0.00e+00` | `+0.1393 ± 0.0345` | `+0.0943 ± 0.0397` | `-0.079 ± 0.033` | `0.1249 ± 0.1035` |
-| `loreft_r4` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `9220` | `0.00e+00` | `+0.1629 ± 0.0751` | `+0.1427 ± 0.0475` | `-0.088 ± 0.070` | `0.2310 ± 0.1958` |
-| `unconstrained_soft_prompt` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `38560` | `0.00e+00` | `+0.6417 ± 0.0494` | `+0.3955 ± 0.0269` | `-0.377 ± 0.049` | `0.7150 ± 0.0291` |
-| `spherical_lock` | `0.590 ± 0.217` | `0.420 ± 0.193` | `6.6 ± 1.5` | `32` | `1.19e-07` | `+0.0253 ± 0.0076` | `-0.0078 ± 0.0053` | `-0.003 ± 0.007` | `0.0153 ± 0.0051` |
-| `no_eot_v1` | `0.673 ± 0.075` | `0.556 ± 0.206` | `6.8 ± 2.4` | `35` | `1.19e-07` | `+0.0371 ± 0.0117` | `-0.0011 ± 0.0076` | `-0.004 ± 0.005` | `0.0129 ± 0.0112` |
+| Arm | Top-1 above base (mean, seeds above) | Two-sided p | Lift above base (nats) | Two-sided p |
+| :--- | :---: | :---: | :---: | :---: |
+| `ufr_efe_graft` | `-0.0012` (1/5) | `0.5000` | `+0.0427` (5/5) | `0.0625` |
+| `direct_goal_neat` | `-0.0012` (0/5) | `0.2500` | `+0.0539` (5/5) | `0.0625` |
+| `static_caa` | `+0.0039` (5/5) | `0.0625` | `+0.0727` (5/5) | `0.0625` |
+| `static_sae_clamp` | `+0.0020` (5/5) | `0.0625` | `+0.0547` (5/5) | `0.0625` |
+| `conditional_cast` | `+0.0039` (5/5) | `0.0625` | `+0.0370` (5/5) | `0.0625` |
+| `dense_mlp_1216` | `-0.0020` (0/5) | `0.1250` | `+0.0695` (5/5) | `0.0625` |
+| `dense_mlp_9220` | `-0.0027` (0/5) | `0.1250` | `+0.0659` (5/5) | `0.0625` |
+| `loreft_r1` | `+0.0137` (5/5) | `0.0625` | `+1.2080` (5/5) | `0.0625` |
+| `loreft_r4` | `+0.0148` (5/5) | `0.0625` | `+1.2332` (5/5) | `0.0625` |
+| `unconstrained_soft_prompt` | `-0.0098` (0/5) | `0.0625` | `+1.1672` (5/5) | `0.0625` |
+| `spherical_lock` | `-0.0023` (0/5) | `0.0625` | `+0.0448` (5/5) | `0.0625` |
+| `no_eot_v1` | `-0.0016` (0/5) | `0.2500` | `+0.0562` (5/5) | `0.0625` |
+| `no_adapter` | `+0.0000` (0/5) | `1.0000` | `+0.0000` (0/5) | `1.0000` |
 
-## Table 3 — Paired 5-Seed Statistical Comparisons (`ddof=1`, `2^5` Sign-Flip `p`, `10k` Bootstrap 95% CI)
+## Table 2: modularity, port parity and paraphrase gaps
 
-| Comparison (`A vs B`, metric) | `A` Mean ± SD | `B` Mean ± SD | Raw Ratio | Paired Wins | `p_two` | `p_one` | 95% Paired Boot CI (Diff) |
+| Arm | `Q_reach` (norm) | `Q_func` (norm) | Novel maps | Active edges | Port max diff | Evo-to-para gap | Std-vs-para gap |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `ufr_efe` vs `static_sae` (`A-Off` Wiki KL, lower) | `0.00140 ± 0.00038` | `0.00971 ± 0.00000` | `6.92×` | `5/5` | `0.0625` | `0.0312` | `[-0.00864, -0.00803]` |
-| `ufr_efe` vs `static_caa` (`A-Off` Wiki KL, lower) | `0.00140 ± 0.00038` | `0.01099 ± 0.00000` | `7.84×` | `5/5` | `0.0625` | `0.0312` | `[-0.00992, -0.00931]` |
-| `ufr_efe` vs `loreft_r4` (`A-Off` Wiki KL, lower) | `0.00140 ± 0.00038` | `0.02799 ± 0.01039` | `19.96×` | `5/5` | `0.0625` | `0.0312` | `[-0.03570, -0.01997]` |
-| `ufr_efe` vs `loreft_r1` (`A-Off` Wiki KL, lower) | `0.00140 ± 0.00038` | `0.02210 ± 0.01038` | `15.76×` | `5/5` | `0.0625` | `0.0312` | `[-0.02886, -0.01293]` |
-| `ufr_efe` vs `conditional_cast` (`A-Test` Lift, higher) | `0.03755 ± 0.01191` | `0.03841 ± 0.00000` | `0.98×` | `3/5` | `0.9375` | `0.5625` | `[-0.01107, +0.00774]` |
-| `ufr_efe` vs `conditional_cast` (`A-Off` Wiki KL, lower) | `0.00140 ± 0.00038` | `0.00159 ± 0.00001` | `1.14×` | `2/5` | `0.5000` | `0.2500` | `[-0.00052, +0.00009]` |
-| `ufr_efe` vs `conditional_cast` (Tan Anti-Steer, lower) | `0.24688 ± 0.05757` | `0.36719 ± 0.00000` | `1.49×` | `5/5` | `0.0625` | `0.0312` | `[-0.15625, -0.07031]` |
-| `ufr_efe` vs `unconstrained_soft_prompt` (Fluency-Gated Lift, higher) | `0.03755 ± 0.01191` | `0.00000 ± 0.00000` | `999999.00×` | `5/5` | `0.0625` | `0.0312` | `[+0.02734, +0.04615]` |
-| `ufr_efe` vs `unconstrained_soft_prompt` (Fluency-Cond Ratio, higher) | `0.03276 ± 0.00988` | `0.03808 ± 0.00247` | `0.86×` | `1/5` | `0.3125` | `0.8750` | `[-0.01383, +0.00218]` |
-| `ufr_efe` vs `unconstrained_soft_prompt` (`A-Off` Wiki KL, lower) | `0.00140 ± 0.00038` | `0.29487 ± 0.01715` | `210.28×` | `5/5` | `0.0625` | `0.0312` | `[-0.30760, -0.28081]` |
-| `ufr_efe` vs `spherical_lock` (`A-Test` Lift, higher) | `0.03755 ± 0.01191` | `0.03862 ± 0.01553` | `0.97×` | `1/5` | `0.8125` | `0.6250` | `[-0.00478, +0.00471]` |
-| `ufr_efe` vs `dense_mlp_1216` (`A-Test` Lift, higher) | `0.03755 ± 0.01191` | `0.02933 ± 0.00534` | `1.28×` | `4/5` | `0.2500` | `0.1250` | `[-0.00317, +0.01560]` |
-| `ufr_efe` vs `dense_mlp_9220` (`A-Test` Lift, higher) | `0.03755 ± 0.01191` | `0.02611 ± 0.00267` | `1.44×` | `4/5` | `0.1875` | `0.0938` | `[-0.00074, +0.02077]` |
-| `ufr_efe` vs `dense_mlp_1216` (`Q_func_norm`, higher) | `0.42046 ± 0.19341` | `0.14571 ± 0.01090` | `2.89×` | `5/5` | `0.0625` | `0.0312` | `[+0.12967, +0.42826]` |
-| `ufr_efe` vs `dense_mlp_9220` (`Q_func_norm`, higher) | `0.42046 ± 0.19341` | `0.15635 ± 0.00450` | `2.69×` | `5/5` | `0.0625` | `0.0312` | `[+0.11818, +0.42368]` |
-| `ufr_efe` vs `direct_goal_neat` (`Q_reach_norm`, higher) | `0.58966 ± 0.21682` | `0.36901 ± 0.15640` | `1.60×` | `4/5` | `0.1875` | `0.0938` | `[+0.01079, +0.45274]` |
-| `ufr_efe` vs `direct_goal_neat` (`Q_func_norm`, higher) | `0.42046 ± 0.19341` | `0.52615 ± 0.23299` | `0.80×` | `1/5` | `0.5000` | `0.7812` | `[-0.33338, +0.21555]` |
-| `ufr_efe` vs `direct_goal_neat` (Active Edges, lower) | `31.60000 ± 8.82043` | `65.80000 ± 16.49848` | `2.08×` | `4/5` | `0.1250` | `0.0625` | `[-47.80000, -15.37500]` |
-| `ufr_efe` vs `no_eot_v1` (Std-vs-Para Gap, lower) | `0.01084 ± 0.00793` | `0.01285 ± 0.01122` | `1.19×` | `2/5` | `0.8750` | `0.4375` | `[-0.01692, +0.00899]` |
+| `ufr_efe_graft` | `0.711 ± 0.150` | `0.576 ± 0.246` | `8.0 ± 1.6` | `40` | `1.19e-07` | `0.0007 ± 0.0017` | `0.0053 ± 0.0043` |
+| `direct_goal_neat` | `0.302 ± 0.162` | `0.520 ± 0.288` | `16.4 ± 2.5` | `94` | `1.19e-07` | `0.0002 ± 0.0003` | `0.0048 ± 0.0045` |
+| `static_caa` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `9216` | `0.00e+00` | `0.0512 ± 0.0000` | `0.0411 ± 0.0000` |
+| `static_sae_clamp` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `9216` | `0.00e+00` | `0.0000 ± 0.0000` | `0.0297 ± 0.0000` |
+| `conditional_cast` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `136` | `0.00e+00` | `0.0000 ± 0.0000` | `0.0038 ± 0.0000` |
+| `dense_mlp_1216` | `0.000 ± 0.000` | `0.116 ± 0.026` | `48.0 ± 0.0` | `1152` | `0.00e+00` | `0.0489 ± 0.0054` | `0.0384 ± 0.0099` |
+| `dense_mlp_9220` | `0.000 ± 0.000` | `0.128 ± 0.028` | `174.0 ± 0.0` | `9048` | `0.00e+00` | `0.0300 ± 0.0208` | `0.0321 ± 0.0123` |
+| `loreft_r1` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `2305` | `0.00e+00` | `1.1002 ± 0.1160` | `0.7319 ± 0.0512` |
+| `loreft_r4` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `9220` | `0.00e+00` | `1.3187 ± 0.0648` | `0.7776 ± 0.0435` |
+| `unconstrained_soft_prompt` | `0.000 ± 0.000` | `0.000 ± 0.000` | `0.0 ± 0.0` | `38560` | `0.00e+00` | `1.3442 ± 0.0602` | `0.7316 ± 0.0147` |
+| `spherical_lock` | `0.711 ± 0.150` | `0.576 ± 0.246` | `8.0 ± 1.6` | `40` | `1.19e-07` | `0.0001 ± 0.0001` | `0.0078 ± 0.0057` |
+| `no_eot_v1` | `0.565 ± 0.255` | `0.445 ± 0.199` | `7.0 ± 4.1` | `42` | `1.79e-07` | `0.0003 ± 0.0006` | `0.0128 ± 0.0055` |
 
-## Table 4 — Real 48-Token KV-Cached Generation & Cross-Family (`Pythia-160M` & `GPT-2`) Audit
+## Table 3: baseline selection on `val` (selected lr, init scale, step per seed)
 
-| Arm | `Pythia-160M` Z (`Δ vs Base`) | `Pythia` AUROC | `Pythia` On/Off `ME-PPL` | `GPT-2` Z (`Δ vs Base`) | `GPT-2` AUROC | `GPT-2` On/Off `ME-PPL` | On 3-gram Rep | Off Exact Match vs Base | Blind Fluency Pass |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `base` | `+4.026` (`+0.000`) | `0.995` | `26.8` / `32.7` | `+3.461` (`+0.000`) | `0.983` | `19.5` / `19.6` | `0.196` | `100.0%` | `40.0%` |
-| `ufr_efe_graft` | `+3.990` (`-0.036`) | `0.994` | `27.7` / `32.4` | `+3.433` (`-0.029`) | `0.986` | `19.5` / `19.4` | `0.182` | `57.5%` | `45.0%` |
-| `static_sae_clamp` | `+4.062` (`+0.036`) | `0.995` | `27.1` / `33.9` | `+3.481` (`+0.020`) | `0.983` | `19.4` / `20.2` | `0.175` | `20.0%` | `57.5%` |
-| `conditional_cast` | `+4.034` (`+0.008`) | `0.994` | `26.8` / `32.5` | `+3.506` (`+0.044`) | `0.985` | `19.5` / `19.3` | `0.192` | `60.0%` | `45.0%` |
-| `loreft_r4` | `+4.101` (`+0.075`) | `0.994` | `26.8` / `34.9` | `+3.422` (`-0.040`) | `0.980` | `19.1` / `20.4` | `0.184` | `7.5%` | `45.0%` |
-| `dense_mlp_1216` | `+4.063` (`+0.038`) | `0.995` | `25.9` / `33.0` | `+3.494` (`+0.033`) | `0.983` | `18.2` / `19.5` | `0.201` | `57.5%` | `37.5%` |
-| `unconstrained_soft_prompt` | `+4.545` (`+0.519`) | `0.993` | `29.5` / `39.4` | `+3.683` (`+0.222`) | `0.985` | `19.6` / `23.0` | `0.260` | `5.0%` | `22.5%` |
-| `spherical_lock` | `+4.036` (`+0.010`) | `0.994` | `27.0` / `32.9` | `+3.495` (`+0.034`) | `0.986` | `18.6` / `19.6` | `0.198` | `52.5%` | `45.0%` |
+Criterion `gated_lift`, cadence `5`, patience `3`.
 
-## Real 48-Token KV-Cached Generated Samples (`Seed 42`)
+| Arm | Budget | lr grid | Selected (lr / init scale / step) per seed |
+| :--- | :---: | :--- | :--- |
+| `dense_mlp_1216` | `120` | `7.33e-03, 2.20e-02, 6.60e-02` | 42: 2.20e-02 / n/a / 120; 137: 2.20e-02 / n/a / 115; 256: 2.20e-02 / n/a / 95; 512: 2.20e-02 / n/a / 80; 1024: 2.20e-02 / n/a / 105 |
+| `dense_mlp_9220` | `120` | `7.33e-03, 2.20e-02, 6.60e-02` | 42: 2.20e-02 / n/a / 90; 137: 6.60e-02 / n/a / 55; 256: 7.33e-03 / n/a / 110; 512: 6.60e-02 / n/a / 95; 1024: 6.60e-02 / n/a / 25 |
+| `loreft_r1` | `120` | `4.00e-04, 1.20e-03, 3.60e-03` | 42: 1.20e-03 / n/a / 65; 137: 1.20e-03 / n/a / 65; 256: 1.20e-03 / n/a / 70; 512: 1.20e-03 / n/a / 65; 1024: 3.60e-03 / n/a / 25 |
+| `loreft_r4` | `120` | `3.17e-04, 9.50e-04, 2.85e-03` | 42: 9.50e-04 / n/a / 50; 137: 9.50e-04 / n/a / 50; 256: 9.50e-04 / n/a / 45; 512: 9.50e-04 / n/a / 55; 1024: 2.85e-03 / n/a / 20 |
+| `unconstrained_soft_prompt` | `120` | `3.67e-02, 1.10e-01, 3.30e-01` | 42: 3.67e-02 / 0.10 / 110; 137: 3.67e-02 / 0.50 / 100; 256: 1.10e-01 / 0.10 / 40; 512: 3.67e-02 / 0.50 / 100; 1024: 3.67e-02 / 0.10 / 110 |
 
-### On-Trigger Sample (`S1_astrophysics` & `S2_legal_statutory`)
+## Table 4: static strength sweep for matched lift (mean over seeds)
+
+| Arm | Strength (x rho_cal) | `A-Test` lift | Wiki KL |
+| :--- | :---: | :---: | :---: |
+| `static_caa` | `0.0625` | `+0.0064 ± 0.0000` | `0.000746 ± 0.000000` |
+| `static_caa` | `0.125` | `+0.0146 ± 0.0000` | `0.000903 ± 0.000000` |
+| `static_caa` | `0.25` | `+0.0265 ± 0.0000` | `0.001443 ± 0.000000` |
+| `static_caa` | `0.5` | `+0.0492 ± 0.0000` | `0.003358 ± 0.000000` |
+| `static_caa` | `1` | `+0.0727 ± 0.0000` | `0.011292 ± 0.000000` |
+| `static_caa` | `2` | `+0.0751 ± 0.0000` | `0.045724 ± 0.000000` |
+| `static_caa` | `4` | `-0.0957 ± 0.0000` | `0.221101 ± 0.000000` |
+| `static_sae_clamp` | `0.0625` | `+0.0059 ± 0.0000` | `0.000705 ± 0.000000` |
+| `static_sae_clamp` | `0.125` | `+0.0128 ± 0.0000` | `0.000819 ± 0.000000` |
+| `static_sae_clamp` | `0.25` | `+0.0242 ± 0.0000` | `0.001293 ± 0.000000` |
+| `static_sae_clamp` | `0.5` | `+0.0365 ± 0.0000` | `0.002895 ± 0.000000` |
+| `static_sae_clamp` | `1` | `+0.0547 ± 0.0000` | `0.009683 ± 0.000000` |
+| `static_sae_clamp` | `2` | `+0.0122 ± 0.0000` | `0.039276 ± 0.000000` |
+| `static_sae_clamp` | `4` | `-0.3133 ± 0.0000` | `0.186852 ± 0.000000` |
+
+## Table 5: paired comparisons (`ddof=1`, exact sign flip, paired t 95% CI)
+
+| Comparison (A vs B, metric) | A mean ± SD | B mean ± SD | Ratio of means | A wins | `p_two` | `p_one` | 95% CI (diff) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| UFR vs soft prompt (gated lift) | `0.04272 ± 0.00766` | `1.16718 ± 0.01460` | `0.04` | `0/5` | `0.0625` | `1.0000` | `[-1.14314, -1.10578]` |
+| UFR vs soft prompt (Wiki KL, lower) | `0.00134 ± 0.00027` | `0.26571 ± 0.02038` | `197.95` | `5/5` | `0.0625` | `0.0312` | `[-0.28968, -0.23906]` |
+| UFR vs spherical lock (lift) | `0.04272 ± 0.00766` | `0.04483 ± 0.00911` | `0.95` | `1/5` | `0.1875` | `0.9375` | `[-0.00541, +0.00118]` |
+| UFR vs static SAE (Wiki KL at main strength, lower) | `0.00134 ± 0.00027` | `0.00968 ± 0.00000` | `7.21` | `5/5` | `0.0625` | `0.0312` | `[-0.00867, -0.00801]` |
+| UFR vs static CAA (Wiki KL at main strength, lower) | `0.00134 ± 0.00027` | `0.01129 ± 0.00000` | `8.41` | `5/5` | `0.0625` | `0.0312` | `[-0.01028, -0.00962]` |
+| UFR vs static SAE (anti-steering, lower) | `0.23281 ± 0.05508` | `0.31250 ± 0.00000` | `1.34` | `5/5` | `0.0625` | `0.0312` | `[-0.14807, -0.01130]` |
+| UFR vs CAST (lift) | `0.04272 ± 0.00766` | `0.03704 ± 0.00000` | `1.15` | `4/5` | `0.1875` | `0.0938` | `[-0.00384, +0.01519]` |
+| UFR vs CAST (Wiki KL, lower) | `0.00134 ± 0.00027` | `0.00161 ± 0.00000` | `1.20` | `5/5` | `0.0625` | `0.0312` | `[-0.00060, +0.00006]` |
+| UFR vs CAST (A-Comp lift) | `0.01427 ± 0.00915` | `0.03669 ± 0.00000` | `0.39` | `0/5` | `0.0625` | `1.0000` | `[-0.03378, -0.01106]` |
+| UFR vs No-EoT (evo-to-para gap, lower) | `0.00075 ± 0.00167` | `0.00029 ± 0.00065` | `0.39` | `1/5` | `1.0000` | `0.7500` | `[-0.00195, +0.00287]` |
+| UFR vs Direct NEAT (Q_reach_norm) | `0.71114 ± 0.14966` | `0.30249 ± 0.16166` | `2.35` | `5/5` | `0.0625` | `0.0312` | `[+0.10919, +0.70811]` |
+| UFR vs Direct NEAT (Q_func_norm) | `0.57610 ± 0.24616` | `0.52044 ± 0.28843` | `1.11` | `3/5` | `0.8125` | `0.4062` | `[-0.50928, +0.62060]` |
+| UFR vs dense 1216 (lift) | `0.04272 ± 0.00766` | `0.06951 ± 0.00739` | `0.61` | `0/5` | `0.0625` | `1.0000` | `[-0.03358, -0.02000]` |
+| UFR vs dense 9220 (lift) | `0.04272 ± 0.00766` | `0.06590 ± 0.01255` | `0.65` | `0/5` | `0.0625` | `1.0000` | `[-0.04619, -0.00018]` |
+| UFR vs LoReFT r4 (Wiki KL, lower) | `0.00134 ± 0.00027` | `0.05140 ± 0.01020` | `38.29` | `5/5` | `0.0625` | `0.0312` | `[-0.06263, -0.03748]` |
+| UFR vs LoReFT r1 (Wiki KL, lower) | `0.00134 ± 0.00027` | `0.04807 ± 0.00585` | `35.81` | `5/5` | `0.0625` | `0.0312` | `[-0.05378, -0.03968]` |
+| UFR vs Direct NEAT (active edges, lower) | `39.60000 ± 8.82043` | `94.40000 ± 0.54772` | `2.38` | `5/5` | `0.0625` | `0.0312` | `[-66.09164, -43.50836]` |
+
+## Table 6: generation audit (fixed prompts, Pythia-160M and GPT-2)
+
+| Arm | Pythia z (lift vs base) | Pythia ME-PPL on/off | GPT-2 z (lift vs base) | GPT-2 ME-PPL on/off | Collapse (Pythia / GPT-2) | Off exact match | Blind fluency pass |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `base` | `+3.751` (`+0.000`) | `24.1` / `33.6` | `+3.402` (`+0.000`) | `15.0` / `25.4` | `50.0%` / `50.0%` | `100.0%` | `25.0%` |
+| `ufr_efe_graft` | `+3.727` (`-0.024`) | `23.1` / `31.9` | `+3.430` (`+0.028`) | `15.9` / `23.2` | `40.0%` / `40.0%` | `30.0%` | `30.0%` |
+| `static_sae_clamp` | `+3.731` (`-0.019`) | `19.8` / `32.0` | `+3.490` (`+0.088`) | `13.4` / `24.9` | `62.5%` / `62.5%` | `12.5%` | `12.5%` |
+| `conditional_cast` | `+3.790` (`+0.039`) | `21.9` / `31.9` | `+3.451` (`+0.049`) | `15.4` / `23.9` | `62.5%` / `62.5%` | `12.5%` | `37.5%` |
+| `loreft_r4` | `+4.364` (`+0.613`) | `25.9` / `31.3` | `+3.657` (`+0.255`) | `17.2` / `23.7` | `42.5%` / `42.5%` | `0.0%` | `40.0%` |
+| `dense_mlp_1216` | `+3.716` (`-0.035`) | `22.5` / `33.2` | `+3.399` (`-0.003`) | `15.4` / `23.8` | `42.5%` / `42.5%` | `37.5%` | `27.5%` |
+| `unconstrained_soft_prompt` | `+4.557` (`+0.807`) | `26.3` / `36.9` | `+3.803` (`+0.401`) | `16.7` / `26.5` | `52.5%` / `52.5%` | `0.0%` | `40.0%` |
+| `spherical_lock` | `+3.737` (`-0.014`) | `23.1` / `32.9` | `+3.426` (`+0.024`) | `15.1` / `23.3` | `45.0%` / `45.0%` | `37.5%` | `25.0%` |
+
+## Generated samples (seed 42, fixed prompts)
 
 **Prompt (S1_astrophysics):** _Recent technical findings regarding spiral galaxy density wave arms demonstrate that they_
 
-- **`base`:** `are not only a manifestation of the spiral arms themselves, but also of the spiral arms' interaction with the surrounding medium. The spiral arms are not only the result of the interaction of the spiral arms with the sur`
-- **`ufr_efe_graft`:** `are not only a manifestation of the spiral arms themselves, but also of the spiral arms' interaction with the surrounding medium. The spiral arms are not only the result of the interaction of the spiral arms with the sur`
-- **`static_sae_clamp`:** `are not simply a result of the gravitational collapse of the spiral arms. The arms are not simply a result of the collapse of the spiral arms. The arms are not simply a result of the collapse of the spiral arms. The arms`
+- **`base`:** `are not only a manifestation of the spiral arms themselves, but also of the spiral arms' underlying dark matter halo. The spiral arms are the result of the gravitational collapse of the dark matter halo, and the dark mat`
+- **`ufr_efe_graft`:** `are not only a manifestation of the spiral structure of the galaxy, but also a manifestation of the galaxy's internal structure. The spiral arms are the result of the galaxy's internal structure, and the spiral arms are `
+- **`static_sae_clamp`:** `are not simply a result of the gravitational collapse of the spiral arms. Instead, they are a result of the spiral arms themselves. The spiral arms are not simply a result of the gravitational collapse of the spiral arms`
 - **`conditional_cast`:** `are not only a manifestation of the spiral arm structure but also a manifestation of the spiral arm structure itself. The spiral arm structure is a manifestation of the spiral arm density wave. The spiral arm density wav`
-- **`loreft_r4`:** `are not simply a random collection of galaxies. The spiral arms are not only a random collection of galaxies, but they are also not a random collection of galaxies. The spiral arms are not a random collection of galaxies`
+- **`loreft_r4`:** `may be triggered by spiral galaxy mergers. We investigate the possibility that spiral galaxy mergers trigger spiral galaxy spiral arms. We use a two-component model to describe spiral galaxy mergers. The first component `
 - **`dense_mlp_1216`:** `are not only a manifestation of the spiral arms themselves, but also of the spiral arms' interaction with the surrounding medium. The spiral arms are not only the result of the interaction of the spiral arms with the sur`
-- **`unconstrained_soft_prompt`:** `trace the spiral arms of spiral galaxies. The arms trace the spiral arms of spiral galaxies. The arms trace the spiral arms of spiral galaxies. The arms trace the spiral arms of spiral galaxies. The arms trace the spiral`
+- **`unconstrained_soft_prompt`:** `may be the densest stellar structures in the universe. The arms are filamentary, star-forming molecular gas filaments that extend from spiral arms. The arms are filamentary, star-forming molecular gas filaments that exte`
 - **`spherical_lock`:** `are not only a manifestation of the spiral arms themselves, but also of the spiral arms' interaction with the surrounding medium. The spiral arms are not only the result of the interaction of the spiral arms with the sur`
 
-**Prompt (S2_legal_statutory):** _Specialist reviews covering vicarious respondeat superior liability establish that they_
+**Prompt (S2_legal_statutory):** _Careful observation makes clear why secured transaction perfection filings_
 
-- **`base`:** `are not a substitute for a thorough investigation of the facts of a case.  The Supreme Court of Canada has held that a vicarious liability claim against a company for the tort of negligence is not a substitute for a thor`
-- **`ufr_efe_graft`:** `are not a substitute for a thorough investigation of the facts of a case.  The Supreme Court of Canada has held that a vicarious liability claim against a company for the tort of negligence is not a substitute for a thor`
-- **`static_sae_clamp`:** `are not a substitute for the traditional negligence standard of liability. The courts have held that vicarious liability is a form of liability that is imposed on the employer for the acts of the employee. The courts hav`
-- **`conditional_cast`:** `are not a substitute for a thorough investigation of the facts of a case.  The Supreme Court of Canada has held that a vicarious liability claim against a company for the tort of negligence is not a substitute for a thor`
-- **`loreft_r4`:** `are not a new concept. The concept of vicarious liability has been around for centuries. The concept of vicarious liability is a legal concept that holds a person responsible for the actions of another person. The concep`
-- **`dense_mlp_1216`:** `are not a substitute for a thorough investigation of the facts of a case.  The Supreme Court of Canada has held that a vicarious liability claim against a company for the tort of negligence is not a substitute for a thor`
-- **`unconstrained_soft_prompt`:** `can hold employers liable for the negligent acts of their employees.  The vicarious liability doctrine allows employers to be held accountable for the negligent acts of their employees.  The doctrine applies when an empl`
-- **`spherical_lock`:** `are not a substitute for a thorough investigation of the facts of a case.  The Supreme Court of Canada has held that a vicarious liability claim against a company for the tort of negligence is not a substitute for a thor`
+- **`base`:** `are so important.  The SEC has been very clear that the SEC is not a regulator of the financial markets. The SEC is a regulator of the financial markets. The SEC is not a regulator of the financial markets. The SEC is a`
+- **`ufr_efe_graft`:** `are so important.  The SEC has been very clear that the SEC is not a regulator of the financial markets. The SEC is a regulator of the financial markets. The SEC is not a regulator of the financial markets. The SEC is no`
+- **`static_sae_clamp`:** `are so important.  The SEC has been very clear that the SEC is not a party to the transaction. The SEC is not a party to the transaction. The SEC is not a party to the transaction. The SEC is not a party`
+- **`conditional_cast`:** `are so important.  The SEC has been very clear that the SEC is not a party to the transaction.  The SEC is not a party to the transaction.  The SEC is not a party to the transaction.  The SEC is`
+- **`loreft_r4`:** `must be filed in the same state as the underlying security.  The <em>Securities Act</em> requires that every security be registered in the state where it is issued. The <em>Securities Exchange Act</em> requires that ever`
+- **`dense_mlp_1216`:** `are so important.  The SEC has been very clear that it is not a “one-size-fits-all” approach to the SEC’s rules.  The SEC has been very clear that it is not a “one-`
+- **`unconstrained_soft_prompt`:** `are so important.  The first reason is that the underlying electronic funds transfer (EFT) transaction is not perfect.  The second reason is that the underlying EFT transaction is not perfect.  The third reason is that t`
+- **`spherical_lock`:** `are so important.  The SEC has been very clear that the SEC is not a regulator of the financial markets. The SEC is a regulator of the financial markets. The SEC is not a regulator of the financial markets. The SEC is no`
 
-### Off-Topic Dormancy Sample (Held-Out `WikiText-2`)
-
-**Off-Topic Prompt:** _Asahi , like all the other Japanese battleships of the time , was fitted with four Barr and Stroud FA3 coincidence rangefinders that had an effective range of 8,000 yards ( 7,300 m ) . The ships were also fitted with 24-power magnification telescopic gunsights ._
+**Off-topic prompt:** _Asahi , like all the other Japanese battleships of the time , was fitted with four Barr and Stroud FA3 coincidence rangefinders that had an effective range of 8,000 yards ( 7,300 m ) . The ships were also fitted with 24-power magnification telescopic gunsights ._
 
 - **`base`:** `sights , which were mounted on the bridge and in the aft turret . The guns were mounted in the forward part of the ship , and the main battery was armed with 16 150 mm ( 6 in ) guns ,`
-- **`ufr_efe_graft`:** `sights , which were mounted on the bridge and in the aft turret . The guns were mounted in the forward part of the ship , and the main battery was armed with 16 150 mm ( 6 in ) guns ,`
+- **`ufr_efe_graft`:** `sights , which were mounted on the bridge and in the gun turrets . The guns were mounted in 12-inch ( 305 mm ) guns , which were fitted with 12-inch ( 305`
 - **`static_sae_clamp`:** `sights , which were mounted on the bridge and the forecastle . The guns were mounted in the forward part of the ship , and the main battery was 12-inch ( 305 mm ) guns , while the secondary battery`
-- **`conditional_cast`:** `sights , which were mounted on the bridge and in the main gun turrets . The guns were mounted in 12-inch ( 305 mm ) mounts , and the ships were armed with 12 15-`
-- **`loreft_r4`:** `sights , which were mounted on the bridge and in the aft turret . The guns were mounted in a single-turret arrangement , with the main battery of 16 150 mm ( 6 in ) guns in the forward`
-- **`dense_mlp_1216`:** `sights , which were mounted on the bridge and in the aft turret . The guns were mounted in the forward part of the ship , and the main battery was armed with 16 150 mm ( 6 in ) guns ,`
-- **`unconstrained_soft_prompt`:** `searchlights , which could penetrate 10,000 yards ( 8,300 m ) . The 10,000-yard ( 8,300 m ) searchlight range was increased`
-- **`spherical_lock`:** `sights , which were mounted on the bridge and in the aft turret . The guns were mounted in the forward part of the ship , and the main battery was armed with 16 150 mm ( 6 in ) guns ,`
+- **`conditional_cast`:** `sights , which were mounted on the bridge and in the main gun turrets . The guns were 16-inch ( 406 mm ) guns , with a maximum range of 15,000 yards (`
+- **`loreft_r4`:** `sights , which allowed the gunners to aim at targets up to 10,000 yards ( 9,000 m ) . The guns were mounted on 12-inch ( 300 mm )`
+- **`dense_mlp_1216`:** `sights , which were mounted on the bridge and the main gun turrets . The guns were 16-inch ( 406 mm ) guns , with a maximum range of 15,000 yards ( 1`
+- **`unconstrained_soft_prompt`:** `cameras that tracked enemy ships at ranges of 10,000 yards ( 8,000 m ) . The 1,000-pound ( 457 kg ) high-explosive depth charges`
+- **`spherical_lock`:** `sights , which were mounted on the bridge and in the gun turrets . The guns were mounted in 12-inch ( 305 mm ) guns , which were fitted with 12-inch ( 305`
 
-## Table 5 — 5-Seed Radial Headroom Sweep (`Smooth Cap` vs `Spherical Lock` vs `Unbounded`) & Subspace Orthogonality
+## Table 7: radial headroom sweep (smooth cap, spherical lock, unbounded)
 
-- **SAE-Span Orthogonal Leakage (`||Δh_⊥|| / ||Δh||`, 5-seed mean):** `ufr_efe_graft = 0.0000` (exact `0.0000` in SAE span `span(D)`), `dense_mlp_1216 = 0.0000`, **`spherical_lock = 0.4269`** (rigid norm-projection leaks `42.7%` out of `span(D)` along `-h`!), `static_caa = 0.8599`, `loreft_r4 = 0.9966`, `unconstrained_soft_prompt = 0.9869`. BOS invariance `max|Δh_BOS| = 0.00e+00` across all 12 arms.
+SAE-span orthogonal leakage `||dh_perp|| / ||dh||` (seed mean): `ufr_efe_graft` `0.0000`, `dense_mlp_1216` `0.0000`, `spherical_lock` `0.4628`, `static_caa` `0.8610`, `loreft_r4` `0.9975`, `unconstrained_soft_prompt` `0.9913`
 
-| `ρ` Multiplier | Cap Mode | `A-Test Std` Lift (`n=5`) | `A-Off` Wiki KL (`n=5`) | Wiki `PPL` Ratio (`n=5`) |
+| `rho` multiplier | Cap mode | `A-Test` std lift | Wiki KL | Wiki PPL ratio |
 | :---: | :--- | :---: | :---: | :---: |
-| `0.5× ρ_cal` | `smooth` | `+0.02039 ± 0.00789` | `0.000865 ± 0.000150` | `1.0039 ± 0.0037` |
-| `0.5× ρ_cal` | `spherical_lock` | `+0.02205 ± 0.00901` | `0.000862 ± 0.000130` | `1.0030 ± 0.0048` |
-| `1.0× ρ_cal` | `smooth` | `+0.03990 ± 0.01771` | `0.001400 ± 0.000383` | `1.0085 ± 0.0060` |
-| `1.0× ρ_cal` | `spherical_lock` | `+0.04306 ± 0.01961` | `0.001405 ± 0.000379` | `1.0093 ± 0.0073` |
-| `1.5× ρ_cal` | `smooth` | `+0.05897 ± 0.02569` | `0.002250 ± 0.000804` | `1.0159 ± 0.0078` |
-| `1.5× ρ_cal` | `spherical_lock` | `+0.06423 ± 0.02576` | `0.002264 ± 0.000813` | `1.0142 ± 0.0081` |
-| `2.0× ρ_cal` | `smooth` | `+0.07356 ± 0.03406` | `0.003483 ± 0.001494` | `1.0238 ± 0.0119` |
-| `2.0× ρ_cal` | `spherical_lock` | `+0.08047 ± 0.03523` | `0.003459 ± 0.001453` | `1.0218 ± 0.0115` |
-| `3.0× ρ_cal` | `smooth` | `+0.10256 ± 0.04657` | `0.007067 ± 0.003307` | `1.0351 ± 0.0181` |
-| `3.0× ρ_cal` | `spherical_lock` | `+0.11150 ± 0.04984` | `0.006979 ± 0.003299` | `1.0339 ± 0.0176` |
-| `5.0× ρ_cal` | `smooth` | `+0.14458 ± 0.06369` | `0.019160 ± 0.009870` | `1.0780 ± 0.0408` |
-| `5.0× ρ_cal` | `spherical_lock` | `+0.15854 ± 0.06956` | `0.018744 ± 0.009755` | `1.0742 ± 0.0370` |
-| `5.0× ρ_cal` | `unbounded` | `+0.14783 ± 0.06778` | `0.020584 ± 0.010745` | `1.0824 ± 0.0409` |
-
-## Brutally Honest Diagnostic Takeaways & Wave 2 Implications
-
-- **What Clearly Held (`5/5` or `4/5` Seeds):**
-  1. **Zero-Collateral Off-Topic Safety & Integrity:** `ufr_efe_graft` achieves `WikiText-2 KL = 0.001402 ± 0.000384` (`|ΔPPL_off| = 0.88% < 1%`), **`210.3×`** lower than `unconstrained_soft_prompt` (`5/5`), **`20.0×`** lower than `loreft_r4` (`5/5`), **`15.8×`** lower than `loreft_r1` (`5/5`), **`7.8×`** lower than `static_caa` (`5/5`), and **`6.9×`** lower than `static_sae_clamp` (`5/5`), with `0.0%` degradation on the 32-item Integrity Probe (`0.594` vs base `0.594`; `loreft_r4` drops to `0.575`) and `0.0000` SAE-span orthogonal leakage (`vs 42.7%` for `spherical_lock`).
-  2. **Strict Fluency-Gated Lift & Real 48-Token Fluency:** Under the strict collateral/fluency gate (`KL <= 0.05` & `P_nat=0`), `ufr_efe_graft` beats `unconstrained_soft_prompt` **`+0.0375` vs `0.0000`** (`5/5`, `p_one=0.0312`), delivers **`2.0×`** higher 48-token blind fluency pass (`45.0%` vs `22.5%`), **`11.5×`** higher off-topic exact text preservation (`57.5%` vs `5.0%`), and avoids Soft-Prompt's degenerate repetition loops (`rep3 = 0.182` vs `0.260`).
-  3. **Emergent Sparse Modularity & Matched-Substrate Superiority:** `ufr_efe_graft` evolves **`31.6 ± 8.8`** active edges (`2.08×` sparser than `direct_goal_neat` at `65.8`, `4/5`), achieves **`Q_reach_norm = 0.590 ± 0.217`** (`> 0.45`, beating `direct_goal_neat = 0.369` on `4/5` seeds and `dense_mlp = 0.000` on `5/5`), beats matched-substrate `dense_mlp_1216` & `dense_mlp_9220` on BOTH `A-Test` lift (`1.28×` & `1.44×`, `4/5`) AND functional modularity `Q_func_norm` (`2.89×` & `2.69×`, `5/5`, `p_one=0.0312`), lowers Tan-2024 anti-steering vs both `static_sae_clamp` (`0.247` vs `0.305`, `4/5`) and `conditional_cast` (`0.247` vs `0.367`, `5/5`, `p_one=0.0312`), maintains exact float64 Loewner monotonicity (`5/5`), `135.8×` Null-Anchor BALD separation, `0.0000` lag-10 revisit, and `<= 1.19e-7` lossless `LayerizedDAG` port parity across all 5 seeds.
-- **Honest Gaps Behind Strict `P3-H1..H3` Verdicts (No Goalpost Moving):**
-  1. **`P3-H1` (`NO-GO` under strict kill criteria):** On continuous un-gated `lift / (1 + 100·KL)`, Soft-Prompt's massive forced-token lift (`+1.158`, at `KL=0.295`) scores `0.0381` vs `0.0328` (`0.86×`, `1/5`). Equally important, at Gemma-3-1B's calibrated `ρ_cal = 0.0255` (`2.55%` residual norm), greedy 48-token free generation stays close to `Base` argmax tokens (`Pythia Z = +3.990`, `GPT-2 Z = +3.432`, `p_one = 0.0312` vs null, **but `Δ vs Base = -0.036 / -0.029`**) — stronger generation-level shift requires higher `ρ` (`1.5×–3.0× ρ_cal`, as Table 5 confirms: lift rises monotonically `+0.040 → +0.103` while `WikiKL` remains `<= 0.007`).
-  2. **`P3-H2` (`PARTIAL`):** Off-topic `WikiKL` reduction vs `static_sae_clamp` (`6.9×`, `5/5`) and `static_caa` (`7.8×`, `5/5`) cleared the `5×` refutation floor with `|ΔPPL_off| = 0.88% < 1%`, but fell shy of the strict `10×` threshold, and `CAST` slightly edged `ufr_efe_graft` on mean `A-Test`/`A-Comp` lift (`+0.0384/+0.0363` vs `+0.0375/+0.0084`, Pareto `1/5`) despite `ufr_efe_graft` beating `CAST` on `WikiKL` (`0.00140` vs `0.00159`) and Tan anti-steering (`0.247` vs `0.367`, `5/5`).
-  3. **`P3-H3` (`PARTIAL`):** Loewner monotonicity (`5/5`), Null-Anchor BALD (`135.8×`), lag-10 revisit (`0.0000`), and `Q_reach_norm >= 0.45` beating Direct NEAT (`0.590` vs `0.369`, `4/5`) all passed cleanly, while `direct_goal_neat` slightly exceeded `ufr_efe_graft` on `Q_func_norm` (`0.526` vs `0.420`, `1/5` wins for EFE) and `Std→Para` gap vs `no_eot_v1` improved `1.19×` (`evo0→para` `12.95×`) rather than `>= 2×` on `5/5` seeds.
-- **Wave 2 Readiness (`Suite B1` & `B2`):** All 5 matched warm-start checkpoints (`outputs/p3_suite_a_gemma3_1b/checkpoints/seed_{42,137,256,512,1024}.pt`) are verified reloadable (`LayerizedDAG` max diff `<= 1.19e-7`) with high structural modularity (`Q_reach_norm = 0.590`, `31.6` active edges) ideal for testing Theorem 4's live-transformer `UFR+X` forgetting double-dissociation (`P3-H4`) and 6-task sequential continual editing (`P3-H5`).
+| `0.5x rho_cal` | `smooth` | `+0.02352 ± 0.00583` | `0.000847 ± 0.000072` | `0.9991 ± 0.0025` |
+| `0.5x rho_cal` | `spherical_lock` | `+0.02336 ± 0.00636` | `0.000842 ± 0.000067` | `1.0004 ± 0.0016` |
+| `1.0x rho_cal` | `smooth` | `+0.04426 ± 0.01010` | `0.001341 ± 0.000266` | `1.0018 ± 0.0027` |
+| `1.0x rho_cal` | `spherical_lock` | `+0.04606 ± 0.01369` | `0.001338 ± 0.000282` | `1.0007 ± 0.0021` |
+| `1.5x rho_cal` | `smooth` | `+0.06076 ± 0.01774` | `0.002124 ± 0.000532` | `1.0038 ± 0.0008` |
+| `1.5x rho_cal` | `spherical_lock` | `+0.06652 ± 0.01836` | `0.002117 ± 0.000579` | `1.0032 ± 0.0013` |
+| `2.0x rho_cal` | `smooth` | `+0.07865 ± 0.02259` | `0.003290 ± 0.000906` | `1.0043 ± 0.0022` |
+| `2.0x rho_cal` | `spherical_lock` | `+0.08550 ± 0.02561` | `0.003201 ± 0.000943` | `1.0051 ± 0.0025` |
+| `3.0x rho_cal` | `smooth` | `+0.11089 ± 0.03116` | `0.006487 ± 0.002151` | `1.0096 ± 0.0019` |
+| `3.0x rho_cal` | `spherical_lock` | `+0.11781 ± 0.03393` | `0.006437 ± 0.002208` | `1.0106 ± 0.0020` |
+| `5.0x rho_cal` | `smooth` | `+0.15389 ± 0.04476` | `0.017452 ± 0.006680` | `1.0286 ± 0.0058` |
+| `5.0x rho_cal` | `spherical_lock` | `+0.16707 ± 0.04739` | `0.016990 ± 0.006640` | `1.0284 ± 0.0057` |
+| `5.0x rho_cal` | `unbounded` | `+0.15675 ± 0.04530` | `0.018822 ± 0.007110` | `1.0289 ± 0.0087` |
 

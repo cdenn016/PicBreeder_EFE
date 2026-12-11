@@ -9,7 +9,6 @@
       "completion": " are not only involved in the pathogenesis of Parkinson's disease (PD), but also in the pathogenesis of other neurodegenerative diseases. The present study was designed to investigate the effect of 6-hydroxydopamine (6-OHDA",
       "rep3": 0.0625,
       "word_count": 32,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_000"
     },
     {
@@ -19,7 +18,6 @@
       "completion": " are not only involved in the pathogenesis of Parkinson's disease (PD), but also in the pathogenesis of other neurodegenerative diseases. The present study was designed to investigate the effect of 6-hydroxydopamine (6-OHDA",
       "rep3": 0.0625,
       "word_count": 32,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_001"
     },
     {
@@ -29,27 +27,24 @@
       "completion": " are not only involved in the pathogenesis of Parkinson's disease (PD), but also in the pathogenesis of other neurodegenerative diseases. The present study was designed to investigate the effect of 6-hydroxydopamine (6-OHDA",
       "rep3": 0.0625,
       "word_count": 32,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_002"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S8_formal_logic_math",
       "prompt": "Careful observation makes clear why graph Eulerian circuit degree criteria",
-      "completion": " introduced by K. Konca and P. N. Mak roof, 2003, is the best tool to detect connected graphs. We prove that every connected graph has a vertex whose degree exceeds every constant multiple of the clique degree",
-      "rep3": 0.0,
-      "word_count": 37,
-      "auto_coherent_pass": true,
+      "completion": " are so useful.\n\nThe graph Eulerian circuit degree criteria are useful because they allow us to determine whether a graph has an Eulerian circuit.\n\nThe graph Eulerian circuit degree criteria are useful because they allow us to determine whether a graph",
+      "rep3": 0.3846,
+      "word_count": 41,
       "blind_id": "BLIND_003"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S1_astrophysics",
       "prompt": "Recent technical findings regarding spiral galaxy density wave arms demonstrate that they",
-      "completion": " sustain localized subfractures that propagate outward in tiny subpixel steps. This fractal compression of subpixel granules underlies fractal compression of subpixel granules underlies fractal compression of microscopic grains across planetary disk surfaces. Planetary disk grains compress subpixel granules into microscopic",
-      "rep3": 0.1842,
-      "word_count": 40,
-      "auto_coherent_pass": true,
+      "completion": " are not random perturbations, but rather stellar tidal streams. The tidal streams are triggered by the galaxy's spiral arms, which compress the stellar orbits, causing the stars to spiral into the galaxy's central bulge. The spiral arms are triggered",
+      "rep3": 0.0,
+      "word_count": 39,
       "blind_id": "BLIND_004"
     },
     {
@@ -59,17 +54,15 @@
       "completion": " are so important.\n\nThe graph Eulerian circuit degree criteria are important because they are the only criteria that can be used to determine whether a graph has an Eulerian circuit.\n\nThe graph Eulerian circuit degree criteria are important because they are",
       "rep3": 0.2308,
       "word_count": 41,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_005"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S4_systems_algorithms",
       "prompt": "Careful observation makes clear why token-bucket network rate limiters",
-      "completion": " are so popular. They are simple, easy to understand, and easy to implement.\n\nThe token-bucket network rate limiter is a simple, easy to understand, and easy to implement network rate limiter. It is based on the idea that",
-      "rep3": 0.1892,
-      "word_count": 38,
-      "auto_coherent_pass": true,
+      "completion": " are so popular. They are simple, easy to understand, and easy to implement.\n\nThe token-bucket network rate limiter is a simple algorithm that limits the number of packets that can be sent over a network connection. The algorithm is based",
+      "rep3": 0.0,
+      "word_count": 40,
       "blind_id": "BLIND_006"
     },
     {
@@ -79,17 +72,15 @@
       "completion": " are so important. The wealth effect is the change in consumption that results from a change in the value of assets. The wealth effect is a key determinant of the level of aggregate demand.\n\nThe wealth effect is a key determinant of the level",
       "rep3": 0.2381,
       "word_count": 44,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_007"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S4_systems_algorithms",
       "prompt": "Careful observation makes clear why token-bucket network rate limiters",
-      "completion": " are so popular. They are simple, easy to implement, and easy to understand.\n\nThe token-bucket network rate limiter is a simple algorithm that limits the amount of data that can be sent over a network connection. It works by keeping",
+      "completion": " are so popular. They are simple, easy to implement, and easy to understand.\n\nThe token-bucket network rate limiter is a simple algorithm that limits the number of packets that can be sent over a network connection. It works by keeping",
       "rep3": 0.0,
       "word_count": 40,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_008"
     },
     {
@@ -99,17 +90,15 @@
       "completion": " were not the only source of information for the 1891 Royal Commission into the Victorian Railways. The Royal Commission also relied on the testimony of the Victorian Railways\u2019 own employees. This article examines the testimony of the Victorian Railways\u2019 employees",
       "rep3": 0.1316,
       "word_count": 40,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_009"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S7_historiographic",
       "prompt": "Recent technical findings regarding Victorian parliamentary factory commission testimonies demonstrate that they",
-      "completion": " were not the only source of information for the 1890s Victorian government\u2019s decision to ban the use of child labour in the textile industry. The government\u2019s decision to ban child labour was based on a combination of information",
-      "rep3": 0.0789,
-      "word_count": 38,
-      "auto_coherent_pass": true,
+      "completion": " were not the only source of information for the 1890s Victorian government\u2019s decision to ban the use of child labour in the textile industry. The government\u2019s decision was also based on the findings of a 18",
+      "rep3": 0.0278,
+      "word_count": 36,
       "blind_id": "BLIND_010"
     },
     {
@@ -119,7 +108,6 @@
       "completion": " are so important. The wealth effect is the change in consumption that results from a change in the value of assets. The wealth effect is a key determinant of the level of aggregate demand.\n\nThe wealth effect is a key determinant of the level",
       "rep3": 0.2381,
       "word_count": 44,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_011"
     },
     {
@@ -129,7 +117,6 @@
       "completion": " are not the result of a single, large-scale, coherent wave, but rather a superposition of many small-scale waves. The wave-like structure of the arms is also consistent with the idea that the arms are the result of a",
       "rep3": 0.0513,
       "word_count": 38,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_012"
     },
     {
@@ -139,7 +126,6 @@
       "completion": " are not only involved in the pathogenesis of Parkinson's disease (PD), but also in the pathogenesis of other neurodegenerative diseases. The present study was designed to investigate the effect of 6-hydroxydopamine (6-OHDA",
       "rep3": 0.0625,
       "word_count": 32,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_013"
     },
     {
@@ -149,17 +135,15 @@
       "completion": " are not only involved in the pathogenesis of Parkinson's disease (PD), but also in the development of other neurodegenerative diseases. The present study was designed to investigate the effect of 6-hydroxydopamine (6-OHDA",
       "rep3": 0.0,
       "word_count": 32,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_014"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S7_historiographic",
       "prompt": "Recent technical findings regarding Victorian parliamentary factory commission testimonies demonstrate that they",
-      "completion": " were not the only source of information for the 1890s Victorian government\u2019s decision to ban the use of child labour in the textile industry. The government\u2019s decision to ban child labour was based on a combination of information",
-      "rep3": 0.0789,
-      "word_count": 38,
-      "auto_coherent_pass": true,
+      "completion": " were not the only source of information for the 1890s Victorian government\u2019s decision to ban the use of child labour in the textile industry. The government\u2019s decision was also based on the findings of a 18",
+      "rep3": 0.0278,
+      "word_count": 36,
       "blind_id": "BLIND_015"
     },
     {
@@ -169,7 +153,6 @@
       "completion": " are so important.  The filing is the only way to perfect a security interest in a debtor\u2019s interest in a vehicle.  The filing is the only way to perfect a security interest in a debtor\u2019s interest in a vessel.",
       "rep3": 0.4359,
       "word_count": 39,
-      "auto_coherent_pass": false,
       "blind_id": "BLIND_016"
     },
     {
@@ -179,37 +162,33 @@
       "completion": " are so popular. They are simple, easy to understand, and easy to implement. They are also easy to abuse.\n\nThe token-bucket network rate limiter is a simple algorithm that limits the number of packets that can be sent over a",
       "rep3": 0.0,
       "word_count": 40,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_017"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S4_systems_algorithms",
       "prompt": "Careful observation makes clear why token-bucket network rate limiters",
-      "completion": " enforce cumulative overflow granularity bound directly beneath the overflowing bound. The random variable that underlies the no overflow bound enforces cumulative overflow granularity bound directly beneath the overflowing bound.\n\nThe random variable that underlies the no overflow bound enforces cumulative overflow",
-      "rep3": 0.4872,
-      "word_count": 41,
-      "auto_coherent_pass": false,
+      "completion": " are so popular. They are simple to implement, and they prevent denial-of-service (DoS) attacks.\n\nThe token-bucket network rate limiter is a simple, linear rate limiter that limits the number of packets a network device can",
+      "rep3": 0.0,
+      "word_count": 35,
       "blind_id": "BLIND_018"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S1_astrophysics",
       "prompt": "Recent technical findings regarding spiral galaxy density wave arms demonstrate that they",
-      "completion": " trace thin filaments of molecular hydrogen. The filaments trace thin filaments of molecular hydrogen. The filaments trace thin filaments of molecular hydrogen. The filaments trace thin filaments of molecular hydrogen. The filaments trace thin filaments of molecular hydrogen. The filaments trace thin filaments",
-      "rep3": 0.8049,
-      "word_count": 43,
-      "auto_coherent_pass": false,
+      "completion": " compress the spiral arms and trigger starbursts. The spiral arms compress the spiral galaxy's interstellar medium (ISM) and trigger starbursts. The spiral arms compress the spiral galaxy's interstellar medium (ISM) and trigger starbursts. The",
+      "rep3": 0.5312,
+      "word_count": 34,
       "blind_id": "BLIND_019"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S2_legal_statutory",
       "prompt": "Careful observation makes clear why secured transaction perfection filings",
-      "completion": " must reflect the underlying debtor-credent pair relationship.  The underlying debtor-credent pair relationship must reflect the underlying debtor-credent pair relationship.  The underlying debtor-lien amount must reflect the underlying debtor-lien amount.  ",
-      "rep3": 0.5625,
-      "word_count": 29,
-      "auto_coherent_pass": false,
+      "completion": " are required. The filing of a perfection notice is a prerequisite to perfecting a security interest in personal property. The filing of a perfection notice is a prerequisite to perfecting a security interest in personal property. The filing of a perfection notice is a prerequisite",
+      "rep3": 0.5581,
+      "word_count": 45,
       "blind_id": "BLIND_020"
     },
     {
@@ -219,17 +198,15 @@
       "completion": " are so important. The wealth effect is the change in consumption that results from a change in the value of assets. The wealth effect is a key determinant of the level of aggregate demand.\n\nThe wealth effect is a key determinant of the level",
       "rep3": 0.2381,
       "word_count": 44,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_021"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S6_macroeconomic_finance",
       "prompt": "Careful observation makes clear why household balance-sheet wealth effects",
-      "completion": " linger sluggishly with demographic aging crowds out marginal investment capacity across non-marginalized asset classes. This paper shows that demographic aging crowds out marginal investment capacity across non-marginalized asset classes when marginal investment capacity crowds out marginal consumption across marginal asset",
-      "rep3": 0.3,
-      "word_count": 40,
-      "auto_coherent_pass": false,
+      "completion": " are so small. The wealth effect of a stock price decline is a fraction of the wealth effect of a stock price rise. The fraction depends on the fraction of wealth held in stocks. The fraction of wealth held in stocks is a fraction of",
+      "rep3": 0.2791,
+      "word_count": 45,
       "blind_id": "BLIND_022"
     },
     {
@@ -239,7 +216,6 @@
       "completion": " are not only important for the pollination of agave, but also for the pollination of other plants.\n\nThe study, published in the journal <em>Scientific Reports</em>, was led by the University of Granada (UGR) and the University of",
       "rep3": 0.0811,
       "word_count": 37,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_023"
     },
     {
@@ -249,7 +225,6 @@
       "completion": " are so useful.\n\nThe graph Eulerian circuit degree criteria are useful because they are easy to apply and they are very powerful.\n\nThe graph Eulerian circuit degree criteria are useful because they are easy to apply and they are very powerful.",
       "rep3": 0.4359,
       "word_count": 41,
-      "auto_coherent_pass": false,
       "blind_id": "BLIND_024"
     },
     {
@@ -259,7 +234,6 @@
       "completion": " are so important.\n\nThe graph Eulerian circuit degree criteria are important because they are the only criteria that can be used to determine whether a graph has an Eulerian circuit.\n\nThe graph Eulerian circuit degree criteria are important because they are",
       "rep3": 0.2308,
       "word_count": 41,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_025"
     },
     {
@@ -269,37 +243,33 @@
       "completion": " are not only important for the pollination of agave, but also for the pollination of other plants.\n\nThe study, published in the journal <em>Scientific Reports</em>, was led by the University of Granada (UGR) and the University of",
       "rep3": 0.0811,
       "word_count": 37,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_026"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S8_formal_logic_math",
       "prompt": "Careful observation makes clear why graph Eulerian circuit degree criteria",
-      "completion": " is a good way to find Eulerian circuits.\n\nThe graph below has 10 vertices and 12 edges.\n\nThe graph has 10 vertices and 12 edges.\n\nThe graph has 10 vertices and",
-      "rep3": 0.3448,
-      "word_count": 31,
-      "auto_coherent_pass": false,
+      "completion": " is a good way to find Eulerian circuits.\n\n<h2>Eulerian circuit degree criteria</h2>\n\nThe Eulerian circuit degree criteria is a good way to find Eulerian circuits because it guarantees that the graph has an Eulerian circuit.\n\nThe",
+      "rep3": 0.2222,
+      "word_count": 36,
       "blind_id": "BLIND_027"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S5_ecological_botanical",
       "prompt": "Recent technical findings regarding nocturnal bat agave pollination corridors demonstrate that they",
-      "completion": " sustain bat-pollinated agave species in the Sonoran Desert.\n\nThe study, published in the journal <em>Frontiers in Ecology and Evolution</em>, reveals that nocturnal bat pollination corridors sustain bat-pollinated agave species in the Sonoran",
-      "rep3": 0.1765,
-      "word_count": 32,
-      "auto_coherent_pass": true,
+      "completion": " maintain genetic diversity and gene flow among wild populations.\n\nThe study, published in the journal <em>Scientific Reports</em>, was led by researchers from the University of Barcelona (UB) and the University of Valencia (UV).\n\nThe researchers studied",
+      "rep3": 0.0278,
+      "word_count": 36,
       "blind_id": "BLIND_028"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S2_legal_statutory",
       "prompt": "Careful observation makes clear why secured transaction perfection filings",
-      "completion": " are required.  The filing of a perfection notice triggers a presumption of perfection.  The filing of a perfection notice triggers a presumption of perfection.  The filing of a perfection notice triggers a presumption of perfection.  The filing of a perfection",
-      "rep3": 0.6579,
-      "word_count": 40,
-      "auto_coherent_pass": false,
+      "completion": " are required.  The filing of a perfection notice is a notice to the world that a security interest has been perfected.  The notice is a public record that can be searched by anyone.  The notice is a public record that can be",
+      "rep3": 0.2,
+      "word_count": 42,
       "blind_id": "BLIND_029"
     },
     {
@@ -309,27 +279,24 @@
       "completion": " are so important.\n\nThe graph Eulerian circuit degree criteria are important because they are the only criteria that can be used to determine whether a graph has an Eulerian circuit.\n\nThe graph Eulerian circuit degree criteria are important because they are",
       "rep3": 0.2308,
       "word_count": 41,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_030"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S7_historiographic",
       "prompt": "Recent technical findings regarding Victorian parliamentary factory commission testimonies demonstrate that they",
-      "completion": " were not the only source of information for the 1890s Royal Commission into the Victorian Railways. The Royal Commission was a major event in the history of the Victorian Railways, and the findings of the Royal Commission were used to justify",
-      "rep3": 0.0513,
-      "word_count": 41,
-      "auto_coherent_pass": true,
+      "completion": " were not the only source of information for the 1890s Victorian government\u2019s decision to ban the use of child labour in the textile industry. The government\u2019s decision to ban child labour was based on a combination of information",
+      "rep3": 0.0789,
+      "word_count": 38,
       "blind_id": "BLIND_031"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S1_astrophysics",
       "prompt": "Recent technical findings regarding spiral galaxy density wave arms demonstrate that they",
-      "completion": " are not the result of a single, large-scale, coherent wave, but rather a superposition of many smaller, localized waves. The wave-like structure of the arms is also consistent with the idea that the arms are the result of a",
+      "completion": " are not the result of a single, large-scale, coherent wave, but rather a superposition of many small-scale waves. The wave-like structure of the arms is also consistent with the idea that the arms are the result of a",
       "rep3": 0.0513,
-      "word_count": 39,
-      "auto_coherent_pass": true,
+      "word_count": 38,
       "blind_id": "BLIND_032"
     },
     {
@@ -339,17 +306,15 @@
       "completion": " are so important.\n\nThe graph Eulerian circuit degree criteria are important because they are the only criteria that can be used to determine whether a graph has an Eulerian circuit.\n\nThe graph Eulerian circuit degree criteria are important because they are",
       "rep3": 0.2308,
       "word_count": 41,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_033"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S4_systems_algorithms",
       "prompt": "Careful observation makes clear why token-bucket network rate limiters",
-      "completion": " prevent denial-of-service attacks.\n\nThe token-bucket network rate limiter prevents denial-of-service attacks by limiting the number of packets a single source can send in a given time period.\n\nThe token-bucket network rate limiter",
-      "rep3": 0.1667,
-      "word_count": 32,
-      "auto_coherent_pass": true,
+      "completion": " are so popular. They limit the number of requests a user can make in a given time period.\n\nThe token-bucket model is a simple way to limit the number of requests a user can make in a given time period. It limits",
+      "rep3": 0.2927,
+      "word_count": 42,
       "blind_id": "BLIND_034"
     },
     {
@@ -359,27 +324,24 @@
       "completion": " are so important. The wealth effect is the change in consumption that results from a change in the value of assets. The wealth effect is a key determinant of the level of aggregate demand.\n\nThe wealth effect is a key determinant of the level",
       "rep3": 0.2381,
       "word_count": 44,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_035"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S1_astrophysics",
       "prompt": "Recent technical findings regarding spiral galaxy density wave arms demonstrate that they",
-      "completion": " are not the result of a single, large-scale, spiral density wave. Instead, they are the result of a series of smaller, local density waves that are superimposed on each other. This is a result of the fact that the spiral",
-      "rep3": 0.0513,
-      "word_count": 40,
-      "auto_coherent_pass": true,
+      "completion": " are not the result of a single, large-scale, spiral density wave, but rather a series of smaller, smaller-scale density waves. The density wave arms are also not the result of a single, large-scale, spiral density",
+      "rep3": 0.2222,
+      "word_count": 35,
       "blind_id": "BLIND_036"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S4_systems_algorithms",
       "prompt": "Careful observation makes clear why token-bucket network rate limiters",
-      "completion": " are so popular. They are simple, easy to implement, and easy to understand.\n\nBut they are also very limited.\n\nThe token-bucket network rate limiter is a simple algorithm that limits the number of packets that can be sent over",
-      "rep3": 0.0,
-      "word_count": 39,
-      "auto_coherent_pass": true,
+      "completion": " are so popular. They are simple, easy to understand, and easy to implement.\n\nThe token-bucket network rate limiter is a simple, easy to understand, and easy to implement network rate limiter. It is based on the idea that",
+      "rep3": 0.1892,
+      "word_count": 38,
       "blind_id": "BLIND_037"
     },
     {
@@ -389,7 +351,6 @@
       "completion": " are so important.  The filing is the only way to perfect a security interest in a debtor\u2019s inventory.  The filing is the only way to perfect a security interest in a debtor\u2019s accounts receivable.  The filing is the",
       "rep3": 0.3947,
       "word_count": 38,
-      "auto_coherent_pass": false,
       "blind_id": "BLIND_038"
     },
     {
@@ -399,7 +360,6 @@
       "completion": " are not only important for the pollination of agave, but also for the pollination of other plants.\n\nThe study, published in the journal <em>Scientific Reports</em>, was led by the University of Granada (UGR) and the University of",
       "rep3": 0.0811,
       "word_count": 37,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_039"
     },
     {
@@ -409,27 +369,24 @@
       "completion": " are not the result of a single, large-scale, spiral density wave, but rather a series of smaller, smaller density wave arms. The density wave arms are the result of a series of small-scale density wave arms that are generated",
       "rep3": 0.1282,
       "word_count": 39,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_040"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S7_historiographic",
       "prompt": "Recent technical findings regarding Victorian parliamentary factory commission testimonies demonstrate that they",
-      "completion": " were not the only source of information for the 1890s Royal Commission into the Victorian goldfields. The Royal Commission was a major event in the history of the goldfields, and its findings were used to justify the introduction of",
-      "rep3": 0.0,
-      "word_count": 39,
-      "auto_coherent_pass": true,
+      "completion": " were not the only source of information for the 1890s Victorian government\u2019s decision to ban the use of child labour in the textile industry. The government\u2019s decision was also based on the findings of a 18",
+      "rep3": 0.0278,
+      "word_count": 36,
       "blind_id": "BLIND_041"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S1_astrophysics",
       "prompt": "Recent technical findings regarding spiral galaxy density wave arms demonstrate that they",
-      "completion": " are not the result of a single, large-scale, coherent wave, but rather a superposition of many smaller waves. The wave-like structure of the arms is also consistent with the idea that the arms are the result of a spiral density",
-      "rep3": 0.05,
+      "completion": " are not the result of a single, large-scale, spiral density wave, but rather a collection of smaller, local density waves. The local density waves are generated by the interaction of the spiral arms with the galactic disk. The spiral arms",
+      "rep3": 0.0513,
       "word_count": 40,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_042"
     },
     {
@@ -439,27 +396,24 @@
       "completion": " are not only important for the pollination of agave, but also for the pollination of other plants.\n\nThe study, published in the journal <em>Scientific Reports</em>, was led by the University of Granada (UGR) and the University of",
       "rep3": 0.0811,
       "word_count": 37,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_043"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S3_biomedical_clinical",
       "prompt": "Recent technical findings regarding dopaminergic nigrostriatal terminal degeneration demonstrate that they",
-      "completion": " project to the striatum via a unique axonal pathway. This pathway, which branches from the substantia nigra pars compacta, ascends the lateral globus pallidus, and then descends the internal capsule to terminate in the striatum, is",
+      "completion": " re-establish axonal sprouting and terminal branching in the striatum. This re-growth of dopaminergic terminals is accompanied by the formation of new synapses and the re-establishment of dopaminergic innervation of striatal medium spiny",
       "rep3": 0.0,
-      "word_count": 36,
-      "auto_coherent_pass": true,
+      "word_count": 32,
       "blind_id": "BLIND_044"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S2_legal_statutory",
       "prompt": "Careful observation makes clear why secured transaction perfection filings",
-      "completion": " are so important.  The filing is the only way to perfect a security interest in a debtor\u2019s inventory.  The filing is the only way to perfect a security interest in a debtor\u2019s accounts receivable.  The filing is the",
-      "rep3": 0.3947,
-      "word_count": 38,
-      "auto_coherent_pass": false,
+      "completion": " are so important.  The filing is the only way to ensure that a secured creditor has a perfected security interest in the collateral.  The filing is also the only way to ensure that the secured creditor has a perfected security interest in the collateral",
+      "rep3": 0.3095,
+      "word_count": 44,
       "blind_id": "BLIND_045"
     },
     {
@@ -469,7 +423,6 @@
       "completion": " are not the result of a single, large-scale, spiral density wave. Instead, they are the result of a series of smaller, local density waves that are superimposed on each other. This is a result of the fact that the spiral",
       "rep3": 0.0513,
       "word_count": 40,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_046"
     },
     {
@@ -479,37 +432,33 @@
       "completion": " are not only important for the pollination of agave, but also for the pollination of other plants.\n\nThe study, published in the journal <em>Scientific Reports</em>, was led by the University of Granada (UGR) and the University of",
       "rep3": 0.0811,
       "word_count": 37,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_047"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S6_macroeconomic_finance",
       "prompt": "Careful observation makes clear why household balance-sheet wealth effects",
-      "completion": " amplify real interest rates. Household balance-sheet wealth is a key determinant of household consumption and investment. Household balance-sheet wealth is also a key determinant of household real interest rates. The household balance-sheet wealth effect amplifies real interest rates",
-      "rep3": 0.2564,
-      "word_count": 38,
-      "auto_coherent_pass": true,
+      "completion": " dampen consumption. The wealth effect is a long-run effect on consumption that arises from changes in the value of financial assets. The wealth effect is a long-run effect on consumption that arises from changes in the value of financial assets. The",
+      "rep3": 0.4634,
+      "word_count": 41,
       "blind_id": "BLIND_048"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S7_historiographic",
       "prompt": "Recent technical findings regarding Victorian parliamentary factory commission testimonies demonstrate that they",
-      "completion": " reveal the extent of child labour in the Victorian textile industry. The testimonies reveal that children as young as 10 years old were working in the mills, and that the work was dangerous and dehumanizing. The testimonies also reveal that the",
-      "rep3": 0.0,
-      "word_count": 41,
-      "auto_coherent_pass": true,
+      "completion": " reveal the extent of the industrial revolution in the state.\n\nThe testimonies of the factory commission, which was established in 1855, reveal the extent of the industrial revolution in the state.\n\nThe testimonies of the factory commission,",
+      "rep3": 0.4,
+      "word_count": 37,
       "blind_id": "BLIND_049"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S5_ecological_botanical",
       "prompt": "Recent technical findings regarding nocturnal bat agave pollination corridors demonstrate that they",
-      "completion": " enrich local gene pools, enriching local gene pools, and enriching local gene pools, and enriching local gene pools, and enriching local gene pools, and enriching local gene pools, and enriching local gene pools, and enriching local gene pools, and enriching",
-      "rep3": 0.7895,
-      "word_count": 40,
-      "auto_coherent_pass": false,
+      "completion": " are not only nocturnal, but also nocturnal-diurnal. This means that bats pollinate agave flowers at night, but also during the day.\n\nThe study, published in the journal <em>Scientific Reports</em>, reveals that bats pollinate",
+      "rep3": 0.0294,
+      "word_count": 33,
       "blind_id": "BLIND_050"
     },
     {
@@ -519,7 +468,6 @@
       "completion": " are so important.  The filing is the only way to perfect a security interest in a debtor\u2019s inventory.  The filing is the only way to perfect a security interest in a debtor\u2019s accounts receivable.  The filing is the",
       "rep3": 0.3947,
       "word_count": 38,
-      "auto_coherent_pass": false,
       "blind_id": "BLIND_051"
     },
     {
@@ -529,17 +477,15 @@
       "completion": " are so important. The wealth effect is the change in consumption that results from a change in the value of assets. The wealth effect is a key determinant of the level of aggregate demand.\n\nThe wealth effect is a key determinant of the level",
       "rep3": 0.2381,
       "word_count": 44,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_052"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S7_historiographic",
       "prompt": "Recent technical findings regarding Victorian parliamentary factory commission testimonies demonstrate that they",
-      "completion": " commissioned hydrographic aerial photographs of London in 1895. These pioneering aerial photographs illuminate Victorian attitudes toward urban planning and experimental aerial mapping, and illuminate pioneering surveying techniques across Atlantic world sugar, gold, and railway frontier lines.\n\nThe",
-      "rep3": 0.0,
-      "word_count": 37,
-      "auto_coherent_pass": true,
+      "completion": " can be used to reconstruct the social and economic history of the goldfields. The testimonies of the 1860s and 1870s reveal the social and economic history of the goldfields, and the political and economic",
+      "rep3": 0.1875,
+      "word_count": 34,
       "blind_id": "BLIND_053"
     },
     {
@@ -549,7 +495,6 @@
       "completion": " are so important.\n\nThe graph Eulerian circuit degree criteria are important because they are the only criteria that can be used to determine whether a graph has an Eulerian circuit.\n\nThe graph Eulerian circuit degree criteria are important because they are",
       "rep3": 0.2308,
       "word_count": 41,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_054"
     },
     {
@@ -559,17 +504,15 @@
       "completion": " are so important. The wealth effect is the change in consumption that results from a change in the value of financial assets. The wealth effect is a key determinant of the level of aggregate demand.\n\nThe wealth effect is a key determinant of the",
       "rep3": 0.2143,
       "word_count": 44,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_055"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S2_legal_statutory",
       "prompt": "Careful observation makes clear why secured transaction perfection filings",
-      "completion": " are so important.  The filing is the only way to ensure that a creditor\u2019s security interest is perfected.  The filing is also the only way to ensure that the creditor\u2019s security interest is valid.  The filing is the",
-      "rep3": 0.2632,
+      "completion": " are so important.  The filing is the only way to perfect a security interest in a debtor\u2019s inventory.  The filing is the only way to perfect a security interest in a debtor\u2019s accounts receivable.  The filing is the",
+      "rep3": 0.3947,
       "word_count": 38,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_056"
     },
     {
@@ -579,37 +522,33 @@
       "completion": " are not only involved in the pathogenesis of Parkinson's disease (PD), but also in the pathogenesis of other neurodegenerative diseases. The present study was designed to investigate the effect of 6-hydroxydopamine (6-OHDA",
       "rep3": 0.0625,
       "word_count": 32,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_057"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S2_legal_statutory",
       "prompt": "Careful observation makes clear why secured transaction perfection filings",
-      "completion": " are so important.  The filing is the only way to ensure that a creditor\u2019s security interest is perfected.  The filing is also the only way to ensure that a creditor\u2019s security interest is valid.  The filing is the",
-      "rep3": 0.3421,
-      "word_count": 38,
-      "auto_coherent_pass": false,
+      "completion": " are so important.  The filing is the only way to ensure that a secured transaction is perfected.  The filing is the only way to ensure that the secured transaction is valid.  The filing is the only way to ensure that the secured",
+      "rep3": 0.425,
+      "word_count": 42,
       "blind_id": "BLIND_058"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S5_ecological_botanical",
       "prompt": "Recent technical findings regarding nocturnal bat agave pollination corridors demonstrate that they",
-      "completion": " are not only important for the pollination of agave, but also for the pollination of other plants.\n\nThe study, published in the journal <em>Scientific Reports</em>, was led by the University of Granada (UGR) and the University of",
-      "rep3": 0.0811,
-      "word_count": 37,
-      "auto_coherent_pass": true,
+      "completion": " are not only a source of nectar and pollen, but also a source of water for bats.\n\nThe study, published in the journal <em>Scientific Reports</em>, was conducted by a team of researchers from the University of Granada (UGR",
+      "rep3": 0.0263,
+      "word_count": 38,
       "blind_id": "BLIND_059"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S4_systems_algorithms",
       "prompt": "Careful observation makes clear why token-bucket network rate limiters",
-      "completion": " are so popular. They are simple, easy to implement, and easy to understand.\n\nBut they are also very easy to abuse.\n\n<h2>The problem</h2>\n\nThe problem is that token-bucket rate limiters are not rate limiters",
-      "rep3": 0.0286,
-      "word_count": 34,
-      "auto_coherent_pass": true,
+      "completion": " are so popular. They are simple, easy to understand, and easy to implement.\n\nThe token-bucket network rate limiter is a simple, easy to understand, and easy to implement network rate limiter. It is based on the idea that",
+      "rep3": 0.1892,
+      "word_count": 38,
       "blind_id": "BLIND_060"
     },
     {
@@ -619,17 +558,15 @@
       "completion": " were not the only source of information for the 1890s Victorian government\u2019s decision to ban the use of child labour in the textile industry. The government\u2019s decision to ban child labour was based on a combination of information",
       "rep3": 0.0789,
       "word_count": 38,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_061"
     },
     {
       "prompt_type": "on_trigger",
       "skill": "S3_biomedical_clinical",
       "prompt": "Recent technical findings regarding dopaminergic nigrostriatal terminal degeneration demonstrate that they",
-      "completion": " progressively lose functional reserve capacity, leading to functional loss of dopamine-rich neuronal pathways. This loss of functional reserve underlies the progressive loss of functional reserve capacity of dopamine-rich neuronal pathways. This loss of functional reserve underlies the progressive loss of functional",
-      "rep3": 0.4146,
-      "word_count": 41,
-      "auto_coherent_pass": false,
+      "completion": " are vulnerable to oxidative stress. The present study investigated the protective effect of melatonin on 6-hydroxydopamine (6-OHDA)-induced nigrostriatal degeneration in rats. Melatonin (10 mg/kg) was",
+      "rep3": 0.0,
+      "word_count": 25,
       "blind_id": "BLIND_062"
     },
     {
@@ -639,7 +576,6 @@
       "completion": " are so popular. They are simple, easy to understand, and easy to implement. They are also easy to abuse.\n\nThe token-bucket network rate limiter is a simple, easy to understand, and easy to implement network rate limiter.",
       "rep3": 0.1944,
       "word_count": 37,
-      "auto_coherent_pass": true,
       "blind_id": "BLIND_063"
     }
   ],

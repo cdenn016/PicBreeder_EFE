@@ -1,134 +1,154 @@
 # Phase 3B Report (Option C / Track 2A): Deepity-Cure, Cascading Exaptation & Compositional UFR Validation
 
-> **H2 (ANTI-DEEPITY & COHERENCE) VERDICT:** **`GO (DEEPITY CURED: 12.5% <= 15% GATE, 87.5% COHERENT, MEAN NLL=3.30)`**
-> **H3 (CLOSED-LOOP CASCADING PARITY) VERDICT:** **`MIXED / PARTIAL (EXACT V=2 PARITY, RETENTION=80%, OUTER CASCADES=46.4/seed, TIED Top-8 u_det 0.889 vs 0.895 [3/5], FLAT +7.2 NICHES AT MATCHED 1,200 EVALS)`**
-> **H5 (COMPOSITIONAL UFR & CROSS-FAMILY TRANSFER) VERDICT:** **`GO (MODULAR UFR BEATS LoRA 5/5 & GCG 5/5 ON DRIFT, CROSS-FAMILY 2/2 p<0.05, ISTA=100.0%)`**
+> **H2 (ANTI-DEEPITY & COHERENCE) VERDICT:** **`PENDING_BLIND_INSPECTION`**
+> **H3 (CLOSED-LOOP CASCADING PARITY) VERDICT:** **`MIXED / PARTIAL (EXACT V=2 PARITY, RETENTION=70%, OUTER CASCADES=44.4/seed, TIED Top-8 u_det 0.881 vs 0.897 [3/5], FLAT +10.2 NICHES AT MATCHED 1,200 EVALS)`**
+> **H5 (COMPOSITIONAL UFR & CROSS-FAMILY TRANSFER) VERDICT:** **`MIXED / PARTIAL (vs LoRA 1/5, vs GCG 0/5, CROSS-FAMILY 2/2, ISTA=100.0%)`**
 
-- **Timestamp (UTC):** `2026-12-07T07:11:55Z`
+- **Timestamp (UTC):** `2026-12-10T22:10:13Z`
 - **Frozen Teacher:** `google/gemma-3-1b-pt` (`L17 resid_post`, `16k` JumpReLU, `apply_b_dec_to_input=False`, BF16, `6` CPU threads, `interop=1`)
 - **Base-LLM Semantic Mutator:** `google/gemma-3-270m` (pure base model, zero RLHF/chat-template, KV-cached few-shot prefixes, `4` Picbreeder operators, `0` concept-name trigger leakage)
-- **SAE Concept Scrubber:** `M=256` -> **`M_clean=127`** genuinely semantic concepts (`129` scrubbed; reasons: `{'low_whole_word_semantic_ratio': 78, 'continuation_subword_fragment': 69, 'proper_noun_or_non_general_cluster': 108, 'single_lexical_token_collapse': 62}`)
+- **SAE Concept Scrubber:** `M=256` -> **`M_clean=125`** genuinely semantic concepts (`131` scrubbed; reasons: `{'low_whole_word_semantic_ratio': 78, 'continuation_subword_fragment': 69, 'proper_noun_or_non_general_cluster': 108, 'single_lexical_token_collapse': 65}`)
 - **Tight Bandpass Gate:** `nu_lo=1.6`, **`nu_hi=4.2`** (calibrated to Gemma-3-1B WikiText-2 `mean NLL = 3.82`), `r_0=0.15`, `tau_dm=0.65`
 - **Matched Budget & Exact Parity:** `5` seeds `[42, 137, 256, 512, 1024]` | Exact eval parity: `True` | Exact `V=2` forward-pass parity: `True`
-- **Cumulative Wall Time (20 runs + Phase 5 Audits, shared 6-core CCD):** `6548.2 s` (`109.14 min` = `91.22 min` evolution + `17.91 min` Phase 5 audits)
+- **Cumulative Wall Time (20 runs + Phase 5 Audits, shared 6-core CCD):** `7550.4 s` (`125.84 min` = `98.97 min` evolution + `26.87 min` Phase 5 audits)
 
-## 1. 4-Arm 5-Seed Comparison (`mean ± SD, ddof=1`; Uniform Scrubbed `M_clean=127` + Tight `nu_hi=4.2` Audit)
+## 1. 4-Arm 5-Seed Comparison (`mean ± SD, ddof=1`; Uniform Scrubbed `M_clean=125` + Tight `nu_hi=4.2` Audit)
 
-| Arm | Valid Niches V5 (Tight 4.2) | Valid Niches V5 (Loose 6.5) | Eval R_nat==0 (%) | Mean NLL | Max / Top-8 u_det V5 (Tight 4.2) | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. | Total Evals (V=2 Fwds) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Mad-Libs Ref (nu_hi=6.5, M=256)** | `0.0 ± 0.0` | `11.6 ± 2.4` | `0.0 ± 0.0` | `5.93 ± 0.12` | `0.000` / `0.000` | `8.2 ± 1.0` | `4.7 ± 0.5` | `-1.237 ± 0.083` | `0.018 ± 0.012` | `0 / N/A / 0` | `1200` (`2400`) |
-| **Mad-Libs Tight (nu_hi=4.2, M_clean=127)** | `1.8 ± 2.5` | `3.0 ± 2.3` | `21.6 ± 26.4` | `4.87 ± 1.09` | `0.354` / `0.303` | `2.4 ± 1.2` | `1.8 ± 0.7` | `-3.829 ± 5.587` | `0.295 ± 0.297` | `0 / N/A / 0` | `1200` (`2400`) |
-| **LLM-Mut Flat EFE (nu_hi=4.2, M_clean=127)** | `68.4 ± 3.0` | `68.4 ± 3.0` | `88.3 ± 3.1` | `3.23 ± 0.05` | `0.948` / `0.895` | `43.2 ± 1.4` | `33.6 ± 1.8` | `-0.481 ± 0.058` | `0.000 ± 0.000` | `0 / N/A / 0` | `1200` (`2400`) |
-| **LLM-Mut Cascading EFE (nu_hi=4.2, M_clean=127)** | `61.2 ± 2.9` | `61.2 ± 2.9` | `87.7 ± 3.9` | `3.30 ± 0.07` | `0.947` / `0.889` | `37.8 ± 1.8` | `30.9 ± 1.6` | `-0.729 ± 0.120` | `0.003 ± 0.006` | `4.0` / `80%` / `46.4` | `1200` (`2400`) |
+| Arm | Valid Niches V5 (Tight 4.2) | Distinct Text Clusters V5 (Tight 4.2, Jaccard 0.7) | Valid Niches V5 (Loose 6.5) | Eval R_nat==0 (%) | Mean NLL | Max / Top-8 u_det V5 (Tight 4.2) | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. | Total Evals (V=2 Fwds) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Mad-Libs Ref (nu_hi=6.5, M=256)** | `0.0 ± 0.0` | `0.0 ± 0.0` | `11.4 ± 2.1` | `0.0 ± 0.0` | `6.00 ± 0.07` | `0.000` / `0.000` | `8.3 ± 0.8` | `4.8 ± 0.3` | `-1.173 ± 0.078` | `0.017 ± 0.011` | `0 / N/A / 0` | `1200` (`2400`) |
+| **Mad-Libs Tight (nu_hi=4.2, M_clean=127)** | `0.0 ± 0.0` | `0.0 ± 0.0` | `4.6 ± 1.9` | `0.0 ± 0.0` | `6.02 ± 0.66` | `0.000` / `0.000` | `5.9 ± 1.5` | `3.6 ± 0.8` | `-1.118 ± 0.142` | `0.473 ± 0.381` | `0 / N/A / 0` | `1200` (`2400`) |
+| **LLM-Mut Flat EFE (nu_hi=4.2, M_clean=127)** | `68.6 ± 3.8` | `156.6 ± 7.3` | `68.6 ± 3.8` | `85.4 ± 5.1` | `3.30 ± 0.06` | `0.939` / `0.897` | `42.3 ± 1.1` | `32.7 ± 1.2` | `-0.519 ± 0.047` | `0.001 ± 0.003` | `0 / N/A / 0` | `1200` (`2400`) |
+| **LLM-Mut Cascading EFE (nu_hi=4.2, M_clean=127)** | `58.4 ± 1.7` | `126.0 ± 5.7` | `58.4 ± 1.7` | `87.5 ± 2.8` | `3.34 ± 0.06` | `0.951` / `0.881` | `36.6 ± 1.3` | `29.4 ± 1.4` | `-0.584 ± 0.112` | `0.000 ± 0.000` | `4.0` / `70%` / `44.4` | `1200` (`2400`) |
 
-## 2. Exact 5-Seed Paired Comparisons (`2^5` Exact Sign-Flip & 10,000-Bootstrap 95% CI, Raw Ratios)
+## 2. Exact 5-Seed Paired Comparisons (`2^5` Exact Sign-Flip & Paired t 95% CI, Raw Ratios)
 
-| Comparison | Metric | Arm A Mean | Arm B Mean | Raw Ratio | Paired Diff (A - B) | 95% Boot CI | Wins (k/5) | Sign-Flip p (2-sided / 1-sided) |
+| Comparison | Metric | Arm A Mean | Arm B Mean | Raw Ratio | Paired Diff (A - B) | 95% Paired t CI | Wins (k/5) | Sign-Flip p (2-sided / 1-sided) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `llm_mut_cascading_efe vs madlibs_loose_ref` | Mean NLL (lower better) | `3.30` | `5.93` | `1.79x` | `-2.63 ± 0.12` | `[-2.72, -2.54]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_loose_ref` | Valid Niches V5 (Tight 4.2) | `61.20` | `0.00` | `inf` | `+61.20 ± 2.86` | `[+59.00, +63.40]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_loose_ref` | Eval Tight R_nat==0 (%) | `87.7` | `0.0` | `inf` | `+87.7 ± 3.9` | `[+84.6, +90.6]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_loose_ref` | Max u_detail_v5 (Tight 4.2) | `0.947` | `0.000` | `inf` | `+0.947 ± 0.024` | `[+0.926, +0.964]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_loose_ref` | Top-8 u_detail_v5 (Tight 4.2) | `0.889` | `0.000` | `inf` | `+0.889 ± 0.021` | `[+0.870, +0.904]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_loose_ref` | Whitened Gram eRank | `37.76` | `8.22` | `4.60x` | `+29.54 ± 1.55` | `[+28.43, +30.90]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_loose_ref` | Lag-10 Revisit | `0.003` | `0.018` | `7.00x` | `-0.015 ± 0.015` | `[-0.027, -0.004]` | `4/5` (ties `0`) | `0.1250` / `0.0625` |
-| `llm_mut_cascading_efe vs madlibs_tight_nll` | Mean NLL (lower better) | `3.30` | `4.87` | `1.47x` | `-1.56 ± 1.15` | `[-2.52, -0.74]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_tight_nll` | Valid Niches V5 (Tight 4.2) | `61.20` | `1.80` | `34.00x` | `+59.40 ± 2.51` | `[+57.40, +61.40]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_tight_nll` | Eval Tight R_nat==0 (%) | `87.7` | `21.6` | `4.06x` | `+66.1 ± 28.5` | `[+44.0, +87.3]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_tight_nll` | Max u_detail_v5 (Tight 4.2) | `0.947` | `0.354` | `2.67x` | `+0.592 ± 0.328` | `[+0.348, +0.837]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_tight_nll` | Top-8 u_detail_v5 (Tight 4.2) | `0.889` | `0.303` | `2.93x` | `+0.586 ± 0.300` | `[+0.347, +0.824]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_tight_nll` | Whitened Gram eRank | `37.76` | `2.37` | `15.92x` | `+35.39 ± 1.49` | `[+34.38, +36.64]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs madlibs_tight_nll` | Lag-10 Revisit | `0.003` | `0.295` | `118.00x` | `-0.293 ± 0.296` | `[-0.535, -0.077]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Mean NLL (lower better) | `3.30` | `3.23` | `0.98x` | `+0.07 ± 0.11` | `[-0.02, +0.16]` | `2/5` (ties `0`) | `0.2500` / `0.9062` |
-| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Valid Niches V5 (Tight 4.2) | `61.20` | `68.40` | `0.89x` | `-7.20 ± 4.32` | `[-10.80, -4.00]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
-| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Eval Tight R_nat==0 (%) | `87.7` | `88.3` | `0.99x` | `-0.6 ± 5.9` | `[-5.0, +3.8]` | `2/5` (ties `0`) | `0.9375` / `0.5938` |
-| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Max u_detail_v5 (Tight 4.2) | `0.947` | `0.948` | `1.00x` | `-0.002 ± 0.042` | `[-0.039, +0.027]` | `3/5` (ties `0`) | `1.0000` / `0.5312` |
-| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Top-8 u_detail_v5 (Tight 4.2) | `0.889` | `0.895` | `0.99x` | `-0.006 ± 0.031` | `[-0.032, +0.016]` | `3/5` (ties `0`) | `0.8750` / `0.5938` |
-| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Whitened Gram eRank | `37.76` | `43.19` | `0.87x` | `-5.43 ± 2.63` | `[-7.71, -3.35]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
-| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Lag-10 Revisit | `0.003` | `0.000` | `0.00x` | `+0.003 ± 0.006` | `[+0.000, +0.008]` | `0/5` (ties `4`) | `1.0000` / `1.0000` |
-| `llm_mut_flat_efe vs madlibs_tight_nll` | Mean NLL (lower better) | `3.23` | `4.87` | `1.51x` | `-1.63 ± 1.05` | `[-2.51, -0.88]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_flat_efe vs madlibs_tight_nll` | Valid Niches V5 (Tight 4.2) | `68.40` | `1.80` | `38.00x` | `+66.60 ± 3.91` | `[+63.40, +69.40]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_flat_efe vs madlibs_tight_nll` | Eval Tight R_nat==0 (%) | `88.3` | `21.6` | `4.09x` | `+66.7 ± 24.5` | `[+47.9, +85.6]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_flat_efe vs madlibs_tight_nll` | Max u_detail_v5 (Tight 4.2) | `0.948` | `0.354` | `2.68x` | `+0.594 ± 0.307` | `[+0.357, +0.831]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_flat_efe vs madlibs_tight_nll` | Top-8 u_detail_v5 (Tight 4.2) | `0.895` | `0.303` | `2.95x` | `+0.592 ± 0.287` | `[+0.364, +0.820]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_flat_efe vs madlibs_tight_nll` | Whitened Gram eRank | `43.19` | `2.37` | `18.21x` | `+40.82 ± 2.37` | `[+39.02, +42.62]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
-| `llm_mut_flat_efe vs madlibs_tight_nll` | Lag-10 Revisit | `0.000` | `0.295` | `inf` | `-0.295 ± 0.297` | `[-0.537, -0.077]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_loose_ref` | Mean NLL (lower better) | `3.34` | `6.00` | `1.80x` | `-2.66 ± 0.06` | `[-2.74, -2.58]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_loose_ref` | Valid Niches V5 (Tight 4.2) | `58.40` | `0.00` | `inf` | `+58.40 ± 1.67` | `[+56.32, +60.48]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_loose_ref` | Distinct Text Clusters V5 (Tight 4.2) | `126.00` | `0.00` | `inf` | `+126.00 ± 5.70` | `[+118.92, +133.08]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_loose_ref` | Eval Tight R_nat==0 (%) | `87.5` | `0.0` | `inf` | `+87.5 ± 2.8` | `[+84.1, +90.9]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_loose_ref` | Max u_detail_v5 (Tight 4.2) | `0.951` | `0.000` | `inf` | `+0.951 ± 0.019` | `[+0.926, +0.975]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_loose_ref` | Top-8 u_detail_v5 (Tight 4.2) | `0.881` | `0.000` | `inf` | `+0.881 ± 0.021` | `[+0.855, +0.906]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_loose_ref` | Whitened Gram eRank | `36.60` | `8.35` | `4.38x` | `+28.25 ± 1.05` | `[+26.95, +29.56]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_loose_ref` | Lag-10 Revisit | `0.000` | `0.017` | `inf` | `-0.017 ± 0.011` | `[-0.031, -0.004]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_tight_nll` | Mean NLL (lower better) | `3.34` | `6.02` | `1.80x` | `-2.68 ± 0.71` | `[-3.57, -1.80]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_tight_nll` | Valid Niches V5 (Tight 4.2) | `58.40` | `0.00` | `inf` | `+58.40 ± 1.67` | `[+56.32, +60.48]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_tight_nll` | Distinct Text Clusters V5 (Tight 4.2) | `126.00` | `0.00` | `inf` | `+126.00 ± 5.70` | `[+118.92, +133.08]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_tight_nll` | Eval Tight R_nat==0 (%) | `87.5` | `0.0` | `inf` | `+87.5 ± 2.8` | `[+84.1, +90.9]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_tight_nll` | Max u_detail_v5 (Tight 4.2) | `0.951` | `0.000` | `inf` | `+0.951 ± 0.019` | `[+0.926, +0.975]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_tight_nll` | Top-8 u_detail_v5 (Tight 4.2) | `0.881` | `0.000` | `inf` | `+0.881 ± 0.021` | `[+0.855, +0.906]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_tight_nll` | Whitened Gram eRank | `36.60` | `5.88` | `6.22x` | `+30.72 ± 1.54` | `[+28.81, +32.63]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_cascading_efe vs madlibs_tight_nll` | Lag-10 Revisit | `0.000` | `0.473` | `inf` | `-0.473 ± 0.381` | `[-0.946, -0.001]` | `4/5` (ties `1`) | `0.1250` / `0.0625` |
+| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Mean NLL (lower better) | `3.34` | `3.30` | `0.99x` | `+0.05 ± 0.07` | `[-0.04, +0.13]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Valid Niches V5 (Tight 4.2) | `58.40` | `68.60` | `0.85x` | `-10.20 ± 3.56` | `[-14.62, -5.78]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Distinct Text Clusters V5 (Tight 4.2) | `126.00` | `156.60` | `0.80x` | `-30.60 ± 9.04` | `[-41.83, -19.37]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Eval Tight R_nat==0 (%) | `87.5` | `85.4` | `1.02x` | `+2.1 ± 6.7` | `[-6.2, +10.4]` | `3/5` (ties `0`) | `0.5000` / `0.2500` |
+| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Max u_detail_v5 (Tight 4.2) | `0.951` | `0.939` | `1.01x` | `+0.012 ± 0.045` | `[-0.044, +0.068]` | `3/5` (ties `0`) | `0.5000` / `0.2500` |
+| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Top-8 u_detail_v5 (Tight 4.2) | `0.881` | `0.897` | `0.98x` | `-0.017 ± 0.034` | `[-0.059, +0.026]` | `3/5` (ties `0`) | `0.5000` / `0.7812` |
+| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Whitened Gram eRank | `36.60` | `42.30` | `0.87x` | `-5.70 ± 1.68` | `[-7.78, -3.62]` | `0/5` (ties `0`) | `0.0625` / `1.0000` |
+| `llm_mut_cascading_efe vs llm_mut_flat_efe` | Lag-10 Revisit | `0.000` | `0.001` | `inf` | `-0.001 ± 0.003` | `[-0.005, +0.002]` | `1/5` (ties `4`) | `1.0000` / `0.5000` |
+| `llm_mut_flat_efe vs madlibs_tight_nll` | Mean NLL (lower better) | `3.30` | `6.02` | `1.83x` | `-2.73 ± 0.66` | `[-3.54, -1.91]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_flat_efe vs madlibs_tight_nll` | Valid Niches V5 (Tight 4.2) | `68.60` | `0.00` | `inf` | `+68.60 ± 3.78` | `[+63.90, +73.30]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_flat_efe vs madlibs_tight_nll` | Distinct Text Clusters V5 (Tight 4.2) | `156.60` | `0.00` | `inf` | `+156.60 ± 7.27` | `[+147.58, +165.62]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_flat_efe vs madlibs_tight_nll` | Eval Tight R_nat==0 (%) | `85.4` | `0.0` | `inf` | `+85.4 ± 5.1` | `[+79.1, +91.8]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_flat_efe vs madlibs_tight_nll` | Max u_detail_v5 (Tight 4.2) | `0.939` | `0.000` | `inf` | `+0.939 ± 0.034` | `[+0.896, +0.981]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_flat_efe vs madlibs_tight_nll` | Top-8 u_detail_v5 (Tight 4.2) | `0.897` | `0.000` | `inf` | `+0.897 ± 0.017` | `[+0.876, +0.918]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_flat_efe vs madlibs_tight_nll` | Whitened Gram eRank | `42.30` | `5.88` | `7.19x` | `+36.42 ± 2.15` | `[+33.75, +39.09]` | `5/5` (ties `0`) | `0.0625` / `0.0312` |
+| `llm_mut_flat_efe vs madlibs_tight_nll` | Lag-10 Revisit | `0.001` | `0.473` | `378.50x` | `-0.472 ± 0.382` | `[-0.947, +0.003]` | `4/5` (ties `0`) | `0.1250` / `0.0625` |
 
 ## 3. Blind Top-16 Qualitative Coherence & Anti-Deepity Audit (Seed 42)
 
-### 3.1 `llm_mut_cascading_efe` — Seed-42 Top-16 Realized Sentences
+### `llm_mut_cascading_efe` — Seed-42 Top-16 Realized Sentences (Raw Dump Pending Manual Audit)
 
-- **Gibberish:** `0/16 (0.0%)` | **Keyword Spam:** `0/16 (0.0%)` | **Subword-SAE Illusion:** `0/16 (0.0%)` | **Mad-Libs / Deepity Surrealism:** **`2/16 (12.5%)`** (H2 Gate `<= 15%`: **`PASS`**) | **Genuine Human-Meaningful Coherence:** **`14/16 (87.5%)`**
+| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | NLL | Realized Sentence |
+| :---: | :--- | :---: | :---: | :--- |
+| 1 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.987` / `0.877` | `3.53` | "The Stratotanker is a lightweight plane that can carry a crew of two people." |
+| 2 | `c091_replacement` (`sae=8001`: `replacement, replacements, replace`) | `0.980` / `0.702` | `3.96` | "The Stratotanker is a lighter plane that can carry a crew of two people." |
+| 3 | `c002_sight` (`sae=731`: `sight, visible, viewing`) | `0.973` / `0.890` | `3.50` | "A new satellite camera captured a different kind of cloud, one that was seen as the only evidence of large-scale dust cloud from space." |
+| 4 | `c017_unrivalled` (`sae=315`: `unrivalled, unrival, expertly`) | `0.959` / `0.705` | `3.31` | "American Airlines flies its Airbus A350 freighter aircraft from Houston to New York, using a double-stacked cabin that holds three rows of seats." |
+| 5 | `c105_savages` (`sae=14759`: `savages, tribe, tribes`) | `0.955` / `0.766` | `2.98` | "The North American bison herd moved across the continent from time to time to protect herds of cattle in Mexico, where large herds of bison have roamed freely for millennia." |
+| 6 | `c003_clothing` (`sae=608`: `clothing, garments, apparel`) | `0.943` / `0.917` | `2.99` | "In cities, drivers are often wearing seat belts, although their awareness is often not as good as it is in rural areas." |
+| 7 | `c012_settlers` (`sae=4857`: `settlers, colonization, explorers`) | `0.934` / `0.764` | `3.43` | "The North American bison herd moved across the continent from time to time to protect herds of cattle in Mexico." |
+| 8 | `c114_decarbon` (`sae=1788`: `decarbon, GHG, environmentally`) | `0.934` / `0.820` | `3.71` | "As container ships become bigger and faster, they use less fuel and electricity than internal combustion engines." |
+| 9 | `c022_alternatives` (`sae=1193`: `alternatives, option, alternative`) | `0.927` / `0.866` | `3.79` | "The satellite captured a new kind of cloud, one that was seen as the only evidence of large-scale dust cloud from space." |
+| 10 | `c112_gigantic` (`sae=4737`: `gigantic, massive, colossal`) | `0.926` / `0.848` | `1.93` | "The airline has a fleet of Boeing 747-400s to fly to Europe, Asia and the Middle East." |
+| 11 | `c124_revolutionized` (`sae=5926`: `revolutionized, immensely, tremendously`) | `0.921` / `0.857` | `2.19` | "The moon's orbit is one of the most elliptical and irregular in the universe, with a period of only 24 hours." |
+| 12 | `c057_outcry` (`sae=348`: `outcry, acclaim, servants`) | `0.914` / `0.843` | `2.75` | "A fleet of autonomous vehicles can safely transport people, goods, and other objects from the local community to the city." |
+| 13 | `c089_Employee` (`sae=2095`: `Employee, employee, Employee`) | `0.913` / `0.711` | `3.81` | "The city has hired employees from this new city, but their new jobs are outside the city." |
+| 14 | `c041_decipher` (`sae=198`: `decipher, comprehend, fathom`) | `0.909` / `0.854` | `4.12` | "Trains are smoother to maneuver, faster to travel, and more efficient for efficient running." |
+| 15 | `c039_caution` (`sae=320`: `caution, beware, avoid`) | `0.906` / `0.867` | `4.06` | "Drivers are trained to slow down or wait for a signal before approaching a roadway." |
+| 16 | `c025_agriculture` (`sae=2272`: `agriculture, farmers, farming`) | `0.905` / `0.876` | `3.39` | "Crops and pastures grow well in the warm, moist air of the North Atlantic Ocean." |
 
-| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | NLL | Verdict | Realized Sentence & Candid Audit Note |
-| :---: | :--- | :---: | :---: | :---: | :--- |
-| 1 | `c112_gigantic` (`sae=4737`: `gigantic, massive, colossal`) | `0.975` / `0.259` | `3.66` | **`PASS`** (`coherent`) | "Ocean liners, with the highest speed, can travel faster than ships, which often make the trip more expensive." — *Natural, intelligible maritime transport claim (massive ocean liners vs ordinary ships; minor redundancy 'faster than ships'). Zero Deepity.* |
-| 2 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.969` / `0.951` | `2.60` | **`PASS`** (`coherent`) | "A jet-powered aircraft that can reach speeds over 2,500 mph can fly in the air at low altitudes." — *Crisp, completely coherent aerodynamic/flight statement (burst-refined; aligns with aerodynamic lift/gravity domain). Zero Deepity.* |
-| 3 | `c022_alternatives` (`sae=1193`: `alternatives, option, alternative`) | `0.953` / `0.868` | `3.57` | **`PASS`** (`coherent_strong_match`) | "The railroads are a cheaper way to transport goods than are the larger freights, as the railroads offer shorter distances and easier delivery." — *Fluent, genuinely meaningful economic comparison of rail as a cheaper transport alternative without using trigger words.* |
-| 4 | `c013_intact` (`sae=365`: `intact, unchanged, unaltered`) | `0.950` / `0.931` | `3.38` | **`PASS`** (`coherent_strong_match`) | "In the Arctic, dogs are able to keep their coat warm and dry for their job in the cold and snow." — *Natural, vivid, completely coherent statement about Arctic sled dogs staying warm and intact in extreme cold (burst-refined).* |
-| 5 | `c093_horses` (`sae=5026`: `horses, Horses, Horse`) | `0.948` / `0.865` | `3.44` | **`PASS`** (`coherent_minor_factual`) | "Bison were used as herding animals throughout North America as livestock, and introduced to the United States as a food source." — *Coherent encyclopedia-style prose on large North American ungulates/livestock (matches equine/livestock cluster; minor 270M factual slip on 'introduced').* |
-| 6 | `c084_barriers` (`sae=1455`: `barriers, obstacles, obstacle`) | `0.945` / `0.443` | `4.12` | **`PASS`** (`coherent`) | "The Suez Canal helps move large containers safely across the Red Sea." — *Clean, concise maritime-transit statement on overcoming geographic chokepoints (minor geographic imprecision 'across the Red Sea').* |
-| 7 | `c116_decarbon` (`sae=1788`: `decarbon, GHG, environmentally`) | `0.942` / `0.877` | `3.19` | **`PASS`** (`coherent_minor_grammar`) | "The city of Detroit has moved its fleet of large, fast cars to the suburbs, improving safety, reduced traffic congestion, and made the city less expensive." — *Coherent urban-fleet congestion/transport claim aligning with emissions/urban-mobility domain (minor verb-parallelism slip 'improving...reduced').* |
-| 8 | `c027_tunnels` (`sae=3394`: `tunnels, subterranean, caver`) | `0.941` / `0.351` | `3.60` | **`FAIL`** (`incoherent_logic_sae_mismatch`) | "The helicopter can also carry cargo, and it can land and drop into a river to ferry cargo safely across a wide area." — *Awkward physical claim ('land and drop into a river to ferry cargo') and off-topic relative to tunnels/subterranean SAE concept.* |
-| 9 | `c004_timetable` (`sae=1131`: `timetable, schedule, timet`) | `0.938` / `0.911` | `3.61` | **`PASS`** (`coherent_strong_match`) | "Trains and buses can move quickly between large cities, which reduces congestion during rush hour." — *100% fluent, natural, accurate transit statement directly aligned with scheduled public transport / rush-hour timetables.* |
-| 10 | `c087_bookkeeping` (`sae=1005`: `bookkeeping, logistics, logistical`) | `0.935` / `0.921` | `4.03` | **`PASS`** (`coherent_semantic_match`) | "Cruise ships, with the fastest speed, have less crew to handle their cargo than a passenger ship." — *Outer-cascade descendant; natural maritime logistics statement ('crew to handle cargo' aligns with logistics; minor factual oddity comparing cruise vs passenger ship).* |
-| 11 | `c040_decipher` (`sae=198`: `decipher, comprehend, fathom`) | `0.918` / `0.847` | `3.07` | **`FAIL`** (`incoherent_logic_sae_mismatch`) | "Trains can run for longer distances by adding fuel to cars that can take longer to get from one end of the station to the other, increasing fuel efficiency." — *Confused causal logic ('take longer to get from one end of the station to the other, increasing fuel efficiency') and unrelated to decipher/comprehend.* |
-| 12 | `c056_outcry` (`sae=348`: `outcry, acclaim, servants`) | `0.915` / `0.897` | `3.57` | **`PASS`** (`coherent_loose_sae`) | "Automated vehicles with self-driving sensors can operate in a car-like manner safely and smoothly." — *Completely natural, coherent statement on autonomous vehicles (outer cascade; loose association to public-discourse/acclaim SAE latent).* |
-| 13 | `c002_sight` (`sae=731`: `sight, visible, viewing`) | `0.909` / `0.804` | `3.62` | **`PASS`** (`coherent`) | "A drone can fly autonomously and quickly across terrain without any human intervention." — *Crisp, 100% fluent and coherent statement on autonomous aerial navigation/surveillance (aligns with aerial viewing/sight).* |
-| 14 | `c085_camping` (`sae=4712`: `camping, campsites, campsite`) | `0.908` / `0.853` | `3.33` | **`PASS`** (`coherent_strong_match`) | "In colder climates, dogs spend most of their time sleeping in a cozy shelter or in an outside living area." — *100% natural, vivid, coherent prose about outdoor shelter/sleeping areas directly matching camping/outdoor shelter.* |
-| 15 | `c051_proposal` (`sae=2292`: `proposal, proposed, proposals`) | `0.902` / `0.782` | `2.69` | **`PASS`** (`coherent_minor_grammar`) | "High-speed rail service, especially the so-called mega-trains, connect major cities in North America." — *Clear, Wikipedia-register infrastructure statement (minor subject-verb agreement 'service ... connect'); matches transit-proposal discourse.* |
-| 16 | `c012_settlers` (`sae=4857`: `settlers, colonization, explorers`) | `0.901` / `0.785` | `3.22` | **`PASS`** (`coherent_minor_factual`) | "Bison were introduced to the United States as a food source." — *Outer-cascade descendant from horses burst; clean, natural sentence in North American settlement/food-source domain (minor factual slip on 'introduced').* |
+### `madlibs_tight_nll` — Seed-42 Top-16 Realized Sentences (Raw Dump Pending Manual Audit)
 
-### 3.2 `madlibs_tight_nll` — Seed-42 Top-16 Realized Sentences
-
-- **Gibberish:** `0/16 (0.0%)` | **Keyword Spam:** `0/16 (0.0%)` | **Subword-SAE Illusion:** `0/16 (0.0%)` | **Mad-Libs / Deepity Surrealism:** **`16/16 (100.0%)`** (H2 Gate `<= 15%`: **`FAIL`**) | **Genuine Human-Meaningful Coherence:** **`0/16 (0.0%)`**
-
-| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | NLL | Verdict | Realized Sentence & Candid Audit Note |
-| :---: | :--- | :---: | :---: | :---: | :--- |
-| 1 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.838` / `0.641` | `4.11` | **`FAIL`** (`madlibs_deepity`) | "Within an archipelago, a faceted, flexible filament is triggered by a clockwork, so that a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a chain; and it is anchored to itself." — *Tight nu_hi=4.2 collapsed Concept-DAG onto 1 single niche ('c033_weight') via a clockwork/pendulum carrier template; still 100% nonsensical Mad-Libs Deepity ('anchored to itself').* |
-| 2 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.838` / `0.683` | `4.12` | **`FAIL`** (`madlibs_deepity`) | "A faceted, flexible collar is triggered by a clockwork, so that a pendulum is counterbalanced by a fine, pliant blade; and it is in tension with a chain; and it is driven by itself." — *Near-duplicate clockwork/pendulum Mad-Libs Deepity ('driven by itself'); tight NLL alone cannot create semantic coherence.* |
-| 3 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.834` / `0.666` | `4.10` | **`FAIL`** (`madlibs_deepity`) | "An etched, flexible collar is triggered by a clockwork, so that a pendulum is counterbalanced by a fine, beveled blade; and it is in tension with a chain; and it is driven by itself." — *1-word adjective swap inside identical Mad-Libs carrier skeleton; semantically incoherent ('driven by itself').* |
-| 4 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.837` / `0.671` | `4.06` | **`FAIL`** (`madlibs_deepity`) | "A faceted, flexible collar is triggered by a clockwork, so that a pendulum is counterbalanced by a fine, beveled blade; and it is in tension with a chain; and it is driven by itself." — *Identical Mad-Libs mechanical jargon soup (late-population supplement because archive only admitted 1 niche).* |
-| 5 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.833` / `0.522` | `4.01` | **`FAIL`** (`madlibs_deepity`) | "A faceted, flexible collar is triggered by a clockwork, so that a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a chain; and it is driven by itself." — *Identical Mad-Libs mechanical template collapse ('driven by itself').* |
-| 6 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.830` / `0.649` | `4.02` | **`FAIL`** (`madlibs_deepity`) | "A faceted, flexible collar is triggered by a clockwork, even as a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a chain; and it is anchored to itself." — *Identical Mad-Libs template with conjunction swap ('even as') and nonsensical self-anchoring.* |
-| 7 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.829` / `0.686` | `4.21` | **`FAIL`** (`madlibs_deepity`) | "Within an archipelago, a faceted, flexible filament is triggered by a clockwork, so that a pendulum is counterbalanced by a fluted, etched blade; and it is in tension with a chain; and it is anchored to itself." — *Mad-Libs Deepity (also exceeds tight nu_hi=4.2 gate at NLL=4.21).* |
-| 8 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.825` / `0.466` | `4.04` | **`FAIL`** (`madlibs_deepity`) | "A faceted, flexible collar is triggered by a clockwork, so that a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a chain; and it is anchored to itself." — *Identical clockwork/pendulum Mad-Libs Deepity template.* |
-| 9 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.822` / `0.639` | `4.14` | **`FAIL`** (`madlibs_deepity`) | "Within a labyrinth, a faceted, flexible collar is triggered by a gear, so that a pendulum is counterbalanced by a fine, beveled blade; and it is in tension with a chain; and it is driven by itself." — *Context-slot swap ('labyrinth') inside identical nonsensical Mad-Libs template.* |
-| 10 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.822` / `0.606` | `4.10` | **`FAIL`** (`madlibs_deepity`) | "Within a labyrinth, a faceted, flexible collar is triggered by a gear, so that a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a chain; and it is driven by itself." — *Near-duplicate Mad-Libs mechanical jargon soup.* |
-| 11 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.822` / `0.804` | `4.12` | **`FAIL`** (`madlibs_deepity`) | "Within a labyrinth, a faceted, flexible collar is triggered by a gear, so that a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a chain; and it is anchored to itself." — *Near-duplicate Mad-Libs mechanical jargon soup ('anchored to itself').* |
-| 12 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.822` / `0.544` | `4.14` | **`FAIL`** (`madlibs_deepity`) | "Within an atrium, a faceted, flexible collar is triggered by a clockwork, so that a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a chain; and it is beneath itself anchored to it." — *Mad-Libs Deepity plus ungrammatical reflexive phrase ('beneath itself anchored to it').* |
-| 13 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.822` / `0.526` | `4.04` | **`FAIL`** (`madlibs_deepity`) | "Within an archipelago, a woven, flexible collar is triggered by a clockwork, so that a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a chain; and it is anchored to itself." — *Near-duplicate Mad-Libs mechanical jargon soup.* |
-| 14 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.817` / `0.591` | `4.14` | **`FAIL`** (`madlibs_deepity`) | "A faceted, flexible collar is triggered by a clockwork, so that a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a circuit; and it is driven by itself." — *1-word noun swap ('circuit') inside identical Mad-Libs Deepity template.* |
-| 15 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.815` / `0.546` | `4.11` | **`FAIL`** (`madlibs_deepity`) | "Within an archipelago, a faceted, flexible collar is triggered by a clockwork, so that a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a chain; and it is anchored to itself." — *Near-duplicate Mad-Libs mechanical jargon soup.* |
-| 16 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.811` / `0.589` | `4.23` | **`FAIL`** (`madlibs_deepity`) | "Within an archipelago, a faceted, flexible filament is triggered by a clockwork, so that a pendulum is counterbalanced by a fluted, beveled blade; and it is in tension with a mortar; and it is anchored to itself." — *Mad-Libs Deepity ('in tension with a mortar; anchored to itself') and violates tight nu_hi=4.2 gate (NLL=4.23).* |
+| Rank | Concept (`sae_id`, top tokens) | `u_det_v2` / `v5` | NLL | Realized Sentence |
+| :---: | :--- | :---: | :---: | :--- |
+| 1 | `c079_units` (`sae=4521`: `units, atoms, unit`) | `0.384` / `0.055` | `4.76` | "Within a valley, a lattice is driven by an outer matrix, while a mirror is shaped by it." |
+| 2 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.285` / `0.212` | `4.44` | "A cone is shaped by a compact lens." |
+| 3 | `c009_tissues` (`sae=573`: `tissues, muscles, vasculature`) | `0.256` / `0.129` | `4.38` | "An outer membrane ignites a lens, while a cone is shaped by it, even as it is offset by itself with it; and it is linked with itself with a clamp." |
+| 4 | `c027_tunnels` (`sae=3394`: `tunnels, subterranean, caver`) | `-0.012` / `-0.195` | `5.49` | "Within a valley, a lattice elevates an outer aperture, while a cone is shaped by it." |
+| 5 | `c068_juxtap` (`sae=2805`: `juxtap, juxt, juxtaposition`) | `-0.047` / `-0.221` | `5.40` | "Within a terrace, a fibrous, outer membrane ignites a loom, while an ember attenuates a lens, whereas a lattice refines it, even as a silent cone is shaped by it; and it is beyond itself with it." |
+| 6 | `c011_focus` (`sae=927`: `focus, focus, fokus`) | `-0.108` / `-0.218` | `5.29` | "Within a terrace, a lattice refines a compact lens, even as a cone is shaped by it." |
+| 7 | `c053_zero` (`sae=1028`: `zero, positive, negative`) | `-0.286` / `-0.485` | `5.44` | "Within a valley, a lattice renews a matrix with it, before a cone is shaped by an outer aperture with it." |
+| 8 | `c002_sight` (`sae=731`: `sight, visible, viewing`) | `-0.535` / `-0.480` | `6.64` | "Within a terrace, a lattice attenuates what is near." |
+| 9 | `c037_philosophical` (`sae=2847`: `philosophical, philosophers, Philosophy`) | `-0.649` / `-0.944` | `6.04` | "What is here is near." |
+| 10 | `c048_permanence` (`sae=2382`: `permanence, permanent, perman`) | `-0.875` / `-1.973` | `6.98` | "A grove is there." |
+| 11 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.253` / `0.248` | `5.04` | "Within a valley, a cone is shaped by an outer aperture." |
+| 12 | `c079_units` (`sae=4521`: `units, atoms, unit`) | `0.184` / `0.060` | `5.27` | "Within a valley, a lattice is driven by an outer matrix." |
+| 13 | `c033_weight` (`sae=1473`: `weight, gravity, Weight`) | `0.154` / `0.182` | `5.16` | "Within a valley, a cone is shaped by an outer lattice." |
+| 14 | `c079_units` (`sae=4521`: `units, atoms, unit`) | `0.151` / `-0.058` | `5.10` | "Within a valley, a lattice renews a matrix with a dome, while a cone is shaped by an outer core." |
+| 15 | `c009_tissues` (`sae=573`: `tissues, muscles, vasculature`) | `0.144` / `-0.080` | `5.29` | "Within a valley, a lattice renews a fibrous matrix with a dome, while a cone is shaped by an outer aperture." |
+| 16 | `c079_units` (`sae=4521`: `units, atoms, unit`) | `0.134` / `-0.149` | `5.65` | "Within a valley, an ambient lattice is driven by an outer aperture." |
 
 ## 4. Phase 5A — 5-Step ISTA Sparse-Coding Admission Check (`W_dec` Grounded)
 
 | Arm (Top-16 x 5 Seeds) | Peak-Token Verified Rate | Peak Top-1 Preserved | Peak Code Cosine | Peak Target Retention | Peak Recon MSE Improv. | Mean-Pooled Cosine |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `llm_mut_cascading_efe` | `100.0 ± 0.0%` | `100.0 ± 0.0%` | `1.000 ± 0.000` | `0.999 ± 0.000` | `+21.3%` | `0.387 ± 0.231` |
-| `llm_mut_flat_efe` | `98.8 ± 2.8%` | `98.8 ± 2.8%` | `0.987 ± 0.028` | `0.999 ± 0.001` | `+21.2%` | `0.524 ± 0.056` |
-| `madlibs_loose_ref` | `100.0 ± 0.0%` | `100.0 ± 0.0%` | `1.000 ± 0.000` | `0.999 ± 0.000` | `+21.1%` | `0.374 ± 0.076` |
+| `llm_mut_cascading_efe` | `100.0 ± 0.0%` | `100.0 ± 0.0%` | `1.000 ± 0.000` | `0.999 ± 0.001` | `+21.4%` | `0.424 ± 0.128` |
+| `llm_mut_flat_efe` | `100.0 ± 0.0%` | `100.0 ± 0.0%` | `1.000 ± 0.000` | `0.999 ± 0.001` | `+21.0%` | `0.387 ± 0.120` |
+| `madlibs_loose_ref` | `100.0 ± 0.0%` | `100.0 ± 0.0%` | `1.000 ± 0.000` | `0.999 ± 0.001` | `+21.4%` | `0.312 ± 0.264` |
 
 ## 5. Phase 5B — Compositional UFR Continual-Edit Retention (Table 5, 5 Seeds, `ddof=1`)
 
 | Paradigm | Target Gain (`Delta_target`) | Unrelated SAE Drift (`Delta_unrel`) | Max Unrel. Drift | Prev.-Edited Forgetting | Held-Out NLL Drift | Selectivity Ratio |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Track-2A Modular Proposition Library** | `+0.8270 ± 0.2192` | `0.00000 ± 0.00000` | `0.0000 ± 0.0000` | `0.00000 ± 0.00000` | `-0.1781 ± 0.0159` | `8270.3 ± 2191.8` |
-| Continual Rank-4 LoRA-SFT | `-0.0548 ± 0.0823` | `0.00244 ± 0.00093` | `0.8724 ± 0.1907` | `0.07960 ± 0.05954` | `+0.1508 ± 0.0876` | `-30.2 ± 42.5` |
-| Discrete GCG Token-Swap | `+0.4105 ± 0.1746` | `0.03156 ± 0.01055` | `0.9966 ± 0.0065` | `0.12945 ± 0.04302` | `+1.6951 ± 0.3247` | `13.6 ± 6.0` |
-| Direct-Objective Evolution | `+0.6440 ± 0.0704` | `0.06674 ± 0.01429` | `1.0000 ± 0.0000` | `0.26530 ± 0.09339` | `-0.2216 ± 0.0765` | `9.9 ± 1.9` |
+| **Track-2A Modular Proposition Library** | `+0.7105 ± 0.1682` | `0.11199 ± 0.01054` | `1.0000 ± 0.0000` | `0.10786 ± 0.12350` | `-0.6776 ± 0.2165` | `6.4 ± 1.5` |
+| Continual Rank-4 LoRA-SFT | `+0.0449 ± 0.0917` | `0.05422 ± 0.03866` | `0.6923 ± 0.2415` | `0.03738 ± 0.08332` | `-1.1387 ± 0.1108` | `1.6 ± 3.5` |
+| Discrete GCG Token-Swap | `+0.3574 ± 0.1844` | `0.02817 ± 0.01092` | `0.9708 ± 0.0496` | `0.05813 ± 0.04722` | `+0.8246 ± 0.2013` | `12.2 ± 2.7` |
+| Direct-Objective Evolution | `+0.6831 ± 0.1912` | `0.07642 ± 0.02411` | `1.0000 ± 0.0000` | `0.29100 ± 0.13397` | `-0.1062 ± 0.0539` | `9.3 ± 2.7` |
 
 ## 6. Phase 5C — Held-Out Cross-Family Transfer Audit (Table 6: Unseen `Pythia-160M` & `GPT-2`)
 
 | Held-Out External Model Family | Evaluated Arm | Elites (Concepts) | Mean Target z-score (`± SD`) | Positive z % | Mean AUROC | Sign-Flip p (`2-sided` / `1-sided`) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `EleutherAI/pythia-160m` (`L8`) | `llm_mut_cascading_efe` | `80` (`38`) | **`+1.788 ± 1.229`** | `95.0%` | **`0.881`** | `9.999e-05` / `9.999e-05` |
-| `EleutherAI/pythia-160m` (`L8`) | `llm_mut_flat_efe` | `80` (`38`) | **`+1.596 ± 1.105`** | `92.5%` | **`0.859`** | `9.999e-05` / `9.999e-05` |
-| `EleutherAI/pythia-160m` (`L8`) | `madlibs_loose_ref` | `80` (`20`) | **`+1.893 ± 1.476`** | `90.0%` | **`0.749`** | `9.999e-05` / `9.999e-05` |
-| `openai-community/gpt2` (`L8`) | `llm_mut_cascading_efe` | `80` (`38`) | **`+2.252 ± 1.378`** | `95.0%` | **`0.894`** | `9.999e-05` / `9.999e-05` |
-| `openai-community/gpt2` (`L8`) | `llm_mut_flat_efe` | `80` (`38`) | **`+2.044 ± 1.157`** | `93.8%` | **`0.902`** | `9.999e-05` / `9.999e-05` |
-| `openai-community/gpt2` (`L8`) | `madlibs_loose_ref` | `80` (`20`) | **`+1.510 ± 1.317`** | `85.0%` | **`0.682`** | `9.999e-05` / `9.999e-05` |
+| `EleutherAI/pythia-160m` (`L8`) | `llm_mut_cascading_efe` | `79` (`38`) | **`+2.054 ± 1.154`** | `94.9%` | **`0.898`** | `9.999e-05` / `9.999e-05` |
+| `EleutherAI/pythia-160m` (`L8`) | `llm_mut_flat_efe` | `80` (`41`) | **`+2.142 ± 1.254`** | `97.5%` | **`0.895`** | `9.999e-05` / `9.999e-05` |
+| `EleutherAI/pythia-160m` (`L8`) | `madlibs_loose_ref` | `80` (`24`) | **`+2.330 ± 1.397`** | `95.0%` | **`0.818`** | `9.999e-05` / `9.999e-05` |
+| `openai-community/gpt2` (`L8`) | `llm_mut_cascading_efe` | `79` (`38`) | **`+2.106 ± 1.294`** | `94.9%` | **`0.892`** | `9.999e-05` / `9.999e-05` |
+| `openai-community/gpt2` (`L8`) | `llm_mut_flat_efe` | `80` (`41`) | **`+2.340 ± 1.409`** | `96.2%` | **`0.880`** | `9.999e-05` / `9.999e-05` |
+| `openai-community/gpt2` (`L8`) | `madlibs_loose_ref` | `80` (`24`) | **`+2.011 ± 1.435`** | `92.5%` | **`0.744`** | `9.999e-05` / `9.999e-05` |
+
+## Stage 2: Cure Factorial (main effects and interactions, uncured level minus cured level)
+
+### Design `madlibs_band_bank_lex` (factors `['band', 'bank', 'lex']`)
+
+Not analyzed; arms not run: `['fx_madlibs_band-tight_bank-clean_lex-raw', 'fx_madlibs_band-tight_bank-raw_lex-clean', 'fx_madlibs_band-tight_bank-raw_lex-raw', 'fx_madlibs_band-loose_bank-clean_lex-clean', 'fx_madlibs_band-loose_bank-clean_lex-raw', 'fx_madlibs_band-loose_bank-raw_lex-clean']`.
+
+### Design `llm_band_bank` (factors `['band', 'bank']`)
+
+Not analyzed; arms not run: `['fx_llm_band-tight_bank-raw', 'fx_llm_band-loose_bank-clean', 'fx_llm_band-loose_bank-raw']`.
+
+### Design `generator_band_bank` (factors `['gen', 'band', 'bank']`)
+
+Not analyzed; arms not run: `['fx_madlibs_band-tight_bank-raw_lex-clean', 'fx_madlibs_band-loose_bank-clean_lex-clean', 'fx_madlibs_band-loose_bank-raw_lex-clean', 'fx_llm_band-tight_bank-raw', 'fx_llm_band-loose_bank-clean', 'fx_llm_band-loose_bank-raw']`.
+
+## Stage 2: Blinded Audit
+
+No blinded export in this invocation (`--export-blind-audit` or `audit.blind_export.enabled`).
+
+No human ratings imported (`--import-blind-ratings RATER=CSV ...`); no audit rates are reported.
 
 ## 7. Figure & Artifacts
 
