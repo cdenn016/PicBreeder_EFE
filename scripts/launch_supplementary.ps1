@@ -2,7 +2,8 @@
 .SYNOPSIS
     Campaigns after the main re-run of 2026-12-10: first Paper 4 at the registered five seeds, then the
     supplementary campaign (ten-seed Paper 1 steps, the two Paper 1 stage 2 controls, the restored
-    Paper 1 items and Paper 2 Phase 1).
+    Paper 1 items, Paper 2 Phase 1, and the pre-registered factored-representation factorial
+    p1x_factorial_ufr, which waits for p1_ufr_forgetting, p1_kumar and the main campaign's hero run).
 
 .DESCRIPTION
     Requirements: docs/stage2-decisions_2026-12-09.md, addenda of 2026-12-10. Documentation:
@@ -55,7 +56,8 @@ $P4ConsoleLog = Join-Path $P4LogDir "console.log"
 $Steps = @(
     "p1_ablations", "p1_phase10_ablation", "p1_cascading", "p1_semantic_emergence", "p1_phase5",
     "p1_ufr_forgetting", "p1_kumar", "p1_weight_space", "p1_rff_vs_exact_gp",
-    "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched", "p1_sanity_checks", "p2_phase1"
+    "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched", "p1_sanity_checks", "p2_phase1",
+    "p1x_factorial_ufr"
 )
 $Common = @(
     "scripts/run_all_reruns.py", "--state-file", $StateFile, "--seed-preset", "dev5_plus_fresh5",

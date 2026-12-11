@@ -32,7 +32,8 @@ Guarantees:
   reruns from scratch. With ``--resume-interrupted`` the retry passes the script's own ``--resume``
   for the scripts whose resume is checked against a fingerprint that includes the git commit
   (Paper 1 ``run_phase5_experiments.py`` and ``run_selector_ablated_ufr.py``, Paper 3 Suite A and
-  Suite B on both models); all other scripts always rerun from scratch.
+  Suite B on both models, and the factorial ``run_factorial_ufr.py``); all other scripts always
+  rerun from scratch.
 * **Persistence.** ``--output-root DIR`` keeps ``outputs/`` and ``llm_efe_picbreeder/outputs/``
   mirrored in ``DIR`` (Google Drive on Colab): restored into the checkout at start, mirrored after
   every step and every ``--sync-every-min`` minutes while a step runs. The scripts keep writing to
@@ -89,6 +90,16 @@ EXIT_STEP_FAILED = 1
 EXIT_PROVENANCE = 3
 EXIT_INTERRUPTED = 130
 POLL_S = 0.5  # how often the scheduler polls its running steps
+# Wall-time estimate of p1x_factorial_ufr under Amendment 1 (2,000-generation fixed-target NEAT), from
+# single-process measurements at 4 threads on the seed-256 hero (18 hidden nodes, 59 edges): see the note.
+FACTORIAL_ESTIMATE_H = 5.0
+FACTORIAL_ESTIMATE_UPPER_H = 7.0
+FACTORIAL_ESTIMATE_NOTE = (
+    "estimate: 369 s per 6,000-step SGD fit measured, 136 s per 2,000-generation growth NEAT run (10 s measured per "
+    "150 generations, scaled), 267 s per growth-off NEAT run, 130 s per open-ended run and 10 s per metric "
+    "evaluation from the smoke run; 120 SGD fits, 120 NEAT runs, 10 open-ended runs and 100 metric evaluations make "
+    "20.0 worker-hours, 5.0 h on 4 workers; the upper bound allows 40% for contention and larger heroes"
+)
 
 P1 = "scripts"
 LLM = "llm_efe_picbreeder/scripts"
@@ -122,7 +133,9 @@ class Step:
     refuses a ten-seed preset, as does any step with ``ten_seed_refusal`` set (the message says why).
     ``estimate_10seed_h`` is the ten-seed wall-time estimate shown in the plan. ``needs_10seed``, when
     set, replaces ``needs`` in a Paper 1 ten-seed run (:func:`step_needs`), for a step whose ten-seed run
-    reads other steps' ten-seed outputs.
+    reads other steps' ten-seed outputs. ``required_seed_preset``, when set, is the only seed preset the
+    step can run under: :func:`select_steps` leaves it out under any other preset unless ``--only`` names
+    it, and :func:`build_command` then refuses it with a message.
     """
 
     id: str
@@ -151,6 +164,7 @@ class Step:
     ten_seed_refusal: str | None = None
     estimate_10seed_h: float | None = None
     needs_10seed: tuple[str, ...] | None = None
+    required_seed_preset: str | None = None
 
 
 def default_steps() -> list[Step]:
@@ -294,6 +308,20 @@ def default_steps() -> list[Step]:
              script=f"{P1}/run_exaptation_bursts.py", args=("--budget-matched-controls",), needs=("p1_branching_2000",),
              outputs=("outputs/phase11_exaptation/budget_matched",), seed_mode="preset", control_only=True,
              notes="cost not measured; possibly thousands of generations", **p1),
+        Step("p1x_factorial_ufr", "p1", "Factored-representation ingredient factorial (pre-registration 2026-12-11)",
+             f"{P1}/run_factorial_ufr.py",
+             ("--targets-runs-dir", "outputs/ufr_forgetting_10seed/runs", "--hero42-run-dir", "outputs/hero_run",
+              "--seed-preset", "dev5_plus_fresh5", "--output-dir", "outputs/factorial_ufr",
+              "--pilot-json", "outputs/factorial_ufr_pilot/pilot.json",
+              "--workers", "4", "--threads-per-worker", "4"),
+             needs=("p1_hero_run", "p1_ufr_forgetting", "p1_kumar"), outputs=("outputs/factorial_ufr",),
+             estimate_h=FACTORIAL_ESTIMATE_H, estimate_upper_h=FACTORIAL_ESTIMATE_UPPER_H, resume_args=("--resume",),
+             required_seed_preset="dev5_plus_fresh5",
+             notes="targets are the ten-seed heroes of outputs/ufr_forgetting_10seed (docs/prereg-factored-"
+                   "representation-factorial_2026-12-11.md); H4 reads kumar_alignment_10seed, kumar_alignment and "
+                   "phase12_object_ufr when present; the fit-only pilot (Amendment 1) must have been run into "
+                   "outputs/factorial_ufr_pilot with verdict use_bar, or the script refuses; 4 worker processes x 4 "
+                   "threads; " + FACTORIAL_ESTIMATE_NOTE),
         # Paper 2 (CPU-only).
         Step("p2_phase1", "p2", "Track 1 (Table 1)", f"{LLM}/run_phase1_track1_ufr.py", ("--force-extract",),
              outputs=(f"{LLM_OUT}/phase1_track1",), estimate_h=0.65, seed_mode="config10",
@@ -383,6 +411,7 @@ KNOWN_THREAD_PINS: dict[str, int] = {
     "p1_kumar": 12,  # 6 worker processes x 2 threads on CPU
     "p1_object_ufr": 4,  # 4 threads split over its workers
     "p1c_selector_ablated_ufr": 4,  # --num-threads default 4
+    "p1x_factorial_ufr": 16,  # --workers 4 x --threads-per-worker 4
     # LLM scripts: YAML experiment.num_threads (6).
     "p2_phase1": 6, "p2_phase2": 6, "p2_phase3": 6, "p2_phase3b": 6, "p2_phase5b": 6, "p2_phase6": 6, "p2_phase7": 6,
     "p3_suite_a_gemma3": 6, "p3_suite_b_gemma3": 6, "p3_suite_a_gemma2": 6, "p3_suite_b_gemma2": 6,
@@ -443,8 +472,13 @@ def select_steps(
     only: Iterable[str] | None = None,
     skip: Iterable[str] | None = None,
     with_controls: bool = False,
+    seed_preset: str = "registered",
 ) -> list[Step]:
-    """Filter the step list, keeping manifest order."""
+    """Filter the step list, keeping manifest order.
+
+    A step with ``required_seed_preset`` other than ``seed_preset`` is kept only when ``--only`` names it
+    (and :func:`build_command` then refuses the campaign with the reason).
+    """
     known = {s.id for s in steps}
     for name, ids in (("--only", only), ("--skip", skip)):
         unknown = sorted(set(ids or ()) - known)
@@ -456,6 +490,8 @@ def select_steps(
     out: list[Step] = []
     for s in steps:
         if s.control_only and not with_controls and not (only_set and s.id in only_set):
+            continue
+        if s.required_seed_preset and s.required_seed_preset != seed_preset and not (only_set and s.id in only_set):
             continue
         if paper_set is not None and s.paper not in paper_set:
             continue
@@ -532,6 +568,9 @@ def build_command(step: Step, cfg: RunConfig, *, resume: bool = False) -> list[s
     if step.raw_command is not None:
         return list(step.raw_command)
     assert step.script is not None, step.id
+    if step.required_seed_preset and cfg.seed_preset != step.required_seed_preset:
+        raise ValueError(f"{step.id}: runs only under --seed-preset {step.required_seed_preset}, not "
+                         f"{cfg.seed_preset!r}: {step.notes}")
     args = list(step.args)
     preset = cfg.seed_preset
     ten_suffix = p1_ten_seed_suffix(step, cfg)
@@ -1191,7 +1230,8 @@ def run(
     cfg = RunConfig(device=device, threads=args.threads, seed_preset=args.seed_preset, with_controls=args.with_controls,
                     extra_args=_parse_extra(args.extra_args), deterministic_warn_only=args.deterministic_warn_only)
     try:
-        selected = select_steps(all_steps, papers=args.papers, only=args.only, skip=args.skip, with_controls=args.with_controls)
+        selected = select_steps(all_steps, papers=args.papers, only=args.only, skip=args.skip,
+                                with_controls=args.with_controls, seed_preset=args.seed_preset)
         for s in selected:
             build_command(s, cfg)  # raises early on impossible seed-preset combinations
     except ValueError as exc:
