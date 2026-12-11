@@ -1,8 +1,8 @@
 # Paper 4 Phase 0 Pre-Flight Verification Report
 
-**Timestamp (UTC):** `2026-12-11T00:35:16Z`  
+**Timestamp (UTC):** `2026-12-09T05:34:52Z`  
 **Overall Verdict:** **`GO`**  
-**Total Wall Time:** `21.3 s` (`0` uncached downloads, `local_files_only=True`)
+**Total Wall Time:** `19.9 s` (`0` uncached downloads, `local_files_only=True`)
 
 ## 1. Go / No-Go Pre-Flight Gate Table (Both Frozen LLMs)
 
@@ -13,9 +13,7 @@
 | Single-Layer BF16 Tail Parity (`max|Delta|`) | `0.000e+00` | `0.000e+00` | `0.000e+00` | `PASS` |
 | Multi-Layer Piecewise Parity (`L13->L17->L22`) | `0.000e+00` | `N/A (L20 single-layer)` | `0.000e+00` | `PASS` |
 | Token-Decay 4-Token Target Parity (`s0=3, lam=0.5`) | `0.000e+00` (`||dh||=95.0`) | `0.000e+00` (`||dh||=4.5`) | `0.000e+00` | `PASS` |
-| Conditional Dormancy on Off-Topic WikiText-2 (calibrated taus, no forcing; Theorem 3 part 3): edit on inactive tokens, KL max on trigger-free passages | `edit=0.0e+00`, `KL=0.0e+00` (8/8 passages) | `edit=0.0e+00`, `KL=0.0e+00` (7/8 passages) | `0` bitwise | `PASS` |
-| Off-Topic False Triggers (reported, not gated): active/content tokens, gate max, mean KL, exact-zero passages | `active=0/224`, `gate=0.0e+00`, `KL=0.000e+00`, `100.0%` | `active=2/222`, `gate=1.7e-01`, `KL=3.709e-05`, `87.5%` | registered benchmark tolerances 0.005 / 0.01 nats (random graft here) | `REPORT` |
-| Multi-Layer Benchmark Eval Path (`forward_tail_safe(layer_grafts=...)`, forced consensus) | `0.000e+00` | `N/A` | `0.000e+00` | `PASS` |
+| Dormant Off-Topic WikiText-2 KL (Outside Cone) | `0.000e+00` (`100.0%` zero) | `0.000e+00` (`100.0%` zero) | `0.000e+00` | `PASS` |
 | Natural Calibrated Hybrid WikiText-2 KL | `0.00000` (`100.0%` zero) | `0.00004` (`87.5%` zero) | `<= 0.01` | `PASS` |
 | SHA-256 Zero-Leakage (A + C1 + C2 + C3 + Para + NM + WT2) | `0` overlaps (`Salesforce/wikitext:wikitext-2-raw-v1 (strict train vs val+test)`) | Shared across both models | `0` overlaps | `PASS` |
 
@@ -57,4 +55,4 @@ Evaluated on identical 6-task `C1` layer-20 activations comparing `chanind 32k M
 ## 4. SafeTailEvaluator Guard Summary
 
 - `Gemma-3-1B`: `5` calls, `0` anomalies triggered, `0` FP32 fallbacks.
-- `Gemma-2-2B`: `4` calls, `0` anomalies triggered, `0` FP32 fallbacks.
+- `Gemma-2-2B`: `5` calls, `0` anomalies triggered, `0` FP32 fallbacks.

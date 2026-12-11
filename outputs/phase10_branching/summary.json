@@ -1,0 +1,681 @@
+{
+  "output_dir": "outputs\\phase10_branching",
+  "generations": 120,
+  "pop_size": 48,
+  "num_parents": 12,
+  "render_size": 112,
+  "color_mode": "hsv",
+  "seed": 42,
+  "lambda_prag": 1.0,
+  "tau": 20.0,
+  "gamma_amb": 50.0,
+  "num_concrete_concepts": 64,
+  "num_abstract_controls": 10,
+  "branch_interval": 5,
+  "branch_inject_count": 3,
+  "total_wall_time_s": 153.25269359999947,
+  "winner_stats": {
+    "total_winners": 1440,
+    "mean_eot_margin": -0.012521632145055465,
+    "median_eot_margin": -0.011757686734199524,
+    "max_eot_margin": 0.03327415883541107,
+    "positive_margin_frac": 0.18888888888888888,
+    "mean_u_eot": -0.009823012829147298,
+    "mean_u_var": 2.3757912086260708e-07
+  },
+  "diversity_stats": {
+    "final_dino_erank": 98.15499898924922,
+    "final_dino_koleo": -0.5193219184875488,
+    "final_clip_erank": 56.87098677891867,
+    "final_clip_koleo": -1.5034369230270386,
+    "mean_late_revisit_rate": 0.0015151515603065492
+  },
+  "complexity_stats": {
+    "final_mean_nodes": 12.270833333333334,
+    "final_max_nodes": 14,
+    "final_mean_conns": 18.854166666666668,
+    "final_max_conns": 22,
+    "final_mean_depth": 3.7708333333333335,
+    "final_active_species": 3
+  },
+  "archive_summary": {
+    "margin_threshold": 0.0,
+    "num_niches": 30,
+    "total_niche_elites": 79,
+    "frontier_size": 64,
+    "total_insertions": 1806,
+    "total_branches": 69,
+    "discovered_concepts": [
+      "moon",
+      "sword",
+      "frog",
+      "eye",
+      "shield",
+      "human face",
+      "robot face",
+      "cactus",
+      "rabbit",
+      "bee",
+      "seashell",
+      "guitar",
+      "alien face",
+      "whale",
+      "sun",
+      "bat",
+      "heart",
+      "leaf",
+      "crown",
+      "tree",
+      "bell",
+      "apple",
+      "bird",
+      "lion face",
+      "vase",
+      "strawberry",
+      "ghost",
+      "pumpkin",
+      "cat face",
+      "cup"
+    ],
+    "niches": {
+      "moon": {
+        "count": 3,
+        "top_eot_margin": 0.03660326451063156,
+        "top_u_eot": 0.002125235041603446,
+        "top_gen": 119,
+        "discovery_gen": 10,
+        "branch_count": 3,
+        "top_nodes": 13,
+        "top_conns": 19
+      },
+      "sword": {
+        "count": 3,
+        "top_eot_margin": 0.03347620368003845,
+        "top_u_eot": 0.007300152909010649,
+        "top_gen": 48,
+        "discovery_gen": 13,
+        "branch_count": 2,
+        "top_nodes": 13,
+        "top_conns": 18
+      },
+      "frog": {
+        "count": 3,
+        "top_eot_margin": 0.03231041878461838,
+        "top_u_eot": 0.020754192024469376,
+        "top_gen": 23,
+        "discovery_gen": 22,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 21
+      },
+      "eye": {
+        "count": 3,
+        "top_eot_margin": 0.027974843978881836,
+        "top_u_eot": 0.013505872339010239,
+        "top_gen": 71,
+        "discovery_gen": 3,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 20
+      },
+      "shield": {
+        "count": 3,
+        "top_eot_margin": 0.0275682732462883,
+        "top_u_eot": 0.008128369227051735,
+        "top_gen": 69,
+        "discovery_gen": 19,
+        "branch_count": 2,
+        "top_nodes": 13,
+        "top_conns": 18
+      },
+      "human face": {
+        "count": 3,
+        "top_eot_margin": 0.024823389947414398,
+        "top_u_eot": 0.017319953069090843,
+        "top_gen": 48,
+        "discovery_gen": 7,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 20
+      },
+      "robot face": {
+        "count": 3,
+        "top_eot_margin": 0.024549327790737152,
+        "top_u_eot": 0.008796903304755688,
+        "top_gen": 106,
+        "discovery_gen": 9,
+        "branch_count": 2,
+        "top_nodes": 13,
+        "top_conns": 24
+      },
+      "cactus": {
+        "count": 3,
+        "top_eot_margin": 0.021501094102859497,
+        "top_u_eot": 0.010489868931472301,
+        "top_gen": 51,
+        "discovery_gen": 50,
+        "branch_count": 2,
+        "top_nodes": 13,
+        "top_conns": 18
+      },
+      "rabbit": {
+        "count": 1,
+        "top_eot_margin": 0.021303460001945496,
+        "top_u_eot": 0.012908675707876682,
+        "top_gen": 19,
+        "discovery_gen": 19,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 20
+      },
+      "bee": {
+        "count": 3,
+        "top_eot_margin": 0.019378557801246643,
+        "top_u_eot": -0.006993468850851059,
+        "top_gen": 47,
+        "discovery_gen": 22,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 19
+      },
+      "seashell": {
+        "count": 3,
+        "top_eot_margin": 0.018790408968925476,
+        "top_u_eot": -0.010631855577230453,
+        "top_gen": 72,
+        "discovery_gen": 66,
+        "branch_count": 2,
+        "top_nodes": 13,
+        "top_conns": 19
+      },
+      "guitar": {
+        "count": 3,
+        "top_eot_margin": 0.017981305718421936,
+        "top_u_eot": -0.00036506520700640976,
+        "top_gen": 115,
+        "discovery_gen": 19,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 15
+      },
+      "alien face": {
+        "count": 3,
+        "top_eot_margin": 0.01701262593269348,
+        "top_u_eot": 0.004082225728780031,
+        "top_gen": 36,
+        "discovery_gen": 36,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 17
+      },
+      "whale": {
+        "count": 3,
+        "top_eot_margin": 0.016980379819869995,
+        "top_u_eot": 0.009346753358840942,
+        "top_gen": 28,
+        "discovery_gen": 28,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 18
+      },
+      "sun": {
+        "count": 2,
+        "top_eot_margin": 0.014713652431964874,
+        "top_u_eot": 0.003912905231118202,
+        "top_gen": 68,
+        "discovery_gen": 68,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 17
+      },
+      "bat": {
+        "count": 3,
+        "top_eot_margin": 0.014280319213867188,
+        "top_u_eot": 0.010068008676171303,
+        "top_gen": 31,
+        "discovery_gen": 31,
+        "branch_count": 3,
+        "top_nodes": 12,
+        "top_conns": 18
+      },
+      "heart": {
+        "count": 3,
+        "top_eot_margin": 0.013833343982696533,
+        "top_u_eot": 0.007057725451886654,
+        "top_gen": 21,
+        "discovery_gen": 21,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 20
+      },
+      "leaf": {
+        "count": 3,
+        "top_eot_margin": 0.00951530784368515,
+        "top_u_eot": 0.006755607668310404,
+        "top_gen": 16,
+        "discovery_gen": 16,
+        "branch_count": 3,
+        "top_nodes": 11,
+        "top_conns": 16
+      },
+      "crown": {
+        "count": 2,
+        "top_eot_margin": 0.00873042643070221,
+        "top_u_eot": -0.0017822093795984983,
+        "top_gen": 99,
+        "discovery_gen": 99,
+        "branch_count": 2,
+        "top_nodes": 14,
+        "top_conns": 23
+      },
+      "tree": {
+        "count": 3,
+        "top_eot_margin": 0.008082516491413116,
+        "top_u_eot": 0.00422556372359395,
+        "top_gen": 61,
+        "discovery_gen": 19,
+        "branch_count": 3,
+        "top_nodes": 12,
+        "top_conns": 16
+      },
+      "bell": {
+        "count": 3,
+        "top_eot_margin": 0.005959711968898773,
+        "top_u_eot": 0.005948859266936779,
+        "top_gen": 28,
+        "discovery_gen": 28,
+        "branch_count": 3,
+        "top_nodes": 12,
+        "top_conns": 15
+      },
+      "apple": {
+        "count": 3,
+        "top_eot_margin": 0.004614591598510742,
+        "top_u_eot": 0.003061872674152255,
+        "top_gen": 61,
+        "discovery_gen": 61,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 19
+      },
+      "bird": {
+        "count": 3,
+        "top_eot_margin": 0.0037551820278167725,
+        "top_u_eot": 0.008233125321567059,
+        "top_gen": 65,
+        "discovery_gen": 23,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 18
+      },
+      "lion face": {
+        "count": 2,
+        "top_eot_margin": 0.003026902675628662,
+        "top_u_eot": 0.0034272701013833284,
+        "top_gen": 26,
+        "discovery_gen": 26,
+        "branch_count": 3,
+        "top_nodes": 12,
+        "top_conns": 19
+      },
+      "vase": {
+        "count": 2,
+        "top_eot_margin": 0.002953052520751953,
+        "top_u_eot": -0.010081703774631023,
+        "top_gen": 41,
+        "discovery_gen": 41,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 19
+      },
+      "strawberry": {
+        "count": 2,
+        "top_eot_margin": 0.0027749836444854736,
+        "top_u_eot": 0.006454238202422857,
+        "top_gen": 78,
+        "discovery_gen": 78,
+        "branch_count": 3,
+        "top_nodes": 16,
+        "top_conns": 33
+      },
+      "ghost": {
+        "count": 2,
+        "top_eot_margin": 0.0026844143867492676,
+        "top_u_eot": 0.006634114775806665,
+        "top_gen": 59,
+        "discovery_gen": 59,
+        "branch_count": 2,
+        "top_nodes": 16,
+        "top_conns": 25
+      },
+      "pumpkin": {
+        "count": 3,
+        "top_eot_margin": 0.0017331838607788086,
+        "top_u_eot": -0.0012471767840906978,
+        "top_gen": 103,
+        "discovery_gen": 103,
+        "branch_count": 2,
+        "top_nodes": 13,
+        "top_conns": 23
+      },
+      "cat face": {
+        "count": 2,
+        "top_eot_margin": 0.0012133345007896423,
+        "top_u_eot": 0.001902205403894186,
+        "top_gen": 24,
+        "discovery_gen": 24,
+        "branch_count": 2,
+        "top_nodes": 12,
+        "top_conns": 17
+      },
+      "cup": {
+        "count": 1,
+        "top_eot_margin": 0.0009981244802474976,
+        "top_u_eot": -0.015801992267370224,
+        "top_gen": 77,
+        "discovery_gen": 77,
+        "branch_count": 2,
+        "top_nodes": 15,
+        "top_conns": 26
+      }
+    }
+  },
+  "showcase_elites": [
+    {
+      "genome_id": 5756,
+      "parent_ids": [
+        5672,
+        5686
+      ],
+      "concept_label": "moon",
+      "eot_margin": 0.03660326451063156,
+      "u_eot": 0.002125235041603446,
+      "bald_score": 0.2941594123840332,
+      "generation": 119,
+      "source": "niche",
+      "num_nodes": 13,
+      "num_conns": 19,
+      "branch_uses": 0
+    },
+    {
+      "genome_id": 2312,
+      "parent_ids": [
+        2299
+      ],
+      "concept_label": "sword",
+      "eot_margin": 0.03347620368003845,
+      "u_eot": 0.007300152909010649,
+      "bald_score": 0.7111400961875916,
+      "generation": 48,
+      "source": "niche",
+      "num_nodes": 13,
+      "num_conns": 18,
+      "branch_uses": 1
+    },
+    {
+      "genome_id": 1131,
+      "parent_ids": [
+        1061
+      ],
+      "concept_label": "frog",
+      "eot_margin": 0.03231041878461838,
+      "u_eot": 0.020754192024469376,
+      "bald_score": 0.8654443025588989,
+      "generation": 23,
+      "source": "niche",
+      "num_nodes": 12,
+      "num_conns": 21,
+      "branch_uses": 2
+    },
+    {
+      "genome_id": 3435,
+      "parent_ids": [
+        2329
+      ],
+      "concept_label": "eye",
+      "eot_margin": 0.027974843978881836,
+      "u_eot": 0.013505872339010239,
+      "bald_score": 0.34644627571105957,
+      "generation": 71,
+      "source": "niche",
+      "num_nodes": 12,
+      "num_conns": 20,
+      "branch_uses": 0
+    },
+    {
+      "genome_id": 3333,
+      "parent_ids": [
+        3306
+      ],
+      "concept_label": "shield",
+      "eot_margin": 0.0275682732462883,
+      "u_eot": 0.008128369227051735,
+      "bald_score": 0.4947485327720642,
+      "generation": 69,
+      "source": "niche",
+      "num_nodes": 13,
+      "num_conns": 18,
+      "branch_uses": 1
+    },
+    {
+      "genome_id": 2329,
+      "parent_ids": [
+        2284
+      ],
+      "concept_label": "human face",
+      "eot_margin": 0.024823389947414398,
+      "u_eot": 0.017319953069090843,
+      "bald_score": 0.6717970371246338,
+      "generation": 48,
+      "source": "niche",
+      "num_nodes": 12,
+      "num_conns": 20,
+      "branch_uses": 1
+    },
+    {
+      "genome_id": 5113,
+      "parent_ids": [
+        5048
+      ],
+      "concept_label": "robot face",
+      "eot_margin": 0.024549327790737152,
+      "u_eot": 0.008796903304755688,
+      "bald_score": 0.358735054731369,
+      "generation": 106,
+      "source": "niche",
+      "num_nodes": 13,
+      "num_conns": 24,
+      "branch_uses": 0
+    },
+    {
+      "genome_id": 2448,
+      "parent_ids": [
+        2408
+      ],
+      "concept_label": "cactus",
+      "eot_margin": 0.021501094102859497,
+      "u_eot": 0.010489868931472301,
+      "bald_score": 0.6498628258705139,
+      "generation": 51,
+      "source": "niche",
+      "num_nodes": 13,
+      "num_conns": 18,
+      "branch_uses": 1
+    },
+    {
+      "genome_id": 927,
+      "parent_ids": [
+        900
+      ],
+      "concept_label": "rabbit",
+      "eot_margin": 0.021303460001945496,
+      "u_eot": 0.012908675707876682,
+      "bald_score": 0.8204180002212524,
+      "generation": 19,
+      "source": "niche",
+      "num_nodes": 12,
+      "num_conns": 20,
+      "branch_uses": 2
+    },
+    {
+      "genome_id": 2262,
+      "parent_ids": [
+        2212
+      ],
+      "concept_label": "bee",
+      "eot_margin": 0.019378557801246643,
+      "u_eot": -0.006993468850851059,
+      "bald_score": 0.6049816012382507,
+      "generation": 47,
+      "source": "niche",
+      "num_nodes": 12,
+      "num_conns": 19,
+      "branch_uses": 0
+    },
+    {
+      "genome_id": 3498,
+      "parent_ids": [
+        3427
+      ],
+      "concept_label": "seashell",
+      "eot_margin": 0.018790408968925476,
+      "u_eot": -0.010631855577230453,
+      "bald_score": 0.4601718485355377,
+      "generation": 72,
+      "source": "niche",
+      "num_nodes": 13,
+      "num_conns": 19,
+      "branch_uses": 0
+    },
+    {
+      "genome_id": 5558,
+      "parent_ids": [
+        5519
+      ],
+      "concept_label": "guitar",
+      "eot_margin": 0.017981305718421936,
+      "u_eot": -0.00036506520700640976,
+      "bald_score": 0.33830663561820984,
+      "generation": 115,
+      "source": "niche",
+      "num_nodes": 12,
+      "num_conns": 15,
+      "branch_uses": 0
+    },
+    {
+      "genome_id": 1743,
+      "parent_ids": [
+        1718,
+        1684
+      ],
+      "concept_label": "alien face",
+      "eot_margin": 0.01701262593269348,
+      "u_eot": 0.004082225728780031,
+      "bald_score": 0.7194115519523621,
+      "generation": 36,
+      "source": "niche",
+      "num_nodes": 12,
+      "num_conns": 17,
+      "branch_uses": 1
+    },
+    {
+      "genome_id": 1371,
+      "parent_ids": [
+        1343
+      ],
+      "concept_label": "whale",
+      "eot_margin": 0.016980379819869995,
+      "u_eot": 0.009346753358840942,
+      "bald_score": 0.9077972769737244,
+      "generation": 28,
+      "source": "niche",
+      "num_nodes": 12,
+      "num_conns": 18,
+      "branch_uses": 2
+    },
+    {
+      "genome_id": 3306,
+      "parent_ids": [
+        3248,
+        3241
+      ],
+      "concept_label": "sun",
+      "eot_margin": 0.014713652431964874,
+      "u_eot": 0.003912905231118202,
+      "bald_score": 0.4961205720901489,
+      "generation": 68,
+      "source": "niche",
+      "num_nodes": 12,
+      "num_conns": 17,
+      "branch_uses": 2
+    },
+    {
+      "genome_id": 1503,
+      "parent_ids": [
+        1446,
+        1371
+      ],
+      "concept_label": "bat",
+      "eot_margin": 0.014280319213867188,
+      "u_eot": 0.010068008676171303,
+      "bald_score": 0.8195387125015259,
+      "generation": 31,
+      "source": "niche",
+      "num_nodes": 12,
+      "num_conns": 18,
+      "branch_uses": 3
+    }
+  ],
+  "showcase_path": "outputs\\phase10_branching\\branching_showcase_512.png",
+  "final_metrics": {
+    "gen": 119,
+    "wall_time_s": 150.67548439999882,
+    "gen_time_ms": 1246.523800000432,
+    "render_ms": 221.9291000001249,
+    "encode_ms": 886.7610000015702,
+    "observer_ms": 13.987300000735559,
+    "bald_mean": 0.3029835820198059,
+    "bald_max": 0.42029279470443726,
+    "score_mean": 3.476937706636818e-07,
+    "score_max": 3.127804756164551,
+    "epistemic_mean": 0.046045273542404175,
+    "aleatoric_mean": 0.054751500487327576,
+    "n_eff": 10.855079246268163,
+    "beta_used": 2.0,
+    "active_species": 3,
+    "mean_nodes": 12.270833333333334,
+    "max_nodes": 14,
+    "mean_conns": 18.854166666666668,
+    "max_conns": 22,
+    "mean_depth": 3.7708333333333335,
+    "max_depth": 5,
+    "effective_rank": 98.15499898924922,
+    "koleo_entropy": -0.5193219184875488,
+    "pairwise_cos_dist": 0.5605523342792063,
+    "clip_effective_rank": 56.87098677891867,
+    "clip_koleo_entropy": -1.5034369230270386,
+    "revisit_rate": 0.0,
+    "archive_size": 1440,
+    "winner_eot_margin_mean": -0.009292722679674625,
+    "winner_eot_margin_max": 0.008332252502441406,
+    "winner_positive_margin_frac": 0.25,
+    "num_niches": 30,
+    "total_niche_elites": 79,
+    "frontier_size": 64,
+    "new_concepts_this_gen": 0,
+    "branched_parents_injected": 0,
+    "rff_trace_cov": 315.7873627496602,
+    "rff_num_updates": 121.0,
+    "rff_num_observations": 1456.0,
+    "raw_bald_mean": 0.3029835820198059,
+    "raw_bald_max": 0.42029279470443726,
+    "u_eot_mean": -0.011926996521651745,
+    "u_eot_max": 0.005532317794859409,
+    "u_mean_mean": -0.011918299831449986,
+    "u_var_mean": 1.739204691375562e-07,
+    "u_var_max": 1.827191567826958e-06,
+    "pop_eot_margin_mean": -0.013099602423608303,
+    "pop_eot_margin_max": 0.03660326451063156,
+    "pop_positive_margin_frac": 0.1666666716337204
+  }
+}

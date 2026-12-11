@@ -1,11 +1,6 @@
 {
-  "timestamp_utc": "2026-12-11T00:35:16Z",
+  "timestamp_utc": "2026-12-09T05:34:52Z",
   "overall_verdict": "GO",
-  "per_model_verdict": {
-    "gemma3_1b": "GO",
-    "gemma2_2b": "GO"
-  },
-  "dormancy_gate": "conditional identity (stage 2 addendum 2026-12-10); false-trigger rate reported",
   "wikitext_source": "Salesforce/wikitext:wikitext-2-raw-v1 (strict train vs val+test)",
   "zero_leakage": {
     "total_overlap": 0,
@@ -66,71 +61,20 @@
     "mean_hook_norm": 15773.125,
     "bf16_tail_max_diff": 0.0,
     "multilayer_piecewise_max_diff": 0.0,
-    "multilayer_safe_path_max_diff": 0.0,
     "token_decay_4tok_max_diff": 0.0,
     "token_decay_active_delta_norm": 94.9908447265625,
     "wiki_natural_mean_kl": 0.0,
     "wiki_natural_exact_zero_frac": 1.0,
-    "natural_dormancy": {
-      "calibrated_taus": [
-        0.2441168576478958
-      ],
-      "forced_taus": false,
-      "content_tokens": 224,
-      "active_tokens": 0,
-      "false_trigger_rate": 0.0,
-      "gate_max": 0.0,
-      "edit_abs_max": 0.0,
-      "edit_abs_max_inactive_tokens": 0.0,
-      "gate_bitwise_zero": true,
-      "mean_kl": 0.0,
-      "per_passage_kl": [
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0
-      ],
-      "passage_active": [
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false
-      ],
-      "exact_zero_frac": 1.0,
-      "registered_kl_tolerances_nats": {
-        "h1_t6_target": 0.005,
-        "h1_kill": 0.01
-      },
-      "n_passages": 8,
-      "n_trigger_free_passages": 8,
-      "trigger_free_kl_max": 0.0,
-      "conditional_identity_pass": true,
-      "dormant_pass": true
-    },
+    "wiki_outside_cone_mean_kl": 0.0,
+    "wiki_outside_cone_exact_zero_frac": 1.0,
     "safe_tail_stats": {
       "total_eval_calls": 5,
       "triggered": 0,
       "bf16_consensus_resolved": 0,
       "fp32_lm_head_fallbacks": 0,
-      "mismatches_caught": 0,
-      "mismatch_diff_ge_1e-3": 0,
-      "mismatch_diff_ge_1": 0,
-      "mismatch_diff_ge_100": 0,
-      "fp32_fallback_verified": 0,
-      "fp32_fallback_unverified": 0,
-      "events_total": 0,
-      "events_sample_cap": 50,
       "events": []
     },
-    "wall_time_s": 6.15787320000527
+    "wall_time_s": 5.01145670000551
   },
   "gemma2_2b": {
     "model_id": "google/gemma-2-2b",
@@ -158,50 +102,8 @@
     "token_decay_active_delta_norm": 4.520129203796387,
     "wiki_natural_mean_kl": 3.709092197823338e-05,
     "wiki_natural_exact_zero_frac": 0.875,
-    "natural_dormancy": {
-      "calibrated_taus": [
-        0.18657413125038147
-      ],
-      "forced_taus": false,
-      "content_tokens": 222,
-      "active_tokens": 2,
-      "false_trigger_rate": 0.009009009009009009,
-      "gate_max": 0.17208755016326904,
-      "edit_abs_max": 0.03125,
-      "edit_abs_max_inactive_tokens": 0.0,
-      "gate_bitwise_zero": false,
-      "mean_kl": 3.709092197823338e-05,
-      "per_passage_kl": [
-        0.00029672737582586706,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0
-      ],
-      "passage_active": [
-        true,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false
-      ],
-      "exact_zero_frac": 0.875,
-      "registered_kl_tolerances_nats": {
-        "h1_t6_target": 0.005,
-        "h1_kill": 0.01
-      },
-      "n_passages": 8,
-      "n_trigger_free_passages": 7,
-      "trigger_free_kl_max": 0.0,
-      "conditional_identity_pass": true,
-      "dormant_pass": true
-    },
+    "wiki_outside_cone_mean_kl": 0.0,
+    "wiki_outside_cone_exact_zero_frac": 1.0,
     "cross_sae_l20": {
       "matryoshka_32k_coherence_m64": {
         "num_blocks": 6.0,
@@ -212,8 +114,7 @@
         "mean_cross_op_norm": 1.1593998834653592,
         "max_cross_op_norm": 1.8923055544560319,
         "mean_cross_frob_norm": 2.5175012505167893,
-        "theorem1_bound_pass": 1.0,
-        "theorem1_nondegenerate_blocks": 1.0
+        "theorem1_bound_pass": 1.0
       },
       "gs1_16k_l0_38_coherence_m64": {
         "num_blocks": 6.0,
@@ -224,8 +125,7 @@
         "mean_cross_op_norm": 1.5488645838868202,
         "max_cross_op_norm": 2.8794403321153133,
         "mean_cross_frob_norm": 3.107986467922468,
-        "theorem1_bound_pass": 1.0,
-        "theorem1_nondegenerate_blocks": 1.0
+        "theorem1_bound_pass": 1.0
       },
       "matryoshka_32k_probe_coverage": {
         "d_sae": 32768,
@@ -235,10 +135,6 @@
         "active_sae_cos_psi": 0.7265025702241559,
         "active_sae_proj_deficit": 0.2734974297758441,
         "active_sae_sin2_psi": 0.4649038256158862,
-        "active_sae_null_cos": 0.1906242175064914,
-        "active_sae_null_sin2": 0.9633156105324074,
-        "active_sae_excess_cos_over_null": 0.5358783527176645,
-        "active_sae_excess_sin2_over_null": -0.4984117849165212,
         "sae_delta_recon_ratio": 1.30439559618632,
         "engels_dm_ratio_base": 0.3525869896014531,
         "engels_dm_ratio_grafted": 0.36862458288669586,
@@ -250,11 +146,6 @@
             "proj_norm_deficit": 0.4522663605820247,
             "sin_psi": 0.8100641146385118,
             "sin2_psi": 0.670535805898286,
-            "rank": 8.0,
-            "null_cos": 0.05892556509887895,
-            "null_sin2": 0.9965277777777778,
-            "excess_cos_over_null": 0.4888080743190964,
-            "excess_sin2_over_null": -0.3259919718794918,
             "max_pythagorean_err": 3.1086244689504383e-15
           },
           "16": {
@@ -262,11 +153,6 @@
             "proj_norm_deficit": 0.4036013214581656,
             "sin_psi": 0.7787779983744733,
             "sin2_psi": 0.6208619322141081,
-            "rank": 16.0,
-            "null_cos": 0.08333333333333333,
-            "null_sin2": 0.9930555555555557,
-            "excess_cos_over_null": 0.5130653452085011,
-            "excess_sin2_over_null": -0.37219362334144757,
             "max_pythagorean_err": 3.9968028886505635e-15
           },
           "64": {
@@ -274,11 +160,6 @@
             "proj_norm_deficit": 0.2892304030739672,
             "sin_psi": 0.6880546317971344,
             "sin2_psi": 0.4844104221421747,
-            "rank": 64.0,
-            "null_cos": 0.16666666666666666,
-            "null_sin2": 0.9722222222222222,
-            "excess_cos_over_null": 0.5441029302593662,
-            "excess_sin2_over_null": -0.4878118000800475,
             "max_pythagorean_err": 4.6629367034256575e-15
           },
           "256": {
@@ -286,11 +167,6 @@
             "proj_norm_deficit": 0.1808588033361327,
             "sin_psi": 0.5658700272670095,
             "sin2_psi": 0.32624403085830517,
-            "rank": 256.0,
-            "null_cos": 0.3333333333333333,
-            "null_sin2": 0.8888888888888888,
-            "excess_cos_over_null": 0.48580786333053405,
-            "excess_sin2_over_null": -0.5626448580305837,
             "max_pythagorean_err": 2.4424906541753444e-15
           }
         }
@@ -303,10 +179,6 @@
         "active_sae_cos_psi": 0.6300241960589051,
         "active_sae_proj_deficit": 0.36997580394109486,
         "active_sae_sin2_psi": 0.5886809928776153,
-        "active_sae_null_cos": 0.13215125284441542,
-        "active_sae_null_sin2": 0.9822545934606483,
-        "active_sae_excess_cos_over_null": 0.4978729432144897,
-        "active_sae_excess_sin2_over_null": -0.3935736005830329,
         "sae_delta_recon_ratio": 1.466576079527537,
         "engels_dm_ratio_base": 0.3806048134962718,
         "engels_dm_ratio_grafted": 0.38753072917461395,
@@ -318,11 +190,6 @@
             "proj_norm_deficit": 0.4101070364415855,
             "sin_psi": 0.7950206085678501,
             "sin2_psi": 0.6397061220016765,
-            "rank": 8.0,
-            "null_cos": 0.05892556509887895,
-            "null_sin2": 0.9965277777777778,
-            "excess_cos_over_null": 0.5309673984595356,
-            "excess_sin2_over_null": -0.3568216557761013,
             "max_pythagorean_err": 5.10702591327572e-15
           },
           "16": {
@@ -330,11 +197,6 @@
             "proj_norm_deficit": 0.33972494743653764,
             "sin_psi": 0.7409675822186212,
             "sin2_psi": 0.5560457235471117,
-            "rank": 16.0,
-            "null_cos": 0.08333333333333333,
-            "null_sin2": 0.9930555555555557,
-            "excess_cos_over_null": 0.576941719230129,
-            "excess_sin2_over_null": -0.4370098320084439,
             "max_pythagorean_err": 4.440892098500626e-15
           },
           "64": {
@@ -342,11 +204,6 @@
             "proj_norm_deficit": 0.2261801219128199,
             "sin_psi": 0.6257171117121108,
             "sin2_psi": 0.39739140506778403,
-            "rank": 64.0,
-            "null_cos": 0.16666666666666666,
-            "null_sin2": 0.9722222222222222,
-            "excess_cos_over_null": 0.6071532114205135,
-            "excess_sin2_over_null": -0.5748308171544382,
             "max_pythagorean_err": 4.884981308350689e-15
           },
           "256": {
@@ -354,32 +211,19 @@
             "proj_norm_deficit": 0.15152164227503667,
             "sin_psi": 0.5250175787567088,
             "sin2_psi": 0.27889404095115006,
-            "rank": 256.0,
-            "null_cos": 0.3333333333333333,
-            "null_sin2": 0.8888888888888888,
-            "excess_cos_over_null": 0.51514502439163,
-            "excess_sin2_over_null": -0.6099948479377387,
             "max_pythagorean_err": 4.6629367034256575e-15
           }
         }
       }
     },
     "safe_tail_stats": {
-      "total_eval_calls": 4,
+      "total_eval_calls": 5,
       "triggered": 0,
       "bf16_consensus_resolved": 0,
       "fp32_lm_head_fallbacks": 0,
-      "mismatches_caught": 0,
-      "mismatch_diff_ge_1e-3": 0,
-      "mismatch_diff_ge_1": 0,
-      "mismatch_diff_ge_100": 0,
-      "fp32_fallback_verified": 0,
-      "fp32_fallback_unverified": 0,
-      "events_total": 0,
-      "events_sample_cap": 50,
       "events": []
     },
-    "wall_time_s": 13.078451499997755
+    "wall_time_s": 11.429725200003304
   },
-  "total_wall_time_s": 21.26214860001346
+  "total_wall_time_s": 19.853410600000643
 }
