@@ -309,8 +309,9 @@ def default_steps() -> list[Step]:
         Step("p2_phase3", "p2", "SAE and EoT ablation (Table 4)", f"{LLM}/run_phase3_sae_eot_ablation.py",
              needs=("s0_phase0_gemma3",), outputs=(f"{LLM_OUT}/phase3_sae_eot",), estimate_h=4.3, seed_mode="config10",
              config_10seed=f"{LLM_CFG}/phase3_sae_eot_ablation_10seed.yaml", outputs_10seed=(f"{LLM_OUT}/phase3_sae_eot_10seed",),
-             control_args=("--export-blind-audit",),
-             notes="Fixed Single-Concept targets are SAE feature ids (fixed_single_concept_target_sae_ids)"),
+             control_args=("--export-blind-audit",), resume_args=("--resume",),
+             notes="Fixed Single-Concept targets are SAE feature ids (fixed_single_concept_target_sae_ids); "
+                   "--resume reuses a run only when its config fingerprint matches"),
         Step("p2_phase3b", "p2", "Deepity cure (Table 5)", f"{LLM}/run_phase3b_deepity_cure.py",
              needs=("s0_phase0_gemma3",), outputs=(f"{LLM_OUT}/phase3b_deepity_cure",), estimate_h=1.6, seed_mode="config10",
              config_10seed=f"{LLM_CFG}/phase3b_deepity_cure_10seed.yaml", outputs_10seed=(f"{LLM_OUT}/phase3b_deepity_cure_10seed",),
@@ -318,6 +319,7 @@ def default_steps() -> list[Step]:
              notes="--import-blind-ratings needs filled rater CSVs and is not automated"),
         Step("p2_phase5b", "p2", "Tier 2 and horizon (Table 8)", f"{LLM}/run_phase5b_tier2_and_horizon.py",
              needs=("s0_phase0_gemma3",), outputs=(f"{LLM_OUT}/phase5b_tier2_and_horizon",), estimate_h=2.1,
+             resume_args=("--resume",),
              seed_mode="config10", config_10seed=f"{LLM_CFG}/phase5b_tier2_and_horizon_10seed.yaml",
              outputs_10seed=(f"{LLM_OUT}/phase5b_tier2_and_horizon_10seed",
                              f"{LLM_OUT}/phase5b_tier2_and_horizon/runs/gemma2_2b_shared_prep.pt"),
@@ -1390,7 +1392,8 @@ def run(
 
             def start(s: Step) -> None:
                 prev = recs.get(s.id, {})
-                retry_resume = bool(args.resume_interrupted and s.resume_args and prev.get("status") == "interrupted")
+                # A failed step also resumes: its scripts reuse only per-run checkpoints whose config fingerprint matches.
+                retry_resume = bool(args.resume_interrupted and s.resume_args and prev.get("status") in ("interrupted", "failed"))
                 cmd = build_command(s, cfg, resume=retry_resume)
                 dev = effective_device(s, cfg)
                 thr, thr_src = step_thr[s.id]

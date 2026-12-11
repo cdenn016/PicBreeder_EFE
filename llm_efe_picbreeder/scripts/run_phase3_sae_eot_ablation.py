@@ -2806,7 +2806,7 @@ def render_phase3_markdown_report(
                 vn = rsum[arm]["valid_niches_v5"]
                 full_vn = rsum.get("full_curated_sae_eot", {}).get("valid_niches_v5", {"mean": 0.0, "sd_ddof1": 0.0})
                 p_vn = paired.get(arm, {}).get("valid_niches_v5", {})
-                w_str = f"{p_vn.get('wins', 0)}/{p_vn.get('n', 0)}" if p_vn else "N/A"
+                w_str = f"{p_vn.get('a_wins', 0)}/{p_vn.get('n', 0)}" if p_vn else "N/A"
                 lines.append(
                     f"| `{arm}` | {desc} | `{nt['peak_mean']:.1f}` (`{nt['peak_min']:.1f}`–`{nt['peak_max']:.1f}`) "
                     f"| `{nt['top1_dominance_mean_pct']:.1f}%` (`sae={nt['top1_sae_ids']}`) "
@@ -2910,7 +2910,7 @@ def render_phase3_markdown_report(
 
     def _wins(ctrl: str, m_key: str) -> str:
         p = _pstat(ctrl, m_key)
-        return f"{p['wins']}/{p['n']}" if p else "N/A"
+        return f"{p['a_wins']}/{p['n']}" if p else "N/A"
 
     def _ratio_s(ctrl: str, m_key: str, hib: bool = True) -> str:
         p = _pstat(ctrl, m_key)
