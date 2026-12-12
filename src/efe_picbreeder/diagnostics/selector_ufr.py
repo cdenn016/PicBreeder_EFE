@@ -67,6 +67,9 @@ SELECTOR_ARMS: tuple[SelectorArm, ...] = (
 )
 SELECTOR_ARM_BY_NAME: dict[str, SelectorArm] = {a.name: a for a in SELECTOR_ARMS}
 REFERENCE_ARM = "efe_rff_blr"
+# A layerization gap above 1e-4 is accepted when it is at most this multiple of the float32 one-ulp
+# weight sensitivity of the reference render (layerize.float32_render_sensitivity).
+LAYERIZE_ROUNDOFF_FACTOR = 4.0
 
 # Metrics compared between the evolved genome and its twins.
 UFR_METRICS: tuple[str, ...] = (
@@ -341,6 +344,7 @@ def audit_genome_against_twins(
     """
     from efe_picbreeder.diagnostics.layerize import (
         LayerizedCPPN,
+        float32_render_sensitivity,
         sample_layer_column_specs,
         train_layerized_sgd_twin,
     )
@@ -348,7 +352,18 @@ def audit_genome_against_twins(
 
     g = canonicalize_for_renderer(genome)
     oracle = LayerizedCPPN(g, renderer)
-    max_diff = float(oracle.verify_equivalence(g, render_size=render_size, atol=1e-4, strict=True))
+    max_diff = float(oracle.verify_equivalence(g, render_size=render_size, atol=1e-4, strict=False))
+    # An ill-conditioned genome can miss the absolute 1e-4 bar by float32 summation order alone; such a
+    # gap is accepted only when it is within LAYERIZE_ROUNDOFF_FACTOR of the measured one-ulp weight
+    # sensitivity of the reference render. A porting error is orders of magnitude larger and still raises.
+    fp32_sensitivity: float | None = None
+    if max_diff >= 1e-4:
+        fp32_sensitivity = float32_render_sensitivity(g, renderer, render_size=render_size)
+        if max_diff > LAYERIZE_ROUNDOFF_FACTOR * fp32_sensitivity:
+            raise AssertionError(
+                f"LayerizedCPPN equivalence check failed: max_abs_diff={max_diff:.3e} exceeds 1e-4 and "
+                f"{LAYERIZE_ROUNDOFF_FACTOR:g} x the float32 one-ulp sensitivity {fp32_sensitivity:.3e}"
+            )
     specs = sample_layer_column_specs(oracle.layer_widths, num_sweeps=num_sweeps, seed=sweep_seed)
     deltas = torch.linspace(-float(sweep_delta_max), float(sweep_delta_max), steps=int(sweep_steps))
     common = dict(
@@ -424,6 +439,7 @@ def audit_genome_against_twins(
         "num_enabled_conns": int(len(g.enabled_connections())),
         "layer_widths": list(oracle.layer_widths),
         "layerize_max_abs_diff": max_diff,
+        "layerize_fp32_sensitivity": fp32_sensitivity,
         "evolved": evolved,
         "twins": twins,
         "twin_spread": spread,
