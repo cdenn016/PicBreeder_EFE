@@ -527,14 +527,16 @@ def rich_paired_stats(
 ) -> dict[str, Any]:
     """Row B26 (shared): ``efe_picbreeder.stats.paired_comparison`` plus the exact Wilcoxon / sign test.
 
-    Legacy key names (``diff_sd``, ``p_one_sided``, ``ci95_diff_lo``, ``ci95_diff_hi``) are kept as aliases for
-    the CSV and report writers. ``n_bootstrap`` and ``seed`` are accepted for call-site compatibility and unused.
+    Legacy key names (``diff_mean``, ``diff_sd``, ``p_one_sided``, ``ci95_diff_lo``, ``ci95_diff_hi``) are kept
+    as aliases for the CSV and report writers. ``n_bootstrap`` and ``seed`` are accepted for call-site
+    compatibility and unused.
     """
     base = dict(_shared_paired_comparison(list(vals_a), list(vals_b), higher_is_better=higher_is_better))
     base.update(
         {
             "a_mean": base["mean_a"],
             "b_mean": base["mean_b"],
+            "diff_mean": base["mean_diff"],
             "diff_sd": base["sd_diff"],
             "p_one_sided": base["p_one_sided_a_better"],
             "ci95_diff_lo": base["ci_low"],
