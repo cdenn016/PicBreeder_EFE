@@ -6,9 +6,7 @@ Expected Free Energy (BALD) driven automated Picbreeder: an open-ended visual ev
 
 The language-model companion package (Papers 2 to 4) lives in [`llm_efe_picbreeder/`](llm_efe_picbreeder/README.md), with the adapter-grafting study in [`GRAFTING_README.md`](llm_efe_picbreeder/GRAFTING_README.md) and the plasticity study in [`PLASTICITY_README.md`](llm_efe_picbreeder/PLASTICITY_README.md). The system design is in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
-## Status of the results (December 2026)
 
-Every number computed in this repository before 2026-12-10 ran on a workstation whose memory was at an unstable overclock profile that failed Memtest86+, and most of it also predates the stage 1 and stage 2 code corrections ([`docs/cpu-nondeterminism_2026-12-09.md`](docs/cpu-nondeterminism_2026-12-09.md)). All experiments are being re-run on stock memory at a single commit. This README therefore documents the code and how to run it, and reports no results. The re-run plan, with the step that produces each manuscript item and its output folder, is [`docs/rerun-manifest_2026-12-09.md`](docs/rerun-manifest_2026-12-09.md); the design decisions behind the re-run are in [`docs/stage2-decisions_2026-12-09.md`](docs/stage2-decisions_2026-12-09.md), and the round-2 review of which earlier Paper 1 claims held, weakened or reversed is section 1 of [`docs/peer-review_2026-12-10.md`](docs/peer-review_2026-12-10.md). The per-phase reports written before the re-run are kept, as a historical record only, in [`docs/archive/reports_pre_rerun/`](docs/archive/reports_pre_rerun/README.md). The output folders written by the re-run are the source of truth for every number.
 
 ## 1. Overview and hypothesis
 
