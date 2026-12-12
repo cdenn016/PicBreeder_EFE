@@ -53,11 +53,13 @@ $P4LogDir = Split-Path -Parent $P4StateFile
 New-Item -ItemType Directory -Force -Path $P4LogDir | Out-Null
 $P4ConsoleLog = Join-Path $P4LogDir "console.log"
 
+# p1_sanity_checks (fixed seed 0, no ten-seed variant) is left out: the main campaign completed it, and a
+# rerun would be identical and is refused by the stale-output check. p1x_factorial_ufr is left out: its
+# fit pilot returned "not comparable" (pre-registration, Pilot outcome 2026-12-11), so the runner refuses.
 $Steps = @(
     "p1_ablations", "p1_phase10_ablation", "p1_cascading", "p1_semantic_emergence", "p1_phase5",
     "p1_ufr_forgetting", "p1_kumar", "p1_weight_space", "p1_rff_vs_exact_gp",
-    "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched", "p1_sanity_checks", "p2_phase1",
-    "p1x_factorial_ufr"
+    "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched", "p2_phase1"
 )
 $Common = @(
     "scripts/run_all_reruns.py", "--state-file", $StateFile, "--seed-preset", "dev5_plus_fresh5",
