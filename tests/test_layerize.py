@@ -25,6 +25,7 @@ from efe_picbreeder.diagnostics.layerize import (
     LayerizedCPPN,
     ReLUCPPN,
     extract_layer_maps_and_pca,
+    float32_render_sensitivity,
     run_layer_column_sweeps,
     run_layerized_masked_forgetting,
     sample_layer_column_specs,
@@ -408,3 +409,15 @@ def test_layerized_cppn_hero_checkpoints_exact_equivalence() -> None:
         checked += 1
     if checked == 0:
         pytest.skip("No local saved hero checkpoints found under outputs/.")
+
+
+def test_float32_render_sensitivity_is_small_deterministic_and_non_mutating() -> None:
+    renderer, genome = _make_early_output_with_skip_genome()
+    before = {cid: c.weight for cid, c in genome.connections.items()}
+    s1 = float32_render_sensitivity(genome, renderer, render_size=32, seed=3)
+    s2 = float32_render_sensitivity(genome, renderer, render_size=32, seed=3)
+    assert s1 == s2
+    assert 0.0 <= s1 < 1e-4
+    assert {cid: c.weight for cid, c in genome.connections.items()} == before
+    # a port error of order 1e-1 is far outside any roundoff multiple
+    assert 1e-1 > 4.0 * s1

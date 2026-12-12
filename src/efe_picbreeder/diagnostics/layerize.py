@@ -529,6 +529,35 @@ class LayerizedCPPN(nn.Module):
         return max_diff
 
 
+@torch.no_grad()
+def float32_render_sensitivity(
+    genome: Genome,
+    renderer: CPPNRenderer,
+    render_size: int | None = None,
+    num_draws: int = 3,
+    rel_eps: float = 6e-8,
+    seed: int = 0,
+) -> float:
+    r"""Float32 roundoff scale of ``renderer``'s output for ``genome``.
+
+    Multiplies every connection weight by $(1 + \epsilon \xi)$ with $\xi \sim \mathcal{N}(0, 1)$ and
+    $\epsilon$ about one float32 ulp ($2^{-24} \approx 6 \times 10^{-8}$), re-renders, and returns
+    $\max_{\text{draws}} \lVert \hat{y}(w(1 + \epsilon \xi)) - \hat{y}(w) \rVert_\infty$. Two float32
+    evaluations of the same network that differ only in summation order cannot be expected to agree
+    more closely than this, so it is the reference against which a layerization gap is judged.
+    """
+    ref = renderer.render_batch([genome], render_size=render_size)
+    gen = torch.Generator().manual_seed(int(seed))
+    worst = 0.0
+    for _ in range(max(1, int(num_draws))):
+        gp = genome.clone()
+        for c in gp.connections.values():
+            c.weight = float(c.weight) * (1.0 + float(rel_eps) * float(torch.randn((), generator=gen)))
+        out = renderer.render_batch([gp], render_size=render_size)
+        worst = max(worst, float((out - ref).abs().max().item()))
+    return worst
+
+
 # ---------------------------------------------------------------------------
 # 2. Standard ReLU-Only Dense MLP Control (Kumar et al. 2025 Appendix E)
 # ---------------------------------------------------------------------------
