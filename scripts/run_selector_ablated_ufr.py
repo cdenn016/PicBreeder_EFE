@@ -345,6 +345,52 @@ def run_selector_ablated_ufr(
     return summary
 
 
+def reaggregate_summary(out_dir: Path) -> dict[str, Any]:
+    """Recompute ``statistics`` of an existing ``summary.json`` from its stored audit records.
+
+    Nothing is evolved or audited. The previous summary and its provenance record are kept once as
+    ``summary.pre_reaggregate.json`` (and its sidecar); the new provenance names the previous record's
+    hash and keeps its upstream evolution hashes.
+    """
+    from efe_picbreeder.provenance import read_provenance
+
+    summary_path = out_dir / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    old_prov = read_provenance(summary_path) or {}
+    backup = out_dir / "summary.pre_reaggregate.json"
+    if not backup.exists():
+        backup.write_text(summary_path.read_text(encoding="utf-8"), encoding="utf-8")
+        if old_prov:
+            write_provenance(backup, old_prov)
+    records_by_arm = summary["records"]
+    seeds = [int(s) for s in summary["seeds"]]
+    reference = REFERENCE_ARM if REFERENCE_ARM in records_by_arm else next(iter(records_by_arm))
+    summary["statistics"] = aggregate_selector_ufr(records_by_arm, seeds, reference_arm=reference)
+    summary_path.write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
+    write_provenance(
+        summary_path,
+        build_provenance(
+            {
+                "protocol": summary["protocol"],
+                "seeds": summary["seeds"],
+                "arms": summary["arms"],
+                "reaggregated_from": old_prov.get("sha256"),
+            },
+            repo_root=REPO_ROOT,
+            upstream=old_prov.get("upstream") or {},
+        ),
+    )
+    ill = summary["statistics"]["fp32_ill_conditioned"]["genomes"]
+    print(f"[selector-ufr] reaggregated {summary_path}; float32 ill-conditioned genomes excluded: {len(ill)}", flush=True)
+    for g in ill:
+        print(
+            f"[selector-ufr]   {g['arm']} seed={g['seed']} genome={g['genome_id']} "
+            f"sensitivity={g['layerize_fp32_sensitivity']:.3e}",
+            flush=True,
+        )
+    return summary
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--arms", nargs="+", default=[a.name for a in SELECTOR_ARMS], choices=[a.name for a in SELECTOR_ARMS])
@@ -376,6 +422,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--num-threads", type=int, default=4)
     p.add_argument("--resume", action="store_true", help="Reuse runs and audits whose provenance matches.")
+    p.add_argument(
+        "--reaggregate",
+        action="store_true",
+        help="Recompute the statistics of an existing summary.json in --output-dir from its stored audit "
+        "records, without evolving or auditing anything.",
+    )
     return p
 
 
@@ -386,6 +438,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         torch.set_num_interop_threads(1)
     except RuntimeError:
         pass
+    if args.reaggregate:
+        out_dir = Path(args.output_dir)
+        reaggregate_summary(out_dir if out_dir.is_absolute() else REPO_ROOT / out_dir)
+        return
     run_selector_ablated_ufr(args)
 
 

@@ -70,6 +70,26 @@ REFERENCE_ARM = "efe_rff_blr"
 # A layerization gap above 1e-4 is accepted when it is at most this multiple of the float32 one-ulp
 # weight sensitivity of the reference render (layerize.float32_render_sensitivity).
 LAYERIZE_ROUNDOFF_FACTOR = 4.0
+# Largest float32 one-ulp render sensitivity (max |pixel change| on the unit intensity range) at which
+# a genome's render counts as determined. It is the RMSE at the parity PSNR bar,
+# 10^{-PSNR_MIN/20} ~ 0.0126: above it, float32 roundoff alone moves pixels by more than the
+# reconstruction error that twin parity tolerates, so no metric of that genome is interpretable and the
+# genome is excluded from every metric (not only the parity-filtered ones).
+LAYERIZE_FP32_SENSITIVITY_MAX = 10.0 ** (-PSNR_MIN / 20.0)
+
+
+def render_is_fp32_determined(audit: Mapping[str, Any], *, cap: float = LAYERIZE_FP32_SENSITIVITY_MAX) -> bool:
+    r"""Whether the audited render is stable under one-ulp float32 weight perturbations.
+
+    ``audit["layerize_fp32_sensitivity"]`` is measured only when the layerization gap reaches 1e-4;
+    when it is absent (``None``) the gap itself bounds the roundoff and the render counts as determined.
+    A non-finite sensitivity, or one above ``cap``, does not.
+    """
+    s = audit.get("layerize_fp32_sensitivity")
+    if s is None:
+        return True
+    s = float(s)
+    return math.isfinite(s) and s <= float(cap)
 
 # Metrics compared between the evolved genome and its twins.
 UFR_METRICS: tuple[str, ...] = (
@@ -440,6 +460,7 @@ def audit_genome_against_twins(
         "layer_widths": list(oracle.layer_widths),
         "layerize_max_abs_diff": max_diff,
         "layerize_fp32_sensitivity": fp32_sensitivity,
+        "layerize_fp32_determined": render_is_fp32_determined({"layerize_fp32_sensitivity": fp32_sensitivity}),
         "evolved": evolved,
         "twins": twins,
         "twin_spread": spread,
@@ -481,10 +502,17 @@ def audit_parity(
 
 
 def _genome_included(record: Mapping[str, Any], metric: str, r2_min: float, psnr_min: float) -> bool:
-    """Whether ``record``'s genome enters ``metric`` (always, unless the metric is parity-filtered)."""
+    """Whether ``record``'s genome enters ``metric``.
+
+    A genome whose render is not float32-determined (:func:`render_is_fp32_determined`) enters no
+    metric. Otherwise it enters every metric that is not parity-filtered, and a parity-filtered metric
+    only when all twins of the metric's family meet parity.
+    """
+    audit = record["audit"]
+    if not render_is_fp32_determined(audit):
+        return False
     if metric not in PARITY_FILTERED_METRICS:
         return True
-    audit = record["audit"]
     fam_rec = audit_parity(audit.get("twins", []), r2_min=r2_min, psnr_min=psnr_min).get(twin_family(metric))
     return bool(fam_rec is not None and fam_rec["genome_ok"])
 
@@ -574,6 +602,8 @@ def aggregate_selector_ufr(
     For :data:`PARITY_FILTERED_METRICS` a genome enters only if all $K$ twins of the metric's family
     meet parity ($R^2 \ge$ ``r2_min`` and PSNR $\ge$ ``psnr_min``); a seed left with no genome is
     dropped from that metric's paired tests (``seeds_dropped``). Exclusion counts are in ``parity``.
+    A genome whose render is not float32-determined is excluded from every metric; those genomes are
+    listed in ``fp32_ill_conditioned``.
     """
 
     def _lvl(recs: Sequence[Mapping[str, Any]], m: str, field: str) -> list[float] | None:
@@ -640,6 +670,24 @@ def aggregate_selector_ufr(
         "seeds": [int(s) for s in seeds],
         "reference_arm": reference_arm,
         "parity": selector_parity_block(records_by_arm, r2_min=r2_min, psnr_min=psnr_min),
+        "fp32_ill_conditioned": {
+            "sensitivity_max": float(LAYERIZE_FP32_SENSITIVITY_MAX),
+            "rule": "a genome whose float32 one-ulp render sensitivity exceeds sensitivity_max "
+            "(the RMSE at the parity PSNR bar) is excluded from every metric",
+            "genomes": [
+                {
+                    "arm": arm,
+                    "seed": int(r["seed"]),
+                    "rank": int(r.get("rank", 0)),
+                    "genome_id": r["audit"].get("genome_id"),
+                    "layerize_fp32_sensitivity": r["audit"].get("layerize_fp32_sensitivity"),
+                    "layerize_max_abs_diff": r["audit"].get("layerize_max_abs_diff"),
+                }
+                for arm, recs in records_by_arm.items()
+                for r in recs
+                if not render_is_fp32_determined(r["audit"])
+            ],
+        },
         "per_arm": per_arm,
         "reference_vs_arm": between,
     }
