@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 import sys
 from pathlib import Path
@@ -12,10 +13,12 @@ import pytest
 import torch
 
 from efe_picbreeder.diagnostics.selector_ufr import (
+    LAYERIZE_FP32_SENSITIVITY_MAX,
     PARITY_FILTERED_METRICS,
     UFR_METRICS,
     aggregate_selector_ufr,
     audit_parity,
+    render_is_fp32_determined,
     twin_spread_summary,
 )
 from efe_picbreeder.diagnostics.twin_parity import (
@@ -225,6 +228,58 @@ def test_selector_aggregate_with_every_genome_excluded_has_no_filtered_entries()
         assert m not in agg["reference_vs_arm"]
     assert "col_sweep_straightness" in agg["per_arm"]["efe_rff_blr"]
     assert agg["parity"]["per_arm"]["efe_rff_blr"]["dense"]["num_excluded"] == 2
+
+
+def test_fp32_sensitivity_cap_is_parity_rmse_and_predicate_edges() -> None:
+    assert LAYERIZE_FP32_SENSITIVITY_MAX == pytest.approx(10.0 ** (-PSNR_MIN / 20.0))
+    assert 0.012 < LAYERIZE_FP32_SENSITIVITY_MAX < 0.013
+    assert render_is_fp32_determined({})  # gap below 1e-4: sensitivity never measured
+    assert render_is_fp32_determined({"layerize_fp32_sensitivity": None})
+    assert render_is_fp32_determined({"layerize_fp32_sensitivity": 4.4e-3})
+    assert not render_is_fp32_determined({"layerize_fp32_sensitivity": 0.32})
+    assert not render_is_fp32_determined({"layerize_fp32_sensitivity": float("nan")})
+
+
+def test_selector_aggregate_excludes_fp32_ill_conditioned_genome_from_every_metric() -> None:
+    seeds = [1, 2, 3]
+    ok = _twins(OK3, sparse=OK3)
+    ill = _record(2, 100.0, ok)
+    ill["audit"]["layerize_fp32_sensitivity"] = 0.32
+    fine = _record(3, 3.0, ok)
+    fine["audit"]["layerize_fp32_sensitivity"] = 3e-3
+    recs = {
+        "efe_rff_blr": [_record(1, 1.0, ok), _record(2, 2.0, ok), _record(3, 3.0, ok)],
+        "uniform_random": [_record(1, 1.0, ok), ill, fine],
+    }
+    agg = aggregate_selector_ufr(recs, seeds)
+    for m in ("raw_hidden_sym_energy", "num_novel_maps"):  # unfiltered and parity-filtered alike
+        e = agg["per_arm"]["uniform_random"][m]
+        assert e["num_genomes_excluded"] == 1 and e["num_genomes_included"] == 2
+        assert e["evolved_vs_twin"]["seeds_dropped"] == [2]
+        assert e["evolved_vs_twin"]["mean_a"] == pytest.approx(2.0)
+    between = agg["reference_vs_arm"]["raw_hidden_sym_energy"]["uniform_random"]["evolved"]
+    assert between["seeds_dropped"] == [2] and between["n"] == 2
+    block = agg["fp32_ill_conditioned"]
+    assert block["sensitivity_max"] == pytest.approx(LAYERIZE_FP32_SENSITIVITY_MAX)
+    assert [(g["arm"], g["seed"]) for g in block["genomes"]] == [("uniform_random", 2)]
+    assert agg["per_arm"]["efe_rff_blr"]["raw_hidden_sym_energy"]["num_genomes_excluded"] == 0
+
+
+def test_selector_reaggregate_rewrites_statistics_and_keeps_backup(tmp_path: Path) -> None:
+    mod = _load_script("run_selector_ablated_ufr.py")
+    ok = _twins(OK3, sparse=OK3)
+    ill = _record(2, 100.0, ok)
+    ill["audit"]["layerize_fp32_sensitivity"] = 0.32
+    records = {"efe_rff_blr": [_record(s, float(s), ok) for s in (1, 2)], "uniform_random": [_record(1, 1.0, ok), ill]}
+    summary = {"seeds": [1, 2], "arms": list(records), "protocol": {"p": 1}, "statistics": {"stale": True}, "records": records}
+    (tmp_path / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    out = mod.reaggregate_summary(tmp_path)
+    assert "stale" not in out["statistics"]
+    assert len(out["statistics"]["fp32_ill_conditioned"]["genomes"]) == 1
+    on_disk = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert on_disk["statistics"]["fp32_ill_conditioned"]["genomes"][0]["seed"] == 2
+    assert json.loads((tmp_path / "summary.pre_reaggregate.json").read_text(encoding="utf-8"))["statistics"] == {"stale": True}
+    assert (tmp_path / "summary.json.provenance.json").exists()
 
 
 # ---------------------------------------------------------------------------
