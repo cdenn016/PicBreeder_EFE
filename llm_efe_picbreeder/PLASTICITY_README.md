@@ -50,9 +50,9 @@ python llm_efe_picbreeder/scripts/run_p4_all_gemma2.py --suite aggregate
 PYTHONPATH="src:llm_efe_picbreeder/src" python -m pytest tests llm_efe_picbreeder/tests -q
 ```
 
-`--dry-run` checks the config, datasets, SHA-256 overlap, Phase 0 artifacts and Suite A checkpoints without training, and `--seeds 1024` re-runs a single seed. `--resume` reuses a per-seed JSON only when its SHA-256 config and seed fingerprint (stored under `fingerprint`) matches the current config, and a blind-audit JSON only when it was computed from the current per-seed generation files. Continuation evaluations run the BF16 two-pass consensus guard by default; `--force-consensus-evals` also runs the final norm and `lm_head` in FP32 for every continuation evaluation, and `--verify-consensus-seed S` re-runs seed `S` under that policy into `outputs/p4_*/consensus_verify/` and prints the largest change of Top-1, Lift, BWT and `FgtKL` against the main run. `--controls` (or a `controls:` block in the YAML) turns on the stage 2 controls: random-subspace and norm-matched grafts, router-gated per-task LoRA and LoReFT, validation-based `m` selection, a learning-rate sweep in C3, an empirical dark-matter null and extra generations.
+`--dry-run` checks the config, datasets, SHA-256 overlap, Phase 0 artifacts and Suite A checkpoints without training, and `--seeds 1024` re-runs a single seed. `--resume` reuses a per-seed JSON only when its SHA-256 config and seed fingerprint (stored under `fingerprint`) matches the current config, and a blind-audit JSON only when it was computed from the current per-seed generation files. Continuation evaluations run the BF16 two-pass consensus guard by default; `--force-consensus-evals` also runs the final norm and `lm_head` in FP32 for every continuation evaluation, and `--verify-consensus-seed S` re-runs seed `S` under that policy into `outputs/paper4/p4_*/consensus_verify/` and prints the largest change of Top-1, Lift, BWT and `FgtKL` against the main run. `--controls` (or a `controls:` block in the YAML) turns on the stage 2 controls: random-subspace and norm-matched grafts, router-gated per-task LoRA and LoReFT, validation-based `m` selection, a learning-rate sweep in C3, an empirical dark-matter null and extra generations.
 
-Per-seed raw JSONs go to `outputs/p4_*/runs/` (git-ignored). Each model's output folder holds `summary.json`, `summary.csv`, `c1_blind_audit.json`, `c2_blind_audit.json`, the `P4_*_REPORT.md` report and `figures/*.png`. Generated figures use the raw experiment names (for example `p4_gemma3_1b`) in their titles. `scripts/run_p4_plasticity_diag.py` is the superseded pre-audit diagnostic and is not part of the re-run.
+Per-seed raw JSONs go to `outputs/paper4/p4_*/runs/` (git-ignored). Each model's output folder holds `summary.json`, `summary.csv`, `c1_blind_audit.json`, `c2_blind_audit.json`, the `P4_*_REPORT.md` report and `figures/*.png`. Generated figures use the raw experiment names (for example `p4_gemma3_1b`) in their titles. `scripts/run_p4_plasticity_diag.py` is the superseded pre-audit diagnostic and is not part of the re-run.
 
 ## 3. Reproduction through the orchestrator
 
@@ -63,7 +63,7 @@ python scripts/run_all_reruns.py --dry-run
 python scripts/run_all_reruns.py --status --state-file runs/p4_campaign/state.json
 ```
 
-| Item | Step | Script | Output folder (`llm_efe_picbreeder/outputs/`) | Ten-seed output | Summary and report |
+| Item | Step | Script | Output folder (`llm_efe_picbreeder/outputs/paper4/`) | Ten-seed output | Summary and report |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Preflight | `s0_p4_preflight` | `run_p4_phase0_preflight.py` | `p4_phase0_preflight` | | `summary.json`, `PHASE0_PREFLIGHT_REPORT.md` |
 | Suites C1 to C3, Gemma-3-1B | `p4_gemma3` | `run_p4_all_gemma3.py` | `p4_gemma3_1b` | `p4_gemma3_1b_10seed` | `summary.json`, `summary.csv`, `P4_*_REPORT.md` |

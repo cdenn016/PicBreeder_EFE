@@ -573,7 +573,7 @@ def run_neat_fixed_target(
 def load_object_genome(pt_path: Path, render_size: int = 112) -> tuple[Genome, CPPNRenderer, dict[str, Any]]:
     """An object genome of the Paper 1 object experiments, as ``run_object_ufr_showdown.load_phase11_object`` loads it.
 
-    ``outputs/phase11_exaptation/bursts/<object>.pt`` (a trusted local result file, unpickled as the
+    ``outputs/paper1/phase11_exaptation/bursts/<object>.pt`` (a trusted local result file, unpickled as the
     showdown script does): the final snapshot's genome with duplicate enabled edges merged
     (:func:`efe_picbreeder.diagnostics.selector_ufr.canonicalize_for_renderer`) and the burst's CPPN settings.
     """

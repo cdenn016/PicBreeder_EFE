@@ -5,7 +5,7 @@
 experiment:
   name: phase3_sae_eot_ablation
   seeds: [42, 137, 256, 512, 1024]
-  output_dir: llm_efe_picbreeder/outputs/phase3_sae_eot
+  output_dir: llm_efe_picbreeder/outputs/paper2/phase3_sae_eot
   num_threads: 6
   num_interop_threads: 1
   cpu_bf16: true
@@ -20,7 +20,7 @@ teacher:
   apply_b_dec_to_input: false
   center_input_mean: false
   local_files_only: true
-  whitening_and_concepts_pt: llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
+  whitening_and_concepts_pt: llm_efe_picbreeder/outputs/shared/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
   tau: 15.0
   top_q: 0.20
   max_length: 128
@@ -106,7 +106,7 @@ naive_zscore_corpus:
   seed: 42
   batch_size: 32
   max_length: 96
-  moments_cache: llm_efe_picbreeder/outputs/phase3_sae_eot/naive_zscore_moments.pt
+  moments_cache: llm_efe_picbreeder/outputs/paper2/phase3_sae_eot/naive_zscore_moments.pt
 
 audit:
   v_audit_views: 5

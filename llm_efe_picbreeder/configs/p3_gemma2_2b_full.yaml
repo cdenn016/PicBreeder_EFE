@@ -6,8 +6,8 @@
 experiment:
   name: p3_gemma2_2b_full
   seeds: [42, 137, 256, 512, 1024]
-  output_dir: llm_efe_picbreeder/outputs/p3_gemma2_2b_full
-  phase0_artifacts: llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma2_2b_artifacts.pt
+  output_dir: llm_efe_picbreeder/outputs/paper3/p3_gemma2_2b_full
+  phase0_artifacts: llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/gemma2_2b_artifacts.pt
   num_threads: 6
   num_interop_threads: 1
   cpu_bf16: true

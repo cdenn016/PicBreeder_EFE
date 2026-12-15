@@ -2,7 +2,7 @@
 
 Model: ``google/gemma-2-2b`` (hook ``L20 -> L21..L25``, deeper ``L24``, ``final_logit_softcapping=30.0`` applied by
 ``CachedTailRunner`` from the model config, chanind Matryoshka 32k with ``apply_b_dec=True``), read from
-``outputs/p3_phase0_sanity/gemma2_2b_artifacts.pt``.
+``outputs/paper3/p3_phase0_sanity/gemma2_2b_artifacts.pt``.
 
 Every protocol choice (evolution, observer, radial cap, baselines and their selection, evaluation, generation
 audit, hypothesis scoring, summary schema, resume) lives in ``llm_efe_picbreeder.grafting.p3_suite_a_protocol`` and
@@ -11,7 +11,7 @@ is retired (decision 2 of ``docs/stage2-decisions_2026-12-09.md``). This file ho
 items of ``docs/p3-protocol-differences.md``) and the script version that enters every run fingerprint. The
 protocol settings are read from ``configs/p3_gemma2_2b_full.yaml``.
 
-Outputs (repo-relative): ``llm_efe_picbreeder/outputs/p3_suite_a_gemma2_2b/{runs,checkpoints,figures}``,
+Outputs (repo-relative): ``llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma2_2b/{runs,checkpoints,figures}``,
 ``summary.json``, ``summary.csv``, ``blind_gen_audit.json`` and ``P3_SUITE_A_GEMMA2_REPORT.md``.
 """
 

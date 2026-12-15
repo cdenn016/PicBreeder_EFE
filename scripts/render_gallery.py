@@ -2,10 +2,10 @@
 
 Examples:
     # Run the 200-generation HSV Hero Run and generate all gallery artifacts:
-    python scripts/render_gallery.py --run-hero --run-dir outputs/hero_run
+    python scripts/render_gallery.py --run-hero --run-dir outputs/paper1/hero_run
 
     # Re-render high-res gallery artifacts from any existing run directory:
-    python scripts/render_gallery.py --run-dir outputs/hero_run --render-size 512
+    python scripts/render_gallery.py --run-dir outputs/paper1/hero_run --render-size 512
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--run-dir",
         type=str,
-        default="outputs/hero_run",
+        default="outputs/paper1/hero_run",
         help="Target run directory (contains config.json, winner_archive.pt / checkpoints).",
     )
     parser.add_argument(

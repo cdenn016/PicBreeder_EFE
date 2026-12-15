@@ -23,7 +23,7 @@ Fit gap (stage 2 addendum of 2026-12-10, ``efe_picbreeder.diagnostics.wide_contr
 ``efe_ablation_rgb``), the best R^2 and PSNR its exact-topology sparse twin reached under the fixed
 schedule, the parity flag, and the count of genomes with the twin at parity. Training is unchanged.
 
-Produces publication-grade artifacts in ``outputs/weight_space/``:
+Produces publication-grade artifacts in ``outputs/paper1/weight_space/``:
   - ``efe_vs_sgd_weight_sweep.png``
   - ``hero_weight_articulation.gif``
   - ``weight_space_metrics.png``
@@ -36,7 +36,7 @@ Multi-seed mode (stage 2 addendum of 2026-12-10, ten hero genomes). ``--seeds`` 
 
   - EFE hero (HSV) at the matched ``gen_0149.pt`` checkpoint, the winner taken from that checkpoint's
     generation in ``lineage.json`` exactly as ``run_ufr_forgetting.py`` and ``run_kumar_alignment.py``
-    select it (no ``population[0]`` fallback). Seed 42 reads ``outputs/hero_run``; every other seed
+    select it (no ``population[0]`` fallback). Seed 42 reads ``outputs/paper1/hero_run``; every other seed
     reads ``<ufr-runs-dir>/full_rff_blr_hsv_seed{seed}``.
   - The RGB ``full_rff_blr``, ``baseline_a_pixel_surprisal`` and ``baseline_b_asal_knn`` winners of
     the Table 1 ablation (``<ablation-runs-dir>/{regime}_seed{seed}``) at each run's final checkpoint
@@ -228,11 +228,11 @@ def _load_winner_matched(
 # Multi-seed mode: argument resolution and aggregation (pure functions)
 # ---------------------------------------------------------------------------
 
-SINGLE_HERO_OUTPUT_DIR = "outputs/weight_space"
+SINGLE_HERO_OUTPUT_DIR = "outputs/paper1/weight_space"
 MATCHED_GENERATIONS = 150
 MATCHED_CKPT_NAME = f"gen_{MATCHED_GENERATIONS - 1:04d}.pt"
-DEFAULT_UFR_RUNS_DIR = "outputs/ufr_forgetting/runs"
-DEFAULT_ABLATION_RUNS_DIR = "outputs/ablations_5seed/runs"
+DEFAULT_UFR_RUNS_DIR = "outputs/paper1/ufr_forgetting/runs"
+DEFAULT_ABLATION_RUNS_DIR = "outputs/paper1/ablations_5seed/runs"
 # Twin restart target of the multi-seed mode: the 40 dB target the stage 2 decisions fixed.
 MULTISEED_TWIN_TARGET_PSNR = 40.0
 TWIN_STEPS = 1500
@@ -287,7 +287,7 @@ class MultiSeedPlan:
     def hero_location(self, seed: int) -> tuple[Path, str]:
         """``(run_dir, ckpt_name)`` of a seed's EFE hero at the matched ``gen_0149`` checkpoint."""
         if int(seed) == 42:
-            return ROOT / "outputs" / "hero_run", MATCHED_CKPT_NAME
+            return ROOT / "outputs" / "paper1" / "hero_run", MATCHED_CKPT_NAME
         return self.ufr_runs_dir / f"full_rff_blr_hsv_seed{int(seed)}", MATCHED_CKPT_NAME
 
     def ablation_run_dir(self, regime: str, seed: int) -> Path:
@@ -311,7 +311,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Phase 6 Weight-Space Disentanglement Experiment")
     parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     parser.add_argument("--seeds", type=int, nargs="+", default=None,
-                        help="Multi-seed mode: hero seeds (seed 42 reads outputs/hero_run). Omit for the single-hero run.")
+                        help="Multi-seed mode: hero seeds (seed 42 reads outputs/paper1/hero_run). Omit for the single-hero run.")
     add_seed_preset_argument(parser)
     parser.add_argument("--output-dir", type=str, default=None,
                         help=f"Multi-seed mode only: repo-relative output folder (required; never {SINGLE_HERO_OUTPUT_DIR}).")
@@ -827,7 +827,7 @@ def main_multiseed(plan: MultiSeedPlan, device: torch.device) -> None:
         "experiment": "phase6_weight_space_disentanglement_multiseed",
         "seeds": list(plan.seeds),
         "inputs": {
-            "hero": f"seed 42: outputs/hero_run; other seeds: {plan.ufr_runs_dir.relative_to(ROOT).as_posix()}"
+            "hero": f"seed 42: outputs/paper1/hero_run; other seeds: {plan.ufr_runs_dir.relative_to(ROOT).as_posix()}"
                     f"/full_rff_blr_hsv_seed{{seed}}; checkpoint {MATCHED_CKPT_NAME}, winner of that generation",
             "ablation_runs_dir": plan.ablation_runs_dir.relative_to(ROOT).as_posix(),
             "ablation_regimes": dict(ABLATION_CONDITIONS),
@@ -866,7 +866,7 @@ def main(argv: list[str] | None = None) -> None:
 
     t_start = time.perf_counter()
     device = resolve_device(args.device)
-    out_dir = ROOT / "outputs" / "weight_space"
+    out_dir = ROOT / "outputs" / "paper1" / "weight_space"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"[Phase 6] Loading frozen DINOv2-S/14 encoder on {device}...")
@@ -878,7 +878,7 @@ def main(argv: list[str] | None = None) -> None:
     # 1. EFE Hero Run (HSV, Gen 199) + SGD Twin
     print("\n[1/5] Loading EFE Hero Run (HSV, Gen 199)...")
     hero_genome, hero_renderer, hero_meta = load_winner_from_run(
-        ROOT / "outputs" / "hero_run", "gen_0199.pt", device
+        ROOT / "outputs" / "paper1" / "hero_run", "gen_0199.pt", device
     )
     print(f"  Hero winner: id={hero_meta['genome_id']}, nodes={hero_meta['num_nodes']}, conns={hero_meta['num_enabled_conns']}, depth={hero_meta['max_depth']}")
     hero_report = analyze_genome_weight_space(
@@ -924,7 +924,7 @@ def main(argv: list[str] | None = None) -> None:
     # 2. EFE Ablation (RGB, Gen 99) + SGD Twin
     print("\n[2/5] Loading EFE Ablation (RGB, Gen 99)...")
     abl_genome, abl_renderer, abl_meta = load_winner_from_run(
-        ROOT / "outputs" / "ablations" / "runs" / "full_rff_blr_seed42", "gen_0099.pt", device
+        ROOT / "outputs" / "paper1" / "ablations" / "runs" / "full_rff_blr_seed42", "gen_0099.pt", device
     )
     abl_report = analyze_genome_weight_space(
         abl_genome, abl_renderer, encoder, deltas=deltas, top_k=8, render_size=112
@@ -969,7 +969,7 @@ def main(argv: list[str] | None = None) -> None:
     # 3. Baseline B: ASAL k-NN
     print("\n[3/5] Loading Baseline B ASAL k-NN (RGB, Gen 99)...")
     knn_genome, knn_renderer, knn_meta = load_winner_from_run(
-        ROOT / "outputs" / "ablations" / "runs" / "baseline_b_asal_knn_seed42", "gen_0099.pt", device
+        ROOT / "outputs" / "paper1" / "ablations" / "runs" / "baseline_b_asal_knn_seed42", "gen_0099.pt", device
     )
     knn_report = analyze_genome_weight_space(
         knn_genome, knn_renderer, encoder, deltas=deltas, top_k=8, render_size=112
@@ -986,7 +986,7 @@ def main(argv: list[str] | None = None) -> None:
     # 4. Baseline A: Pixel Surprisal
     print("\n[4/5] Loading Baseline A Pixel Surprisal (RGB, Gen 99)...")
     pix_genome, pix_renderer, pix_meta = load_winner_from_run(
-        ROOT / "outputs" / "ablations" / "runs" / "baseline_a_pixel_surprisal_seed42", "gen_0099.pt", device
+        ROOT / "outputs" / "paper1" / "ablations" / "runs" / "baseline_a_pixel_surprisal_seed42", "gen_0099.pt", device
     )
     pix_report = analyze_genome_weight_space(
         pix_genome, pix_renderer, encoder, deltas=deltas, top_k=8, render_size=112

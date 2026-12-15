@@ -11,10 +11,10 @@
 experiment:
   name: p4_gemma2_2b_10seed
   seeds: [42, 137, 256, 512, 1024, 2048, 3001, 4093, 5003, 6007]
-  output_root: llm_efe_picbreeder/outputs/p4_gemma2_2b_10seed
-  preflight_dir: llm_efe_picbreeder/outputs/p4_phase0_preflight
-  p3_phase0_artifacts: llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma2_2b_artifacts.pt
-  p3_suite_b_runs_dir: llm_efe_picbreeder/outputs/p3_suite_b_gemma2_2b/runs
+  output_root: llm_efe_picbreeder/outputs/paper4/p4_gemma2_2b_10seed
+  preflight_dir: llm_efe_picbreeder/outputs/paper4/p4_phase0_preflight
+  p3_phase0_artifacts: llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/gemma2_2b_artifacts.pt
+  p3_suite_b_runs_dir: llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b/runs
   num_threads: 6
   num_interop_threads: 1
   cpu_bf16: true

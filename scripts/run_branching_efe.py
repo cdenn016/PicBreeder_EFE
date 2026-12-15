@@ -3,7 +3,7 @@
 Example:
     python scripts/run_branching_efe.py \
         --generations 120 --render-size 112 --pop-size 48 --num-parents 12 \
-        --seed 42 --output-dir outputs/phase10_branching
+        --seed 42 --output-dir outputs/paper1/phase10_branching
 """
 
 from __future__ import annotations

@@ -4,7 +4,7 @@ Executes the complete 5-seed continual editing & live-LLM UFR+X forgetting bench
 frozen ``google/gemma-2-2b`` (``L20 -> L21..L25``, ``chanind 32k Matryoshka``,
 ``apply_b_dec=True``, ``final_logit_softcapping=30.0``, ``rho_cal=0.0650``,
 ``mu(D)=0.1595``), warm-starting strictly from Wave 1 Suite A checkpoints
-(``outputs/p3_suite_a_gemma2_2b/checkpoints/seed_{42,137,256,512,1024}.pt``):
+(``outputs/paper3/p3_suite_a_gemma2_2b/checkpoints/seed_{42,137,256,512,1024}.pt``):
 
   1. **Suite B1 — Live-LLM ``UFR+X`` Forgetting Double-Dissociation (``P3-H4``):**
      - 4 architectures (ALL sharing IDENTICAL ``C^1`` deadzone + ``tilde_Pi_{R_t}`` +
@@ -166,9 +166,9 @@ from llm_efe_picbreeder.grafting.stage2_controls import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
-PHASE0_ARTIFACT_PATH = PKG_ROOT / "outputs" / "p3_phase0_sanity" / "gemma2_2b_artifacts.pt"
-WAVE1_CKPT_DIR = PKG_ROOT / "outputs" / "p3_suite_a_gemma2_2b" / "checkpoints"
-OUT_DIR = PKG_ROOT / "outputs" / "p3_suite_b_gemma2_2b"
+PHASE0_ARTIFACT_PATH = PKG_ROOT / "outputs" / "paper3" / "p3_phase0_sanity" / "gemma2_2b_artifacts.pt"
+WAVE1_CKPT_DIR = PKG_ROOT / "outputs" / "paper3" / "p3_suite_a_gemma2_2b" / "checkpoints"
+OUT_DIR = PKG_ROOT / "outputs" / "paper3" / "p3_suite_b_gemma2_2b"
 
 DEFAULT_SEEDS: tuple[int, ...] = (42, 137, 256, 512, 1024)
 
@@ -4434,7 +4434,7 @@ def write_markdown_report(
         "",
         f"- **Timestamp (UTC):** `{meta['timestamp_utc']}`",
         "- **Model / SAE Stack:** `google/gemma-2-2b` (`L20 -> L21..L25`, `final_logit_softcapping=30.0`, deeper `L24`) + `chanind 32k Matryoshka` (`apply_b_dec=True`, `K=8`, `mu(D)=0.1595`, `rho_cal=0.0650`)",
-        f"- **Matched Seeds (`ddof=1` SD):** `{agg['seeds']}` (`n = {n}`), warm-started strictly from Wave 1 Suite A checkpoints (`llm_efe_picbreeder/outputs/p3_suite_a_gemma2_2b/checkpoints/seed_<S>.pt`)",
+        f"- **Matched Seeds (`ddof=1` SD):** `{agg['seeds']}` (`n = {n}`), warm-started strictly from Wave 1 Suite A checkpoints (`llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma2_2b/checkpoints/seed_<S>.pt`)",
         f"- **Training Schedule:** Suite B1 `{meta['b1_steps']}` live tail-backprop steps (`B={meta['batch_size']}`, `lr_adam={meta['lr_adam']}`, `lr_sgd={meta['lr_sgd']}`, `lambda_dorm={meta['lambda_dorm']}`); Suite B2 `{meta['b2_steps']}` steps/task × 6 tasks (`LoRA`/`O-LoRA` matched `{meta['t0_lora_steps']}`-step `T_0` Suite A pre-adaptation)",
         f"- **Zero-Leakage SHA-256 Dataset Audit:** `total_overlap = {zero_leak['total_overlap']}` (`PASS = {zero_leak['zero_leakage_pass']}`)",
         f"- **Eval Sanity Guard Telemetry (single threshold set for ALL arms, FP32 final-norm + `lm_head` eval path = `{guard_dict.get('eval_fp32_lm_head')}`):** `eval_calls = {guard_dict['total_eval_calls']}`, `retries = {guard_dict['retries_triggered']}`, `mismatches_caught = {guard_dict['mismatches_caught']}`, `fp32_fallbacks = {guard_dict['fp32_fallbacks']}`, `fp32_head_evals = {guard_dict.get('fp32_head_evals', 0)}`, `skipped_train_steps = {guard_dict.get('skipped_train_steps', 0)}` (`{guard_dict.get('skipped_train_reasons', {})}`)",
@@ -4583,10 +4583,10 @@ def write_markdown_report(
         "",
         "## 6. Artifact Index & Hygiene Verification",
         "",
-        "- **Summary JSON:** `llm_efe_picbreeder/outputs/p3_suite_b_gemma2_2b/summary.json`",
-        "- **Summary CSV:** `llm_efe_picbreeder/outputs/p3_suite_b_gemma2_2b/summary.csv`",
-        "- **Blind Step-`T_6` Audit Packet:** `llm_efe_picbreeder/outputs/p3_suite_b_gemma2_2b/blind_gen_audit.json`",
-        "- **6-Panel Publication Figure:** `llm_efe_picbreeder/outputs/p3_suite_b_gemma2_2b/figures/p3_suite_b_gemma2.png`",
+        "- **Summary JSON:** `llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b/summary.json`",
+        "- **Summary CSV:** `llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b/summary.csv`",
+        "- **Blind Step-`T_6` Audit Packet:** `llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b/blind_gen_audit.json`",
+        "- **6-Panel Publication Figure:** `llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b/figures/p3_suite_b_gemma2.png`",
         "",
     ]
     lines.extend(_stage2_report_lines(agg["suite_b2"].get("stage2") or {}))

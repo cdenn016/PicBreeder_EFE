@@ -40,15 +40,15 @@ def test_no_seed_option_keeps_the_single_hero_default() -> None:
 
 
 def test_ten_seed_plan_resolves_heroes_and_ablation_runs() -> None:
-    plan = _plan(["--seed-preset", "dev5_plus_fresh5", "--output-dir", "outputs/weight_space_10seed",
-                  "--ufr-runs-dir", "outputs/ufr_forgetting_10seed/runs", "--ablation-runs-dir", "outputs/ablations_10seed/runs"])
+    plan = _plan(["--seed-preset", "dev5_plus_fresh5", "--output-dir", "outputs/paper1/weight_space_10seed",
+                  "--ufr-runs-dir", "outputs/paper1/ufr_forgetting_10seed/runs", "--ablation-runs-dir", "outputs/paper1/ablations_10seed/runs"])
     assert plan.seeds == (42, 137, 256, 512, 1024, 2027, 3141, 4243, 5501, 6067)
-    assert plan.output_dir == REPO_ROOT / "outputs" / "weight_space_10seed"
-    assert plan.hero_location(42) == (REPO_ROOT / "outputs" / "hero_run", "gen_0149.pt")
-    ten = REPO_ROOT / "outputs" / "ufr_forgetting_10seed" / "runs"
+    assert plan.output_dir == REPO_ROOT / "outputs" / "paper1" / "weight_space_10seed"
+    assert plan.hero_location(42) == (REPO_ROOT / "outputs" / "paper1" / "hero_run", "gen_0149.pt")
+    ten = REPO_ROOT / "outputs" / "paper1" / "ufr_forgetting_10seed" / "runs"
     assert plan.hero_location(137) == (ten / "full_rff_blr_hsv_seed137", "gen_0149.pt")
     assert plan.hero_location(6067) == (ten / "full_rff_blr_hsv_seed6067", "gen_0149.pt")
-    abl = REPO_ROOT / "outputs" / "ablations_10seed" / "runs"
+    abl = REPO_ROOT / "outputs" / "paper1" / "ablations_10seed" / "runs"
     assert plan.ablation_run_dir("full_rff_blr", 2027) == abl / "full_rff_blr_seed2027"
     assert plan.ablation_run_dir("baseline_b_asal_knn", 42) == abl / "baseline_b_asal_knn_seed42"
     assert set(ws.ABLATION_CONDITIONS.values()) == {"full_rff_blr", "baseline_a_pixel_surprisal", "baseline_b_asal_knn"}
@@ -58,11 +58,11 @@ def test_ten_seed_plan_resolves_heroes_and_ablation_runs() -> None:
 def test_explicit_seeds_and_refusals() -> None:
     plan = _plan(["--seeds", "42", "137", "--output-dir", "outputs/ws_test"])
     assert plan.seeds == (42, 137)
-    assert plan.ufr_runs_dir == REPO_ROOT / "outputs" / "ufr_forgetting" / "runs"
-    assert plan.ablation_runs_dir == REPO_ROOT / "outputs" / "ablations_5seed" / "runs"
+    assert plan.ufr_runs_dir == REPO_ROOT / "outputs" / "paper1" / "ufr_forgetting" / "runs"
+    assert plan.ablation_runs_dir == REPO_ROOT / "outputs" / "paper1" / "ablations_5seed" / "runs"
     with pytest.raises(ValueError, match="--output-dir"):
         _plan(["--seeds", "42"])
-    for bad in ("outputs/weight_space", "outputs/weight_space/", "outputs/weight_space/sub", "outputs"):
+    for bad in ("outputs/paper1/weight_space", "outputs/paper1/weight_space/", "outputs/paper1/weight_space/sub", "outputs"):
         with pytest.raises(ValueError, match="overlaps"):
             _plan(["--seeds", "42", "--output-dir", bad])
     with pytest.raises(ValueError, match="duplicate"):

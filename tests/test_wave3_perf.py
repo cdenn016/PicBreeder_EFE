@@ -574,7 +574,7 @@ def test_explorer_hybrid_png_cache_hits_and_invalidation(
     assert [c["image_b64"] for c in s_reset2["candidates"]] == b64_r1
 
     # Verify Tab 1 checkpoint sensitivity screen & live render perform 0 Genome.clone() calls
-    ckpt_dir = tmp_path / "outputs" / "hero_run" / "checkpoints"
+    ckpt_dir = tmp_path / "outputs" / "paper1" / "hero_run" / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     _, sample_genome = _make_mutated_genome(color_mode="hsv", seed=19, mutations=6)
     torch.save(

@@ -8,7 +8,7 @@ whose Phase 5B continual-edit test operated on separate text strings):
 1. **Read-Only Autonomous Concept Corpus Extraction (``extract_track3_corpus_cache`` &
    ``build_seed_bridge_dataset``):**
    - Loads Track-2A's autonomously evolved coherent propositions and per-seed
-     discovered semantic concepts read-only from ``outputs/phase3b_deepity_cure/runs/``
+     discovered semantic concepts read-only from ``outputs/paper2/phase3b_deepity_cure/runs/``
      plus clean training & strictly held-out validation/test WikiText-2 passages.
    - Encodes all passages ONCE via frozen ``Gemma-3-1B (L17)`` + ``Gemma Scope 2 (16k)``
      + frozen Phase-0 whitening, projecting passage-level centered L17 residuals into

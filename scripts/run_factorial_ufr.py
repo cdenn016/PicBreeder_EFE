@@ -21,7 +21,7 @@ Each unit writes a JSON file fingerprinted on its configuration and the git comm
 any other. Units run in a process pool of ``--workers`` processes with ``--threads-per-worker`` torch
 threads each (``--workers 1`` runs in this process).
 
-Outputs in ``--output-dir`` (default ``outputs/factorial_ufr``):
+Outputs in ``--output-dir`` (default ``outputs/paper1/factorial_ufr``):
   - ``units/<cell>/image<seed>_rep<r>.json``: one training run (genome, fit, objective, wall time);
   - ``runs/<cell>/image<seed>.json``: the kept network of a (cell, image), its metrics and fit;
   - ``efe_runs/``: the open-ended runs with the connection cost;
@@ -69,12 +69,12 @@ DEFAULT_PRESET = "dev5_plus_fresh5"
 TARGET_CKPT = "gen_0149.pt"
 PREREG = "docs/prereg-factored-representation-factorial_2026-12-11.md"
 H4_SOURCES: tuple[fu.H4Source, ...] = (
-    fu.H4Source("hero_10seed", "outputs/kumar_alignment_10seed/summary.json"),
-    fu.H4Source("hero_5seed", "outputs/kumar_alignment/summary.json"),
-    fu.H4Source("object", "outputs/phase12_object_ufr/summary.json"),
+    fu.H4Source("hero_10seed", "outputs/paper1/kumar_alignment_10seed/summary.json"),
+    fu.H4Source("hero_5seed", "outputs/paper1/kumar_alignment/summary.json"),
+    fu.H4Source("object", "outputs/paper1/phase12_object_ufr/summary.json"),
 )
 H4_DEDUPE = {"hero_5seed": "hero_10seed"}
-H4_SPARSE = ("outputs/ufr_forgetting_10seed/summary.json", "outputs/kumar_alignment_10seed/summary.json")
+H4_SPARSE = ("outputs/paper1/ufr_forgetting_10seed/summary.json", "outputs/paper1/kumar_alignment_10seed/summary.json")
 
 
 def _resolve(path: str) -> Path:
@@ -84,14 +84,14 @@ def _resolve(path: str) -> Path:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Factored-representation ingredient factorial (prereg 2026-12-11)")
-    parser.add_argument("--targets-runs-dir", type=str, default="outputs/ufr_forgetting_10seed/runs",
+    parser.add_argument("--targets-runs-dir", type=str, default="outputs/paper1/ufr_forgetting_10seed/runs",
                         help="Folder of the hero runs full_rff_blr_hsv_seed{seed} (seeds other than 42).")
-    parser.add_argument("--hero42-run-dir", type=str, default="outputs/hero_run", help="Hero run of seed 42.")
+    parser.add_argument("--hero42-run-dir", type=str, default="outputs/paper1/hero_run", help="Hero run of seed 42.")
     parser.add_argument("--seeds", type=int, nargs="+", default=None, help="Image (hero) seeds.")
     add_seed_preset_argument(parser)
     parser.add_argument("--cells", type=str, nargs="+", default=None, choices=[c.name for c in fu.CELLS],
                         help="Subset of cells (default: all ten).")
-    parser.add_argument("--output-dir", type=str, default="outputs/factorial_ufr")
+    parser.add_argument("--output-dir", type=str, default="outputs/paper1/factorial_ufr")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--threads-per-worker", type=int, default=4)
     parser.add_argument("--budget-scale", type=float, default=1.0,
@@ -111,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="pilot.json whose bar B sets the fit filter of the registered run.")
     parser.add_argument("--neat-tuning", action="store_true",
                         help="Fit-only NEAT operator tuning on an object genome (Amendment 2); writes tuning.json.")
-    parser.add_argument("--tuning-object-pt", type=str, default="outputs/phase11_exaptation/bursts/apple.pt",
+    parser.add_argument("--tuning-object-pt", type=str, default="outputs/paper1/phase11_exaptation/bursts/apple.pt",
                         help="Object genome of the tuning run (the Paper 1 apple).")
     parser.add_argument("--neat-tuning-json", type=str, default=None,
                         help="tuning.json with the chosen NEAT operators; required by the pilot and the registered run.")

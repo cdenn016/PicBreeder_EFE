@@ -377,9 +377,9 @@ def test_layerized_cppn_hero_checkpoints_exact_equivalence() -> None:
 
     root = Path(__file__).resolve().parents[1]
     hero_specs = [
-        (root / "outputs" / "hero_run", "gen_0199.pt"),
-        (root / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137", "gen_0149.pt"),
-        (root / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256", "gen_0149.pt"),
+        (root / "outputs" / "paper1" / "hero_run", "gen_0199.pt"),
+        (root / "outputs" / "paper1" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137", "gen_0149.pt"),
+        (root / "outputs" / "paper1" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256", "gen_0149.pt"),
     ]
     checked = 0
     for run_dir, ckpt_name in hero_specs:

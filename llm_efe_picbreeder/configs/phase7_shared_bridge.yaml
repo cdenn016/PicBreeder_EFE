@@ -6,7 +6,7 @@
 experiment:
   name: phase7_shared_bridge
   seeds: [42, 137, 256, 512, 1024]
-  output_dir: llm_efe_picbreeder/outputs/phase7_shared_bridge
+  output_dir: llm_efe_picbreeder/outputs/paper2/phase7_shared_bridge
   num_threads: 6
   num_interop_threads: 1
   cpu_bf16: true
@@ -22,8 +22,8 @@ teacher:
   max_length: 64
   batch_size: 32
   local_files_only: true
-  phase0_pt: llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
-  phase3b_runs_dir: llm_efe_picbreeder/outputs/phase3b_deepity_cure/runs
+  phase0_pt: llm_efe_picbreeder/outputs/shared/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
+  phase3b_runs_dir: llm_efe_picbreeder/outputs/paper2/phase3b_deepity_cure/runs
   n_wiki_train: 1000
   n_wiki_val: 400
   num_concepts: 8

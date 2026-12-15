@@ -6,7 +6,7 @@ Implements the exact protocol from ``00_MASTER_RESEARCH_PLAN.md`` (§4, §5.2 Ph
     Tail-Continuation Top-16 exact bandpass NLL) + ``google/gemma-scope-2-1b-pt`` (16k JumpReLU,
     ``apply_b_dec_to_input=False``).
   - Reuses the verified frozen whitening projection + 256-concept curated bank from
-    ``llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt`` (read-only).
+    ``llm_efe_picbreeder/outputs/shared/phase0_sanity_gemma3_1b/whitening_and_concepts.pt`` (read-only).
   - Substrate: Track-2 ``ConceptDAG`` with ``AtomicLexicon.default()`` screened strictly disjoint
     against target SAE trigger lemmas (``verify_disjoint() == True`` asserted).
   - 5 matched seeds ``[42, 137, 256, 512, 1024]`` x 150 generations (pop=48, M_par=12, 7,200 evals/run)

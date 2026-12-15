@@ -308,9 +308,9 @@ def test_scripts_accept_seeds_and_seed_preset(script: str) -> None:
 def test_kumar_hero_location_for_non_table_seeds() -> None:
     mod = _load_script("run_kumar_alignment.py")
     run_dir, ckpt = mod.hero_checkpoint_location(42)
-    assert run_dir == REPO_ROOT / "outputs" / "hero_run" and ckpt == mod.MATCHED_CKPT_NAME
+    assert run_dir == REPO_ROOT / "outputs" / "paper1" / "hero_run" and ckpt == mod.MATCHED_CKPT_NAME
     run_dir, ckpt = mod.hero_checkpoint_location(2027)
-    assert run_dir == REPO_ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed2027"
+    assert run_dir == REPO_ROOT / "outputs" / "paper1" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed2027"
     assert ckpt == mod.MATCHED_CKPT_NAME
     assert set(mod.PARITY_REQUIRED_TWINS) == {"layerized_sgd", "relu_mlp"}
     assert {"num_novel_maps", "forget_held_out_mse"} <= mod.PARITY_FILTERED_KEYS

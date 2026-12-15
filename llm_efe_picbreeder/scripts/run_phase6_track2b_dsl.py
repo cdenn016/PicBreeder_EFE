@@ -2,7 +2,7 @@
 
 Runs the full 5-seed (`[42, 137, 256, 512, 1024]`) 4-arm comparative study on frozen
 `Gemma-3-1B (L17)` + `Gemma Scope 2 (16k JumpReLU)` reusing
-`outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt` read-only:
+`outputs/shared/phase0_sanity_gemma3_1b/whitening_and_concepts.pt` read-only:
   1. `cascading_ast_stitch` — Two-Timescale Cascading Exaptation + `Stitch` sub-AST macros
   2. `flat_ast_branching`   — Flat Branching EFE (0 bursts, 100% exact eval & V=2 parity)
   3. `direct_goal_ast`      — Fixed-Goal Direct AST Evolution (lambda_epi=0, paired target)
@@ -1803,7 +1803,7 @@ def write_phase6_report(
         "",
         f"**Timestamp (UTC):** `{summary['timestamp_utc']}`  ",
         f"**Frozen Teacher:** `google/gemma-3-1b-pt` (`L17`, Trunc 18L, BF16, 6 physical CPU threads) + `google/gemma-scope-2-1b-pt` (`16k` JumpReLU, `apply_b_dec_to_input=False`)  ",
-        f"**Read-Only Phase-0 Artifact:** `llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt`  ",
+        f"**Read-Only Phase-0 Artifact:** `llm_efe_picbreeder/outputs/shared/phase0_sanity_gemma3_1b/whitening_and_concepts.pt`  ",
         f"**Concept Bank Filtering (in-script):** `{b_info['raw_pos_concepts']} -> {b_info['filtered_pos_concepts']}` semantic concepts (`{b_info['dropped_count']}` BPE suffix/fragment features filtered; `12` SAE negative controls retained)  ",
         f"**Matched Seeds:** `{sorted({int(x) for a_s in summary['arms'].values() for x in a_s.get('seeds', [])})}` (`ddof=1` across seeds; `ddof=0` inside `u_EoT^sd`)  ",
         f"**Total Wall-Clock Time:** `{summary['total_wall_time_s']:.1f} s` (`{summary['total_wall_time_s'] / 60.0:.2f} min`)  ",

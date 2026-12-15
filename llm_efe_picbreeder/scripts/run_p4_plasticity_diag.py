@@ -122,10 +122,10 @@ from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
-PHASE0_ARTIFACT_PATH = PKG_ROOT / "outputs" / "p3_phase0_sanity" / "gemma3_1b_artifacts.pt"
-SUITE_A_CKPT_PATH = PKG_ROOT / "outputs" / "p3_suite_a_gemma3_1b" / "checkpoints" / "seed_42.pt"
-P3_SEED42_RUN_PATH = PKG_ROOT / "outputs" / "p3_suite_b_gemma3_1b" / "runs" / "seed_42.json"
-OUT_DIR = PKG_ROOT / "outputs" / "p4_plasticity_diag"
+PHASE0_ARTIFACT_PATH = PKG_ROOT / "outputs" / "paper3" / "p3_phase0_sanity" / "gemma3_1b_artifacts.pt"
+SUITE_A_CKPT_PATH = PKG_ROOT / "outputs" / "paper3" / "p3_suite_a_gemma3_1b" / "checkpoints" / "seed_42.pt"
+P3_SEED42_RUN_PATH = PKG_ROOT / "outputs" / "paper3" / "p3_suite_b_gemma3_1b" / "runs" / "seed_42.json"
+OUT_DIR = PKG_ROOT / "outputs" / "paper4" / "p4_plasticity_diag"
 
 SEED = 42
 MULTILAYER_SITES: tuple[int, ...] = (13, 17, 22)

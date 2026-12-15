@@ -5,8 +5,8 @@
 
 experiment:
   name: phase6_track2b_dsl
-  output_dir: outputs/phase6_track2b_dsl_10seed
-  phase0_artifact: outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
+  output_dir: outputs/paper2/phase6_track2b_dsl_10seed
+  phase0_artifact: outputs/shared/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
   seeds: [42, 137, 256, 512, 1024, 2048, 3141, 4096, 5555, 7777]
   num_threads: 6
   num_interop_threads: 1

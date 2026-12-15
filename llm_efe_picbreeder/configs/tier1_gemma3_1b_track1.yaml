@@ -5,7 +5,7 @@
 experiment:
   name: phase1_track1_ufr_showdown
   seeds: [42, 137, 256, 512, 1024]
-  output_dir: llm_efe_picbreeder/outputs/phase1_track1
+  output_dir: llm_efe_picbreeder/outputs/paper2/phase1_track1
   num_threads: 6
   cpu_bf16: true
 

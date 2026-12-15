@@ -72,8 +72,8 @@ from efe_picbreeder.engine.exaptation import (
 ACTIVATION_ID_TO_NAME = {v: k for k, v in ACTIVATION_NAME_TO_ID.items()}
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CHECKPOINT = REPO_ROOT / "outputs" / "phase10_branching_vitb16_2000" / "checkpoints" / "gen_1999.pt"
-DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "phase11_exaptation"
+DEFAULT_CHECKPOINT = REPO_ROOT / "outputs" / "paper1" / "phase10_branching_vitb16_2000" / "checkpoints" / "gen_1999.pt"
+DEFAULT_OUTPUT_DIR = REPO_ROOT / "outputs" / "paper1" / "phase11_exaptation"
 DEFAULT_CONTROL_SEEDS: tuple[int, ...] = (42, 137, 256, 512, 1024)
 
 

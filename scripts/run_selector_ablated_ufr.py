@@ -418,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--forget-steps", type=int, default=150)
     p.add_argument("--forget-lr", type=float, default=3e-3)
     p.add_argument("--rank-fidelity-interval", type=int, default=0)
-    p.add_argument("--output-dir", type=str, default="outputs/selector_ablated_ufr")
+    p.add_argument("--output-dir", type=str, default="outputs/paper1/selector_ablated_ufr")
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--num-threads", type=int, default=4)
     p.add_argument("--resume", action="store_true", help="Reuse runs and audits whose provenance matches.")

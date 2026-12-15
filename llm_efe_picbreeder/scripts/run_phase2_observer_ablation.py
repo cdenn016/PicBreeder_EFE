@@ -18,7 +18,7 @@ Strict Engineering & Scientific Guards:
 - Dual-CCD CPU pinning (6 physical cores: OMP/MKL/OPENBLAS=6, torch threads=6, interop=1, cpu_bf16=True, USE_TF=0).
 - Reuses verified read-only ``whitening_and_concepts.pt`` artifact from Phase 0.
 - Strictly screens ``AtomicLexicon.default()`` disjoint from target SAE trigger lemmas (asserts ``verify_disjoint() == True``).
-- Resumable atomic per-(regime, seed) JSON checkpoints under ``outputs/phase2_observer/runs/`` (``--resume``).
+- Resumable atomic per-(regime, seed) JSON checkpoints under ``outputs/paper2/phase2_observer/runs/`` (``--resume``).
 - Zero privacy/machine-path leaks verified across all JSON, CSV, and Markdown artifacts.
 """
 
@@ -2172,7 +2172,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true", help="Resume from saved per-(regime, seed) checkpoints.")
     parser.add_argument("--report-only", action="store_true", help="Skip evolution and regenerate summary/CSV/figure/report from checkpoints.")
     parser.add_argument("--skip-figure", action="store_true", help="Skip matplotlib figure rendering.")
-    parser.add_argument("--probe", action="store_true", help="Run a quick 5-gen Seed-42 timing & sanity probe into outputs/phase2_observer/probe/ without touching main runs/.")
+    parser.add_argument("--probe", action="store_true", help="Run a quick 5-gen Seed-42 timing & sanity probe into outputs/paper2/phase2_observer/probe/ without touching main runs/.")
     parser.add_argument("--gens", type=int, default=None, help="Override outer_gens.")
     parser.add_argument("--seeds", type=int, nargs="+", default=None, help="Override seed list.")
     parser.add_argument("--regimes", type=str, nargs="+", default=None, help="Override regime list.")

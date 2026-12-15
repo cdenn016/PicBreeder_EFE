@@ -49,7 +49,7 @@ branching:
   showcase_max_items: 16
 
 diagnostics:
-  output_dir: outputs/phase10_branching
+  output_dir: outputs/paper1/phase10_branching
   exp_name: semantic_branching_efe
   grid_interval: 20
   checkpoint_interval: 40

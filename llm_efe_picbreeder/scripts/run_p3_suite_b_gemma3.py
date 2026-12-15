@@ -138,9 +138,9 @@ from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
-PHASE0_ARTIFACT_PATH = PKG_ROOT / "outputs" / "p3_phase0_sanity" / "gemma3_1b_artifacts.pt"
-SUITE_A_CKPT_DIR = PKG_ROOT / "outputs" / "p3_suite_a_gemma3_1b" / "checkpoints"
-OUT_DIR = PKG_ROOT / "outputs" / "p3_suite_b_gemma3_1b"
+PHASE0_ARTIFACT_PATH = PKG_ROOT / "outputs" / "paper3" / "p3_phase0_sanity" / "gemma3_1b_artifacts.pt"
+SUITE_A_CKPT_DIR = PKG_ROOT / "outputs" / "paper3" / "p3_suite_a_gemma3_1b" / "checkpoints"
+OUT_DIR = PKG_ROOT / "outputs" / "paper3" / "p3_suite_b_gemma3_1b"
 
 DEFAULT_SEEDS: tuple[int, ...] = (42, 137, 256, 512, 1024)
 
