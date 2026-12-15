@@ -117,15 +117,84 @@ EXTRA_REGIMES: list[tuple[str, str, str]] = [
 ALL_REGIMES: list[tuple[str, str, str]] = REGIMES + EXTRA_REGIMES
 DEFAULT_SEEDS: list[int] = [42, 137, 256, 512, 1024]
 
+# Two-line tick labels for the bar panel; each line stays short enough that seven
+# regimes fit side by side without overlapping.
 SHORT_LABELS: dict[str, str] = {
-    "baseline_a_pixel_surprisal": "Baseline A\nPixel Surp.",
-    "baseline_b_asal_knn": "Baseline B\nASAL k-NN",
-    "baseline_c_no_replay": "Baseline C\nRND No Rep.",
-    "full_ensemble_replay": "Full RND\n+ Replay",
-    "full_rff_blr": "Full Exact\nRFF-BLR",
-    "baseline_b_asal_knn_jitter": "Baseline B-jit\nk-NN / Jitter",
-    "full_exact_gp": "Full Exact\nKernel GP",
+    "baseline_a_pixel_surprisal": "A: pixel\nsurprisal",
+    "baseline_b_asal_knn": "B: ASAL\nk-NN",
+    "baseline_c_no_replay": "C: RND,\nno replay",
+    "full_ensemble_replay": "RND +\nreplay",
+    "full_rff_blr": "RFF-BLR\n(ours)",
+    "baseline_b_asal_knn_jitter": "ASAL +\nshift pen.",
+    "full_exact_gp": "Exact\nGP",
 }
+
+# Legend labels of the curve panels. The rank-p RFF-BLR posterior is not an exact
+# Bayesian observer, so its label does not say "exact"; the GP control is exact.
+FIGURE_LABELS: dict[str, str] = {
+    "baseline_a_pixel_surprisal": "A: pixel surprisal",
+    "baseline_b_asal_knn": "B: ASAL k-NN",
+    "baseline_c_no_replay": "C: RND, no replay",
+    "full_ensemble_replay": "RND + replay",
+    "full_rff_blr": "RFF-BLR (ours)",
+    "baseline_b_asal_knn_jitter": "ASAL + shift penalty (control)",
+    "full_exact_gp": "Exact GP (control)",
+}
+
+
+def ablation_figure_title(n_regimes: int, n_seeds: int, generations: int) -> str:
+    """Title of the Table 1 trajectory figure, built from the regimes and seeds actually plotted."""
+    return (
+        f"EFE-Picbreeder Selector Comparison ({n_regimes} Regimes, {n_seeds} Seeds x "
+        f"{generations} Generations, Mean ± 1 SD)"
+    )
+
+
+def load_ablation_runs_for_plot(
+    runs_dir: Path,
+    regimes: list[str],
+    seeds: list[int],
+    generations: int,
+) -> tuple[
+    dict[str, list[list[dict[str, Any]]]],
+    dict[str, list[dict[str, Any]]],
+    list[tuple[str, str, str]],
+]:
+    """Rebuild the inputs of :func:`save_ablation_curves` from completed run folders.
+
+    Each run folder ``<runs_dir>/<regime>_seed<seed>`` holds ``metrics.jsonl`` (one record
+    per generation), ``eval_summary.json`` (the final-population evaluation) and, for the
+    pixel regime, ``uniform_dinov2_archive.json`` (the archive re-encoded in DINOv2 space).
+    The uniform curves are attached to the per-generation records exactly as the harness
+    attaches them after a run. Nothing is evolved or re-encoded.
+
+    Raises:
+        FileNotFoundError: if a regime and seed has no run folder or no metrics.
+        KeyError: if a regime is not a known ablation regime.
+    """
+    regime_meta = {r[0]: r for r in ALL_REGIMES}
+    active_regimes = [regime_meta[r] for r in regimes]
+    per_regime_curves: dict[str, list[list[dict[str, Any]]]] = {r: [] for r in regimes}
+    per_regime_eval: dict[str, list[dict[str, Any]]] = {r: [] for r in regimes}
+    for regime in regimes:
+        for seed in seeds:
+            run_dir = runs_dir / f"{regime}_seed{seed}"
+            metrics_path = run_dir / "metrics.jsonl"
+            eval_path = run_dir / "eval_summary.json"
+            if not metrics_path.exists() or not eval_path.exists():
+                raise FileNotFoundError(f"missing metrics or eval summary in {run_dir}")
+            metrics_hist = _load_jsonl(metrics_path)[:generations]
+            uniform_path = run_dir / "uniform_dinov2_archive.json"
+            if uniform_path.exists():
+                uniform = json.loads(uniform_path.read_text(encoding="utf-8"))
+                for key in ("effective_rank", "koleo_entropy", "revisit_rate"):
+                    curve = uniform.get(f"curve_dinov2_{key}", [])
+                    for t, rec in enumerate(metrics_hist):
+                        if t < len(curve):
+                            rec[f"uniform_dinov2_{key}"] = curve[t]
+            per_regime_curves[regime].append(metrics_hist)
+            per_regime_eval[regime].append(json.loads(eval_path.read_text(encoding="utf-8")))
+    return per_regime_curves, per_regime_eval, active_regimes
 
 REGIME_COLORS: dict[str, str] = {
     "baseline_a_pixel_surprisal": "#6b7280",  # slate gray
@@ -439,7 +508,7 @@ def save_ablation_curves(
     generations: int,
     active_regimes: list[tuple[str, str, str]],
 ) -> Path:
-    """Save publication-ready 6-panel 5-seed ablation comparison figure (mean ± 1 SD, ddof=1)."""
+    """Save the 6-panel selector-comparison figure over all plotted regimes and seeds (mean ± 1 SD, ddof=1)."""
     save_path.parent.mkdir(parents=True, exist_ok=True)
     n_seeds = len(seeds)
     ddof = 1 if n_seeds > 1 else 0
@@ -457,7 +526,7 @@ def save_ablation_curves(
     )
 
     fig, axes = plt.subplots(2, 3, figsize=(16.5, 9.6), dpi=220)
-    labels = {r[0]: r[2] for r in active_regimes}
+    labels = {r[0]: FIGURE_LABELS.get(r[0], r[2]) for r in active_regimes}
     reg_order = [r[0] for r in active_regimes if r[0] in per_regime_eval and per_regime_eval[r[0]]]
 
     def _curve_stats(regime: str, transform_fn) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
@@ -583,30 +652,22 @@ def save_ablation_curves(
         )
     )
     ax.set_ylim(0.0, ymax_a * 1.26)
-    for bar, mean_v, std_v, max_v in zip(bars_d, dino_means, dino_stds, dino_maxs):
-        label_y = max(mean_v + std_v, max_v) + ymax_a * 0.028
-        ax.text(
-            bar.get_x() + bar.get_width() / 2.0,
-            label_y,
-            f"{mean_v:.1f}",
-            ha="center",
-            va="bottom",
-            fontsize=7.5,
-            color="#0e7490",
-            fontweight="bold",
-        )
-    for bar, mean_v, std_v, max_v in zip(bars_c, clip_means, clip_stds, clip_maxs):
-        label_y = max(mean_v + std_v, max_v) + ymax_a * 0.028
-        ax.text(
-            bar.get_x() + bar.get_width() / 2.0,
-            label_y,
-            f"{mean_v:.1f}",
-            ha="center",
-            va="bottom",
-            fontsize=7.5,
-            color="#5b21b6",
-            fontweight="bold",
-        )
+    # Mean values are written vertically inside the base of each bar, so labels of
+    # adjacent DINOv2 and CLIP bars cannot collide however close the two means are.
+    for bars, means, color in ((bars_d, dino_means, "#ffffff"), (bars_c, clip_means, "#ffffff")):
+        for bar, mean_v in zip(bars, means):
+            ax.text(
+                bar.get_x() + bar.get_width() / 2.0,
+                ymax_a * 0.03,
+                f"{mean_v:.1f}",
+                ha="center",
+                va="bottom",
+                rotation=90,
+                fontsize=7.4,
+                color=color,
+                fontweight="bold",
+                zorder=6,
+            )
     ax.set_xticks(x)
     ax.set_xticklabels([SHORT_LABELS.get(r, r) for r in reg_order], fontsize=8.0)
     ax.set_title("(a) Final Population Semantic Coverage", pad=8)
@@ -646,12 +707,12 @@ def save_ablation_curves(
         show_legend=False,
     )
 
-    # Panel (e): Limit-Cycle Revisit Rate (lag >= 10, cos > 0.95 in DINOv2 space) with low-regime zoom inset
+    # Panel (e): Late revisit rate (lag >= 10, cos > 0.95 in DINOv2 space) with a zoom inset for the low regimes
     ax_rev = axes[1, 1]
     _plot_shaded(
         ax_rev,
         lambda rec: rec.get("uniform_dinov2_revisit_rate", rec.get("revisit_rate", 0.0)),
-        title="(e) Limit-Cycle Revisit Rate (lag >= 10, cos > 0.95)",
+        title="(e) Late Revisit Rate (lag >= 10, cos > 0.95)",
         ylabel="Revisit Fraction (lower = better)",
         start_gen=10,
         show_legend=False,
@@ -698,7 +759,7 @@ def save_ablation_curves(
                 ymax_ins = max(ymax_ins, float(np.max(mean[sl] + std[sl])))
         ax_ins.set_xlim(10, max(generations - 1, 11))
         ax_ins.set_ylim(-0.002, min(0.16, max(0.03, ymax_ins * 1.15)))
-        ax_ins.set_title("DINOv2 Regimes Zoom", fontsize=7.5, pad=2.5)
+        ax_ins.set_title("Zoom: all regimes but pixel surprisal", fontsize=7.5, pad=2.5)
         ax_ins.tick_params(labelsize=6.8)
         ax_ins.grid(True, alpha=0.25, linestyle=":", linewidth=0.5)
 
@@ -728,6 +789,9 @@ def save_ablation_curves(
         ax_unc.plot(gens, alea_m, color=c, linewidth=1.35, linestyle="--", label=f"{short_name} (alea)")
     ax_unc.set_yscale("log")
     ax_unc.set_xlim(0, max(generations - 1, 1))
+    # Extend the lower limit so the legend sits in empty space below the curves.
+    y_lo, y_hi = ax_unc.get_ylim()
+    ax_unc.set_ylim(y_lo * 0.25, y_hi)
     ax_unc.set_title("(f) Epistemic vs. Aleatoric Variance (Log)", pad=8)
     ax_unc.set_xlabel("Generation")
     ax_unc.set_ylabel("Mean Variance (log scale)")
@@ -735,15 +799,14 @@ def save_ablation_curves(
     ax_unc.spines["top"].set_visible(False)
     ax_unc.spines["right"].set_visible(False)
     ax_unc.legend(
-        loc="center right",
-        bbox_to_anchor=(0.985, 0.34),
-        fontsize=7.2,
-        ncol=1,
+        loc="lower left",
+        fontsize=7.0,
+        ncol=2,
         frameon=True,
         framealpha=0.95,
     )
 
-    # Shared top legend for the 5 regimes across Panels (b)-(e)
+    # Shared top legend for all plotted regimes across Panels (b)-(e)
     handles, leg_labels = axes[0, 1].get_legend_handles_labels()
     if not handles:
         handles = [
@@ -753,7 +816,7 @@ def save_ablation_curves(
         leg_labels = [labels[r] for r in reg_order]
 
     fig.suptitle(
-        f"EFE-Picbreeder Controlled 5-Regime Ablations ({n_seeds} Seeds x {generations} Generations, Mean ± 1 SD)",
+        ablation_figure_title(len(reg_order), n_seeds, generations),
         fontsize=13,
         fontweight="bold",
         y=0.985,
@@ -763,7 +826,7 @@ def save_ablation_curves(
         leg_labels,
         loc="upper center",
         bbox_to_anchor=(0.5, 0.945),
-        ncol=min(5, len(leg_labels)),
+        ncol=min(4, len(leg_labels)),
         frameon=True,
         framealpha=0.95,
         fontsize=8.6,
