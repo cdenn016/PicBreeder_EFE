@@ -73,12 +73,19 @@ def mean_pairwise_cosine_distance(embeddings: torch.Tensor) -> float:
 def _koleo_from_unit(z: torch.Tensor, eps: float) -> float:
     r"""Mean $\log(\min_{j \ne i} \lVert z_i - z_j \rVert_2 + \epsilon)$ over unit rows of ``z``, in float64.
 
-    Distances are computed directly rather than through $2 - 2 z_i^\top z_j$, whose float32
-    cancellation turns exact duplicates (distance 0) into distances of about $3.5 \times 10^{-4}$.
+    Uses $\lVert z_i - z_j \rVert^2 = 2 - 2 z_i^\top z_j$ with a float64 Gram matrix (one matrix
+    multiply, fast enough to run every generation). In float32 this cancellation turns exact duplicates
+    into distances of about $3.5 \times 10^{-4}$; in float64 the rounding floor of $d^2$ is a few ulp of 2,
+    so squared distances below $64\,\epsilon_{\text{f64}} \approx 1.4 \times 10^{-14}$
+    (distances below about $1.2 \times 10^{-7}$, far under ``eps``) are set to 0 as duplicates.
     """
-    d = torch.cdist(z, z, compute_mode="donot_use_mm_for_euclid_dist")  # (n, n)
-    d.fill_diagonal_(float("inf"))
-    min_dist = d.min(dim=1).values
+    # Renormalize in float64: rows normalized in float32 have norms off by ~1e-7, which alone would
+    # put an exact duplicate ~1.7e-4 away from its copy.
+    z = F.normalize(z.to(torch.float64), p=2, dim=-1, eps=1e-12)
+    d_sq = (2.0 - 2.0 * (z @ z.T)).clamp(min=0.0)  # (n, n)
+    d_sq = torch.where(d_sq <= 64.0 * torch.finfo(torch.float64).eps, torch.zeros_like(d_sq), d_sq)
+    d_sq.fill_diagonal_(float("inf"))
+    min_dist = d_sq.min(dim=1).values.sqrt()
     return float(torch.log(min_dist + eps).mean().item())
 
 
