@@ -734,7 +734,7 @@ KoLeo in float64 from stored archive embeddings. Every float32 value first repro
 Not recomputable from stored outputs:
 
 - **Semantic table:** four KoLeo entries come from per-generation encodings that were not saved. They are marked in the paper.
-- **Pixel surprisal:** the runs kept neither winner genomes nor DINOv2 embeddings (grids every 20 generations only), so its DINOv2 KoLeo needs a rerun of the ten seeds, about 25 minutes.
+- **Pixel surprisal:** the runs kept neither winner genomes nor DINOv2 embeddings (grids every 20 generations only), so its DINOv2 KoLeo needed a rerun. Done below.
 - **Selector table:** its twin columns need the twins retrained. The 49 audits took about 36 hours on 8 threads, mostly dense and sparse twin training. Uniform-random genomes take about 2 hours each.
 
 `tests/test_exaptation.py::test_load_niche_stepping_stone_from_phase10_checkpoint` fails independently of these changes: it looks for the *dragonfly* stone, which the recomputed 2,000-generation archive does not contain.
@@ -742,3 +742,9 @@ Not recomputable from stored outputs:
 ## TODO
 
 - [ ] Retrain the selector-UFR dense twins so that the selector table's twin columns use all-unit counts and live-unit symmetry. Size: about 20 hours on 8 threads for dense twins only. Write to a new output folder, then update the Paper 1 selector table and remove its caption caveat. Not started: it needs a go-ahead when the machine can spare 20 hours.
+
+## Pixel-surprisal rerun (2026-12-15)
+
+The ten pixel-surprisal seeds were rerun with the campaign's command (`run_ablations.py --seed-preset dev5_plus_fresh5 --num-threads 8 --regimes baseline_a_pixel_surprisal`) into `outputs/paper1/ablations_10seed_pixel_rerun_f64`. Every value in `eval_summary.json`, `uniform_dinov2_archive.json` and `metrics.jsonl` matches the stored run, apart from KoLeo and three per-generation timing fields. Its DINOv2 KoLeo is -3.098 +- 0.276 in float64, against -2.841 +- 0.248 in float32; on the five registered seeds it is -3.184 +- 0.317, against -2.895. RFF-BLR's spacing lead over pixel surprisal is now 2.49 (12.0x, 10/10, p = 0.002), up from 2.24 (9.4x). The Paper 1 tables and text now use these values, and every KoLeo value in the paper is float64 except four entries of the semantic table.
+
+The first attempt at this rerun showed that the exact-distance float64 KoLeo of #31 took about 10 s per call. KoLeo runs every generation, so one seed took 33 minutes. #34 replaced it with a float64 Gram computation that agrees with the exact distances to within 2e-13 on the stored archives, at about 20 ms per call.
