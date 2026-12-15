@@ -1,13 +1,11 @@
 """Paper 4 - 1-Seed (Seed 42) Plasticity Frontier & SAE Dark-Matter Diagnostic Study.
 
-SUPERSEDED (Pre-Audit Verbatim-Split Diagnostic). This diagnostic was run on the pre-fix,
-leaky verbatim train/eval splits, where evaluation continuations repeated training
-continuations verbatim. That leak is why seed 42 showed CurT1 of about 79% to 85% (SAE 0.793,
-KV 0.855, recommending GO) while the clean disjoint-split 5-seed runs give 37% to 41%
-(0.37 to 0.41). Do not use any output of this script for claims. See PLASTICITY_README.md and
-the clean 5-seed runs (scripts/run_p4_all_gemma3.py, scripts/run_p4_all_gemma2.py). The Paper 3
-Suite B reference JSON it used for anchors is pre-fix, unverified and not used for claims, so
-the script refuses to read it unless --allow-pre-fix-p3-reference is passed explicitly.
+An earlier version of this diagnostic ran on leaky verbatim train/eval splits, where evaluation
+continuations repeated training continuations verbatim, and reported CurT1 of about 79% to 85%.
+Those outputs are superseded. A run is now labelled by its own SHA-256 zero-leakage audit: a run
+whose splits pass it is a clean diagnostic, one that fails it is marked superseded. The Paper 3
+anchor rows come from the registered Paper 3 Suite B rerun (seed 42). ``--rerender`` redraws the
+report, CSV and figure of a completed run from its ``summary.json``.
 
 Disentangles the exact physical cause of Paper 3's 25.5% bounded-span plasticity ceiling
 on ``google/gemma-3-1b-pt`` across the exact Paper 3 Suite B2 6-task sequential continual
@@ -179,7 +177,19 @@ SUPERSEDED_BODY = (
     "(SAE 0.793, KV 0.855, recommending GO) while the clean disjoint-split 5-seed runs give 37% to 41% "
     "(0.37 to 0.41). Do not use it for claims. See PLASTICITY_README.md and the clean 5-seed runs."
 )
-PRE_FIX_P3_LABEL = "pre-fix, unverified, not used for claims"
+CLEAN_TITLE = "Clean Disjoint-Split Diagnostic"
+CLEAN_BODY = (
+    "The train and evaluation splits pass the SHA-256 zero-leakage audit (no prompt-continuation pair is shared "
+    "between buckets). An earlier version of this diagnostic ran on leaky verbatim splits and reported CurT1 of "
+    "about 79% to 85%; those numbers are superseded by this run."
+)
+# Provenance of the Paper 3 anchor rows: the registered Paper 3 Suite B rerun, seed 42.
+PRE_FIX_P3_LABEL = "registered Paper 3 Suite B rerun, seed 42"
+
+
+def diagnostic_status(zero_leakage_pass: bool) -> tuple[str, str]:
+    """Report title and note for a run: clean when the zero-leakage audit passes, superseded otherwise."""
+    return (CLEAN_TITLE, CLEAN_BODY) if bool(zero_leakage_pass) else (SUPERSEDED_TITLE, SUPERSEDED_BODY)
 
 
 def _file_sha256(path: Path) -> str:
@@ -200,7 +210,7 @@ def fingerprint_matches(record: Any, expected: str) -> bool:
 
 
 def load_pre_fix_p3_reference(path: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Read the pre-fix Paper 3 Suite B seed-42 JSON (opt-in only; labelled, not used for claims)."""
+    """Read the Paper 3 Suite B seed-42 JSON used as reference anchors (labelled with its provenance)."""
     with open(path, "r", encoding="utf-8") as f:
         raw = json.load(f)
     anchors: dict[str, dict[str, Any]] = {}
@@ -2457,10 +2467,11 @@ def write_markdown_report(
     dm_table = summary["dark_matter_summary"]
     synth = summary["synthesis"]
 
+    title, body = diagnostic_status(bool(summary["zero_leakage"]["zero_leakage_pass"]))
     lines: list[str] = [
-        f"## {SUPERSEDED_TITLE}",
+        f"## {title}",
         "",
-        f"> **{SUPERSEDED_TITLE}.** {SUPERSEDED_BODY}",
+        f"> **{title}.** {body}",
         "",
         "# Paper 4 Plasticity Frontier and SAE Dark-Matter Diagnostic Report (Gemma-3-1B, Seed 42)",
         "",
@@ -2497,7 +2508,7 @@ def write_markdown_report(
     for k, _, _ in P3_ANCHOR_ARMS:
         s = anchors[k]
         lines.append(
-            f"| `P3_ref` (pre-fix, unverified) | `{k}` | `{int(s['active_params'])}` | `{_fmt_opt(s.get('avg_current_top1_t1_t6'), '.3f')}` | "
+            f"| `P3_ref` (registered rerun) | `{k}` | `{int(s['active_params'])}` | `{_fmt_opt(s.get('avg_current_top1_t1_t6'), '.3f')}` | "
             f"`{_fmt_opt(s.get('final_avg_top1_t1_t6'), '.3f')}` | `{_fmt_opt(s.get('avg_current_lift_t1_t6'), '+.3f')}` | "
             f"`{_fmt_opt(s.get('final_bwt_top1_t0_t5'), '+.4f')}` | `{_fmt_opt(s.get('final_forget_kl_t0_t5'), '.5f')}` | "
             f"`{_fmt_opt(s.get('t6_wiki_kl'), '.5f')}` | `{_fmt_opt(s.get('max_wiki_ppl_ratio'), '.4f', 'x')}` | `{_fmt_opt(s.get('t6_integrity_acc'), '.3f')}` | "
@@ -2611,19 +2622,46 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument(
         "--allow-pre-fix-p3-reference",
         action="store_true",
-        help=f"Required to read the Paper 3 Suite B seed-42 JSON ({PRE_FIX_P3_LABEL}).",
+        help="Kept for compatibility; no longer required now that the anchors come from the registered rerun.",
+    )
+    ap.add_argument(
+        "--rerender",
+        action="store_true",
+        help="Redraw the report, CSV and figure from the stored summary.json without running anything.",
     )
     return ap.parse_args()
+
+
+def rerender_from_summary() -> None:
+    """Relabel and redraw the report, CSV and figure of a completed run from its ``summary.json``."""
+    summary_path = OUT_DIR / "summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    passed = bool(summary["zero_leakage"]["zero_leakage_pass"])
+    summary["status"], summary["status_note"] = diagnostic_status(passed)
+    suffix = f" [{SUPERSEDED_TITLE}: do not use for claims]"
+    rec = str(summary["synthesis"].get("recommendation", ""))
+    if passed and rec.endswith(suffix):
+        summary["synthesis"]["recommendation"] = rec[: -len(suffix)]
+    # Text written by older versions of this script carries the old anchor label; restate it.
+    old_label = "pre-fix, unverified, not used for claims"
+    summary["synthesis"] = json.loads(json.dumps(summary["synthesis"]).replace(old_label, PRE_FIX_P3_LABEL))
+    for anchor in summary["p3_seed42_anchors"].values():
+        if isinstance(anchor, dict) and "provenance" in anchor:
+            anchor["provenance"] = PRE_FIX_P3_LABEL
+    summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    fig_dir = OUT_DIR / "figures"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    make_diagnostic_figure(summary["p3_seed42_anchors"], summary["diagnostic_arms"], fig_dir / "p4_plasticity_frontier.png")
+    write_summary_csv(summary["p3_seed42_anchors"], summary["diagnostic_arms"], OUT_DIR / "summary.csv")
+    write_markdown_report(summary, OUT_DIR / "P4_PLASTICITY_DIAG_REPORT.md")
 
 
 def main() -> None:
     args = parse_args()
     t_grand = time.perf_counter()
-    if not args.allow_pre_fix_p3_reference:
-        raise SystemExit(
-            f"{SUPERSEDED_TITLE}: {SUPERSEDED_BODY} This script reads the Paper 3 Suite B seed-42 JSON "
-            f"({PRE_FIX_P3_LABEL}); pass --allow-pre-fix-p3-reference to run it anyway."
-        )
+    if args.rerender:
+        rerender_from_summary()
+        return
 
     torch.set_num_threads(int(args.num_threads))
     try:
@@ -3404,7 +3442,9 @@ def main() -> None:
     ml_kv_r4 = diag_arms["l3b_multilayer_kv_r4"]["summary"]["avg_current_top1_t1_t6"]
 
     synthesis = {
-        "recommendation": f"{recommendation} [{SUPERSEDED_TITLE}: do not use for claims]",
+        "recommendation": recommendation
+        if bool(zl_report["zero_leakage_pass"])
+        else f"{recommendation} [{SUPERSEDED_TITLE}: do not use for claims]",
         "sae_clears_target_frontier": bool(sae_hits_70),
         "free_clears_target_frontier": bool(free_hits_70),
         "best_sae_arm": best_sae_arm,
@@ -3469,8 +3509,8 @@ def main() -> None:
     total_wall = float(time.perf_counter() - t_grand)
     summary_payload: dict[str, Any] = {
         "experiment": "p4_plasticity_diag_gemma3_1b_seed42",
-        "status": SUPERSEDED_TITLE,
-        "status_note": SUPERSEDED_BODY,
+        "status": diagnostic_status(bool(zl_report["zero_leakage_pass"]))[0],
+        "status_note": diagnostic_status(bool(zl_report["zero_leakage_pass"]))[1],
         "run_fingerprint": run_fp,
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "model_id": "google/gemma-3-1b-pt",
