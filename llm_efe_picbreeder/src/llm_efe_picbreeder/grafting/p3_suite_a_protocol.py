@@ -3713,6 +3713,9 @@ ARM_COLORS: dict[str, str] = {
 }
 
 
+PANEL_A_MARKERS: tuple[str, ...] = ("o", "s", "D", "^", "v", "P", "X", "p", "h", "<", ">")
+
+
 def make_suite_a_figure(
     arm_agg: dict[str, Any],
     cross_family: dict[str, Any],
@@ -3747,11 +3750,11 @@ def make_suite_a_figure(
         kls_all.append(kl_m)
         lifts_all.extend([lift_m - lift_sd, lift_m + lift_sd])
         ours = arm == "ufr_efe_graft"
-        ax.scatter([kl_m], [lift_m], s=165 if ours else 75, c=ARM_COLORS[arm], marker="*" if ours else "o", edgecolors="black", linewidths=0.75, zorder=5)
+        # Arms are identified in a legend rather than by text beside each point: several arms sit at nearly
+        # the same (KL, lift), where point labels overlap.
+        ax.scatter([kl_m], [lift_m], s=165 if ours else 75, c=ARM_COLORS[arm], marker="*" if ours else PANEL_A_MARKERS[j % len(PANEL_A_MARKERS)],
+                   edgecolors="black", linewidths=0.75, zorder=5, label=SHORT_LABELS[arm].replace("\n", " "))
         ax.errorbar([kl_m], [lift_m], yerr=[lift_sd], fmt="none", ecolor=ARM_COLORS[arm], alpha=0.65, lw=1.1, zorder=4)
-        dy = 10 if j % 2 == 0 else -14
-        ax.annotate(SHORT_LABELS[arm].replace("\n", " "), xy=(kl_m, lift_m), xytext=(6, dy), textcoords="offset points",
-                    fontsize=8.0 if ours else 7.4, fontweight="bold" if ours else "normal", zorder=6)
     ax.set_xscale("log")
     if kls_all:
         ax.set_xlim(min(kls_all) / 2.0, max(kls_all) * 3.0)
@@ -3763,7 +3766,7 @@ def make_suite_a_figure(
     ax.set_xlabel("Held-out WikiText-2 collateral KL (nats, log scale)")
     ax.set_ylabel("Unseen A-Test log-prob lift (128 prompts)")
     ax.set_title("(A) Steering lift vs. collateral KL")
-    ax.legend(loc="lower right", fontsize=8, frameon=False)
+    ax.legend(loc="upper left", fontsize=7.2, frameon=True, framealpha=0.9, ncol=2, handletextpad=0.3, columnspacing=0.8)
     ax.grid(True, alpha=0.25)
 
     ax = axes[0, 1]
@@ -3782,7 +3785,8 @@ def make_suite_a_figure(
     ax.grid(True, axis="y", alpha=0.25)
 
     ax = axes[1, 0]
-    mod_arms = ["ufr_efe_graft", "no_eot_v1", NO_EOT_POOLED_ARM, "direct_goal_neat", "dense_mlp_1216", "dense_mlp_9220"]
+    # Runs from before the pooled arm existed lack it; draw only the arms this run has.
+    mod_arms = [a for a in ("ufr_efe_graft", "no_eot_v1", NO_EOT_POOLED_ARM, "direct_goal_neat", "dense_mlp_1216", "dense_mlp_9220") if a in arm_agg]
     xm = np.arange(len(mod_arms))
     w = 0.35
     for off, key, lbl, col in ((-w / 2, "q_reach_norm", "Barber Q_reach (norm)", "#1f77b4"), (w / 2, "q_func_norm", "Jacobian Q_func (norm)", "#ff7f0e")):

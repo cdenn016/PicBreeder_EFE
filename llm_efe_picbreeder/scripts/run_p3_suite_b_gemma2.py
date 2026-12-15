@@ -4169,6 +4169,14 @@ def write_summary_csv(path: Path, agg: dict[str, Any], gen_audit: dict[str, Any]
         writer.writerows(rows)
 
 
+def _log_ylim_from_data(values: Sequence[float], *, headroom_decades: float = 1.0) -> tuple[float, float]:
+    r"""Log-axis limits that contain every positive finite value, with ``headroom_decades`` above the max."""
+    pos = [float(v) for v in values if math.isfinite(float(v)) and float(v) > 0.0]
+    if not pos:
+        return 1e-6, 1.0
+    return min(pos) / 3.0, max(pos) * (10.0 ** float(headroom_decades))
+
+
 def generate_suite_b_figure(fig_path: Path, agg: dict[str, Any], gen_audit: dict[str, Any]) -> None:
     """Render clean 2x3 publication figure for Suite B1 (P3-H4) & Suite B2 (P3-H5)."""
     fig_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4258,13 +4266,16 @@ def generate_suite_b_figure(fig_path: Path, agg: dict[str, Any], gen_audit: dict
         ("continual_olora_qv", "Tail O-LoRA-qv", "#991b1b", "-.", "P", 1.9),
         ("conditional_cast", "CAST (O(T))", "#64748b", ":", ".", 1.4),
     ]
+    ys_c: list[float] = []
     for arm, lbl, col, ls, mk, lw in headline_lines:
         ys = [max(1e-6, float(traj[arm][t]["wikitext_kl"]["mean"])) for t in range(7)]
+        ys_c.extend(ys)
         ax.plot(steps_x, ys, linestyle=ls, marker=mk, color=col, lw=lw, markersize=4.5, label=lbl)
     ax.set_yscale("log")
     ax.set_xticks(steps_x)
     ax.set_xticklabels(step_lbls)
-    ax.set_ylim(5e-4, 2.5)
+    # Limits from the data, with headroom above for the legend: fixed limits cut off the low curves.
+    ax.set_ylim(*_log_ylim_from_data(ys_c, headroom_decades=2.0))
     ax.set_xlabel("Sequential Continual Editing Step")
     ax.set_ylabel("Held-Out WikiText-2 Collateral KL (nats, log)")
     ax.set_title("C. Suite B2: Held-Out WikiText-2 Drift (T0 -> T6)")
@@ -4274,13 +4285,15 @@ def generate_suite_b_figure(fig_path: Path, agg: dict[str, Any], gen_audit: dict
     # ---- Panel D: Suite B2 Cumulative Untouched Forgetting KL Trajectory (T_1..T_6) ----
     ax = axes[1, 0]
     steps_16 = np.arange(1, 7)
+    ys_d: list[float] = []
     for arm, lbl, col, ls, mk, lw in headline_lines:
         ys = [max(1e-6, float(traj[arm][t]["cum_forgetting_kl_incl_t0"]["mean"])) for t in range(1, 7)]
+        ys_d.extend(ys)
         ax.plot(steps_16, ys, linestyle=ls, marker=mk, color=col, lw=lw, markersize=4.5, label=lbl)
     ax.set_yscale("log")
     ax.set_xticks(steps_16)
     ax.set_xticklabels(["T1", "T2", "T3", "T4", "T5", "T6"])
-    ax.set_ylim(4e-4, 35.0)
+    ax.set_ylim(*_log_ylim_from_data(ys_d, headroom_decades=2.0))
     ax.set_xlabel("Sequential Continual Editing Step")
     ax.set_ylabel(r"Cumulative Forgetting KL ($T_0..T_{t-1}$, log)")
     ax.set_title("D. Suite B2: Cumulative Earlier-Task Forgetting KL")
@@ -4298,8 +4311,8 @@ def generate_suite_b_figure(fig_path: Path, agg: dict[str, Any], gen_audit: dict
         ("dense_mlp_1216", "Dense 1216", "#6366f1", "s", 6.5, (30, -22)),
         ("direct_goal_neat", "Direct NEAT", "#14b8a6", "d", 6.5, (36, 4)),
         ("loreft_r4", "LoReFT r=4", "#ec4899", "^", 7.0, (-34, -22)),
-        ("continual_lora_qv", "LoRA-qv", "#dc2626", "X", 7.0, (-56, 8)),
-        ("continual_olora_qv", "O-LoRA-qv", "#991b1b", "P", 7.0, (-62, 10)),
+        ("continual_lora_qv", "LoRA-qv", "#dc2626", "X", 7.0, (-60, -2)),
+        ("continual_olora_qv", "O-LoRA-qv", "#991b1b", "P", 7.0, (-70, 22)),
         ("conditional_cast", "CAST", "#64748b", "v", 6.5, (-16, -24)),
     ]
     xs_p, ys_p = [], []
