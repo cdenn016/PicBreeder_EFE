@@ -70,6 +70,18 @@ def mean_pairwise_cosine_distance(embeddings: torch.Tensor) -> float:
     return float(max(0.0, 1.0 - mean_cos_sim))
 
 
+def _koleo_from_unit(z: torch.Tensor, eps: float) -> float:
+    r"""Mean $\log(\min_{j \ne i} \lVert z_i - z_j \rVert_2 + \epsilon)$ over unit rows of ``z``, in float64.
+
+    Distances are computed directly rather than through $2 - 2 z_i^\top z_j$, whose float32
+    cancellation turns exact duplicates (distance 0) into distances of about $3.5 \times 10^{-4}$.
+    """
+    d = torch.cdist(z, z, compute_mode="donot_use_mm_for_euclid_dist")  # (n, n)
+    d.fill_diagonal_(float("inf"))
+    min_dist = d.min(dim=1).values
+    return float(torch.log(min_dist + eps).mean().item())
+
+
 @torch.no_grad()
 def koleo_entropy(
     embeddings: torch.Tensor,
@@ -89,14 +101,8 @@ def koleo_entropy(
         sub = embeddings.index_select(0, idx)
     else:
         sub = embeddings
-    z = F.normalize(sub.float(), p=2, dim=-1, eps=1e-12)
-
-    # Pairwise Euclidean distance via cosine similarity: ||z_i - z_j||^2 = 2 - 2 z_i^T z_j
-    sim = z @ z.T
-    dist_sq = (2.0 - 2.0 * sim).clamp(min=0.0)
-    dist_sq.fill_diagonal_(float("inf"))
-    min_dist = dist_sq.min(dim=1).values.sqrt()
-    return float(torch.log(min_dist + eps).mean().item())
+    z = F.normalize(sub.double(), p=2, dim=-1, eps=1e-12)
+    return _koleo_from_unit(z, eps)
 
 
 @torch.no_grad()
@@ -492,11 +498,7 @@ class IncrementalArchiveStats:
             z = self._norm_buf.index_select(0, idx)
         else:
             z = self._norm_buf[: self._n]
-        sim = z @ z.T
-        dist_sq = (2.0 - 2.0 * sim).clamp(min=0.0)
-        dist_sq.fill_diagonal_(float("inf"))
-        min_dist = dist_sq.min(dim=1).values.sqrt()
-        return float(torch.log(min_dist + eps).mean().item())
+        return _koleo_from_unit(z.double(), eps)
 
     @torch.no_grad()
     def revisit_rate(

@@ -481,7 +481,14 @@ class LayerizedCPPN(nn.Module):
 
     @torch.no_grad()
     def reinitialize_lecun(self, seed: int = 42) -> None:
-        """Re-initialize every dense weight matrix with LeCun normal ``N(0, 1/sqrt(fan_in))`` and zero biases."""
+        """Re-initialize every dense weight matrix with LeCun normal ``N(0, 1/sqrt(fan_in))`` and zero biases.
+
+        After re-initialization every hidden unit is an ordinary trained unit: none is an identity
+        pass-through or an early-output carrier any longer. The structural and non-output masks
+        inherited from the evolved oracle are therefore reset to all ``True`` for the hidden layers, so
+        that ``extract_layer_maps_and_pca`` audits every unit of a dense twin and not only the positions
+        that happen to be structural in the evolved graph.
+        """
         gen = torch.Generator(device="cpu").manual_seed(seed)
         for layer in self.layers:
             assert isinstance(layer, nn.Linear)
@@ -490,6 +497,21 @@ class LayerizedCPPN(nn.Module):
             w = torch.randn(layer.weight.shape, generator=gen, dtype=torch.float32) * std
             layer.weight.copy_(w.to(self.device))
             layer.bias.zero_()
+        self.mark_all_hidden_units_trained()
+
+    @torch.no_grad()
+    def mark_all_hidden_units_trained(self) -> None:
+        """Set the structural and non-output masks of every hidden layer to all ``True``.
+
+        For a dense twin trained from a fresh initialization, no hidden unit is an identity
+        pass-through or an early-output carrier, so the whole hidden layer is audited. Call this
+        after ``load_state_dict`` of a twin saved before this reset existed: its stored buffers
+        still hold the evolved oracle's masks.
+        """
+        for idx in range(max(0, self.num_layers - 1)):
+            for name in (f"_is_novel_{idx}", f"_is_non_output_{idx}"):
+                buf = getattr(self, name)
+                buf.copy_(torch.ones_like(buf))
 
     def clone_model(self) -> LayerizedCPPN:
         """Return an independent deep copy of this ``LayerizedCPPN`` with identical weights."""
@@ -1491,6 +1513,9 @@ class LayerMapsAndPCAReport:
     rgb_image: torch.Tensor = field(repr=False)
     all_slot_total_hidden_neurons: int = 0
     all_slot_raw_hidden_sym_energy: float = float("nan")
+    # Novel maps per live (non-constant) audited unit. Dead units are constant and never novel, so a
+    # fraction over all units falls as a network gains dead width; this one compares across widths.
+    novel_map_fraction_active: float = float("nan")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1502,6 +1527,7 @@ class LayerMapsAndPCAReport:
             "num_structural_novel": self.num_structural_novel,
             "num_novel_maps": self.num_novel_maps,
             "novel_map_fraction": self.novel_map_fraction,
+            "novel_map_fraction_active": self.novel_map_fraction_active,
             "num_novel_pca_maps": self.num_novel_pca_maps,
             "corr_threshold": self.corr_threshold,
             "raw_hidden_sym_energy": self.raw_hidden_sym_energy,
@@ -1764,6 +1790,7 @@ def extract_layer_maps_and_pca(
         num_structural_novel=num_structural_novel,
         num_novel_maps=num_novel_maps,
         novel_map_fraction=float(num_novel_maps / max(1, total_hidden)),
+        novel_map_fraction_active=float(num_novel_maps / max(1, len(raw_active_syms))),
         num_novel_pca_maps=num_novel_pca_maps,
         corr_threshold=float(corr_threshold),
         raw_hidden_sym_energy=_finite_mean(raw_all_syms),

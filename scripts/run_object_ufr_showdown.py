@@ -1058,6 +1058,7 @@ def main(argv: list[str] | None = None) -> None:
         sgd_ckpt = torch.load(models_dir / f"{obj_name}_layerized_sgd.pt", map_location="cpu", weights_only=False)
         sgd_model = oracle.clone_model()
         sgd_model.load_state_dict(sgd_ckpt["state_dict"])
+        sgd_model.mark_all_hidden_units_trained()  # audit D1: cached twins carry the oracle masks
         sgd_info = dict(sgd_ckpt["info"])
 
         relu_ckpt = torch.load(models_dir / f"{obj_name}_relu_mlp.pt", map_location="cpu", weights_only=False)
