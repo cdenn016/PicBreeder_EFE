@@ -20,6 +20,7 @@ Campaign state files and logs written before the reorganization (2026-12-15) rec
 | Hero run (input of UFR forgetting, Kumar, weight space, semantic stage 1) | `p1_hero_run` | `outputs/paper1/hero_run` |  | main 2026-12-10 |
 | 2-seed 100-generation ablation (input of weight space and semantic stage 1) | `p1_ablations_legacy` | `outputs/paper1/ablations` |  | main 2026-12-10 |
 | Table 1, five-regime ablation | `p1_ablations` | `outputs/paper1/ablations_5seed` | `outputs/paper1/ablations_10seed` | main 2026-12-10, supplementary 2026-12-12 |
+| Table 1, pixel-surprisal DINOv2 KoLeo in float64 (rerun of that regime only; reproduces every other stored metric except timings) | none (manual) |  | `outputs/paper1/ablations_10seed_pixel_rerun_f64` | manual 2026-12-15 |
 | Table 5, orthogonal ablation | `p1_phase10_ablation` | `outputs/paper1/phase10_ablation_5seed` | `outputs/paper1/phase10_ablation_10seed` | main 2026-12-10, supplementary 2026-12-12 |
 | Table 6, scaling 500 generations | `p1_branching_500` | `outputs/paper1/phase10_branching_500` |  | main 2026-12-10 |
 | Table 6, scaling 1,000 generations (ViT-B/16) | `p1_branching_1000` | `outputs/paper1/phase10_branching_vitb16_1000` |  | main 2026-12-10 |
