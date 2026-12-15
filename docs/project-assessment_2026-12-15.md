@@ -1,6 +1,6 @@
 # Project assessment: findings, novelty and publishability of Papers 1 to 4
 
-Written 2026-12-15, after the registered reruns, the audit remediation and the manuscript updates of Papers 1, 2 and 3. Paper 4's manuscript still quotes the earlier campaign; its assessment below uses the rerun's computed hypothesis verdicts. Novelty judgments rest on the prior art already cited in the manuscripts and found during their reviews, not on a fresh literature search, which a submission would need.
+Written 2026-12-15, after the registered reruns, the audit remediation and the manuscript updates of Papers 1 to 4. All four manuscripts now report the registered reruns. Novelty judgments rest on the prior art already cited in the manuscripts and found during their reviews, not on a fresh literature search, which a submission would need.
 
 ## Verdict
 
@@ -75,7 +75,7 @@ The contribution is the combination and the evidence: a memory-preserving closed
 
 **Novelty and publishability.** The theory sections are internally coherent: the SAE-span graft law, the KL stability bounds and the dormancy argument. The experiments refute the practical claim they were meant to support. A main-track empirical paper is not supportable. A negative-results paper (for example at an "I Can't Believe It's Not Better" or failure-modes workshop) is defensible if it is framed around the lift-versus-collateral trade-off and the confounds found.
 
-## Paper 4: plasticity frontier (rerun verdicts; manuscript not yet updated)
+## Paper 4: plasticity frontier (registered rerun)
 
 **Rerun verdicts on both models:**
 
@@ -95,12 +95,12 @@ The contribution is the combination and the evidence: a memory-preserving closed
 - Fails on both models: the abstract's "UFR beats matched random sparsity 5/5 on both models".
 - Holds only on Gemma-3: the momentum-SGD forgetting flip.
 
-**Publishability.** The surviving findings are practical and narrow. Free-residual writes put most edit energy into SAE dark matter and cause repetition loops, and a target-window token decay cures them. That fits a short paper or workshop paper, or a section of the consolidated negative-results paper. The manuscript must first be updated to the rerun, as Papers 2 and 3 were.
+**Publishability.** The surviving findings are practical and narrow. Free-residual writes put most edit energy into SAE dark matter and cause repetition loops, and a target-window token decay cures them. That fits a short paper or workshop paper, or a section of the consolidated negative-results paper.
 
 ## Recommended plan
 
 1. **Paper 1:** prepare for submission. Retrain the selector twins (20 h), add a held-out critic or a small human rating, engage Sheppard et al. (2026) in Related Work, and pick the venue (GECCO or ALIFE full paper, or an open-endedness workshop).
-2. **Paper 4:** update the manuscript to the rerun, so all four manuscripts agree with the registered results.
+2. **Paper 4:** done; the manuscript reports the registered rerun.
 3. **Papers 3 and 4:** consolidate into one negative-results paper on SAE-span adapter grafting. Its thesis would be that confining edits to an SAE span buys collateral safety mainly by limiting plasticity. The token-decay cure for dark-matter repetition would be its positive finding.
 4. **Paper 2:** decide between rerunning the blind Deepity audits (needed for its headline claim) and narrowing the paper to Matryoshka against JumpReLU plus cross-family transfer measured as a margin over the Mad-Libs control.
 5. **Program level:** the claim that novelty-driven open-ended search produces UFRs that help editing is not supported anywhere in the rerun evidence. Any future framing should present UFR emergence as a descriptive finding (Paper 1), not as a mechanism for better adapters.
