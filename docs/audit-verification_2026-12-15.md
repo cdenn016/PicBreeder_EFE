@@ -704,3 +704,37 @@ Fix assessment: right. Make the base references follow the active precision poli
 Code: `LayerizedCPPN.reinitialize_lecun` now calls the new `mark_all_hidden_units_trained`, and the three scripts that reload cached twins (`run_kumar_alignment.py`, `run_object_ufr_showdown.py`, `run_r2_verify_p1.py`) call it after `load_state_dict`, because saved twins carry the oracle masks as buffers (D1). `LayerMapsAndPCAReport` gains `novel_map_fraction_active`, which the wide control also compares (D2). `koleo_entropy` and `IncrementalArchiveStats.koleo_entropy` compute direct distances in float64 (D6). Tests: `tests/test_audit_d1_d2_d6.py`.
 
 Manuscript (vault, Paper 1): the Kumar table and its text use all-unit twin counts and live-unit fractions; the width paragraph, abstract, conclusion and discussion are revised accordingly, with the live-unit denominator disclosed as a post hoc choice. The exploration table's KoLeo column is float64 for the six regimes whose archives are stored (pixel surprisal marked as float32). The spacing paragraph reports the replay ensemble's significant lead and the ASAL duplicates. The mushroom twin was recounted (90 novel maps on 96 units, so 9.0x fewer, not 1.9x). The selector table's caption notes that its twin columns are uncorrected, since those twins were not saved. The "0.32 RMSE" sentence now describes a single-pixel change. D5's output-symmetry bias and the float32 KoLeo values in the semantic and scaling sections were not recomputed.
+
+## Second round of corrections (2026-12-15)
+
+D5 code: `_rgb_bilateral_symmetry_energy` and `ufr_tests.compute_bilateral_symmetry_energy` now pool the color channels, $\sum_c \mathrm{MSE}_c / (\sum_c \mathrm{Var}_c + \epsilon)$, so a constant channel no longer counts as perfectly symmetric. The selector audit also exports `raw_active_hidden_sym_energy`. The old channel-mean metric reproduced every stored value exactly before the pooled values replaced them.
+
+| Output symmetry | Channel mean (old) | Pooled |
+|---|---|---|
+| Default basis, niche leaders / all elites | 1.035 / 1.037 | 1.047 / 1.025 |
+| Picbreeder basis, niche leaders / all elites | 1.400 / 1.378 | 1.402 / 1.383 |
+| Strongly symmetric leaders, default / Picbreeder | 22.9% / 5.4% | 25.7% / 5.4% |
+| Mean change over the five bursts | -12% | +2% |
+| Butterfly burst, before to after | 0.562 to 0.824 | 0.317 to 0.673 |
+
+The Picbreeder-basis conclusion stands. In the default basis 5.5% of elites have a constant channel and the Picbreeder basis has almost none, but the pooled values barely move. The burst column changes through channel weighting, not constant channels (no burst image has one).
+
+KoLeo in float64 from stored archive embeddings. Every float32 value first reproduced the stored one.
+
+| Quantity | float32 (reported) | float64 |
+|---|---|---|
+| Phase 10, Control A / B / full | -2.845 / -0.576 / -0.622 | -3.051 / -0.593 / -0.639 |
+| Phase 10, full vs B | 2/10, p = 0.010 | 2/10, p = 0.008 |
+| Phase 10, spacing ratio without the score | 9.2x (CLIP 6.0x) | 11.2x (CLIP 8.9x) |
+| Scaling 500 / 1,000 / 2,000, DINOv2 | -0.685 / -0.820 / -0.837 | -0.727 / -0.869 / -0.871 |
+| Hero archive | -0.513 | -0.531 |
+| Semantic, pure epistemic DINOv2 / fixed goal CLIP | -0.457 / -4.190 | -0.458 / -5.490 |
+| Five-seed, RFF-BLR minus replay ensemble | +0.002, p = 0.94 | -0.007, 3/5, p = 0.75 |
+
+Not recomputable from stored outputs:
+
+- **Semantic table:** four KoLeo entries come from per-generation encodings that were not saved. They are marked in the paper.
+- **Pixel surprisal:** the runs kept neither winner genomes nor DINOv2 embeddings (grids every 20 generations only), so its DINOv2 KoLeo needs a rerun of the ten seeds, about 25 minutes.
+- **Selector table:** its twin columns need the twins retrained. The 49 audits took about 36 hours on 8 threads, mostly dense and sparse twin training. Uniform-random genomes take about 2 hours each.
+
+`tests/test_exaptation.py::test_load_niche_stepping_stone_from_phase10_checkpoint` fails independently of these changes: it looks for the *dragonfly* stone, which the recomputed 2,000-generation archive does not contain.

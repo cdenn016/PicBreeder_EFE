@@ -93,14 +93,18 @@ def _rgb_bilateral_symmetry_energy(
     rgb: torch.Tensor,
     eps: float = 1e-6,
 ) -> tuple[float, float]:
-    """Return ``(mean_channel_sym_energy, raw_sym_mse)`` for RGB ``(3, H, W)``."""
+    r"""Return ``(sym_energy, raw_sym_mse)`` for an RGB image ``(3, H, W)``.
+
+    The energy pools the channels,
+    $E_{\text{sym}} = \sum_c \mathrm{MSE}(x_c, \tilde{x}_c) / (\sum_c \mathrm{Var}(x_c) + \epsilon)$,
+    with $\tilde{x}$ the left-right mirror image. An unweighted mean of per-channel energies would
+    score a constant (saturated) channel as perfectly symmetric and pull the image toward 0.
+    """
     rgb_flip = torch.flip(rgb, dims=[-1])
     raw_mse = float((rgb - rgb_flip).pow(2).mean().item())
-    ch_energies = [
-        _map_bilateral_symmetry_energy(rgb[c], eps=eps)
-        for c in range(rgb.shape[0])
-    ]
-    return float(sum(ch_energies) / max(1, len(ch_energies))), raw_mse
+    mse_c = (rgb - rgb_flip).pow(2).flatten(1).mean(dim=1)  # (C,)
+    var_c = rgb.flatten(1).var(dim=1, unbiased=False)  # (C,)
+    return float(mse_c.sum().item() / (float(var_c.sum().item()) + eps)), raw_mse
 
 
 # ---------------------------------------------------------------------------
