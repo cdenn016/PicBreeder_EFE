@@ -97,6 +97,8 @@ UFR_METRICS: tuple[str, ...] = (
     "novel_map_fraction",
     "num_structural_novel",
     "raw_hidden_sym_energy",
+    # Live units only: a dead (constant) unit scores as perfectly symmetric and biases the raw mean.
+    "raw_active_hidden_sym_energy",
     "pca_active_hidden_sym_energy",
     "col_sweep_straightness",
     "col_sweep_mid_jitter",
@@ -283,6 +285,7 @@ def _structural_metrics(
         "num_structural_novel": float(maps.num_structural_novel),
         "total_hidden_neurons": float(maps.total_hidden_neurons),
         "raw_hidden_sym_energy": float(maps.raw_hidden_sym_energy),
+        "raw_active_hidden_sym_energy": float(maps.raw_active_hidden_sym_energy),
         "pca_active_hidden_sym_energy": float(maps.pca_active_hidden_sym_energy),
         "col_sweep_straightness": float(sweeps.mean_path_straightness),
         "col_sweep_mid_jitter": float(sweeps.mean_mid_sweep_jitter),

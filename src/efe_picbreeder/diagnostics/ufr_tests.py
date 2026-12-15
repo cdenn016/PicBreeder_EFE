@@ -418,19 +418,14 @@ def compute_bilateral_symmetry_energy(
     else:
         active_mean, _ = _mean_std(active_vals)
 
-    # Output image bilateral symmetry (normalized per RGB channel + raw MSE)
+    # Output image bilateral symmetry, pooled over channels so that a constant (saturated)
+    # channel does not count as perfectly symmetric: sum_c MSE_c / (sum_c Var_c + eps).
     rgb_flip = torch.flip(rgb, dims=[-1])
     raw_out_mse = float((rgb - rgb_flip).pow(2).mean().item())
-    ch_energies: list[float] = []
-    max_out_var = 0.0
-    for c in range(rgb.shape[0]):
-        ch = rgb[c]
-        ch_f = rgb_flip[c]
-        var_c = float(ch.var(unbiased=False).item())
-        if var_c > max_out_var:
-            max_out_var = var_c
-        ch_energies.append(float((ch - ch_f).pow(2).mean().item()) / (var_c + eps))
-    out_sym = sum(ch_energies) / max(1, len(ch_energies))
+    mse_c = (rgb - rgb_flip).pow(2).flatten(1).mean(dim=1)  # (C,)
+    var_c = rgb.flatten(1).var(dim=1, unbiased=False)  # (C,)
+    max_out_var = float(var_c.max().item()) if var_c.numel() else 0.0
+    out_sym = float(mse_c.sum().item()) / (float(var_c.sum().item()) + eps)
 
     # B4: Use active_mean (so dead/constant hidden nodes do not bias energy toward 0)
     # and return NaN when no active hidden nodes exist or output variance is below active_var_eps.

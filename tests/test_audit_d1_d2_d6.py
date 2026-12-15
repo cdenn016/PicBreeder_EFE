@@ -82,3 +82,17 @@ def test_d1_cached_twin_reloaded_with_stale_masks_is_reset() -> None:
     twin.mark_all_hidden_units_trained()
     rep = extract_layer_maps_and_pca(twin, renderer, render_size=32)
     assert rep.total_hidden_neurons == sum(twin.layer_widths[1:-1])
+
+
+def test_d5_constant_channel_does_not_count_as_symmetric() -> None:
+    from efe_picbreeder.diagnostics.layerize import _rgb_bilateral_symmetry_energy
+
+    x = torch.linspace(-1.0, 1.0, 16).repeat(16, 1)  # (H, W), antisymmetric left-right
+    red = 0.5 + 0.5 * x
+    rgb_one = torch.stack([red, torch.zeros_like(red), torch.zeros_like(red)])  # G, B constant
+    rgb_three = torch.stack([red, red, red])
+    e_one, _ = _rgb_bilateral_symmetry_energy(rgb_one)
+    e_three, _ = _rgb_bilateral_symmetry_energy(rgb_three)
+    # Constant channels must not dilute the energy toward 0 (the old channel mean gave e_three / 3).
+    assert math.isclose(e_one, e_three, rel_tol=1e-5)
+    assert e_one > 3.0
