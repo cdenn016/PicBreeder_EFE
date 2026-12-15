@@ -56,6 +56,91 @@ def test_diag_parity_check_no_longer_passes_empty_grafts() -> None:
     assert "runner.num_layers,\n            c1.tail_ctx," in src
 
 
+def test_diag_markdown_report_handles_none_orth_leak_and_passes_leak_audit(tmp_path: Path) -> None:
+    import sys
+
+    scripts_dir = str(PKG_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import run_p4_plasticity_diag as diag  # noqa: E402
+
+    base_row = {
+        "block": "Lever1",
+        "active_params": 65,
+        "avg_current_top1_t1_t6": 0.25,
+        "final_avg_top1_t1_t6": 0.24,
+        "avg_current_lift_t1_t6": 0.1,
+        "final_bwt_top1_t0_t5": -0.01,
+        "final_forget_kl_t0_t5": 0.02,
+        "t6_wiki_kl": 0.001,
+        "max_wiki_ppl_ratio": 1.001,
+        "t6_integrity_acc": 0.594,
+        "t6_subspace_orth_leak": None,
+        "t1_mean_rel_edit_norm": 0.1,
+    }
+    anchors = {k: dict(base_row) for k, _, _ in diag.P3_ANCHOR_ARMS}
+    cf_arm = {
+        "target_zscore": 4.0,
+        "z_lift_vs_base": 0.0,
+        "me_ppl_on": 25.0,
+        "me_ppl_off": 25.0,
+        "collapse_rate_on": 0.0,
+        "rep3_on": 0.15,
+        "off_exact_text_match": 1.0,
+        "blind_fluency_pass_rate": 0.5,
+    }
+    summary = {
+        "timestamp_utc": "2026-12-15T00:00:00Z",
+        "model_id": "google/gemma-3-1b-pt",
+        "num_threads": 4,
+        "zero_leakage": {"total_overlap": 0, "zero_leakage_pass": True},
+        "bf16_sanity_guard": {
+            "total_eval_calls": 1,
+            "triggered": 0,
+            "bf16_consensus_resolved": 0,
+            "fp32_lm_head_fallbacks": 0,
+        },
+        "total_wall_time_s": 10.0,
+        "figure_path": "llm_efe_picbreeder/outputs/paper4/p4_plasticity_diag/figures/p4_plasticity_frontier.png",
+        "synthesis": {
+            "recommendation": "TEST",
+            "root_cause_summary": "test",
+            "best_sae_arm": "a",
+            "best_sae_cur_top1": 0.3,
+            "best_sae_final_top1": 0.3,
+            "best_sae_bwt": 0.0,
+            "best_sae_fgt_kl": 0.01,
+            "best_sae_wiki_kl": 0.001,
+            "best_sae_max_ppl": 1.0,
+            "best_free_arm": "b",
+            "best_free_cur_top1": 0.3,
+            "best_free_final_top1": 0.3,
+            "best_free_bwt": 0.0,
+            "best_free_fgt_kl": 0.01,
+            "best_free_wiki_kl": 0.001,
+            "best_free_max_ppl": 1.0,
+            "ufr_separation_summary": "test",
+            "lever1_finding": "l1",
+            "lever2a_finding": "l2a",
+            "lever3_finding": "l3",
+        },
+        "p3_seed42_anchors": anchors,
+        "diagnostic_arms": {"l1_test": {"summary": dict(base_row)}},
+        "dark_matter_summary": {},
+        "cross_family_generation_audit": {
+            "auditors": {
+                "pythia_160m": {"arms": {"base": dict(cf_arm)}},
+                "gpt2": {"arms": {"base": dict(cf_arm)}},
+            }
+        },
+    }
+    md = tmp_path / "report.md"
+    diag.write_markdown_report(summary, md)
+    text = md.read_text(encoding="utf-8")
+    assert "| `n/a` | `n/a` |" in text
+    assert diag.audit_zero_leaks([md])["zero_leak_pass"] is True
+
+
 # P4-5 --------------------------------------------------------------------------------------------
 
 B, T, V = 3, 2, 5
