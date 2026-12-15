@@ -57,3 +57,40 @@ def test_u2_functional_modularity_uses_all_rows_by_default() -> None:
         return
     full = scr.compute_functional_jacobian_modularity(mlp, ds.x_train)
     assert all(math.isfinite(v) for v in full)
+
+
+def test_l8_null_split_is_disjoint_seeded_and_used_by_the_auditor() -> None:
+    from llm_efe_picbreeder.diagnostics.compositional_ufr import (
+        CrossFamilyTransferAuditor,
+        split_null_reference_texts,
+    )
+
+    texts = [f"null text {i}" for i in range(40)]
+    fit, held = split_null_reference_texts(texts)
+    assert set(fit).isdisjoint(held) and len(fit) + len(held) == 40 and len(held) == 20
+    assert split_null_reference_texts(texts) == (fit, held)
+    same_fit, same_held = split_null_reference_texts(texts, heldout_fraction=0.0)
+    assert same_fit == same_held == texts
+
+    def enc(batch):  # deterministic fake residuals keyed by text
+        rows = []
+        for t in batch:
+            g = torch.Generator().manual_seed(abs(hash(t)) % (2**31))
+            rows.append(torch.randn(16, generator=g))
+        return torch.stack(rows)
+
+    aud = CrossFamilyTransferAuditor("fake", encode_residuals_fn=enc)
+    concepts = {"a": [f"concept a {i}" for i in range(6)], "b": [f"concept b {i}" for i in range(6)]}
+    aud.fit_probes(concepts, texts)
+    assert aud.null_split["num_fit"] == 20 and aud.null_split["num_heldout"] == 20
+    assert torch.allclose(aud._null_z, aud._encode_texts(held))
+    rep = aud.audit_elites([("a", "concept a 0"), ("b", "concept b 1")])
+    assert rep.num_elites == 2
+
+
+def test_p3_12_pooled_arm_is_evolved_and_evaluated() -> None:
+    from llm_efe_picbreeder.grafting import p3_suite_a_protocol as p
+
+    assert p.NO_EOT_POOLED_ARM in p.EVOLVED_ARMS and p.NO_EOT_POOLED_ARM in p.ALL_EVAL_ARMS
+    assert p.NO_EOT_POOLED_ARM not in p.TRAIN_EVO0_ONLY_ARMS
+    assert p.NO_EOT_POOLED_ARM in p.SHORT_LABELS and p.NO_EOT_POOLED_ARM in p.ARM_COLORS

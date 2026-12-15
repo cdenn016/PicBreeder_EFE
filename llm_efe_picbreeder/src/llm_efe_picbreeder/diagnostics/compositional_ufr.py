@@ -1385,6 +1385,39 @@ class CrossFamilyTransferReport:
         }
 
 
+# Amendment 2026-12-15 (audit L8): the cross-family audit holds out half of the null reference texts.
+# Probe standardization (and any whitener a caller fits) uses one half; AUROC negatives and the null
+# z-scores use the other, so the elites are compared with null texts the probes never saw.
+CROSS_FAMILY_HELDOUT_NULL_FRACTION: float = 0.5
+CROSS_FAMILY_NULL_SPLIT_SEED: int = 0
+
+
+def split_null_reference_texts(
+    texts: Sequence[str],
+    *,
+    heldout_fraction: float = CROSS_FAMILY_HELDOUT_NULL_FRACTION,
+    seed: int = CROSS_FAMILY_NULL_SPLIT_SEED,
+) -> tuple[list[str], list[str]]:
+    """Seeded split of null reference texts into ``(fit, heldout)``.
+
+    With ``heldout_fraction = 0`` both parts are the full list, which reproduces the earlier in-sample
+    protocol. Callers that fit a whitener on null texts must fit it on the ``fit`` part, using the same
+    arguments as :meth:`CrossFamilyTransferAuditor.fit_probes`.
+    """
+    text_list = [str(t) for t in texts]
+    frac = float(heldout_fraction)
+    if frac <= 0.0 or len(text_list) < 4:
+        return list(text_list), list(text_list)
+    if not frac < 1.0:
+        raise ValueError(f"heldout_fraction must be in [0, 1), got {heldout_fraction}")
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    perm = torch.randperm(len(text_list), generator=gen).tolist()
+    n_held = min(len(text_list) - 2, max(2, int(round(frac * len(text_list)))))
+    held = [text_list[i] for i in perm[:n_held]]
+    fit = [text_list[i] for i in perm[n_held:]]
+    return fit, held
+
+
 class CrossFamilyTransferAuditor:
     """Audits whether evolved elites transfer to an unseen external model family via DiffMean probes.
 
@@ -1413,6 +1446,7 @@ class CrossFamilyTransferAuditor:
         self.batch_size = max(1, int(batch_size))
         self.probe_bank: DiffMeanProbeBank | None = None
         self._null_z: torch.Tensor | None = None
+        self.null_split: dict[str, Any] | None = None
 
     @torch.inference_mode()
     def _encode_texts(self, texts: Sequence[str]) -> torch.Tensor:
@@ -1439,16 +1473,29 @@ class CrossFamilyTransferAuditor:
         self,
         concept_reference_texts: dict[str, Sequence[str]],
         null_reference_texts: Sequence[str],
+        *,
+        heldout_null_fraction: float = CROSS_FAMILY_HELDOUT_NULL_FRACTION,
+        null_split_seed: int = CROSS_FAMILY_NULL_SPLIT_SEED,
     ) -> DiffMeanProbeBank:
-        """Fit corpus-standardized DiffMean linear concept probes on the held-out model family."""
-        ref_z = self._encode_texts(null_reference_texts)
+        """Fit corpus-standardized DiffMean linear concept probes on the held-out model family.
+
+        The null texts are split by :func:`split_null_reference_texts`: probes and their null mean and
+        SD are fit on one part, and the other part is kept as the null reference that
+        :meth:`audit_elites` scores elites against. ``heldout_null_fraction = 0`` uses one set for both.
+        """
+        fit_texts, held_texts = split_null_reference_texts(
+            null_reference_texts, heldout_fraction=heldout_null_fraction, seed=null_split_seed
+        )
+        self.null_split = {"num_fit": len(fit_texts), "num_heldout": len(held_texts),
+                           "heldout_fraction": float(heldout_null_fraction), "seed": int(null_split_seed)}
+        ref_z = self._encode_texts(fit_texts)
         pos_z_map: dict[str, torch.Tensor] = {}
         for name, exs in concept_reference_texts.items():
             if not exs:
                 continue
             pos_z_map[str(name)] = self._encode_texts(exs)
         self.probe_bank = fit_diffmean_probes(pos_z_map, ref_z)
-        self._null_z = ref_z
+        self._null_z = ref_z if held_texts == fit_texts else self._encode_texts(held_texts)
         return self.probe_bank
 
     @torch.inference_mode()

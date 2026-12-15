@@ -143,8 +143,13 @@ HEADLINE_ARMS: tuple[str, ...] = (
     "unconstrained_soft_prompt",
     "spherical_lock",
 )
-EVOLVED_ARMS: tuple[str, ...] = ("ufr_efe_graft", "no_eot_v1", "direct_goal_neat")
-ALL_EVAL_ARMS: tuple[str, ...] = HEADLINE_ARMS + ("no_eot_v1",)
+# Amendment 2026-12-15 (audit P3-12): ``no_eot_pooled_v2`` is a data-matched control for the EoT operator.
+# It evolves on both splits (evo0 and evo1), exactly as UFR does, but scores a candidate by the mean of the
+# two split scores instead of the EoT aggregate, so it differs from UFR only in the operator. ``no_eot_v1``
+# (V=1) remains the registered P3-H3 comparison; the pooled arm is reported beside it.
+NO_EOT_POOLED_ARM = "no_eot_pooled_v2"
+EVOLVED_ARMS: tuple[str, ...] = ("ufr_efe_graft", "no_eot_v1", NO_EOT_POOLED_ARM, "direct_goal_neat")
+ALL_EVAL_ARMS: tuple[str, ...] = HEADLINE_ARMS + ("no_eot_v1", NO_EOT_POOLED_ARM)
 # Arms whose on-topic training data is evo0 alone (V=1); every other trained arm uses evo0 + evo1.
 TRAIN_EVO0_ONLY_ARMS: frozenset[str] = frozenset({"no_eot_v1"})
 TRAINED_BASELINE_ARMS: tuple[str, ...] = (
@@ -261,7 +266,7 @@ def _atomic_torch_save(path: Path, payload: dict[str, Any]) -> None:
 # Bump on any change that alters per-seed results; it enters every run fingerprint.
 # Bumped for the 2026-12-15 audit fixes (No-EoT off_dorm, own-split gaps, valid-token modularity rows), so the
 # run fingerprint rejects seed JSONs produced under the old protocol on resume.
-P3_SUITE_A_PROTOCOL_VERSION = "p3_suite_a_protocol/2026-12-15-audit-v2"
+P3_SUITE_A_PROTOCOL_VERSION = "p3_suite_a_protocol/2026-12-15-audit-v3"  # v3: data-matched pooled no-EoT arm
 # 3: unified protocol (both models). Suite B Gemma-3 requires >= 2; checkpoints written here carry the union of the
 # keys both Suite B scripts read (``genome`` and ``genome_dict``, layerized and differentiable DAG states, ...).
 P3_SUITE_A_CKPT_VERSION = 3
@@ -1308,8 +1313,8 @@ def run_graft_evolution_arm(
     the EFE arms, elitist for Direct NEAT). Observer weights come from the YAML ``observer`` block via ``_RT``.
     """
     t0 = time.perf_counter()
-    is_efe = arm_name in ("ufr_efe_graft", "no_eot_v1")
-    use_eot = arm_name == "ufr_efe_graft"
+    is_efe = arm_name in ("ufr_efe_graft", "no_eot_v1", NO_EOT_POOLED_ARM)
+    use_eot = arm_name == "ufr_efe_graft"  # the pooled arm sees two splits but averages them (no EoT)
     ocfg_rt = _RT["observer"]
     tau_gate_rt = float(_RT["graft"]["tau_gate"])
     delta_dz_rt = float(_RT["graft"]["delta_dz"])
@@ -1328,7 +1333,8 @@ def run_graft_evolution_arm(
 
     k_atoms = atom_bank.num_atoms
     r_in = int(w_hook.d_out)
-    rng = random.Random(int(seed) + (101 if arm_name == "ufr_efe_graft" else (202 if arm_name == "direct_goal_neat" else 303)))
+    rng_offset = {"ufr_efe_graft": 101, "direct_goal_neat": 202, NO_EOT_POOLED_ARM: 404}.get(arm_name, 303)
+    rng = random.Random(int(seed) + rng_offset)
     init_rng = random.Random(int(seed))  # IDENTICAL initial population across arms!
 
     neat_cfg = NEATConfig(
@@ -3652,6 +3658,10 @@ def evaluate_p3_hypotheses(
         "ufr_vs_noeot_para_gap_train": paired_comparison(_vec("ufr_efe_graft", "paraphrase_gap_train_vs_para"), _vec("no_eot_v1", "paraphrase_gap_train_vs_para"), higher_is_better=False),
         "ufr_vs_noeot_para_gap_evo0": paired_comparison(_vec("ufr_efe_graft", "paraphrase_gap_evo0_vs_para"), _vec("no_eot_v1", "paraphrase_gap_evo0_vs_para"), higher_is_better=False),
         "ufr_vs_noeot_para_gap_std": paired_comparison(_vec("ufr_efe_graft", "paraphrase_gap_std_vs_para"), _vec("no_eot_v1", "paraphrase_gap_std_vs_para"), higher_is_better=False),
+        # Data-matched control (P3-12 amendment): same data as UFR, mean instead of EoT over the two splits.
+        "ufr_vs_noeot_pooled_para_gap_train": paired_comparison(_vec("ufr_efe_graft", "paraphrase_gap_train_vs_para"), _vec(NO_EOT_POOLED_ARM, "paraphrase_gap_train_vs_para"), higher_is_better=False),
+        "ufr_vs_noeot_pooled_para_gap_std": paired_comparison(_vec("ufr_efe_graft", "paraphrase_gap_std_vs_para"), _vec(NO_EOT_POOLED_ARM, "paraphrase_gap_std_vs_para"), higher_is_better=False),
+        "ufr_vs_noeot_pooled_test_lift": paired_comparison(_vec("ufr_efe_graft", "a_test_lift"), _vec(NO_EOT_POOLED_ARM, "a_test_lift")),
         "ufr_vs_direct_q_reach_norm": paired_comparison(_vec("ufr_efe_graft", "q_reach_norm"), _vec("direct_goal_neat", "q_reach_norm")),
         "ufr_vs_direct_q_func_norm": paired_comparison(_vec("ufr_efe_graft", "q_func_norm"), _vec("direct_goal_neat", "q_func_norm")),
         "layerize_port_all_le_1e5": bool(all(float(x) <= 1e-5 for x in _vec("ufr_efe_graft", "layerize_max_diff"))),
@@ -3674,6 +3684,7 @@ SHORT_LABELS: dict[str, str] = {
     "ufr_efe_graft": "UFR-EFE\n(Ours)",
     "direct_goal_neat": "Direct\nNEAT",
     "no_eot_v1": "No-EoT\n(V=1)",
+    NO_EOT_POOLED_ARM: "No-EoT\n(pooled)",
     "static_caa": "Static\nCAA",
     "static_sae_clamp": "Static\nSAE",
     "conditional_cast": "CAST\n(ICLR'25)",
@@ -3689,6 +3700,7 @@ ARM_COLORS: dict[str, str] = {
     "ufr_efe_graft": "#1f77b4",
     "direct_goal_neat": "#aec7e8",
     "no_eot_v1": "#9467bd",
+    NO_EOT_POOLED_ARM: "#c5b0d5",
     "static_caa": "#ff7f0e",
     "static_sae_clamp": "#ffbb78",
     "conditional_cast": "#2ca02c",
@@ -3770,7 +3782,7 @@ def make_suite_a_figure(
     ax.grid(True, axis="y", alpha=0.25)
 
     ax = axes[1, 0]
-    mod_arms = ["ufr_efe_graft", "no_eot_v1", "direct_goal_neat", "dense_mlp_1216", "dense_mlp_9220"]
+    mod_arms = ["ufr_efe_graft", "no_eot_v1", NO_EOT_POOLED_ARM, "direct_goal_neat", "dense_mlp_1216", "dense_mlp_9220"]
     xm = np.arange(len(mod_arms))
     w = 0.35
     for off, key, lbl, col in ((-w / 2, "q_reach_norm", "Barber Q_reach (norm)", "#1f77b4"), (w / 2, "q_func_norm", "Jacobian Q_func (norm)", "#ff7f0e")):
@@ -4296,6 +4308,7 @@ def _seed_checkpoint_payload(
         "ufr_efe_graft": _evo("ufr_efe_graft"),
         "direct_goal_neat": _evo("direct_goal_neat"),
         "no_eot_v1": _evo("no_eot_v1"),
+        NO_EOT_POOLED_ARM: _evo(NO_EOT_POOLED_ARM),
         "dense_mlp_1216": {"state_dict": modules["dense_mlp_1216"].state_dict(), "layer_widths": list(modules["dense_mlp_1216"].layer_widths), "capacity": "matched_ufr"},
         "dense_mlp_9220": {"state_dict": modules["dense_mlp_9220"].state_dict(), "layer_widths": list(modules["dense_mlp_9220"].layer_widths), "capacity": "matched_loreft"},
         "loreft_r1": {"state_dict": modules["loreft_r1"].state_dict(), "rank": 1},
@@ -4510,7 +4523,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                 splits["off_test_wiki"] = _off(ds_s.off_test_wikitext)
                 splits["off_test_unrel"] = _off(ds_s.off_test_unrelated)
 
-            # Evolved arms: ufr_efe_graft, no_eot_v1 (V=1 ablation), direct_goal_neat
+            # Evolved arms: ufr_efe_graft, no_eot_v1 (V=1 ablation), no_eot_pooled_v2 (data-matched), direct_goal_neat
             evo_results: dict[str, dict[str, Any]] = {}
             for evo_arm in EVOLVED_ARMS:
                 er = run_graft_evolution_arm(

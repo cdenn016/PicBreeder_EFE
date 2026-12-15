@@ -57,6 +57,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     CrossFamilyTransferAuditor,
+    split_null_reference_texts,
     ista_sparse_code_check,
 )
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
@@ -1236,7 +1237,8 @@ def run_cross_family_transfer_audits(
                 local_files_only=bool(cfg["experiment"].get("local_files_only", True)),
             )
             # Fit consistent frozen whitening on disjoint null_ref_texts (matching Phases 3B & 5B)
-            null_raw = enc_fn(null_ref_texts)
+            # Fit on the same half of the null texts the probes are fit on (audit L8 amendment).
+            null_raw = enc_fn(split_null_reference_texts(null_ref_texts)[0])
             ext_white: FrozenWhiteningProjection | None = None
             n_null, d_ext = int(null_raw.shape[0]), int(null_raw.shape[-1])
             d_white = min(128, d_ext // 2, max(0, n_null - 6))

@@ -65,6 +65,7 @@ from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     ConceptEditSpec,
     ContinualEditRetentionBenchmark,
     CrossFamilyTransferAuditor,
+    split_null_reference_texts,
     ista_sparse_code_check,
 )
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
@@ -1760,7 +1761,8 @@ def run_cross_family_transfer_audit(
             return _encode_generic_hf_residuals(_m, _t, txts, hook_layer=_hl, max_length=96, batch_size=32)
 
         # Fit frozen whitening on external model's null Wikipedia residuals for clean isotropic DiffMean probes!
-        null_raw = _enc_fn(null_ref_texts)
+        # Fit on the same half of the null texts the probes are fit on (audit L8 amendment).
+        null_raw = _enc_fn(split_null_reference_texts(null_ref_texts)[0])
         ext_white = FrozenWhiteningProjection(r_rogue=4, d_out=min(128, int(null_raw.shape[-1]) // 2), eta_shrinkage=0.10)
         ext_white.fit(null_raw)
 
