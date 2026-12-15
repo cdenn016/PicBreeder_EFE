@@ -818,6 +818,23 @@ Every verified finding with a defect was fixed in code except the items listed a
 
 **Not done:**
 - **P3-5 and P3-6** are in the untracked `run_r2_verify_p3_p4.py`, which was left alone.
-- **L8, held-out null:** the held-out null split (probe standardization and whitener fit on a split disjoint from the AUROC negatives) changes the audit protocol and needs a decision.
-- **P3-12, data-matched arm:** the data-matched pooled arm is a new arm and also a protocol change.
 - **Manuscripts:** the Paper 3 manuscript still quotes the earlier campaign's figures that P3-3 identified.
+
+## Protocol amendments adopted (2026-12-15)
+
+Both were adopted at the user's request and are dated in the code.
+
+**L8, held-out null split.**
+- `split_null_reference_texts` splits the null reference texts with a fixed seed: half are held out, half are used for fitting.
+- `CrossFamilyTransferAuditor.fit_probes` fits the DiffMean probes and their null mean and SD on the fit half. `audit_elites` scores elites (AUROC negatives and null z) against the held-out half. `null_split` records the counts.
+- The Phase 3B, 5B and 6 callers, which fit an external whitener on the null texts, now fit it on the same fit half.
+- `heldout_null_fraction=0` reproduces the earlier in-sample protocol.
+- Effect, from the simulation in the L8 notes: AUROCs should fall by a few hundredths in every arm, and the Mad-Libs comparison is unaffected in expectation.
+
+**P3-12, data-matched no-EoT arm.**
+- Suite A gains the evolved arm `no_eot_pooled_v2`. It evolves on evo0 and evo1 with the same off-topic data as UFR, and scores candidates by the mean of the two split scores instead of the EoT aggregate, so it differs from UFR only in the operator.
+- `no_eot_v1` remains the registered P3-H3 comparison. The pooled arm's paraphrase gap over its own training split, its standard-split gap and its test lift are reported beside it as `ufr_vs_noeot_pooled_*` diagnostics.
+- The protocol version is now `2026-12-15-audit-v3`.
+- Cost: one more evolved arm per seed.
+
+Tests: LLM suite 360 passed.
