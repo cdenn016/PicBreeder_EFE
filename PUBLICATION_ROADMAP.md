@@ -107,3 +107,11 @@ Cut to one or two of the hypotheses above. Track 3 and the observer ablation (1 
 - **Seed counts.** Five seeds give an exact sign-flip floor of 0.0625, so nothing is significant at 0.05 with a single test. Where a claim needs significance, use ten seeds; Paper 3 and 4 ten-seed runs need ten-seed Paper 3 Suite A checkpoints first.
 - **Compute.** Concurrent heavy runs need sign-off.
 - **Vault rule 0.** The vault keeps the manuscripts only. Wiki ingest of these results needs an explicit request.
+
+## Status update (2026-12-15, evening)
+
+- **1.1 (selector twins):** running on 16 threads into `outputs/paper1/selector_ablated_ufr_dense_v2`, on the same genomes as the published table (`--reuse-evolution-across-commits`; the stored commits are recorded in its summary).
+- **1.2a (held-out critic):** cascading archives scored with CLIP ViT-B/16 and held-out prompts and views (`scripts/score_cascading_heldout.py`). On the run's own top-8 by `u_detail_eot`, cascading does not beat flat branching under the held-out critic (4/10 seeds, p = 0.58, Holm 0.80) or the matched-injection arm (7/10, p = 0.40). The cascading claim in Paper 1 must be restated accordingly. The burst scorer (`scripts/score_bursts_heldout.py`) is written and queued.
+- **1.3 (factorial):** redesigned (`docs/prereg-selection-vs-growth-factorial_2026-12-15.md`), implemented (`scripts/run_selection_growth_factorial.py`) and piloted twice. Pilot 1 found that fixed-topology cells audited generation-0 genomes and that fixed-goal growth stays at about 9 hidden nodes; both are handled by Amendment 2 (latest-generation tie-break, per-genome size-matched random null R-MATCHED). Pilot 2 confirmed the fixes. A registered 10-seed run takes about 3 hours on 4 threads.
+- **Selector-table size confound:** in the stored selector runs, uniform-random drift winners have about 57 hidden nodes against 19 to 27 for EFE, so the table's drift comparison is not size matched. The factorial addresses this; the Paper 1 text should say so.
+- **1.4 (more genomes per seed):** not started; it needs twin training per extra genome (about 25 minutes each on 16 threads) and a code change to the Kumar script.

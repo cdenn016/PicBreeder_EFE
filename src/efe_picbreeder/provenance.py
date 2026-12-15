@@ -215,6 +215,22 @@ def provenance_status(stored: dict[str, Any] | None, current: dict[str, Any]) ->
     return STATUS_STALE, "provenance mismatch in: " + (", ".join(diffs[:12]) if diffs else "unknown fields")
 
 
+def config_matches_ignoring_code(stored: dict[str, Any] | None, current: dict[str, Any]) -> bool:
+    """True when a stored record differs from ``current`` at most in its code identity.
+
+    Configuration, upstream hashes and schema must be equal; the git commit and the
+    uncommitted-diff hash may differ. Callers use this only behind an explicit opt-in and must
+    record the stored commit, because the result was produced by different code.
+    """
+    if not stored or "config" not in stored:
+        return False
+    return (
+        not _diff_keys(stored.get("config"), current.get("config"))
+        and not _diff_keys(stored.get("upstream"), current.get("upstream"))
+        and stored.get("schema") == current.get("schema")
+    )
+
+
 def _sidecar(target: str | Path, filename: str) -> Path:
     p = Path(target)
     return p / filename if p.is_dir() or p.suffix == "" else p.with_name(p.name + ".provenance.json")

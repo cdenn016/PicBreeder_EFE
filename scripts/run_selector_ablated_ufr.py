@@ -76,6 +76,8 @@ from efe_picbreeder.engine import EvolutionRunner  # noqa: E402
 from efe_picbreeder.provenance import (  # noqa: E402
     build_provenance,
     config_hash,
+    config_matches_ignoring_code,
+    read_provenance,
     run_is_reusable,
     write_provenance,
 )
@@ -210,6 +212,7 @@ def run_selector_ablated_ufr(
     records_by_arm: dict[str, list[dict[str, Any]]] = {a.name: [] for a in arms}
     match_reports: dict[str, Any] = {}
     evo_shas: dict[str, str] = {}
+    evo_commit_drift: dict[str, dict[str, Any]] = {}
     t0 = time.perf_counter()
 
     for seed in seeds:
@@ -241,6 +244,15 @@ def run_selector_ablated_ufr(
             )
             evo_shas[f"{arm.name}_seed{seed}"] = prov["sha256"]
             reusable, reason = run_is_reusable(pool_path, prov) if pool_path.exists() else (False, "missing")
+            if args.resume and not reusable and getattr(args, "reuse_evolution_across_commits", False):
+                stored = read_provenance(pool_path) if pool_path.exists() else None
+                if config_matches_ignoring_code(stored, prov):
+                    reusable = True
+                    evo_commit_drift[f"{arm.name}_seed{seed}"] = {
+                        "stored_git_commit": stored.get("git_commit"),
+                        "stored_code_diff_sha256": stored.get("code_diff_sha256"),
+                        "current_git_commit": prov.get("git_commit"),
+                    }
             if args.resume and reusable:
                 payload = json.loads(pool_path.read_text(encoding="utf-8"))
                 pools[arm.name] = [(Genome.from_dict(e["genome"]), float(e["score"])) for e in payload["pool"]]
@@ -321,6 +333,7 @@ def run_selector_ablated_ufr(
             "twin_parity": parity_criterion(),
         },
         "size_matching": match_reports,
+        "evolution_reused_across_commits": evo_commit_drift,
         "statistics": stats,
         "records": records_by_arm,
         "wall_time_s": float(time.perf_counter() - t0),
@@ -422,6 +435,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default="cpu")
     p.add_argument("--num-threads", type=int, default=4)
     p.add_argument("--resume", action="store_true", help="Reuse runs and audits whose provenance matches.")
+    p.add_argument(
+        "--reuse-evolution-across-commits",
+        action="store_true",
+        help="With --resume, also reuse stored evolution runs whose configuration matches but whose code "
+        "commit differs (so the audit runs on the same genomes); the stored commits are recorded in "
+        "summary.json under evolution_reused_across_commits.",
+    )
     p.add_argument(
         "--reaggregate",
         action="store_true",

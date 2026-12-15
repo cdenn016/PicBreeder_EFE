@@ -1,0 +1,82 @@
+# Design: does open-ended selection or NEAT growth produce factored CPPN representations? (2026-12-15)
+
+Status: design, written before any run of it. Amended on 2026-12-15 before the pilot: the matched size is fixed from the EFE winners, growth cells select size-matched winners from the whole run, and all evolved cells are re-evolved at one commit (each run takes about 2 minutes). It replaces the fixed-target factorial of 2026-12-11 (`docs/prereg-factored-representation-factorial_2026-12-11.md`), whose pilot ended "not comparable" because no cell, including gradient descent at the exact evolved topology, refit an evolved image above 30 dB. This design avoids that failure by never asking any process to reproduce a target: every cell evolves or constructs its own networks, and factoredness is measured on those networks directly.
+
+## Question
+
+Paper 1 reports that layerized evolved networks reuse feature maps more than gradient-trained twins and carry less hidden-unit symmetry energy. The selector table already shows that the signature is not specific to the EFE selector: RND and uniform-random selection show it too, and uniform random, which applies NEAT's mutation and crossover with no selection pressure, shows the symmetry gap at p = 0.004 (9 of 9 genomes). Two explanations remain. Under the first, open-ended selection produces factoredness and drift happens to reach it too. Under the second, NEAT's incremental structural growth (and its sparse, mixed-activation DAG prior) produces it, whatever the selection. The design separates three levels of process (no evolution, mutation without selection, mutation with selection) from two levels of growth (incremental, fixed topology), at matched network size.
+
+## Cells
+
+Every cell uses the Paper 1 HSV CPPN configuration at 112 by 112, ten seeds (`dev5_plus_fresh5`), and the selector-table budget (200 generations, population 48, 12 parents, winners pooled over the last 10 generations).
+
+| Cell | Process | Growth | Notes |
+|---|---|---|---|
+| G-EFE | EFE RFF-BLR selection | incremental NEAT | re-evolved at the run's commit |
+| G-FG | fixed-goal CLIP selection | incremental NEAT | `FixedGoalClipObserver`; one concept per seed, drawn before the run from the Paper 1 concept list with a fixed RNG |
+| G-DRIFT | uniform random selection | incremental NEAT | re-evolved at the run's commit |
+| F-EFE | EFE RFF-BLR selection | fixed topology | `add_node_rate = 0`, `add_conn_rate = 0`, `toggle_conn_rate = 0`; weights, biases and activations still mutate |
+| F-FG | fixed-goal CLIP selection | fixed topology | as F-EFE |
+| F-DRIFT | uniform random selection | fixed topology | as F-EFE |
+| R-CONSTRUCT | none (random construction) | none | random sparse DAGs drawn directly at the matched size, weights from NEAT's initializer |
+
+Fixed-topology cells start every genome at the matched size of N = 23 hidden nodes and E = 74 enabled connections, the medians of the ten EFE RFF-BLR genomes audited for the selector table, fixed before any factorial run. A pooled median over EFE and drift winners was not used: in the stored runs the EFE winners have 19 to 27 hidden nodes, while uniform-random drift reaches 57 by generation 200, so a pooled median (42) matches neither. The same observation means the selector table's drift genomes were not size matched to the EFE genomes. The starting DAG is drawn by the R-CONSTRUCT generator, so F cells and R-CONSTRUCT share a structural prior and differ only in whether the weights then evolve.
+
+## Measurements
+
+Primary metrics, computed on each cell's audited networks with the existing Paper 1 code (the selector audit with twins switched off):
+
+1. novel-map fraction over live hidden units (|rho| at most 0.98 to every earlier map, live units only, the D2-corrected definition);
+2. PCA symmetry energy over active hidden units (`pca_active_hidden_sym_energy`, pooled RGB, the D5-corrected definition).
+
+Secondary: raw novel-map count, raw hidden symmetry energy, column-sweep symmetry preservation, and the masked fine-tuning forgetting probe. SGD twins are not part of the primary analysis. Twins of the R-CONSTRUCT networks may be added as a secondary check, because random networks are easier targets for gradient descent than evolved ones.
+
+Size matching. Growth cells record the winners of every generation, and the audited genomes are the distinct winners whose hidden-node count is closest to N (ties by selector score), with their generations reported. This is the primary selection; it gives up budget matching for size matching, because drift passes N long before the last generation. The winners of the last 10 generations, size matched within that window, are recorded as the secondary, budget-matched selection. Fixed-topology cells and R-CONSTRUCT are at N by construction. Because the fit gap in the existing twins tracks network size (rho = -0.90), size is also entered as a covariate in a secondary per-genome regression of each primary metric on cell indicators and hidden-node count.
+
+Audit size. Five size-matched genomes per cell and seed, which gives 50 networks per cell. The seed is the unit of analysis: per-seed means are compared.
+
+## Hypotheses and predictions
+
+S1 (selection produces factoredness). With growth held incremental, G-EFE is more factored than G-DRIFT on both primary metrics (lower novel-map fraction, lower symmetry energy). If open-ended selection is the cause, S1 holds.
+
+S2 (growth produces factoredness). Within each process level, the incremental cell is more factored than its fixed-topology counterpart (G-EFE against F-EFE, G-DRIFT against F-DRIFT, G-FG against F-FG) on both primary metrics. If NEAT growth is the cause, S2 holds while S1 fails.
+
+S3 (the structural prior suffices). F-DRIFT and R-CONSTRUCT are equivalent within the margins. If they are, a random sparse mixed-activation DAG at this size already has the measured signature, and weight evolution without selection adds nothing.
+
+S4 (the objective type does not matter). G-EFE and G-FG are equivalent within the margins. This restates H3 of the 2026-12-11 design in a form that needs no target refit.
+
+S1 and S2 can both hold. The attribution reported in Paper 1 follows from which of them holds.
+
+## Analysis
+
+All comparisons are paired by seed, with the exact two-sided sign-flip p-value (smallest attainable p at n = 10 is 0.002) and the paired-t 95% interval. Superiority hypotheses (S1, S2) need Holm-adjusted p at most 0.05 on both primary metrics, with Holm applied over the four comparisons of S1 and S2 on each metric. Equivalence hypotheses (S3, S4) use the margins of the 2026-12-11 design, fixed again here: 0.10 in novel-map fraction and 10% of the reference cell's mean in symmetry energy. A hypothesis holds when the 90% paired-t interval lies within both margins.
+
+Main effects of process and growth come from within-growth and within-process contrasts. An interaction is reported but not interpreted at n = 10.
+
+## Decisions fixed now
+
+If S1 holds, Paper 1 may attribute the UFR signature to open-ended selection, limited to selectors that pass S1 against drift. If S2 holds and S1 fails, Paper 1 attributes the signature to NEAT's incremental growth and says that the selector does not produce it. If S3 holds, the paper says the signature is already present in random sparse DAGs of this size and drops any claim that evolution produces it. If neither S1 nor S2 holds and S3 fails, the attribution is reported as unresolved at n = 10.
+
+Not in scope: changes to recorded analyses, human ratings, GPU runs.
+
+## Implementation needed before the pilot
+
+1. A fixed-topology NEAT mode: set the three structural mutation rates to zero and seed the population with R-CONSTRUCT genomes at (N, E). Check that crossover cannot change topology when every parent shares one topology; if it can, fix crossover to the shared topology in this mode.
+2. An R-CONSTRUCT generator: a random DAG with N hidden nodes and E enabled connections over the 4 inputs and 3 outputs, every hidden node on some input-to-output path, activations drawn from the Paper 1 activation set, weights and biases from NEAT's initializer.
+3. A Paper 1 fixed-goal arm, `SelectorArm("fixed_goal_clip", ...)`, using `FixedGoalClipObserver` with a per-seed concept fixed in the config before the run.
+4. A twin-free audit path in `run_selector_ablated_ufr.py` (`--num-twins 0`), with the primary metrics computed on the evolved network alone.
+5. Unit tests for each: topology invariance under the fixed mode, path coverage and size in the generator, concept fixing in the fixed-goal arm.
+
+## Pilot and cost
+
+Pilot: one seed, all seven cells, five genomes per cell, to check run time, that fixed-topology cells keep their topology, and that R-CONSTRUCT networks render non-constant images. The pilot computes no comparison.
+
+Evolution in the selector-table runs took 1.3 to 3.6 minutes per run on 8 threads. The registered run needs 40 new evolution runs (four new cells, ten seeds) plus 10 R-CONSTRUCT draws and the twin-free audits of 350 networks. The estimate is 2 to 4 hours on 8 threads, to be replaced by the pilot's measured time.
+
+## Pilot 1 outcome and Amendment 2 (2026-12-15, before any registered run)
+
+Recorded from `pilot.json`; no comparison was computed and the per-cell metrics were not used for any decision. Seed 42, all seven cells, five genomes each, 4 threads: 17.1 minutes in total, 1.2 to 3.7 minutes of evolution and 0.3 to 0.6 minutes of audit per cell. The fixed-topology cells kept their topology in every winner, and every audited render was non-constant.
+
+Two defects of the design were found. First, the fixed-topology cells audited generation-0 genomes: every genome in those cells ties on size, and the tie was broken by selector score, which is highest early under EFE (the posterior has not contracted) and carries no information under drift. Size ties are now broken by the latest generation. Second, fixed-goal growth (G-FG) never reached the matched size: its winners peaked at 9 hidden nodes and ended at 7, against N = 23, so G-FG cannot be size matched to the other growth cells. G-DRIFT reached N at generation 55, as expected from the stored runs.
+
+Amendment 2 adds a cell, R-MATCHED: for every audited genome of a growth cell, one random sparse DAG with that genome's exact hidden-node and enabled-connection counts (raised to the path-coverage minimum where needed, which is reported). Each growth cell is compared with its own R-MATCHED genomes (paired by seed) as a size-specific null, in addition to the comparisons of the design. G-FG enters S2 and S4 only through these size-specific contrasts and through the size-covariate regression; its raw comparison with G-EFE is reported as not size matched.

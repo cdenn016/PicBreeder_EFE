@@ -1,0 +1,294 @@
+r"""Selection-versus-growth factorial (``docs/prereg-selection-vs-growth-factorial_2026-12-15.md``).
+
+Seven cells per seed at a matched size of $N$ hidden nodes and $E$ enabled connections:
+
+- ``G-EFE``, ``G-FG``, ``G-DRIFT``: incremental NEAT under EFE RFF-BLR, fixed-goal CLIP and uniform
+  random selection;
+- ``F-EFE``, ``F-FG``, ``F-DRIFT``: the same selections with structural mutation off, every genome
+  starting from one random sparse DAG at $(N, E)$;
+- ``R-CONSTRUCT``: random sparse DAGs at $(N, E)$ with no evolution;
+- ``R-MATCHED``: one random sparse DAG per audited growth-cell genome, with that genome's exact hidden-node
+  and enabled-connection counts (a size-specific null for growth cells that do not reach $N$).
+
+Growth cells record the winners of every generation; the audited genomes are the ``--genomes-per-cell``
+distinct winners whose hidden-node count is closest to $N$ (ties by selector score), and their
+generations are reported, because uniform-random drift grows past $N$ long before the last generation.
+The last-``--winner-window`` selection is recorded beside it as the secondary, budget-matched choice.
+Every audited genome gets the twin-free selector audit (novel maps, symmetry energies, column sweeps,
+dense forgetting probe; no SGD twins).
+
+``--pilot`` runs one seed, computes no comparison, and writes ``pilot.json`` with per-cell wall times,
+the fixed-topology invariance check, render non-constancy and the size match.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from efe_picbreeder.config import ExperimentConfig, load_config  # noqa: E402
+from efe_picbreeder.cppn import CPPNRenderer, Genome  # noqa: E402
+from efe_picbreeder.diagnostics.selection_growth_factorial import (  # noqa: E402
+    fixed_goal_prompt,
+    fixed_topology_neat,
+    population_from_base,
+    random_sparse_dag,
+    topology_signature,
+)
+from efe_picbreeder.diagnostics.selector_ufr import (  # noqa: E402
+    audit_genome_against_twins,
+    match_genomes_by_size,
+)
+from efe_picbreeder.engine.runner import EvolutionRunner  # noqa: E402
+from efe_picbreeder.provenance import build_provenance, write_provenance  # noqa: E402
+from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds  # noqa: E402
+
+BASE_CONFIG = "configs/default_rff_dinov2.yaml"
+CELL_CONFIG = {
+    "efe": ("configs/default_rff_dinov2.yaml", None),
+    "drift": ("configs/uniform_random_dinov2.yaml", "uniform"),
+    "fg": ("configs/default_rff_dinov2.yaml", None),
+}
+CELLS: tuple[str, ...] = ("G-EFE", "G-FG", "G-DRIFT", "F-EFE", "F-FG", "F-DRIFT", "R-CONSTRUCT", "R-MATCHED")
+# Fixed from the stored selector-table EFE winners before any factorial run (median hidden nodes and
+# enabled connections of the ten audited EFE RFF-BLR genomes).
+DEFAULT_N_HIDDEN = 23
+DEFAULT_N_CONNS = 74
+CLIP_MODEL = "openai/clip-vit-base-patch32"
+CONSTANT_RENDER_STD = 1e-3
+
+
+def cell_config(cell: str, base: ExperimentConfig, args: argparse.Namespace, seed: int) -> ExperimentConfig:
+    """Evolution config of a cell: observer and encoder from its YAML, evolution settings from ``base``."""
+    growth, process = cell.split("-")[0], cell.split("-")[1].lower()
+    path, mode = CELL_CONFIG[process]
+    cfg = load_config(REPO_ROOT / path)
+    cfg.neat = copy.deepcopy(base.neat) if growth == "G" else fixed_topology_neat(base.neat)
+    cfg.cppn = copy.deepcopy(base.cppn)
+    cfg.selection = copy.deepcopy(base.selection)
+    if mode is not None:
+        cfg.selection.mode = mode
+    cfg.selection.num_parents = int(args.num_parents)
+    cfg.evolution.seed = int(seed)
+    cfg.evolution.generations = int(args.generations)
+    cfg.evolution.pop_size = int(args.pop_size)
+    cfg.evolution.device = "cpu"
+    cfg.cppn.render_size = int(args.render_size)
+    cfg.diagnostics.exp_name = cell
+    cfg.diagnostics.grid_interval = 0
+    cfg.diagnostics.checkpoint_interval = int(args.generations)
+    return cfg
+
+
+def evolve_cell(
+    cell: str,
+    cfg: ExperimentConfig,
+    encoder: Any,
+    observer: Any,
+    run_dir: Path,
+    *,
+    n_hidden: int,
+    n_conns: int,
+    seed: int,
+) -> tuple[list[tuple[Genome, float, int]], dict[str, Any]]:
+    """Run one cell; return ``(genome, score, generation)`` for every winner and the fixed-topology base info."""
+    pool: list[tuple[Genome, float, int]] = []
+
+    def _on_gen(gen: int, population: list[Genome], winner_idx: list[int], scores: Any, images: Any, record: Any) -> None:
+        sc = scores.score.detach().double().cpu()
+        for i in winner_idx:
+            pool.append((population[i].clone(), float(sc[i].item()), int(gen)))
+
+    runner = EvolutionRunner(cfg, encoder=encoder, observer=observer, run_dir=run_dir)
+    info: dict[str, Any] = {}
+    if cell.startswith("F-"):
+        base_rng = random.Random(int(seed) * 7_919 + 11)
+        base = random_sparse_dag(cfg.cppn, runner.tracker, base_rng, num_hidden=n_hidden, num_conns=n_conns)
+        runner.population = population_from_base(base, cfg.evolution.pop_size, cfg.cppn, runner.tracker, base_rng)
+        info["base_signature"] = topology_signature(base)
+    runner.run(verbose=False, on_generation_end=_on_gen)
+    return pool, info
+
+
+def select_genomes(
+    cell: str, pool: list[tuple[Genome, float, int]], k: int, n_hidden: int, last_gen_start: int
+) -> tuple[list[Genome], dict[str, Any]]:
+    """Size-matched selection over the whole run (primary) and the last-window selection (secondary)."""
+    gen_of = {int(g.genome_id): gen for g, _, gen in pool}
+    # Ties in size are broken by the latest generation, not the selector score: scores are not
+    # comparable across generations (the EFE posterior contracts, drift has no score), and in the
+    # fixed-topology cells every genome ties on size.
+    picked, rep = match_genomes_by_size({cell: [(g, float(gen)) for g, _, gen in pool]}, k, target_hidden=n_hidden)
+    late = [(g, float(gen)) for g, _, gen in pool if gen >= last_gen_start]
+    late_pick, late_rep = match_genomes_by_size({cell: late}, k, target_hidden=n_hidden)
+    report = {
+        "primary": rep["arms"][cell] | {"generations": [gen_of[int(g.genome_id)] for g in picked[cell]]},
+        "final_window": late_rep["arms"][cell],
+        "final_window_median_hidden": float(np.median([len(g.hidden_ids()) for g, _ in late])) if late else float("nan"),
+    }
+    return picked[cell], report
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--seeds", type=int, nargs="+", default=[42])
+    add_seed_preset_argument(p)
+    p.add_argument("--cells", nargs="+", default=list(CELLS), choices=list(CELLS))
+    p.add_argument("--generations", type=int, default=200)
+    p.add_argument("--pop-size", type=int, default=48)
+    p.add_argument("--num-parents", type=int, default=12)
+    p.add_argument("--render-size", type=int, default=112)
+    p.add_argument("--winner-window", type=int, default=10)
+    p.add_argument("--genomes-per-cell", type=int, default=5)
+    p.add_argument("--n-hidden", type=int, default=DEFAULT_N_HIDDEN)
+    p.add_argument("--n-conns", type=int, default=DEFAULT_N_CONNS)
+    p.add_argument("--num-sweeps", type=int, default=16)
+    p.add_argument("--forget-steps", type=int, default=150)
+    p.add_argument("--forget-lr", type=float, default=3e-3)
+    p.add_argument("--num-threads", type=int, default=4)
+    p.add_argument("--output-dir", type=str, default="outputs/paper1/selection_growth_factorial")
+    p.add_argument("--pilot", action="store_true", help="One seed, no comparisons; writes pilot.json.")
+    args = p.parse_args(argv)
+    torch.set_num_threads(int(args.num_threads))
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+
+    seeds = resolve_seeds(args.seeds, args.seed_preset, [42])
+    if args.pilot:
+        seeds = seeds[:1]
+    out_dir = Path(args.output_dir)
+    out_dir = out_dir if out_dir.is_absolute() else REPO_ROOT / out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder
+    from efe_picbreeder.diagnostics.semantic_emergence import FixedGoalClipObserver
+    from efe_picbreeder.observer.semantic_efe import CONCRETE_CONCEPT_PROMPTS_64, CLIPTextEncoderCache
+
+    dino = DINOv2Encoder(model_name="facebook/dinov2-small", device="cpu", pooling="cls", cpu_bf16=True)
+    clip = CLIPEncoder(model_name=CLIP_MODEL, device="cpu", cpu_bf16=True) if any("FG" in c for c in args.cells) else None
+    text_cache = CLIPTextEncoderCache(model_name=CLIP_MODEL, device="cpu") if clip is not None else None
+    base = load_config(REPO_ROOT / BASE_CONFIG)
+    audit_cppn = copy.deepcopy(base.cppn)
+    audit_cppn.render_size = int(args.render_size)
+    renderer = CPPNRenderer(audit_cppn, device="cpu")
+    last_gen_start = max(0, int(args.generations) - int(args.winner_window))
+
+    records: dict[str, dict[str, Any]] = {}
+    t_all = time.perf_counter()
+    for seed in seeds:
+        rec_seed: dict[str, Any] = {}
+        for cell in args.cells:
+            t0 = time.perf_counter()
+            entry: dict[str, Any] = {}
+            if cell in ("R-CONSTRUCT", "R-MATCHED"):
+                from efe_picbreeder.cppn import InnovationTracker
+
+                tracker = InnovationTracker(initial_node_id=base.cppn.num_inputs + base.cppn.num_outputs)
+                rng = random.Random(int(seed) * 104_729 + (5 if cell == "R-CONSTRUCT" else 6))
+                if cell == "R-CONSTRUCT":
+                    sizes = [(int(args.n_hidden), int(args.n_conns))] * int(args.genomes_per_cell)
+                    entry["matched_to"] = None
+                else:
+                    sizes, entry["matched_to"] = [], []
+                    for src in ("G-EFE", "G-FG", "G-DRIFT"):
+                        for a in rec_seed.get(src, {}).get("audits", []):
+                            sizes.append((int(a["num_hidden_nodes"]), int(a["num_enabled_conns"])))
+                            entry["matched_to"].append({"cell": src, "genome_id": int(a["genome_id"])})
+                genomes = []
+                for h, e in sizes:
+                    lo = 2 * h + int(base.cppn.num_outputs) - 1
+                    genomes.append(random_sparse_dag(base.cppn, tracker, rng, num_hidden=h, num_conns=max(e, lo)))
+                entry["evolution_wall_s"] = 0.0
+            else:
+                cfg = cell_config(cell, base, args, seed)
+                encoder, observer = dino, None
+                if "FG" in cell:
+                    prompt = fixed_goal_prompt(seed, CONCRETE_CONCEPT_PROMPTS_64)
+                    encoder = clip
+                    observer = FixedGoalClipObserver(
+                        target_text_embed=text_cache.encode_texts([prompt])[0],
+                        target_label=prompt,
+                        sigma0_sq=cfg.observer.sigma0_sq,
+                        alpha_jit=cfg.encoder.alpha_jit,
+                        device="cpu",
+                    )
+                    entry["fixed_goal_prompt"] = prompt
+                print(f"[factorial] evolve {cell} seed={seed}", flush=True)
+                pool, info = evolve_cell(
+                    cell, cfg, encoder, observer, out_dir / "runs" / f"{cell}_seed{seed}",
+                    n_hidden=args.n_hidden, n_conns=args.n_conns, seed=seed,
+                )
+                entry["evolution_wall_s"] = float(time.perf_counter() - t0)
+                genomes, sel = select_genomes(cell, pool, int(args.genomes_per_cell), args.n_hidden, last_gen_start)
+                entry["selection"] = sel
+                if cell.startswith("F-"):
+                    entry["topology_invariant"] = all(
+                        topology_signature(g) == info["base_signature"] for g, _, _ in pool
+                    )
+            t1 = time.perf_counter()
+            audits = []
+            for rank, g in enumerate(genomes):
+                img = renderer.render_batch([g], render_size=int(args.render_size))
+                render_std = float(img.float().std().item())
+                print(f"[factorial] audit {cell} seed={seed} genome={g.genome_id} hidden={len(g.hidden_ids())}", flush=True)
+                a = audit_genome_against_twins(
+                    g, renderer, dino, num_twins=0, include_sparse=False,
+                    render_size=int(args.render_size), num_sweeps=int(args.num_sweeps),
+                    sweep_seed=1000 + int(seed), forget_steps=int(args.forget_steps), forget_lr=float(args.forget_lr),
+                )
+                a["render_std"] = render_std
+                a["render_non_constant"] = render_std > CONSTANT_RENDER_STD
+                audits.append(a)
+            entry["audit_wall_s"] = float(time.perf_counter() - t1)
+            entry["audits"] = audits
+            rec_seed[cell] = entry
+            print(f"[factorial] {cell} seed={seed}: evolve {entry['evolution_wall_s']:.0f}s audit {entry['audit_wall_s']:.0f}s", flush=True)
+        records[str(seed)] = rec_seed
+
+    protocol = {k: v for k, v in vars(args).items() if k not in ("num_threads", "output_dir")}
+    payload: dict[str, Any] = {
+        "experiment": "selection_growth_factorial" + ("_pilot" if args.pilot else ""),
+        "design": "docs/prereg-selection-vs-growth-factorial_2026-12-15.md",
+        "protocol": protocol,
+        "seeds": [int(s) for s in seeds],
+        "records": records,
+        "wall_time_s": float(time.perf_counter() - t_all),
+    }
+    if args.pilot:
+        checks: dict[str, Any] = {}
+        for seed, rs in records.items():
+            for cell, e in rs.items():
+                checks[f"{cell}_seed{seed}"] = {
+                    "evolution_wall_s": e["evolution_wall_s"],
+                    "audit_wall_s": e["audit_wall_s"],
+                    "topology_invariant": e.get("topology_invariant"),
+                    "all_renders_non_constant": all(a["render_non_constant"] for a in e["audits"]),
+                    "audited_hidden_nodes": [a["num_hidden_nodes"] for a in e["audits"]],
+                    "audited_enabled_conns": [a["num_enabled_conns"] for a in e["audits"]],
+                    "selection": e.get("selection"),
+                    "fixed_goal_prompt": e.get("fixed_goal_prompt"),
+                }
+        payload["pilot_checks"] = checks
+        payload["note"] = "Pilot: no comparison is computed."
+    path = out_dir / ("pilot.json" if args.pilot else "summary.json")
+    path.write_text(json.dumps(payload, indent=2, default=float), encoding="utf-8")
+    write_provenance(path, build_provenance({"protocol": protocol}, repo_root=REPO_ROOT))
+    print(f"[factorial] wrote {path} ({payload['wall_time_s'] / 60:.1f} min)", flush=True)
+
+
+if __name__ == "__main__":
+    main()

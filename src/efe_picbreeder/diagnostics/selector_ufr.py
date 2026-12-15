@@ -306,6 +306,8 @@ def _structural_metrics(
     return {
         "num_novel_maps": float(maps.num_novel_maps),
         "novel_map_fraction": float(maps.novel_map_fraction),
+        # Live-unit denominator (audit D2); reported beside the all-unit fraction, not in UFR_METRICS.
+        "novel_map_fraction_active": float(maps.novel_map_fraction_active),
         "num_structural_novel": float(maps.num_structural_novel),
         "total_hidden_neurons": float(maps.total_hidden_neurons),
         "raw_hidden_sym_energy": float(maps.raw_hidden_sym_energy),
