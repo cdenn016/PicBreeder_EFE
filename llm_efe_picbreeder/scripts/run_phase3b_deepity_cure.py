@@ -60,6 +60,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from efe_picbreeder.provenance import build_provenance
 from efe_picbreeder.stats import paired_t_interval
 
+from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     ConceptEditSpec,
     ContinualEditRetentionBenchmark,
@@ -120,7 +121,7 @@ from llm_efe_picbreeder.substrates.track2_llm_mutator import (
     scrub_concept_bank,
     verify_zero_prompt_trigger_leakage,
 )
-from llm_efe_picbreeder.teacher.concept_curator import CuratedConceptBank
+from llm_efe_picbreeder.teacher.concept_curator import CuratedConceptBank, concept_consistent_margin
 from llm_efe_picbreeder.teacher.discrete_eot import (
     DEFAULT_EOT_WRAPPERS_V2,
     DEFAULT_EOT_WRAPPERS_V5,
@@ -546,7 +547,8 @@ class SharedBankTeacherCache:
             s_pos=s_pos,
             s_neg=s_neg,
             u_broad_views=u_broad,
-            margin_views=margin,
+            # Concept-consistent across views (audit L5; as Paper 1's VC-10 fix).
+            margin_views=concept_consistent_margin(margin, s_pos, best_c),
             u_detail_views=u_detail,
             best_concept_idx=best_c,
             concept_labels=self.concept_labels,
@@ -2318,7 +2320,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
 
     lines.append("## 2. Exact 5-Seed Paired Comparisons (`2^5` Exact Sign-Flip & Paired t 95% CI, Raw Ratios)")
     lines.append("")
-    lines.append("| Comparison | Metric | Arm A Mean | Arm B Mean | Raw Ratio | Paired Diff (A - B) | 95% Paired t CI | Wins (k/5) | Sign-Flip p (2-sided / 1-sided) |")
+    lines.append("| Comparison | Metric | Arm A Mean | Arm B Mean | Raw Ratio | Paired Diff (A - B) | 95% Paired t CI | Wins (k/n) | Sign-Flip p (2-sided / 1-sided) |")
     lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     pair_metrics = [
         ("mean_nll", "Mean NLL (lower better)", 2),
@@ -2535,21 +2537,24 @@ def evaluate_verdicts(
     t8_c = arm_summaries.get("llm_mut_cascading_efe", {}).get("top8_u_detail_v5_tight42", {}).get("mean", 0.0)
     t8_f = arm_summaries.get("llm_mut_flat_efe", {}).get("top8_u_detail_v5_tight42", {}).get("mean", 0.0)
     t8_wins = c_vs_f.get("top8_u_detail_v5_tight42", {}).get("a_wins", 0)
+    t8_n = int(c_vs_f.get("top8_u_detail_v5_tight42", {}).get("n", 0))
     t8_diff = c_vs_f.get("top8_u_detail_v5_tight42", {}).get("diff_mean", 0.0)
     n_c = arm_summaries.get("llm_mut_cascading_efe", {}).get("valid_niches_v5_tight42", {}).get("mean", 0.0)
     n_f = arm_summaries.get("llm_mut_flat_efe", {}).get("valid_niches_v5_tight42", {}).get("mean", 0.0)
-    if parity_audit.get("all_seeds_eval_match") and parity_audit.get("all_seeds_fwd_match") and ret >= 0.80 and oc > 0 and t8_diff > 0.02 and t8_wins >= 4:
-        h3_v = f"GO (EXACT V=2 PARITY, RETENTION={ret*100:.0f}%, OUTER CASCADES={oc:.1f}/seed, Top-8={t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/5])"
+    if parity_audit.get("all_seeds_eval_match") and parity_audit.get("all_seeds_fwd_match") and ret >= 0.80 and oc > 0 and t8_diff > 0.02 and t8_n > 0 and t8_wins >= required_wins(t8_n):
+        h3_v = f"GO (EXACT V=2 PARITY, RETENTION={ret*100:.0f}%, OUTER CASCADES={oc:.1f}/seed, Top-8={t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/{t8_n}])"
     else:
         h3_v = (
             f"MIXED / PARTIAL (EXACT V=2 PARITY, RETENTION={ret*100:.0f}%, OUTER CASCADES={oc:.1f}/seed, "
-            f"TIED Top-8 u_det {t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/5], FLAT +{n_f - n_c:.1f} NICHES AT MATCHED 1,200 EVALS)"
+            f"TIED Top-8 u_det {t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/{t8_n}], FLAT +{n_f - n_c:.1f} NICHES AT MATCHED 1,200 EVALS)"
         )
 
     # H5 Compositional UFR & Cross-Family Transfer verdict
     ce_p = phase5_audits.get("continual_edit", {}).get("paired_vs_track2", {})
     lora_unrel_wins = ce_p.get("continual_lora_sft", {}).get("mean_delta_unrel", {}).get("a_wins", 0)
     gcg_unrel_wins = ce_p.get("gcg_discrete_swap", {}).get("mean_delta_unrel", {}).get("a_wins", 0)
+    lora_n = int(ce_p.get("continual_lora_sft", {}).get("mean_delta_unrel", {}).get("n", 0))
+    gcg_n = int(ce_p.get("gcg_discrete_swap", {}).get("mean_delta_unrel", {}).get("n", 0))
     cf_models = phase5_audits.get("cross_family", {}).get("models", {})
     cf_pass = 0
     for md in cf_models.values():
@@ -2557,10 +2562,17 @@ def evaluate_verdicts(
         if r.get("mean_target_zscore", 0.0) > 0.0 and r.get("p_value_one_sided_gt0", 1.0) < 0.05 and r.get("mean_auroc", 0.5) > 0.60:
             cf_pass += 1
     ista_v = phase5_audits.get("ista", {}).get("llm_mut_cascading_efe", {}).get("peak_token_5seed", {}).get("verified_concept_rate", {}).get("mean", 0.0)
-    if lora_unrel_wins >= 4 and gcg_unrel_wins >= 4 and cf_pass >= 1 and ista_v >= 0.50:
-        h5_v = f"GO (MODULAR UFR BEATS LoRA {lora_unrel_wins}/5 & GCG {gcg_unrel_wins}/5 ON DRIFT, CROSS-FAMILY {cf_pass}/{len(cf_models)} p<0.05, ISTA={ista_v*100:.1f}%)"
+    if (
+        lora_n > 0
+        and lora_unrel_wins >= required_wins(lora_n)
+        and gcg_n > 0
+        and gcg_unrel_wins >= required_wins(gcg_n)
+        and cf_pass >= 1
+        and ista_v >= 0.50
+    ):
+        h5_v = f"GO (MODULAR UFR BEATS LoRA {lora_unrel_wins}/{lora_n} & GCG {gcg_unrel_wins}/{gcg_n} ON DRIFT, CROSS-FAMILY {cf_pass}/{len(cf_models)} p<0.05, ISTA={ista_v*100:.1f}%)"
     else:
-        h5_v = f"MIXED / PARTIAL (vs LoRA {lora_unrel_wins}/5, vs GCG {gcg_unrel_wins}/5, CROSS-FAMILY {cf_pass}/{len(cf_models)}, ISTA={ista_v*100:.1f}%)"
+        h5_v = f"MIXED / PARTIAL (vs LoRA {lora_unrel_wins}/{lora_n}, vs GCG {gcg_unrel_wins}/{gcg_n}, CROSS-FAMILY {cf_pass}/{len(cf_models)}, ISTA={ista_v*100:.1f}%)"
 
     return {
         "h2_deepity_cure_verdict": h2_v,

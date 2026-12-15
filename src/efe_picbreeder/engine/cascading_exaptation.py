@@ -789,7 +789,9 @@ class CascadingExaptationRunner:
                 abstract_prompts=ABSTRACT_CONTROL_PROMPTS_10,
                 abstract_labels=ABSTRACT_CONTROL_LABELS_10,
                 dino_dim=dino_dim,
+                lambda_epi=float(cfg.observer.lambda_epi),
                 lambda_prag=self.lambda_prag,
+                use_eot=bool(cfg.observer.use_eot),
                 tau=self.tau,
                 gamma_amb=self.gamma_amb,
                 num_features=cfg.observer.rff_dim,
@@ -801,6 +803,13 @@ class CascadingExaptationRunner:
                 seed=cfg.evolution.seed,
                 device=self.device,
             )
+
+        # The observer is authoritative for its scoring weights: a prebuilt observer may differ from cfg.
+        self.lambda_epi = float(self.observer.lambda_epi)
+        self.lambda_prag = float(self.observer.lambda_prag)
+        self.use_eot = bool(self.observer.use_eot)
+        self.tau = float(self.observer.tau)
+        self.gamma_amb = float(self.observer.gamma_amb)
 
         self._text_cache = text_cache
         self._critic_factory = critic_factory
@@ -1193,6 +1202,8 @@ class CascadingExaptationRunner:
             dino_embedding=outer_dino,
             clip_embedding=outer_clip,
             u_detail_eot=target_u_detail,
+            # Burst elites have raw BALD only; the frontier pool ranks within-generation z-scores.
+            include_in_frontier=False,
         )
         injected_into_archive = bool(ins_target["niche_added"])
 
@@ -1222,6 +1233,7 @@ class CascadingExaptationRunner:
                 dino_embedding=outer_dino,
                 clip_embedding=outer_clip,
                 u_detail_eot=other_u_detail,
+                include_in_frontier=False,
             )
             if ins_other["niche_added"]:
                 for entry in self.archive.niches.get(outer_best_concept, ()):
@@ -1886,7 +1898,9 @@ class CascadingExaptationRunner:
             "render_size": self.cfg.cppn.render_size,
             "color_mode": self.cfg.cppn.color_mode,
             "seed": self.cfg.evolution.seed,
+            "lambda_epi": self.lambda_epi,
             "lambda_prag": self.lambda_prag,
+            "use_eot": self.use_eot,
             "tau": self.tau,
             "gamma_amb": self.gamma_amb,
             "cascading_config": self.casc_cfg.to_dict(),

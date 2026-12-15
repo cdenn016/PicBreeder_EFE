@@ -9,7 +9,9 @@
 
 experiment:
   name: p4_gemma3_1b_10seed
-  seeds: [42, 137, 256, 512, 1024, 2048, 3001, 4093, 5003, 6007]
+  # Same ten seeds as the P3 ten-seed presets (p3_*_full_10seed.yaml): C1 warm-starts each seed from the
+  # P3 Suite A checkpoint seed_<s>.pt, so this preset needs a ten-seed P3 Suite A run to exist first.
+  seeds: [42, 137, 256, 512, 1024, 2048, 3141, 4096, 5555, 8192]
   output_root: llm_efe_picbreeder/outputs/paper4/p4_gemma3_1b_10seed
   preflight_dir: llm_efe_picbreeder/outputs/paper4/p4_phase0_preflight
   p3_phase0_artifacts: llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/gemma3_1b_artifacts.pt

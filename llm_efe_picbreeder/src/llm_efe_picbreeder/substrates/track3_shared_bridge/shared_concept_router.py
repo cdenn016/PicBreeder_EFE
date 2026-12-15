@@ -153,7 +153,7 @@ class Track3SeedDataset:
     y_val: torch.Tensor  # (N_val, C) float32 in [0, 1)
     is_evolved_train: torch.Tensor  # (N_train,) bool marking Track-2A evolved propositions
     split_indices: tuple[torch.Tensor, torch.Tensor]  # disjoint V=2 corpus halves of train
-    func_proj: torch.Tensor  # (N_train * C, d_epi) or (N_train, d_epi) frozen RFF-BLR proj
+    func_proj: torch.Tensor  # (N_train, d_epi) frozen input-tied features phi(x_i) for the BALD embedding
     zca_mean: torch.Tensor  # (r,) float32
     zca_matrix: torch.Tensor  # (r, r) float32
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -431,6 +431,32 @@ def _fit_zca_whitening(
     return mu.float(), zca.float()
 
 
+def _data_tied_functional_projection(x: torch.Tensor, d_epi: int, seed: int) -> torch.Tensor:
+    r"""Frozen row features $\phi(x_i) = \sqrt{2/d}\cos(\Omega x_i + b)$ for the functional embedding.
+
+    Each row depends on its input $x_i$, not on its row index, so a split view
+    $z_v = N_v^{-1} \sum_{i \in S_v} p_i \phi(x_i)$ is a Monte Carlo estimate of the same functional
+    coordinate on either split, and the two views of an input-output map agree up to sampling noise. A
+    row-indexed random projection (the earlier ``QR(randn)``) made the views of disjoint splits nearly
+    orthogonal even for an exact predictor (audit U1). $\Omega \sim \mathcal{N}(0, I/d_x)$ (bandwidth
+    $\sqrt{d_x}$ on whitened inputs) and $b \sim U[0, 2\pi)$ are fixed by ``seed``.
+
+    Args:
+        x: ``(N, d_x)`` whitened router inputs.
+        d_epi: Output dimension.
+        seed: Seed of the frozen feature map.
+
+    Returns:
+        ``(N, d_epi)`` float32 features.
+    """
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    d_x = int(x.shape[1])
+    omega = torch.randn((d_x, int(d_epi)), generator=gen, dtype=torch.float64) / math.sqrt(max(1, d_x))
+    bias = torch.rand((int(d_epi),), generator=gen, dtype=torch.float64) * (2.0 * math.pi)
+    phi = math.sqrt(2.0 / float(d_epi)) * torch.cos(x.detach().cpu().double() @ omega + bias)  # (N, d_epi)
+    return phi.float()
+
+
 def _make_stratified_v2_splits(
     is_evolved: torch.Tensor,
     seed: int = 42,
@@ -531,10 +557,8 @@ def build_seed_bridge_dataset(
     is_evo = corpus_cache["is_evolved_train"].bool().clone()
     split_indices = _make_stratified_v2_splits(is_evo, seed=seed)
 
-    # Strictly frozen functional projection onto S^{d_epi - 1} for RFF-BLR BALD observer
-    gen_p = torch.Generator(device="cpu").manual_seed(int(seed) + 31337)
-    raw_proj = torch.randn((int(x_tr.shape[0]), int(d_epi)), generator=gen_p, dtype=torch.float32)
-    func_proj, _ = torch.linalg.qr(raw_proj, mode="reduced")  # (N_tr, d_epi) orthonormal columns
+    # Frozen, input-tied functional features for the RFF-BLR BALD observer's embedding on S^{d_epi - 1}
+    func_proj = _data_tied_functional_projection(x_tr, int(d_epi), seed=int(seed) + 31337)  # (N_tr, d_epi)
 
     return Track3SeedDataset(
         seed=int(seed),
@@ -604,10 +628,7 @@ def make_synthetic_bridge_dataset(
     is_evo = torch.zeros((int(n_train),), dtype=torch.bool)
     is_evo[: min(40, int(n_train) // 4)] = True
     split_indices = _make_stratified_v2_splits(is_evo, seed=seed)
-    func_proj, _ = torch.linalg.qr(
-        torch.randn((int(n_train), int(d_epi)), generator=gen, dtype=torch.float32),
-        mode="reduced",
-    )
+    func_proj = _data_tied_functional_projection(x_tr, int(d_epi), seed=int(seed) + 31337)
 
     specs = [
         Track3ConceptSpec(
@@ -1129,8 +1150,9 @@ def _score_population_views(
     p1_c = p1_act - p1_act.mean(dim=1, keepdim=True)
     # Mean-aggregate across active channels with deterministic sign/phase shifts so distinct
     # multi-output routing solutions occupy distinct points on S^{d_epi - 1}
-    proj0 = func_proj.index_select(0, s0)  # (N0, d_epi)
-    proj1 = func_proj.index_select(0, s1)  # (N1, d_epi)
+    # Split means of the input-tied features, so both views estimate the same functional coordinates.
+    proj0 = func_proj.index_select(0, s0) / float(max(1, int(s0.numel())))  # (N0, d_epi)
+    proj1 = func_proj.index_select(0, s1) / float(max(1, int(s1.numel())))  # (N1, d_epi)
     # Channel-tagged functional projection: sum_k (p_{v,k}^T proj_v) rolled by k
     d_epi = int(func_proj.shape[1])
     z0 = torch.zeros((b_size, d_epi), dtype=torch.float32, device=preds.device)
@@ -1297,7 +1319,9 @@ def run_shared_router_evolution(
             psi_v = observer.features(z_views.reshape(-1, d_epi).double()).reshape(
                 len(population), 2, observer.num_features
             )
-            psi_mean = psi_v.mean(dim=1)
+            # Score at the same feature point the posterior is updated at, psi(normalize(mean_v z_v)).
+            z_mean_all = F.normalize(z_views.mean(dim=1), p=2, dim=-1, eps=1e-8)
+            psi_mean = observer.features(z_mean_all.double())
             rkhs_jit = compute_rkhs_eot_variance(psi_v)
             alea = compute_aleatoric_variance(
                 psi_v,
@@ -1342,7 +1366,6 @@ def run_shared_router_evolution(
                 parents = top_el
 
             # Update frozen-feature RFF-BLR posterior with selected parents' unit embeddings & RKHS jitter
-            z_mean_all = F.normalize(z_views.mean(dim=1), p=2, dim=-1, eps=1e-8)
             p_idx_t = torch.tensor(parents, dtype=torch.long, device=z_mean_all.device)
             observer.update(
                 EncodedBatch(
@@ -1935,12 +1958,20 @@ def compute_functional_jacobian_modularity(
     model: LayerizedDAG | SharedDenseMLPTwin,
     coords: torch.Tensor,
     *,
-    max_samples: int = 256,
+    max_samples: int | None = None,
     active_std_eps: float = 1e-4,
 ) -> tuple[float, float, float]:
-    """Compute exact functional sensitivity modularity ``(Q_func, Q_func_norm, specificity)``."""
+    """Compute exact functional sensitivity modularity ``(Q_func, Q_func_norm, specificity)``.
+
+    Uses every row of ``coords`` by default. With ``max_samples`` set, an evenly spaced subset is taken
+    instead of a prefix: training inputs are stored evolved texts first, so a prefix over-represents them.
+    """
+    n_rows = int(coords.shape[0])
+    if max_samples is not None and int(max_samples) < n_rows:
+        idx = torch.linspace(0, n_rows - 1, steps=int(max_samples)).round().long().to(coords.device)
+        coords = coords.index_select(0, idx)
     x = (
-        coords[: min(int(max_samples), int(coords.shape[0]))]
+        coords
         .detach()
         .to(device=model.device, dtype=torch.float32)
         .clone()

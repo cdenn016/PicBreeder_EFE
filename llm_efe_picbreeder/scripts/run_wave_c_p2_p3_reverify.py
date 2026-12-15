@@ -600,7 +600,8 @@ def run_lc04(out_dir: Path) -> None:
     ista_3b_fix = p3b.run_ista_audit(enc_g3, clean_bank_3b, runs_3b, SEEDS, n_steps=5, lr=0.2, top_k_per_seed=16)
     ref_texts_3b, _, _ = p3b.load_reference_corpus(n_ref=1024, n_val=512, seed=42)
     xfam_3b_fix = p3b.run_cross_family_transfer_audit(
-        enc_g3, clean_bank_3b, w_g3, runs_3b, ref_texts_3b, SEEDS, cfg_3b.get("phase5_audits", {})
+        enc_g3, clean_bank_3b, w_g3, runs_3b, ref_texts_3b, SEEDS, cfg_3b["phase5_validation"],
+        tau=float(cfg_3b["teacher"]["tau"]),
     )
     print("[lc04/lg16] Phase 3B ISTA & Xfam done", flush=True)
 

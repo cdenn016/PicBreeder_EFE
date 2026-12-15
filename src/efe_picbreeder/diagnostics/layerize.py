@@ -46,7 +46,7 @@ from efe_picbreeder.cppn.activations import (
     ACTIVATION_NAME_TO_ID,
     get_activation_fns,
 )
-from efe_picbreeder.cppn.genome import Genome
+from efe_picbreeder.cppn.genome import Genome, NodeKind
 from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.diagnostics.ufr_tests import (
     make_masked_target_edit,
@@ -566,7 +566,8 @@ def float32_render_sensitivity(
 ) -> float:
     r"""Float32 roundoff scale of ``renderer``'s output for ``genome``.
 
-    Multiplies every connection weight by $(1 + \epsilon \xi)$ with $\xi \sim \mathcal{N}(0, 1)$ and
+    Multiplies every connection weight and every non-input node bias by $(1 + \epsilon \xi)$ with
+    $\xi \sim \mathcal{N}(0, 1)$ and
     $\epsilon$ about one float32 ulp ($2^{-24} \approx 6 \times 10^{-8}$), re-renders, and returns
     $\max_{\text{draws}} \lVert \hat{y}(w(1 + \epsilon \xi)) - \hat{y}(w) \rVert_\infty$. Two float32
     evaluations of the same network that differ only in summation order cannot be expected to agree
@@ -579,6 +580,9 @@ def float32_render_sensitivity(
         gp = genome.clone()
         for c in gp.connections.values():
             c.weight = float(c.weight) * (1.0 + float(rel_eps) * float(torch.randn((), generator=gen)))
+        for node in gp.nodes.values():
+            if getattr(node, "kind", None) != NodeKind.INPUT:
+                node.bias = float(node.bias) * (1.0 + float(rel_eps) * float(torch.randn((), generator=gen)))
         out = renderer.render_batch([gp], render_size=render_size)
         worst = max(worst, float((out - ref).abs().max().item()))
     return worst

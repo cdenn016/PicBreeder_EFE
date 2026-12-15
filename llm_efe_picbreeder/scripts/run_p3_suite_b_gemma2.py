@@ -216,7 +216,7 @@ B2_GEN_AUDIT_ARMS: tuple[str, ...] = (
 
 
 # Bump when result-affecting logic of this script changes (stored in the run fingerprint, G2).
-SCRIPT_VERSION = "p3_suite_b_gemma2/2026-12-09-unified-v3"  # stage 2 decisions 9-12: shared p3_suite_b_protocol
+SCRIPT_VERSION = "p3_suite_b_gemma2/2026-12-09-unified-v4"  # v4: audit fixes P3-14 (FP32-head val scoring), P3-15 (stratified T0 distill data)
 
 # Decision 11: ONE guard threshold set for both models (``GUARD_THRESHOLDS`` is the shared object from
 # ``p3_suite_b_protocol``), applied identically to every arm. With the FP32 head (default) the guard only
@@ -355,7 +355,7 @@ def _agg_list(vals: Sequence[float | None]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# G2: run fingerprint (config + git commit + key hyperparameters + checkpoint hash)
+# G2: run fingerprint (git commit + resolved hyperparameters + checkpoint hash)
 # ---------------------------------------------------------------------------
 
 
@@ -408,17 +408,20 @@ def compute_run_fingerprint(
     kind: str,
     seed: int,
     args: Any,
-    cfg: dict[str, Any] | None,
     ckpt_path: Path | None = None,
 ) -> dict[str, Any]:
-    """SHA-256 over {YAML config, git commit, key hyperparameters, Suite A ckpt hash, script version, guard}."""
+    """SHA-256 over {git commit, resolved hyperparameters, Suite A ckpt hash, script version, guard}.
+
+    The raw YAML is not hashed (audit P3-1): run metadata such as ``experiment.name`` and ``experiment.seeds``
+    does not change a seed's result, and every YAML value the script reads is resolved into ``args`` and hashed
+    through ``_FP_ARG_KEYS``, as in the Gemma-3 script.
+    """
     git = _git_commit_info()
     comps: dict[str, Any] = {
         "kind": str(kind),
         "seed": int(seed),
         "script_version": SCRIPT_VERSION,
         "git": git,
-        "config": cfg or {},
         "hyperparams": {k: getattr(args, k, None) for k in _FP_ARG_KEYS},
         "guard_thresholds": dict(GUARD_THRESHOLDS),
         "wave1_ckpt_sha256": (_file_sha256(ckpt_path) if ckpt_path is not None else None),
@@ -1601,6 +1604,33 @@ def _bad_train_logits_reason(lg: torch.Tensor, runner: CachedTailRunner) -> str 
 _SkipCounter = SkipCounter  # shared counter (row B11)
 
 
+def guarded_val_logits(
+    runner: CachedTailRunner,
+    guard: SanityGuardStats,
+    h_grafted: torch.Tensor,
+    val_pack: dict[str, Any],
+    *,
+    label: str,
+) -> torch.Tensor:
+    """Candidate logits on a ``val`` pack through the guarded eval path that built ``val_pack["base_logits"]``.
+
+    The val base reference is FP32-head and guarded, so scoring candidates with the raw BF16-head
+    ``runner.forward_tail`` would select at BF16 precision without the glitch guard (audit P3-14).
+    """
+    vc: CachedPrefixBatch = val_pack["cache"]
+    return safe_forward_tail(
+        runner,
+        h_grafted,
+        vc,
+        guard,
+        position_indices=val_pack["pred_pos"],
+        ref_logits=val_pack["base_logits"],
+        target_ids=val_pack["target_ids"],
+        pred_valid=val_pack["pred_valid"],
+        label=label,
+    ).logits.float()
+
+
 class ValEarlyStopper:
     """G4: optional validation-based model selection for the unrestricted baselines.
 
@@ -1748,10 +1778,12 @@ def train_loreft_task(
     val_every: int = VAL_EARLY_STOP_EVERY,
     val_patience: int = VAL_EARLY_STOP_PATIENCE,
     stage2_stopper: ValidationEarlyStopper | None = None,
+    guard: SanityGuardStats | None = None,
 ) -> dict[str, Any]:
     """Train LoReFTAdapter on one task with matched off-topic KL regularization.
 
     ``val_pack`` (G4, optional): the task's 16-item val split; enables best-val-lift checkpoint selection.
+    ``guard``: when given, val candidates are scored through ``guarded_val_logits`` (the base's head path).
     """
     t0 = time.perf_counter()
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
@@ -1773,9 +1805,10 @@ def train_loreft_task(
         v_cache: CachedPrefixBatch = val_pack["cache"]
 
         def _val_logits() -> torch.Tensor:
-            return runner.forward_tail(
-                adapter(v_cache.hidden_at_hook, v_cache.content_mask), v_cache, position_indices=val_pack["pred_pos"]
-            ).logits
+            h_v = adapter(v_cache.hidden_at_hook, v_cache.content_mask)
+            if guard is not None:
+                return guarded_val_logits(runner, guard, h_v, val_pack, label="val_loreft")
+            return runner.forward_tail(h_v, v_cache, position_indices=val_pack["pred_pos"]).logits
 
         stopper = ValEarlyStopper(
             list(adapter.parameters()), _val_logits, val_pack, every=val_every, patience=val_patience
@@ -1806,6 +1839,10 @@ def train_loreft_task(
         o_sub = off_cache.slice_batch(o_idx)
         h_off = adapter(o_sub.hidden_at_hook, o_sub.content_mask)
         out_off = runner.forward_tail(h_off, o_sub, last_k=4, gather_valid_last_k=True)
+        bad_off = _bad_train_logits_reason(out_off.logits.float(), runner)  # the off-topic KL term is a loss term too
+        if bad_off is not None:
+            skips.add(bad_off)
+            continue
         loss_kl = compute_off_topic_kl_reg(o_sub.base_log_probs, out_off.logits, o_sub.valid_last_k_mask)
 
         loss = loss_ce + float(lambda_off_kl) * loss_kl
@@ -1856,10 +1893,12 @@ def train_tail_lora_task(
     val_every: int = VAL_EARLY_STOP_EVERY,
     val_patience: int = VAL_EARLY_STOP_PATIENCE,
     stage2_stopper: ValidationEarlyStopper | None = None,
+    guard: SanityGuardStats | None = None,
 ) -> dict[str, Any]:
     """Train attached ContinualTailLoRA / ContinualOLoRA on one task (+ off-KL + O-LoRA orth).
 
     ``val_pack`` (G4, optional): the task's 16-item val split; enables best-val-lift checkpoint selection.
+    ``guard``: when given, val candidates are scored through ``guarded_val_logits`` (the base's head path).
     """
     t0 = time.perf_counter()
     assert lora_wrapper.is_attached, "LoRA wrapper must be attached before training!"
@@ -1884,6 +1923,8 @@ def train_tail_lora_task(
         v_cache: CachedPrefixBatch = val_pack["cache"]
 
         def _val_logits() -> torch.Tensor:
+            if guard is not None:
+                return guarded_val_logits(runner, guard, v_cache.hidden_at_hook, val_pack, label="val_lora")
             return runner.forward_tail(v_cache.hidden_at_hook, v_cache, position_indices=val_pack["pred_pos"]).logits
 
         stopper = ValEarlyStopper(
@@ -1914,6 +1955,10 @@ def train_tail_lora_task(
         o_idx = torch.randperm(n_off, generator=gen)[: min(int(off_batch_size), n_off)]
         o_sub = off_cache.slice_batch(o_idx)
         out_off = runner.forward_tail(o_sub.hidden_at_hook, o_sub, last_k=4, gather_valid_last_k=True)
+        bad_off = _bad_train_logits_reason(out_off.logits.float(), runner)  # the off-topic KL term is a loss term too
+        if bad_off is not None:
+            skips.add(bad_off)
+            continue
         loss_kl = compute_off_topic_kl_reg(o_sub.base_log_probs, out_off.logits, o_sub.valid_last_k_mask)
 
         loss = loss_ce + float(lambda_off_kl) * loss_kl
@@ -1976,6 +2021,17 @@ def _load_lora_weights(
 # ---------------------------------------------------------------------------
 
 
+def t0_distill_coords(packs: dict[str, dict[str, Any]], seed: int) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Random sparse-mask T0 distillation inputs: the shared stratified rule (audit P3-15), logged per skill."""
+    tr, off = packs["a_train"], packs["off_dorm"]
+    u_d, info = P3B.stratified_t0_distill_coords(
+        tr["u_coords"], tr["cache"].content_mask, tr["skill_indices"], off["u_coords"], off["cache"].content_mask,
+        seed=int(seed), num_skills=len(SKILL_NAMES),
+    )
+    print(f"  [seed={int(seed)}] {P3B.distill_info_log_line(info)}", flush=True)
+    return u_d, info
+
+
 def load_wave1_models(
     seed: int,
     ckpt_dir: Path,
@@ -1986,8 +2042,11 @@ def load_wave1_models(
     u_distill: torch.Tensor,
     *,
     allow_legacy_ckpt: bool = False,
+    distill_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Load Wave 1 checkpoint & construct matched T_0 warm-start models for B1 & B2.
+
+    ``distill_data`` (the token counts of ``t0_distill_coords``) is stored with the random sparse-mask distill record.
 
     Row B19 (shared with Gemma-3): refuses a checkpoint without ``suite_a_ckpt_version >= 2`` unless
     ``allow_legacy_ckpt`` (``--allow-legacy-suite-a-ckpt``).
@@ -2100,7 +2159,7 @@ def load_wave1_models(
         "diff_dir": diff_dir,
         "dir_port_max_diff": float(max(dir_lay_diff, dir_diff_diff)),
         "random_sparse_t0": rand_sparse_t0,
-        "random_sparse_distill": rand_distill_meta,
+        "random_sparse_distill": ({**rand_distill_meta, "distill_data": distill_data} if distill_data is not None else rand_distill_meta),
         "dense_mlp_1216": d1216,
         "dense_mlp_9220": d9220,
         "loreft_r1": lr1,
@@ -2675,7 +2734,7 @@ def run_suite_b2_for_seed(
 
         def _fn() -> float:
             vc: CachedPrefixBatch = vp["cache"]
-            lg = runner.forward_tail(apply(vc, vp), vc, position_indices=vp["pred_pos"]).logits.float()
+            lg = guarded_val_logits(runner, guard, apply(vc, vp), vp, label=f"val_t{t_step}")
             return float(compute_continuation_metrics(vp["base_logits"], lg, vp["target_ids"], vp["pred_valid"])["mean_logprob_lift"])
 
         return ValidationEarlyStopper(params, _fn, every=int(val_stop["every"]), patience=val_stop.get("patience"), budget=int(steps_per_task))
@@ -2687,7 +2746,7 @@ def run_suite_b2_for_seed(
 
         def _fn() -> float:
             vc: CachedPrefixBatch = vp["cache"]
-            lg = runner.forward_tail(apply(vc, vp), vc, position_indices=vp["pred_pos"]).logits.float()
+            lg = guarded_val_logits(runner, guard, apply(vc, vp), vp, label=f"val_t{t_step}")
             return float(compute_continuation_metrics(vp["base_logits"], lg, vp["target_ids"], vp["pred_valid"])["mean_logprob_lift"])
 
         return ValidationEarlyStopper(list(params), _fn, every=int(cfg_vs["every"]), patience=cfg_vs.get("patience"), budget=int(steps_per_task))
@@ -2853,6 +2912,7 @@ def run_suite_b2_for_seed(
                                 val_every=val_every,
                                 val_patience=val_patience,
                                 stage2_stopper=st_x,
+                                guard=guard,
                             )
 
                         train_meta = _train_task(
@@ -2879,6 +2939,7 @@ def run_suite_b2_for_seed(
                                 val_every=val_every,
                                 val_patience=val_patience,
                                 stage2_stopper=st_x,
+                                guard=guard,
                             )
 
                         train_meta = _train_task(arm_name, t_step, lr_lora, _lo.parameters, lambda vc, vp: vc.hidden_at_hook, _tr_lora)
@@ -4340,6 +4401,37 @@ def _stage2_report_lines(stage2: dict[str, Any]) -> list[str]:
     return out
 
 
+def read_run_constants(seeds: Sequence[int]) -> dict[str, Any]:
+    """Per-seed graft constants from the Suite A checkpoints and $\\mu(D)$ from the Phase 0 atom bank (audit P3-3).
+
+    The report states these instead of literals, so a rerun with a different calibration prints its own values.
+    """
+    per_seed: dict[str, dict[str, float]] = {}
+    for s in seeds:
+        ck_p = WAVE1_CKPT_DIR / f"seed_{int(s)}.pt"
+        if not ck_p.exists():
+            continue
+        ck = torch.load(ck_p, map_location="cpu", weights_only=False)
+        per_seed[str(int(s))] = {k: float(ck[k]) for k in ("rho_cap", "rho_cal", "tau_gate", "delta_dz") if k in ck}
+        del ck
+    mu_d: float | None = None
+    if PHASE0_ARTIFACT_PATH.exists():
+        ph0 = torch.load(PHASE0_ARTIFACT_PATH, map_location="cpu", weights_only=False)
+        mu_d = float(CuratedAtomBank.from_state_dict(ph0["atom_bank"]).mutual_coherence)
+    return {"run_constants_per_seed": per_seed, "mu_D": mu_d}
+
+
+def _run_constants_text(meta: dict[str, Any]) -> dict[str, str]:
+    """Format ``rho_cap``, ``rho_cal``, ``tau_gate``, ``delta_dz`` (one value, or min..max across seeds) and ``mu_D``."""
+    per_seed = meta.get("run_constants_per_seed") or {}
+    out: dict[str, str] = {}
+    for k in ("rho_cap", "rho_cal", "tau_gate", "delta_dz"):
+        vals = sorted({round(float(d[k]), 6) for d in per_seed.values() if k in d})
+        out[k] = "n/m" if not vals else (f"{vals[0]:.4g}" if len(vals) == 1 else f"{vals[0]:.4g}..{vals[-1]:.4g}")
+    out["mu_D"] = "n/m" if meta.get("mu_D") is None else f"{float(meta['mu_D']):.4f}"
+    return out
+
+
 def write_markdown_report(
     report_path: Path,
     agg: dict[str, Any],
@@ -4357,6 +4449,11 @@ def write_markdown_report(
     b2p = agg["suite_b2"]["paired_stats"]
     ga = gen_audit["aggregate"]
     n = agg["n_seeds"]
+    rc = _run_constants_text(meta)
+    headline_cell = (meta.get("protocol_b") or {}).get("headline_dormancy_cell", "n/a")
+    # ``rich_paired_stats`` records the interval it computed; label the column from it, not from the bootstrap setting.
+    _ci_methods = {str(ps.get("ci_method", "paired_t")) for ps in (*b1p.values(), *b2p.values()) if isinstance(ps, dict)}
+    ci_label = "Paired-t 95% CI" if _ci_methods <= {"paired_t"} else "95% CI (" + ", ".join(sorted(_ci_methods)) + ")"
 
     def _pm(d: dict[str, Any], fmt: str = ".4f") -> str:
         sd_fmt = fmt.lstrip("+")
@@ -4433,7 +4530,7 @@ def write_markdown_report(
         "# Paper 3 Suite B Report — Tier-2 `google/gemma-2-2b` (`L20`) + `Matryoshka 32k` (`P3-H4` & `P3-H5`)",
         "",
         f"- **Timestamp (UTC):** `{meta['timestamp_utc']}`",
-        "- **Model / SAE Stack:** `google/gemma-2-2b` (`L20 -> L21..L25`, `final_logit_softcapping=30.0`, deeper `L24`) + `chanind 32k Matryoshka` (`apply_b_dec=True`, `K=8`, `mu(D)=0.1595`, `rho_cal=0.0650`)",
+        f"- **Model / SAE Stack:** `google/gemma-2-2b` (`L20 -> L21..L25`, `final_logit_softcapping=30.0`, deeper `L24`) + `chanind 32k Matryoshka` (`apply_b_dec=True`, `K=8`, `mu(D)={rc['mu_D']}`, `rho_cal={rc['rho_cal']}`, `rho_cap={rc['rho_cap']}`)",
         f"- **Matched Seeds (`ddof=1` SD):** `{agg['seeds']}` (`n = {n}`), warm-started strictly from Wave 1 Suite A checkpoints (`llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma2_2b/checkpoints/seed_<S>.pt`)",
         f"- **Training Schedule:** Suite B1 `{meta['b1_steps']}` live tail-backprop steps (`B={meta['batch_size']}`, `lr_adam={meta['lr_adam']}`, `lr_sgd={meta['lr_sgd']}`, `lambda_dorm={meta['lambda_dorm']}`); Suite B2 `{meta['b2_steps']}` steps/task × 6 tasks (`LoRA`/`O-LoRA` matched `{meta['t0_lora_steps']}`-step `T_0` Suite A pre-adaptation)",
         f"- **Zero-Leakage SHA-256 Dataset Audit:** `total_overlap = {zero_leak['total_overlap']}` (`PASS = {zero_leak['zero_leakage_pass']}`)",
@@ -4473,7 +4570,13 @@ def write_markdown_report(
         "",
         "## 2. Suite B1 — Live-LLM `UFR+X` 4 × 2 × 2 Forgetting Double-Dissociation (`P3-H4`)",
         "",
-        "All four architectures share the exact same $C^1$ deadzone ($\\tau_{\\mathrm{gate}}=0.15, \\delta_{\\mathrm{dz}}=0.05$), smooth radial cap $\\tilde{\\Pi}_{R_t}$ ($\\rho=0.10$), curated 8-atom Matryoshka SAE span $D$, and Theorem 4 Eq. 4.3 zero-bias per-channel off-topic dormancy hinge $\\mathcal{L}_{\\mathrm{dorm}}$ ($\\tau_{\\mathrm{margin},k}=\\max(0.10, \\max_{D_{\\mathrm{off}}^{\\mathrm{train}}}|f_k^{(0)}|+0.01)$), eliminating deadzone confounds.",
+        (
+            f"All four architectures share the exact same $C^1$ deadzone ($\\tau_{{\\mathrm{{gate}}}}={rc['tau_gate']}, \\delta_{{\\mathrm{{dz}}}}={rc['delta_dz']}$), "
+            f"smooth radial cap $\\tilde{{\\Pi}}_{{R_t}}$ ($\\rho_{{\\mathrm{{cap}}}}={rc['rho_cap']}$, read from the Suite A checkpoints), curated 8-atom Matryoshka SAE span $D$, "
+            f"and the Theorem 4 Eq. 4.3 off-topic dormancy hinge $\\mathcal{{L}}_{{\\mathrm{{dorm}}}}$ (headline cell `{headline_cell}`; "
+            f"per-channel margin $\\tau_{{\\mathrm{{margin}},k}}=\\mathrm{{clamp}}(\\max_{{D_{{\\mathrm{{off}}}}^{{\\mathrm{{train}}}}}}|f_k^{{(0)}}|+{P3B.PER_CHANNEL_MARGIN_OFFSET}, "
+            f"\\min=\\tau_{{\\mathrm{{margin}}}}, \\max=\\tau_{{\\mathrm{{gate}}}}-{P3B.TAU_GATE_HEADROOM})$ with $\\tau_{{\\mathrm{{margin}}}}={meta['tau_margin']}$), eliminating deadzone confounds."
+        ),
         "",
         "| Regime | Opt | Architecture | Active Params | Target CE Drop | Target Test Lift Gain | Untouched `S2..S8` Forg. KL | Untouched Lift Drop | Held-Out `WikiText-2` KL (`PPL`) |",
         "| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -4549,9 +4652,9 @@ def write_markdown_report(
 
     lines += [
         "",
-        "## 5. Key Paired Statistical Tests (`n = 5`, Exact Sign-Flip, Exact Wilcoxon & 10k Bootstrap 95% CI)",
+        f"## 5. Key Paired Statistical Tests (`n = {n}`, Exact Sign-Flip, Exact Wilcoxon & {ci_label})",
         "",
-        "| Comparison | Mean Diff (`A - B`) | `A` Wins | Sign-Flip `p_two` (`p_one`) | Exact Wilcoxon `p_two` | 95% Bootstrap CI |",
+        f"| Comparison | Mean Diff (`A - B`) | `A` Wins | Sign-Flip `p_two` (`p_one`) | Exact Wilcoxon `p_two` | {ci_label} |",
         "| :--- | :---: | :---: | :---: | :---: | :---: |",
     ]
     key_paired_list = [
@@ -4637,9 +4740,17 @@ def _stage2_hparams(args: argparse.Namespace) -> dict[str, Any]:
     return out
 
 
+def resolve_seeds(cli_seeds: Sequence[int] | None, exp: dict[str, Any] | None) -> list[int]:
+    """Seed list: CLI ``--seeds``, else YAML ``experiment.seeds``, else ``DEFAULT_SEEDS`` (audit P3-1)."""
+    if cli_seeds is not None:
+        return [int(x) for x in cli_seeds]
+    yaml_seeds = (exp or {}).get("seeds")
+    return [int(x) for x in (yaml_seeds if yaml_seeds else DEFAULT_SEEDS)]
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Paper 3 Wave 2 — Gemma-2-2B Suite B1 (P3-H4) & Suite B2 (P3-H5)")
-    p.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
+    p.add_argument("--seeds", type=int, nargs="+", default=None, help="Seeds (default: YAML experiment.seeds, else DEFAULT_SEEDS)")
     p.add_argument(
         "--stage",
         type=str,
@@ -4648,7 +4759,7 @@ def parse_args() -> argparse.Namespace:
         help="Execution stage: 'b1' runs Suite B1 only, 'b2' runs Suite B2 (reusing b1_seed_<S>.json), 'finalize' (alias 'aggregate') runs cross-family audit + aggregation + figure/report reading the FRESH b1_seed_<S>.json, 'all' runs everything.",
     )
     p.add_argument("--finalize", action="store_true", help="Also run final cross-family audit, aggregation, figure & report after stage completes.")
-    p.add_argument("--resume", action="store_true", help="Resume from saved per-seed JSONs in runs/ ONLY when their run_fingerprint (config + git commit + key hyperparameters + Suite A checkpoint hash) matches; otherwise recompute with a clear log line.")
+    p.add_argument("--resume", action="store_true", help="Resume from saved per-seed JSONs in runs/ ONLY when their run_fingerprint (git commit + resolved hyperparameters + Suite A checkpoint hash) matches; otherwise recompute with a clear log line.")
     p.add_argument("--reaggregate-only", action="store_true", help="Alias for --stage finalize")
     p.add_argument(
         "--repair-arms",
@@ -4713,7 +4824,8 @@ def parse_args() -> argparse.Namespace:
     sb2 = cfg.get("suite_b2", {})
     exp = cfg.get("experiment", {})
     gr = cfg.get("graft", {})
-    args.cfg_dict = cfg  # stored in run fingerprints (G2)
+    args.cfg_dict = cfg
+    args.seeds = resolve_seeds(args.seeds, exp)
     # G11: CLI (default None) -> YAML -> literal fallback, for EVERY tunable below
     if args.off_batch_size is None:
         args.off_batch_size = int(sb2.get("off_batch_size", 4))
@@ -4940,9 +5052,6 @@ def main() -> None:
         )
 
         u_port_check = packs["a_train"]["u_coords"][:16].reshape(-1, 16)
-        u_tr_cm = packs["a_train"]["u_coords"][packs["a_train"]["cache"].content_mask]
-        u_off_cm = packs["off_dorm"]["u_coords"][packs["off_dorm"]["cache"].content_mask]
-        u_distill = torch.cat([u_tr_cm[:1024], u_off_cm[:512]], dim=0)
 
         det_gen_cache: dict[str, dict[str, Any]] = {}
         for prev_p in sorted(runs_dir.glob("seed_*.json")):
@@ -4954,7 +5063,8 @@ def main() -> None:
         for s, arm_list in sorted(repair_by_seed.items()):
             seed_path = runs_dir / f"seed_{int(s)}.json"
             seed_payload = json.loads(seed_path.read_text(encoding="utf-8"))
-            w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, allow_legacy_ckpt=bool(args.allow_legacy_suite_a_ckpt))
+            u_distill, distill_data = t0_distill_coords(packs, int(s))
+            w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, allow_legacy_ckpt=bool(args.allow_legacy_suite_a_ckpt), distill_data=distill_data)
             g_before = _guard_snapshot(guard)
             b2_sub, gens_sub = run_suite_b2_for_seed(
                 s,
@@ -4992,7 +5102,7 @@ def main() -> None:
             _merge_guard_stats(sg_merged, seed_payload.get("sanity_guard_seed", {}))
             _merge_guard_stats(sg_merged, rep_guard)
             seed_payload["sanity_guard_seed"] = sg_merged.to_dict()
-            _fp_seed = compute_run_fingerprint("b2", int(s), args, cfg_dict, WAVE1_CKPT_DIR / f"seed_{int(s)}.pt")
+            _fp_seed = compute_run_fingerprint("b2", int(s), args, WAVE1_CKPT_DIR / f"seed_{int(s)}.pt")
             _ok_fp, _why_fp = fingerprint_matches(seed_payload.get("run_fingerprint"), _fp_seed)
             if not _ok_fp:
                 print(
@@ -5035,8 +5145,8 @@ def main() -> None:
             b1_p = runs_dir / f"b1_seed_{int(s)}.json"
             b2_p = runs_dir / f"seed_{int(s)}.json"
             ck_p = WAVE1_CKPT_DIR / f"seed_{int(s)}.pt"
-            fp_b1_now = compute_run_fingerprint("b1", int(s), args, cfg_dict, ck_p)
-            fp_b2_now = compute_run_fingerprint("b2", int(s), args, cfg_dict, ck_p)
+            fp_b1_now = compute_run_fingerprint("b1", int(s), args, ck_p)
+            fp_b2_now = compute_run_fingerprint("b2", int(s), args, ck_p)
             b1_fresh = False
             if b1_p.exists():
                 try:
@@ -5130,9 +5240,6 @@ def main() -> None:
             )
 
             u_port_check = packs["a_train"]["u_coords"][:16].reshape(-1, 16)
-            u_tr_cm = packs["a_train"]["u_coords"][packs["a_train"]["cache"].content_mask]
-            u_off_cm = packs["off_dorm"]["u_coords"][packs["off_dorm"]["cache"].content_mask]
-            u_distill = torch.cat([u_tr_cm[:1024], u_off_cm[:512]], dim=0)
 
             w1_cache: dict[int, dict[str, Any]] = {}
             packs_by_ds_seed: dict[int, dict[str, dict[str, Any]]] = {42: packs}
@@ -5156,7 +5263,8 @@ def main() -> None:
             # --- STAGE B1: Run all pending Suite B1 seeds first ---
             for s in b1_pending:
                 print(f"\n==================== SUITE B1 — SEED {s} ====================", flush=True)
-                w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, allow_legacy_ckpt=bool(args.allow_legacy_suite_a_ckpt))
+                u_distill, distill_data = t0_distill_coords(_packs_for_seed(int(s)), int(s))
+                w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, allow_legacy_ckpt=bool(args.allow_legacy_suite_a_ckpt), distill_data=distill_data)
                 w1_cache[int(s)] = w1
                 print(
                     f"  [seed={s}] Loaded Wave 1 ckpt: port_max_diff={w1['efe_port_max_diff']:.2e} | "
@@ -5193,7 +5301,7 @@ def main() -> None:
                         "suite_b1": b1_res,
                         "sanity_guard_b1": b1_guard_delta,
                         "run_fingerprint": compute_run_fingerprint(
-                            "b1", int(s), args, cfg_dict, WAVE1_CKPT_DIR / f"seed_{int(s)}.pt"
+                            "b1", int(s), args, WAVE1_CKPT_DIR / f"seed_{int(s)}.pt"
                         ),
                     },
                 )
@@ -5227,7 +5335,8 @@ def main() -> None:
 
                     w1 = w1_cache.get(int(s))
                     if w1 is None:
-                        w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, allow_legacy_ckpt=bool(args.allow_legacy_suite_a_ckpt))
+                        u_distill, distill_data = t0_distill_coords(_packs_for_seed(int(s)), int(s))
+                        w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, allow_legacy_ckpt=bool(args.allow_legacy_suite_a_ckpt), distill_data=distill_data)
 
                     g_before = _guard_snapshot(guard)
                     b2_res, seed_gens = run_suite_b2_for_seed(
@@ -5300,7 +5409,7 @@ def main() -> None:
                         "sanity_guard_b2_only": SanityGuardStats(eval_fp32_lm_head=bool(guard.eval_fp32_lm_head)).to_dict()
                         | {k: v for k, v in b2_guard_delta.items() if k != "eval_fp32_lm_head"},
                         "run_fingerprint": compute_run_fingerprint(
-                            "b2", int(s), args, cfg_dict, WAVE1_CKPT_DIR / f"seed_{int(s)}.pt"
+                            "b2", int(s), args, WAVE1_CKPT_DIR / f"seed_{int(s)}.pt"
                         ),
                         "suite_a_dataset_seed": resolve_suite_a_dataset_seed(int(s), follow_run_seed=bool(args.dataset_seed_follows_run_seed)),
                         **({"pareto_sweep": pareto_points} if pareto_points is not None else {}),
@@ -5339,7 +5448,7 @@ def main() -> None:
         loaded = json.loads(sp.read_text(encoding="utf-8"))
         b1_fp = runs_dir / f"b1_seed_{int(s)}.json"
         ck_p = WAVE1_CKPT_DIR / f"seed_{int(s)}.pt"
-        b2_ok, b2_why = fingerprint_matches(loaded.get("run_fingerprint"), compute_run_fingerprint("b2", int(s), args, cfg_dict, ck_p))
+        b2_ok, b2_why = fingerprint_matches(loaded.get("run_fingerprint"), compute_run_fingerprint("b2", int(s), args, ck_p))
         b1_ok, b1_why, b1_src = False, "no b1_seed json", "embedded_in_seed_json_STALE_RISK"
         guard_b1_fresh: dict[str, Any] | None = None
         if b1_fp.exists():
@@ -5348,7 +5457,7 @@ def main() -> None:
                 print(f"[Finalize] seed {s}: embedded suite_b1 in seed_{s}.json DIFFERS from fresh b1_seed_{s}.json -> using the FRESH file", flush=True)
             loaded["suite_b1"] = b1_loaded_f["suite_b1"]
             guard_b1_fresh = b1_loaded_f.get("sanity_guard_b1")
-            b1_ok, b1_why = fingerprint_matches(b1_loaded_f.get("run_fingerprint"), compute_run_fingerprint("b1", int(s), args, cfg_dict, ck_p))
+            b1_ok, b1_why = fingerprint_matches(b1_loaded_f.get("run_fingerprint"), compute_run_fingerprint("b1", int(s), args, ck_p))
             b1_src = "fresh_b1_seed_json"
         else:
             print(f"[Finalize][WARNING] seed {s}: b1_seed_{s}.json missing; using the B1 copy embedded in seed_{s}.json (may be stale)", flush=True)
@@ -5405,8 +5514,7 @@ def main() -> None:
         "sae_repo_id": "chanind/gemma-2-2b-batch-topk-matryoshka-saes-w-32k-l0-40",
         "apply_b_dec_to_input": True,
         "final_logit_softcapping": 30.0,
-        "rho_cal": 0.0650,
-        "mu_D": 0.1595,
+        **read_run_constants([int(s) for s in args.seeds]),
         "b1_steps": int(args.b1_steps),
         "b2_steps": int(args.b2_steps),
         "t0_lora_steps": int(args.t0_lora_steps),

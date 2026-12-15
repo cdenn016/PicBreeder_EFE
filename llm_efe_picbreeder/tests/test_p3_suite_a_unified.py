@@ -197,6 +197,48 @@ def test_score_p3_h2_pass_partial_kill() -> None:
     assert und["verdict"] == P.VERDICT_PARTIAL and und["checks"]["matched_lift_undefined_seeds"]["static_caa"] == 1
 
 
+def test_matched_lift_kl_top_bound_below_range_and_nonpositive_lift() -> None:
+    """P3-11: above the top swept lift use its KL as a lower bound; below the range or at lift <= 0, undefined."""
+    pts = _sweep(1.0)  # lifts 0.05..0.8, KL = lift^2
+    kl_top, how_top = P.matched_lift_kl_with_status(pts, 1.2)
+    assert kl_top == pytest.approx(0.64) and how_top == P.MATCHED_LIFT_TOP_BOUND
+    kl_lo, how_lo = P.matched_lift_kl_with_status(pts, 0.01)  # no (0, 0) anchor: the chord would give 5e-4 > 1e-4
+    assert math.isnan(kl_lo) and how_lo == P.MATCHED_LIFT_BELOW_SWEEP
+    for bad in (0.0, -0.1, float("nan")):
+        kl_b, how_b = P.matched_lift_kl_with_status(pts, bad)
+        assert math.isnan(kl_b) and how_b == P.MATCHED_LIFT_NONPOSITIVE
+    assert P.matched_lift_kl_with_status([], 0.2)[1] == P.MATCHED_LIFT_NO_SWEEP
+    assert P.matched_lift_kl_with_status(pts, 0.3) == (pytest.approx(0.04 + 0.5 * (0.16 - 0.04)), P.MATCHED_LIFT_INTERPOLATED)
+    # A non-positive UFR lift makes that seed's ratio undefined even when both KLs are finite (no inf from KL_UFR = 0)
+    n = 5
+    res = P.score_p3_h2(
+        ufr_lift=[0.0] + [0.2] * 4, ufr_kl=[0.0] + [0.003] * 4, ufr_comp=[0.1] * n, ufr_abs_dppl_pct=[0.5] * n,
+        cast_lift=[0.1] * n, cast_kl=[0.05] * n, cast_comp=[0.05] * n,
+        matched_static_kl={"static_caa": [0.04] * n, "static_sae_clamp": [0.04] * n},
+    )
+    assert math.isnan(res["per_seed_matched_kl_ratio"]["static_caa"][0])
+    assert res["checks"]["ufr_lift_nonpositive_seeds"] == 1 and res["checks"]["matched_lift_undefined_seeds"]["static_caa"] == 1
+    assert res["verdict"] == P.VERDICT_PARTIAL
+
+
+def test_reload_seed_run_maps_none_to_nan_only_in_numeric_blocks() -> None:
+    """P3-4: ``_json_safe`` writes non-finite metrics as None; reload maps them back to NaN for aggregation."""
+    sr = {"arms": {"ufr_efe_graft": {"a_test_lift": None, "arm_name": "ufr_efe_graft"}},
+          "static_strength_sweep": {"static_caa": [{"lift": 0.1, "forget_kl": None}]}, "fingerprint": None}
+    out = P._reload_seed_run(sr)
+    assert math.isnan(out["arms"]["ufr_efe_graft"]["a_test_lift"]) and out["arms"]["ufr_efe_graft"]["arm_name"] == "ufr_efe_graft"
+    assert math.isnan(out["static_strength_sweep"]["static_caa"][0]["forget_kl"])
+    assert out["fingerprint"] is None  # sentinel outside the numeric blocks is left alone
+
+
+def test_last_valid_token_rows_ignores_right_padding() -> None:
+    """P3-10: modularity rows come from the last valid tokens per row, never from right padding."""
+    u = torch.arange(2 * 6 * 1, dtype=torch.float32).reshape(2, 6, 1)  # (B=2, S=6, r=1)
+    rows = P.last_valid_token_rows(u, torch.tensor([3, 6]), k=4)
+    # row 0: positions 1..2 (BOS skipped, pads 3..5 excluded); row 1: positions 2..5
+    assert rows.reshape(-1).tolist() == [1.0, 2.0, 8.0, 9.0, 10.0, 11.0]
+
+
 def _h3(**over: Any) -> dict[str, Any]:
     base = dict(
         ufr_gap=[0.01] * 5, noeot_gap=[0.05] * 5, loewner_monotone=[True] * 5, bald_sep=[20.0] * 5, lag10=[0.0] * 5,

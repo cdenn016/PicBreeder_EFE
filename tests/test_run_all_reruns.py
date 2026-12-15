@@ -295,7 +295,8 @@ def test_stale_outputs_are_refused(tmp_path: Path) -> None:
     os.utime(old, (past, past))
     steps = [rar.Step("a_first", "p1", "first", raw_command=(sys.executable, "-c", "print(1)"), outputs=("outputs/x",))]
     assert _run(tmp_path, [], steps=steps) == rar.EXIT_REFUSED
-    assert "a_first" not in _state(tmp_path)["steps"]
+    # A refused session writes no state (audit S4), so nothing records a_first.
+    assert not (tmp_path / "campaign" / "state.json").exists()
     # A tracked file is not a cache; the step runs, and the provenance check reports the file it did not write.
     assert _run(tmp_path, [], steps=steps, git=FakeGit(tracked={"outputs/x/cache.pt"})) == rar.EXIT_PROVENANCE
     summary = (tmp_path / "campaign" / "rerun_summary.md").read_text(encoding="utf-8")
@@ -368,7 +369,7 @@ def test_thread_budget_limits_concurrency_and_threads_are_recorded(tmp_path: Pat
 def test_step_over_the_thread_budget_is_refused_in_parallel_mode(tmp_path: Path) -> None:
     steps = [_timed(tmp_path, "big", threads_pin=20), _timed(tmp_path, "small")]
     assert _run(tmp_path, ["--jobs", "2"], steps=steps) == rar.EXIT_REFUSED
-    assert _state(tmp_path)["steps"] == {}
+    assert not (tmp_path / "campaign" / "state.json").exists()
 
 
 def test_step_threads_sources() -> None:
@@ -477,7 +478,7 @@ def test_device_helper_defaults_to_cpu() -> None:
 
 TEN_SEED_P1_STEPS: tuple[str, ...] = (
     "p1_ablations", "p1_phase10_ablation", "p1_cascading", "p1_semantic_emergence", "p1_phase5",
-    "p1_ufr_forgetting", "p1_kumar", "p1_weight_space", "p1_rff_vs_exact_gp",
+    "p1_ufr_forgetting", "p1_kumar", "p1_weight_space",
 )
 SUPPLEMENTARY_STEPS: tuple[str, ...] = (
     *TEN_SEED_P1_STEPS, "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched", "p1_sanity_checks", "p2_phase1",
@@ -543,8 +544,9 @@ def test_ten_seed_kumar_reads_the_ten_seed_ufr_runs_and_five_seed_commands_are_u
     assert ufr[ufr.index("--output-dir") + 1] == "outputs/paper1/ufr_forgetting_10seed"
     phase5 = rar.build_command(steps["p1_phase5"], ten)
     assert "--seed" not in phase5 and phase5[phase5.index("--seed-preset") + 1] == "dev5_plus_fresh5"
-    gp = rar.build_command(steps["p1_rff_vs_exact_gp"], ten)
-    assert gp[gp.index("--ablation-runs-dir") + 1] == "outputs/paper1/ablations_10seed/runs"
+    # Block 3 is a single-archive analysis; a ten-seed preset would only repeat it (audit S5).
+    with pytest.raises(ValueError, match="no ten-seed run"):
+        rar.build_command(steps["p1_rff_vs_exact_gp"], ten)
     # Registered (five-seed) commands carry none of the ten-seed options.
     reg = rar.RunConfig()
     for sid in TEN_SEED_P1_STEPS:
@@ -566,7 +568,8 @@ def test_ten_seed_weight_space_command_outputs_and_needs() -> None:
     assert cmd[cmd.index("--ablation-runs-dir") + 1] == "outputs/paper1/ablations_10seed/runs"
     assert cmd[cmd.index("--seed-preset") + 1] == "dev5_plus_fresh5"
     assert rar.step_outputs(ws, ten) == ("outputs/paper1/weight_space_10seed",)
-    assert set(rar.step_needs(ws, ten)) == {"p1_ufr_forgetting", "p1_ablations"}
+    # Seed 42 reads outputs/paper1/hero_run directly (audit S8).
+    assert set(rar.step_needs(ws, ten)) == {"p1_hero_run", "p1_ufr_forgetting", "p1_ablations"}
     # fresh10 reads and writes its own tree.
     fresh = rar.build_command(ws, rar.RunConfig(seed_preset="fresh10"))
     assert fresh[fresh.index("--output-dir") + 1] == "outputs/paper1/weight_space_fresh10"

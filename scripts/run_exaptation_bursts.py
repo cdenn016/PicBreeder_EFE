@@ -775,23 +775,28 @@ def main() -> None:
         ]
     )
 
-    # Pre-encode only needed detail-aware positive & anti-silhouette negative text prototypes ONCE
+    # Detail-aware positive & anti-silhouette negative text prototypes, built on first use. A spec whose
+    # .pt exists but whose fingerprint no longer matches is rerun in the loop below, so the critics must
+    # not be limited to ``specs_to_run``.
     critics: dict[str, DetailAwareEoTCritic] = {}
-    if specs_to_run:
-        print("[Phase 11] Encoding CLIP ViT-B/16 detail-aware & anti-silhouette text prototypes...", flush=True)
-        text_cache = CLIPTextEncoderCache(model_name="openai/clip-vit-base-patch16", device=device)
-        for concept in dict.fromkeys(s.target_concept for s in specs_to_run):
+    _text_cache: list[CLIPTextEncoderCache] = []
+
+    def _critic(concept: str) -> DetailAwareEoTCritic:
+        if concept not in critics:
+            if not _text_cache:
+                print("[Phase 11] Encoding CLIP ViT-B/16 detail-aware & anti-silhouette text prototypes...", flush=True)
+                _text_cache.append(CLIPTextEncoderCache(model_name="openai/clip-vit-base-patch16", device=device))
             critics[concept] = DetailAwareEoTCritic.from_clip(
                 target_concept=concept,
                 model_name="openai/clip-vit-base-patch16",
                 device=device,
-                text_cache=text_cache,
+                text_cache=_text_cache[0],
                 gamma_amb=50.0,
                 brightness_reg_weight=0.15,
                 min_brightness=0.08,
                 min_contrast=0.05,
             )
-        del text_cache
+        return critics[concept]
 
     results: list[tuple[BurstSpec, ExaptationBurstResult]] = []
     snap_gens = _compute_milestone_gens(args.generations)
@@ -883,7 +888,7 @@ def main() -> None:
         runner = ExaptationBurstRunner(
             config=cfg,
             encoder=encoder,
-            critic=critics[spec.target_concept],
+            critic=_critic(spec.target_concept),
         )
 
         def _log_cb(gen: int, rec: Any, _name: str = spec.run_name) -> None:

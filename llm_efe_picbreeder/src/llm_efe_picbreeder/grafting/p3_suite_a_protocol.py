@@ -107,6 +107,7 @@ from llm_efe_picbreeder.grafting.stage2_controls import (
     compare_at_matched_lift,
     interpolate_at_lift,
     lift_above_base_block,
+    pareto_frontier,
     pareto_record,
     resolve_suite_a_dataset_seed,
 )
@@ -144,6 +145,8 @@ HEADLINE_ARMS: tuple[str, ...] = (
 )
 EVOLVED_ARMS: tuple[str, ...] = ("ufr_efe_graft", "no_eot_v1", "direct_goal_neat")
 ALL_EVAL_ARMS: tuple[str, ...] = HEADLINE_ARMS + ("no_eot_v1",)
+# Arms whose on-topic training data is evo0 alone (V=1); every other trained arm uses evo0 + evo1.
+TRAIN_EVO0_ONLY_ARMS: frozenset[str] = frozenset({"no_eot_v1"})
 TRAINED_BASELINE_ARMS: tuple[str, ...] = (
     "dense_mlp_1216",
     "dense_mlp_9220",
@@ -198,6 +201,29 @@ def _repo_rel_posix(path: Path) -> str:
     return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
 
 
+def _nan_from_none(obj: Any) -> Any:
+    """Inverse of ``_json_safe`` on numeric payloads: ``None`` becomes NaN recursively, so reloaded metrics stay floats."""
+    if obj is None:
+        return math.nan
+    if isinstance(obj, dict):
+        return {k: _nan_from_none(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_nan_from_none(v) for v in obj]
+    return obj
+
+
+# Seed-JSON blocks that hold only numeric metrics (plus labels); elsewhere ``None`` can be a real sentinel.
+_SEED_NUMERIC_BLOCKS = ("arms", "static_strength_sweep", "radial_headroom_ablation", "observer_health", "pareto_sweep")
+
+
+def _reload_seed_run(sr: dict[str, Any]) -> dict[str, Any]:
+    """Map the ``None`` that ``_json_safe`` wrote for non-finite metrics back to NaN in the numeric blocks."""
+    for key in _SEED_NUMERIC_BLOCKS:
+        if key in sr:
+            sr[key] = _nan_from_none(sr[key])
+    return sr
+
+
 def _json_safe(obj: Any) -> Any:
     """Replace non-finite floats by ``None`` (strict JSON) recursively; tensors become lists."""
     if isinstance(obj, float):
@@ -233,7 +259,9 @@ def _atomic_torch_save(path: Path, payload: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 # Bump on any change that alters per-seed results; it enters every run fingerprint.
-P3_SUITE_A_PROTOCOL_VERSION = "p3_suite_a_protocol/2026-12-09-unified-v1"
+# Bumped for the 2026-12-15 audit fixes (No-EoT off_dorm, own-split gaps, valid-token modularity rows), so the
+# run fingerprint rejects seed JSONs produced under the old protocol on resume.
+P3_SUITE_A_PROTOCOL_VERSION = "p3_suite_a_protocol/2026-12-15-audit-v2"
 # 3: unified protocol (both models). Suite B Gemma-3 requires >= 2; checkpoints written here carry the union of the
 # keys both Suite B scripts read (``genome`` and ``genome_dict``, layerized and differentiable DAG states, ...).
 P3_SUITE_A_CKPT_VERSION = 3
@@ -1294,7 +1322,9 @@ def run_graft_evolution_arm(
     evo_splits = [evo0, evo1] if arm_name != "no_eot_v1" else [evo0]
     off_splits = [off_evo0, off_evo1] if arm_name != "no_eot_v1" else [off_evo0]
     sens_splits = [sens0, sens1] if arm_name != "no_eot_v1" else [sens0]
-    extra_off_for_inner = off_dorm if arm_name != "no_eot_v1" else None
+    # V=1 halves the on-topic evolution data by definition; the off-topic dormancy pool is not part of that
+    # definition, so No-EoT keeps it and differs from UFR only in the EoT operator and the on-topic split.
+    extra_off_for_inner = off_dorm
 
     k_atoms = atom_bank.num_atoms
     r_in = int(w_hook.d_out)
@@ -2290,6 +2320,10 @@ def evaluate_arm_uniform(
     res_std = _eval_pc_pack(splits["test_std"])
     res_para = _eval_pc_pack(splits["test_para"])
     res_evo0 = _eval_pc_pack(splits["evo0"])
+    # Each arm's gap is measured over its own full training split: evo0 for No-EoT (V=1), evo0 + evo1 otherwise.
+    train_lifts = [res_evo0["cm"]["per_prompt_lift"]]
+    if arm_name not in TRAIN_EVO0_ONLY_ARMS:
+        train_lifts.append(_eval_pc_pack(splits["evo1"])["cm"]["per_prompt_lift"])
 
     lifts_all = torch.cat([res_std["cm"]["per_prompt_lift"], res_para["cm"]["per_prompt_lift"]], dim=0)
     a_test_lift = float(lifts_all.mean().item())
@@ -2305,6 +2339,8 @@ def evaluate_arm_uniform(
     evo0_lift = float(res_evo0["cm"]["mean_logprob_lift"])
     para_gap_std_vs_para = abs(a_test_std_lift - a_test_para_lift)
     para_gap_evo0_vs_para = max(0.0, evo0_lift - a_test_para_lift)
+    train_lift = float(torch.cat(train_lifts, dim=0).float().mean().item())
+    para_gap_train_vs_para = max(0.0, train_lift - a_test_para_lift)
 
     # 2. A-Comp (16 dual-skill + 16 metaphor decoys = 32)
     res_dual = _eval_pc_pack(splits["comp_dual"])
@@ -2418,13 +2454,16 @@ def evaluate_arm_uniform(
         int_ov, int_re, int_rf, int_kl = _eval_int_once()
 
     # 5. Modularity (Barber Q_reach & Jacobian Q_func), Novel Maps (|rho|<=0.98), Active Edges/Params
+    # Packs are right-padded, so the last valid tokens come from each row's length, not from [:, -4:]. On- and
+    # off-topic prompts are balanced, and the DAG and DenseMLP analyzers both receive exactly these rows.
+    n_mod_prompts = min(int(splits["test_std"]["u"].shape[0]), int(splits["off_test_wiki"]["u"].shape[0]))
     u_mod_eval = torch.cat(
         [
-            splits["test_std"]["u"][:, -4:, :].reshape(-1, w_hook.d_out),
-            splits["off_test_wiki"]["u"][:16, -4:, :].reshape(-1, w_hook.d_out),
+            last_valid_token_rows(splits["test_std"]["u"][:n_mod_prompts], splits["test_std"]["cache"].seq_lengths[:n_mod_prompts]),
+            last_valid_token_rows(splits["off_test_wiki"]["u"][:n_mod_prompts], splits["off_test_wiki"]["cache"].seq_lengths[:n_mod_prompts]),
         ],
         dim=0,
-    )[:384]
+    )  # (N_rows, r)
 
     q_reach = 0.0
     q_reach_norm = 0.0
@@ -2491,6 +2530,8 @@ def evaluate_arm_uniform(
         "evo0_lift": evo0_lift,
         "paraphrase_gap_std_vs_para": para_gap_std_vs_para,
         "paraphrase_gap_evo0_vs_para": para_gap_evo0_vs_para,
+        "train_split_lift": train_lift,
+        "paraphrase_gap_train_vs_para": para_gap_train_vs_para,
         "a_test_win_rate": a_test_win,
         "a_test_anti_steering_rate": a_test_anti,
         "a_test_ppl_ratio": a_test_ppl_ratio,
@@ -2657,12 +2698,23 @@ def assert_no_prompt_truncation(
     return longest
 
 
+def last_valid_token_rows(u: torch.Tensor, seq_lengths: torch.Tensor, k: int = 4) -> torch.Tensor:
+    r"""Rows of ``u`` at each sequence's last ``k`` non-pad positions $[\max(1, L_i - k), L_i)$ (BOS skipped).
+
+    ``u``: (B, S, r) right-padded coordinates; ``seq_lengths``: (B,) non-pad token counts. Returns (N, r) with
+    $N = \sum_i (L_i - \max(1, L_i - k))$, rows grouped by sequence in order.
+    """
+    lens = seq_lengths.detach().cpu().long().tolist()
+    rows = [u[i, max(1, int(n) - int(k)) : int(n)] for i, n in enumerate(lens)]
+    return torch.cat(rows, dim=0) if rows else u.new_zeros((0, int(u.shape[-1])))
+
+
 def _analyze_dense_mlp_router(router: nn.Module, coords: torch.Tensor) -> tuple[float, float, float, int]:
     """Compute exact Jacobian Q_func, Q_func_norm, specificity, & Novel Maps (|rho|<=0.98) on _DenseRouterMLP."""
     from llm_efe_picbreeder.diagnostics.ufr_suite import _deduplicate_novel_vectors
     from llm_efe_picbreeder.substrates.track3_shared_bridge.shared_concept_router import _barber_bipartite_modularity
 
-    x = coords[:256].detach().cpu().float().clone().requires_grad_(True)
+    x = coords.detach().cpu().float().clone().requires_grad_(True)  # every row, as analyze_router_modularity_and_maps
     h = x
     hiddens: list[torch.Tensor] = []
     layers = list(router.layers)  # type: ignore[attr-defined]
@@ -3278,10 +3330,39 @@ def kl_reduction_ratio(kl_baseline: float, kl_ufr: float) -> float:
     return b / u
 
 
+MATCHED_LIFT_INTERPOLATED = "interpolated"
+MATCHED_LIFT_TOP_BOUND = "top_swept_lift_bound"
+MATCHED_LIFT_BELOW_SWEEP = "below_swept_lift_undefined"
+MATCHED_LIFT_NONPOSITIVE = "ufr_lift_nonpositive_undefined"
+MATCHED_LIFT_NO_SWEEP = "no_sweep_undefined"
+
+
+def matched_lift_kl_with_status(points: Sequence[Mapping[str, Any]], target_lift: float) -> tuple[float, str]:
+    r"""Collateral KL of a strength-swept static arm at ``target_lift``, with how it was obtained.
+
+    Inside the swept range the value is the linear interpolation of the lower envelope
+    $\mathrm{KL}^*(t) = \min_{\ell \ge t} \mathrm{KL}(\ell)$. Above the largest swept lift $\ell_{\max}$ it is
+    $\mathrm{KL}^*(\ell_{\max})$, a lower bound on the static arm's KL there if its KL keeps rising with lift, so
+    the resulting ratio $r$ can only understate UFR's advantage. Below the smallest lift on the envelope, and for a
+    non-positive or non-finite UFR lift, it is NaN: no $(0, 0)$ anchor is used, because near zero strength lift is
+    $O(m)$ while KL is $O(m^2)$, so a chord from the origin would overstate the static KL and inflate $r$.
+    """
+    t = float(target_lift)
+    if not (math.isfinite(t) and t > 0.0):
+        return math.nan, MATCHED_LIFT_NONPOSITIVE
+    front = pareto_frontier(points, metric="collateral_kl")
+    if not front:
+        return math.nan, MATCHED_LIFT_NO_SWEEP
+    if t < front[0][0]:
+        return math.nan, MATCHED_LIFT_BELOW_SWEEP
+    if t > front[-1][0]:
+        return float(front[-1][1]), MATCHED_LIFT_TOP_BOUND
+    return float(interpolate_at_lift(points, t, metric="collateral_kl")), MATCHED_LIFT_INTERPOLATED
+
+
 def matched_lift_kl(points: Sequence[Mapping[str, Any]], target_lift: float) -> float:
-    """Collateral KL of a strength-swept baseline at ``target_lift`` on its Pareto frontier (stage 2 helper,
-    linear interpolation, no extrapolation: NaN outside the swept lift range)."""
-    return float(interpolate_at_lift(points, float(target_lift), metric="collateral_kl"))
+    """Collateral KL of a strength-swept baseline at ``target_lift`` (see ``matched_lift_kl_with_status``)."""
+    return matched_lift_kl_with_status(points, target_lift)[0]
 
 
 def score_p3_h2(
@@ -3306,12 +3387,14 @@ def score_p3_h2(
     on every seed for both arms and UFR Pareto-dominates CAST on (A-Test lift, A-Comp lift, off-topic KL) on at least
     4/5 seeds. Kill: $r_{b,s} < 5$ on at least 2/5 seeds for either arm, $|\Delta\mathrm{PPL}_{\mathrm{off}}| > 3\%$ on a
     majority of seeds, or CAST matches or dominates UFR on both lift and off-topic KL on at least 3/5 seeds. Seeds
-    where a matched-lift value is undefined count neither as a win nor toward the ratio kill and are reported.
+    where a matched-lift value is undefined count neither as a win nor toward the ratio kill and are reported. A seed
+    whose UFR lift is not positive has no matched static operating point, so its ratios are undefined.
     """
     n = len(ufr_lift)
     for nm, v in (("ufr_kl", ufr_kl), ("ufr_comp", ufr_comp), ("ufr_abs_dppl_pct", ufr_abs_dppl_pct), ("cast_lift", cast_lift), ("cast_kl", cast_kl), ("cast_comp", cast_comp)):
         if len(v) != n:
             raise ValueError(f"{nm} has {len(v)} seeds, expected {n}")
+    lift_ok = [math.isfinite(float(x)) and float(x) > 0.0 for x in ufr_lift]
     ratios: dict[str, list[float]] = {}
     go_ratio: dict[str, bool] = {}
     kill_ratio: dict[str, bool] = {}
@@ -3320,7 +3403,7 @@ def score_p3_h2(
     for arm, kls in matched_static_kl.items():
         if len(kls) != n:
             raise ValueError(f"matched_static_kl[{arm}] has {len(kls)} seeds, expected {n}")
-        r = [kl_reduction_ratio(float(kb), float(ku)) for kb, ku in zip(kls, ufr_kl)]
+        r = [kl_reduction_ratio(float(kb), float(ku)) if ok else math.nan for kb, ku, ok in zip(kls, ufr_kl, lift_ok)]
         ratios[arm] = r
         defined = [x for x in r if not math.isnan(x)]
         n_undefined[arm] = int(n - len(defined))
@@ -3353,6 +3436,7 @@ def score_p3_h2(
             **{f"kl_{int(ratio_go)}x_lower_than_{a}_matched_lift_all_seeds": go_ratio[a] for a in go_ratio},
             **{f"kill_{a}_ratio_lt_{int(ratio_kill)}x_2of5": kill_ratio[a] for a in kill_ratio},
             "matched_lift_undefined_seeds": n_undefined,
+            "ufr_lift_nonpositive_seeds": int(sum(1 for ok in lift_ok if not ok)),
             "ratio_lt_kill_seeds": n_lt_kill,
             "beats_cast_pareto_4of5": bool(go_cast),
             "ufr_pareto_dominates_cast_count": int(sum(ufr_dom_cast)),
@@ -3400,8 +3484,8 @@ def score_p3_h3(
 ) -> dict[str, Any]:
     r"""Full registered P3-H3 (decision 8b), identical for both models.
 
-    Paraphrase gap $g = \max(0, \overline{\Delta\ell}_{\mathrm{evo}} - \overline{\Delta\ell}_{\mathrm{para}})$ (train to
-    unseen paraphrase); $r_s = g^{V=1}_s / g^{V=2}_s$. GO: $r_s \ge 2$, Loewner monotone, lag-10 revisit $< 0.02$ and
+    Paraphrase gap $g = \max(0, \overline{\Delta\ell}_{\mathrm{train}} - \overline{\Delta\ell}_{\mathrm{para}})$, each
+    arm's own full training split to unseen paraphrase; $r_s = g^{V=1}_s / g^{V=2}_s$. GO: $r_s \ge 2$, Loewner monotone, lag-10 revisit $< 0.02$ and
     BALD separation $> 10$ on every seed, and on at least 4/5 seeds $Q^{\mathrm{norm}}_{\mathrm{reach}} \ge 0.45$ with UFR
     beating Direct NEAT on both $Q^{\mathrm{norm}}_{\mathrm{reach}}$ and $Q^{\mathrm{norm}}_{\mathrm{func}}$. Kill: $r_s < 1.5$
     on a majority of seeds, Direct NEAT matching or exceeding UFR on both $Q^{\mathrm{norm}}_{\mathrm{reach}}$ and unseen
@@ -3507,9 +3591,10 @@ def evaluate_p3_hypotheses(
         sweep = r.get("static_strength_sweep") or {}
         row: dict[str, Any] = {"seed": seeds[i], "ufr_lift": ufr_lift[i], "ufr_kl": float(r["arms"]["ufr_efe_graft"]["a_off_wiki_kl"])}
         for arm in STATIC_SWEEP_ARMS:
-            kl_m = matched_lift_kl(sweep.get(arm, []), ufr_lift[i]) if sweep.get(arm) else math.nan
+            kl_m, how = matched_lift_kl_with_status(sweep.get(arm) or [], ufr_lift[i])
             matched.setdefault(arm, []).append(kl_m)
             row[f"{arm}_kl_at_ufr_lift"] = kl_m
+            row[f"{arm}_kl_at_ufr_lift_status"] = how
         matched_rows.append(row)
     h2 = score_p3_h2(
         ufr_lift=ufr_lift,
@@ -3522,6 +3607,16 @@ def evaluate_p3_hypotheses(
         matched_static_kl=matched,
     )
     h2["matched_lift_rows"] = matched_rows
+    n_top_bound = {
+        arm: int(sum(1 for row in matched_rows if row[f"{arm}_kl_at_ufr_lift_status"] == MATCHED_LIFT_TOP_BOUND))
+        for arm in STATIC_SWEEP_ARMS
+    }
+    h2["matched_lift_top_bound_seeds"] = n_top_bound
+    h2["matched_lift_note"] = (
+        "Where UFR's lift exceeds a static arm's largest swept lift, that arm's KL at its top swept lift is used as a "
+        "conservative lower bound (ratio understates UFR's advantage); lifts below the swept range are undefined, and "
+        "no (0, 0) anchor is used."
+    )
     h2["diagnostics"] = {
         "ufr_vs_static_sae_off_kl_unmatched": paired_comparison(_vec("ufr_efe_graft", "a_off_wiki_kl"), _vec("static_sae_clamp", "a_off_wiki_kl"), higher_is_better=False),
         "ufr_vs_static_caa_off_kl_unmatched": paired_comparison(_vec("ufr_efe_graft", "a_off_wiki_kl"), _vec("static_caa", "a_off_wiki_kl"), higher_is_better=False),
@@ -3537,8 +3632,8 @@ def evaluate_p3_hypotheses(
     # --- P3-H3 ---
     oh = [r["observer_health"]["ufr_efe_graft"] for r in seed_runs]
     h3 = score_p3_h3(
-        ufr_gap=_vec("ufr_efe_graft", "paraphrase_gap_evo0_vs_para"),
-        noeot_gap=_vec("no_eot_v1", "paraphrase_gap_evo0_vs_para"),
+        ufr_gap=_vec("ufr_efe_graft", "paraphrase_gap_train_vs_para"),
+        noeot_gap=_vec("no_eot_v1", "paraphrase_gap_train_vs_para"),
         loewner_monotone=[bool(o["loewner_monotone"]) for o in oh],
         bald_sep=[float(o["null_anchor_bald_sep_ratio_mean"]) for o in oh],
         lag10=[float(o["lag10_revisit_rate"]) for o in oh],
@@ -3554,6 +3649,7 @@ def evaluate_p3_hypotheses(
         "null_anchor_bald_sep_mean": summarize_seeds([float(o["null_anchor_bald_sep_ratio_mean"]) for o in oh]),
         "null_anchor_bald_sep_max": summarize_seeds([float(o["null_anchor_bald_sep_ratio_max"]) for o in oh]),
         "lag10_revisit_rate": summarize_seeds([float(o["lag10_revisit_rate"]) for o in oh]),
+        "ufr_vs_noeot_para_gap_train": paired_comparison(_vec("ufr_efe_graft", "paraphrase_gap_train_vs_para"), _vec("no_eot_v1", "paraphrase_gap_train_vs_para"), higher_is_better=False),
         "ufr_vs_noeot_para_gap_evo0": paired_comparison(_vec("ufr_efe_graft", "paraphrase_gap_evo0_vs_para"), _vec("no_eot_v1", "paraphrase_gap_evo0_vs_para"), higher_is_better=False),
         "ufr_vs_noeot_para_gap_std": paired_comparison(_vec("ufr_efe_graft", "paraphrase_gap_std_vs_para"), _vec("no_eot_v1", "paraphrase_gap_std_vs_para"), higher_is_better=False),
         "ufr_vs_direct_q_reach_norm": paired_comparison(_vec("ufr_efe_graft", "q_reach_norm"), _vec("direct_goal_neat", "q_reach_norm")),
@@ -3629,9 +3725,13 @@ def make_suite_a_figure(
     kls_all: list[float] = []
     lifts_all: list[float] = []
     for j, arm in enumerate(HEADLINE_ARMS):
-        kl_m = max(1e-6, float(arm_agg[arm]["a_off_wiki_kl"]["mean"]))
+        kl_raw = float(arm_agg[arm]["a_off_wiki_kl"]["mean"])
         lift_m = float(arm_agg[arm]["a_test_lift"]["mean"])
         lift_sd = float(arm_agg[arm]["a_test_lift"]["sd_ddof1"])
+        if not (math.isfinite(kl_raw) and math.isfinite(lift_m)):
+            continue  # a NaN point would otherwise reach the axis limits
+        lift_sd = lift_sd if math.isfinite(lift_sd) else 0.0
+        kl_m = max(1e-6, kl_raw)
         kls_all.append(kl_m)
         lifts_all.extend([lift_m - lift_sd, lift_m + lift_sd])
         ours = arm == "ufr_efe_graft"
@@ -3641,7 +3741,8 @@ def make_suite_a_figure(
         ax.annotate(SHORT_LABELS[arm].replace("\n", " "), xy=(kl_m, lift_m), xytext=(6, dy), textcoords="offset points",
                     fontsize=8.0 if ours else 7.4, fontweight="bold" if ours else "normal", zorder=6)
     ax.set_xscale("log")
-    ax.set_xlim(min(kls_all) / 2.0, max(kls_all) * 3.0)
+    if kls_all:
+        ax.set_xlim(min(kls_all) / 2.0, max(kls_all) * 3.0)
     y_lo, y_hi = min(lifts_all + [0.0]), max(lifts_all + [0.0])
     pad = 0.08 * max(1e-6, y_hi - y_lo)
     ax.set_ylim(y_lo - pad, y_hi + pad)
@@ -3864,7 +3965,8 @@ def write_markdown_report(
         + f"; soft prompt gated to 0 on `{h1['checks']['soft_prompt_gate_zero_seeds']}/{n_seeds}` seeds. |",
         f"| `P3-H2` | **`{h2['verdict']}`** | Matched-lift off-topic KL ratio per seed: "
         + "; ".join(f"`{a}` `[{_seeds(v, '.1f')}]`" for a, v in h2["per_seed_matched_kl_ratio"].items())
-        + f" (undefined seeds `{h2['checks']['matched_lift_undefined_seeds']}`); UFR Pareto-dominates CAST on `{h2['checks']['ufr_pareto_dominates_cast_count']}/{n_seeds}`, "
+        + f" (undefined seeds `{h2['checks']['matched_lift_undefined_seeds']}`; static KL bounded at the top swept lift, "
+        + f"a conservative lower bound, on seeds `{h2.get('matched_lift_top_bound_seeds', {})}`); UFR Pareto-dominates CAST on `{h2['checks']['ufr_pareto_dominates_cast_count']}/{n_seeds}`, "
         f"CAST matches or dominates on `{h2['checks']['cast_matches_or_dominates_count']}/{n_seeds}`; `|dPPL_off| > 3%` on `{h2['checks']['abs_dppl_off_gt_3pct_count']}/{n_seeds}`. |",
         f"| `P3-H3` | **`{h3['verdict']}`** | Paraphrase-gap ratio No-EoT/EoT per seed `[{_seeds(h3['per_seed_paraphrase_gap_ratio'], '.2f')}]`; "
         f"Loewner monotone `{h3['checks']['loewner_monotone_all_seeds']}`; lag-10 revisit `{_fmt(h3['diagnostics']['lag10_revisit_rate']['mean'], '.4f')}`; "
@@ -3893,7 +3995,7 @@ def write_markdown_report(
             "",
             "## Table 2: modularity, port parity and paraphrase gaps",
             "",
-            "| Arm | `Q_reach` (norm) | `Q_func` (norm) | Novel maps | Active edges | Port max diff | Evo-to-para gap | Std-vs-para gap |",
+            "| Arm | `Q_reach` (norm) | `Q_func` (norm) | Novel maps | Active edges | Port max diff | Train-to-para gap | Std-vs-para gap |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
@@ -3901,7 +4003,7 @@ def write_markdown_report(
         lines.append(
             f"| `{arm}` | {_pm(arm, 'q_reach_norm', '.3f')} | {_pm(arm, 'q_func_norm', '.3f')} | {_pm(arm, 'num_novel_maps', '.1f')} | "
             f"`{int(round(arm_agg[arm]['active_edges']['mean']))}` | `{_fmt(arm_agg[arm]['layerize_max_diff']['max'], '.2e')}` | "
-            f"{_pm(arm, 'paraphrase_gap_evo0_vs_para', '.4f')} | {_pm(arm, 'paraphrase_gap_std_vs_para', '.4f')} |"
+            f"{_pm(arm, 'paraphrase_gap_train_vs_para', '.4f')} | {_pm(arm, 'paraphrase_gap_std_vs_para', '.4f')} |"
         )
 
     lines.extend(["", "## Table 3: baseline selection on `val` (selected lr, init scale, step per seed)", "",
@@ -3947,7 +4049,7 @@ def write_markdown_report(
         ("UFR vs CAST (lift)", h2["diagnostics"]["ufr_vs_cast_lift"]),
         ("UFR vs CAST (Wiki KL, lower)", h2["diagnostics"]["ufr_vs_cast_off_kl"]),
         ("UFR vs CAST (A-Comp lift)", h2["diagnostics"]["ufr_vs_cast_comp"]),
-        ("UFR vs No-EoT (evo-to-para gap, lower)", h3["diagnostics"]["ufr_vs_noeot_para_gap_evo0"]),
+        ("UFR vs No-EoT (train-to-para gap, lower)", h3["diagnostics"]["ufr_vs_noeot_para_gap_train"]),
         ("UFR vs Direct NEAT (Q_reach_norm)", h3["diagnostics"]["ufr_vs_direct_q_reach_norm"]),
         ("UFR vs Direct NEAT (Q_func_norm)", h3["diagnostics"]["ufr_vs_direct_q_func_norm"]),
         ("UFR vs dense 1216 (lift)", hyps["extra_paired"]["ufr_vs_dense1216_lift"]),
@@ -4549,7 +4651,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
         if not p.exists():
             raise FileNotFoundError(f"Missing seed run JSON: {p}")
         with open(p, "r", encoding="utf-8") as f:
-            sr = json.load(f)
+            sr = _reload_seed_run(json.load(f))
         seed_runs.append(sr)
         gen_records_by_seed[int(s)] = sr["generation_samples"]
     if base_integrity is None:
@@ -4558,22 +4660,19 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
     cross_family = run_cross_family_generation_audit(gen_records_by_seed, ds, num_threads=int(proto.num_threads))
     _atomic_write_json(out_dir / "blind_gen_audit.json", build_blind_audit_packet(gen_records_by_seed))
 
-    numeric_keys = [
-        k
-        for k, v in seed_runs[0]["arms"]["ufr_efe_graft"].items()
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and all(k in sr["arms"]["ufr_efe_graft"] for sr in seed_runs)
-    ]
+    # Union over seeds: a metric that is non-finite (reloaded as NaN) or absent on one seed is still aggregated.
+    numeric_keys: list[str] = []
+    for sr in seed_runs:
+        for k, v in sr["arms"]["ufr_efe_graft"].items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and k not in numeric_keys:
+                numeric_keys.append(k)
     arm_agg: dict[str, Any] = {}
     has_base_row = all(NO_ADAPTER_ARM in sr["arms"] for sr in seed_runs)
     for arm in ALL_EVAL_ARMS + ((NO_ADAPTER_ARM,) if has_base_row else ()):
-        arm_agg[arm] = {k: summarize_seeds([float(sr["arms"][arm][k]) for sr in seed_runs]) for k in numeric_keys}
+        arm_agg[arm] = {k: summarize_seeds([float(sr["arms"][arm].get(k, math.nan)) for sr in seed_runs]) for k in numeric_keys}
 
     hyps = evaluate_p3_hypotheses(seed_runs, cross_family)
     fig_path = fig_dir / spec.figure_filename
-    make_suite_a_figure(
-        arm_agg, cross_family, fig_path,
-        title=f"Paper 3 Suite A ({spec.display_name} L{art['hook_layer']} + {spec.sae_label}, n={len(seed_runs)} seeds, ddof=1)",
-    )
     csv_path = out_dir / "summary.csv"
     write_summary_csv(arm_agg, csv_path)
 
@@ -4641,6 +4740,11 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
     summary_json_path = out_dir / "summary.json"
     report_md_path = out_dir / spec.report_filename
     _atomic_write_json(summary_json_path, summary)
+    # Drawn after both summaries are on disk, so a plotting failure cannot lose the aggregated numbers.
+    make_suite_a_figure(
+        arm_agg, cross_family, fig_path,
+        title=f"Paper 3 Suite A ({spec.display_name} L{art['hook_layer']} + {spec.sae_label}, n={len(seed_runs)} seeds, ddof=1)",
+    )
     write_markdown_report(_json_safe(summary), gen_records_by_seed, report_md_path)
 
     scan_paths = [summary_json_path, csv_path, report_md_path, out_dir / "blind_gen_audit.json"] + [runs_dir / f"seed_{int(s)}.json" for s in proto.seeds]

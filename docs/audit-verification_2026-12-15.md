@@ -748,3 +748,76 @@ Not recomputable from stored outputs:
 The ten pixel-surprisal seeds were rerun with the campaign's command (`run_ablations.py --seed-preset dev5_plus_fresh5 --num-threads 8 --regimes baseline_a_pixel_surprisal`) into `outputs/paper1/ablations_10seed_pixel_rerun_f64`. Every value in `eval_summary.json`, `uniform_dinov2_archive.json` and `metrics.jsonl` matches the stored run, apart from KoLeo and three per-generation timing fields. Its DINOv2 KoLeo is -3.098 +- 0.276 in float64, against -2.841 +- 0.248 in float32; on the five registered seeds it is -3.184 +- 0.317, against -2.895. RFF-BLR's spacing lead over pixel surprisal is now 2.49 (12.0x, 10/10, p = 0.002), up from 2.24 (9.4x). The Paper 1 tables and text now use these values, and every KoLeo value in the paper is float64 except four entries of the semantic table.
 
 The first attempt at this rerun showed that the exact-distance float64 KoLeo of #31 took about 10 s per call. KoLeo runs every generation, so one seed took 33 minutes. #34 replaced it with a float64 Gram computation that agrees with the exact distances to within 2e-13 on the stored archives, at about 20 ms per call.
+
+## Remediation of the remaining verified findings (2026-12-15)
+
+Every verified finding with a defect was fixed in code except the items listed at the end. The changes were tested with the Paper 1 suite (342 passed, `not slow`, the known *dragonfly* test deselected) and the LLM suite (358 passed). New regression tests are `tests/test_audit_round2_p1.py`, `llm_efe_picbreeder/tests/test_audit_round2_p2.py`, `test_p3_suite_b_audit_fixes.py` and `test_audit_p4_1_4_5.py`, plus additions to the Suite A and stage-2 test files.
+
+**Paper 1 library.**
+- **D3:** `UFR_METRIC_HIGHER_IS_BETTER` gives each selector metric its direction.
+- **D4:** the float32 sensitivity is measured for every genome, perturbing biases as well as weights. Excluded genomes train no twins and are left out of the parity counts, and the docstring states that the test compares a maximum single-pixel change with an RMSE bar.
+- **M1:** the sign-flip tie tolerance is `1e-12 * sum|d|`.
+- **E1:** both runners forward `lambda_epi` and `use_eot`, sync all five scoring weights from the observer, and write them (and the fingerprint) to `summary.json`.
+- **E2:** resuming with a checkpoint ranked differently from the runner's resolved `rank_by` raises.
+- **E3:** a fresh start truncates `metrics.jsonl` and removes stale `gen_*.pt` checkpoints.
+- **E6:** `insert(..., include_in_frontier=False)` keeps burst elites, which have only raw BALD, out of the z-scored frontier pool.
+- **M4:** `EvolutionRunner` encodes several views when the shift penalty is on or when the observer consumes views (EoT, or the RND ensemble's view targets). The zero-penalty RFF-BLR lens arm stays single-view, so its reported result is reproducible.
+- **E4:** the explorer formats null scores as a dash.
+- **M2:** provenance hashes the uncommitted diff of tracked code, output trees excluded, and only when it is non-empty, so clean-checkout records keep their hashes.
+
+**Paper 1 scripts and orchestrator.**
+- **S1, S2:** the Colab notebook writes under `outputs/paper1` and stages the hero's own `gen_0149.pt` by name. It uses `sys.executable`, writes ablations inside the repository and copies them to Drive, and lists scipy among its dependencies.
+- **S3:**
+  - Each step records the commit it actually ran at, and each attempt records its commit.
+  - The manifest names the earlier attempt that wrote any reused file, and the provenance check accepts such a file only when that attempt ran at the campaign commit.
+  - The budget-matched exaptation step passes `--no-resume` on fresh attempts.
+- **S4:** `state.json` is written only after every pre-flight refusal has passed.
+- **S5:** `p1_rff_vs_exact_gp` refuses ten-seed presets.
+- **S6:** burst critics are built lazily.
+- **S7:** the ten-seed Phase 3 moments cache lives in its own folder.
+- **S8:** the ten-seed weight-space step needs `p1_hero_run`.
+
+**Paper 2.**
+- **L1:** the shared-single-DAG branch passes `probed_indices=None`.
+- **L2:** the frontier keeps ties (`<=`).
+- **L3:** `pca_part` is true when the control's mean PCA energy is at most UFR's or p > 0.25, logged in the code as an amendment dated 2026-12-15 to a registered decision rule.
+- **L4:** the SAE is copied before casting.
+- **L5:** the new `concept_consistent_margin` gives one concept across views, applied in the Phase 2 adapter and the Phase 3B and 5B caches.
+- **L8:** the cross-family p-value uses the NaN-safe shared helper. It gives identical values for finite input.
+- **U1:** the Track 3 functional embedding uses input-tied random Fourier features averaged within each split, so the two views of an exact predictor agree (cosine 0.91 against 0.22 for noise on the synthetic set, where both were about 0). Candidates are now scored at the same feature point the posterior is updated at.
+- **U2:** functional modularity uses all rows by default, or an evenly spaced subset.
+- **P2-1:** the Wave C call passes `tau` and reads `phase5_validation`.
+- **P2-5:** win thresholds are `required_wins(n)`, and verdict strings interpolate n.
+
+**Paper 3 Suite A.**
+- **P3-4:** reloaded `None` values become NaN, numeric keys are the union over seeds, non-finite points are dropped before plot limits are set, and summaries are written before the figure.
+- **P3-7:** the frontier is the monotone lower envelope.
+- **P3-10:** the last valid tokens are taken per row, and both analyzers see the same 64 on-topic and 64 off-topic rows.
+- **P3-11:**
+  - UFR lifts that are non-positive or below the sweep are undefined.
+  - Above the sweep, the static KL at the top swept lift is a conservative bound, reported as such.
+  - There is no (0,0) anchor.
+- **P3-12:** `no_eot_v1` gets `off_dorm`, and each arm's paraphrase gap is measured over its own training split. The old evo0 gap is still reported.
+- The protocol version is bumped, so old seed JSONs are not resumed.
+
+**Paper 3 Suite B.**
+- **P3-1:** Gemma-2 seeds come from the YAML, and the fingerprint hashes resolved hyperparameters.
+- **P3-2:** Gemma-3 integrity and B1 base references use the FP32-head path. The Wave C caller still passes no `safe_eval` and keeps the old BF16 base.
+- **P3-3:**
+  - The Gemma-3 synthesis is built from `summary`; rendered against the registered summary, it gives max|Δ| 2.38e-07, 100% and 94.8%.
+  - The Gemma-2 CI column reads "Paired-t 95% CI", and its run constants are read from the run.
+- **P3-8:** dominance is joint per achieved point, unswept arms are trained-point comparisons, and `loreft_r1` is not a swept dominator.
+- **P3-14:** validation and LR-grid scoring use the FP32-head guarded path, and the off-topic training forward is checked.
+- **P3-15:** the T0 distillation data is 192 tokens per skill plus 512 seeded `off_dorm` tokens in both scripts.
+- Script versions are bumped.
+
+**Paper 4.**
+- **P4-1:** the ten-seed seed lists match Paper 3's, and the checkpoint gate covers only seeds that need C1 (all seeds on `--dry-run`).
+- **P4-4:** the diagnostic's parity check runs the full tail.
+- **P4-5:** base continuation logits follow the active head precision when strict mode is entered or left.
+
+**Not done:**
+- **P3-5 and P3-6** are in the untracked `run_r2_verify_p3_p4.py`, which was left alone.
+- **L8, held-out null:** the held-out null split (probe standardization and whitener fit on a split disjoint from the AUROC negatives) changes the audit protocol and needs a decision.
+- **P3-12, data-matched arm:** the data-matched pooled arm is a new arm and also a protocol change.
+- **Manuscripts:** the Paper 3 manuscript still quotes the earlier campaign's figures that P3-3 identified.

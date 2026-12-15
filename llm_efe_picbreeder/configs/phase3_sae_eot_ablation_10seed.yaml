@@ -1,5 +1,5 @@
-# 10-seed preset of phase3_sae_eot_ablation.yaml: identical except experiment.seeds (five added seeds) and the output
-# directory (suffix _10seed).
+# 10-seed preset of phase3_sae_eot_ablation.yaml: identical except experiment.seeds (five added seeds), the output
+# directory (suffix _10seed) and the moments cache, which lives in that directory.
 # Phase 3 (Table 3 / Hypothesis H2): Broad SAE Concept Prior Calibration,
 # Anti-Mad-Libs & Discrete EoT Ablation on Track-2 Concept-DAG
 # Exact specification from 00_MASTER_RESEARCH_PLAN.md (§4, §5.2 Phase 3, §5.3 H2).
@@ -118,7 +118,9 @@ naive_zscore_corpus:
   seed: 42
   batch_size: 32
   max_length: 96
-  moments_cache: llm_efe_picbreeder/outputs/paper2/phase3_sae_eot/naive_zscore_moments.pt
+  # Own folder: the five-seed run's cache is outside this step's declared outputs, and the two runs
+  # must not share one file.
+  moments_cache: llm_efe_picbreeder/outputs/paper2/phase3_sae_eot_10seed/naive_zscore_moments.pt
 
 audit:
   v_audit_views: 5

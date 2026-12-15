@@ -3,7 +3,9 @@
 Every experiment script that reuses results from disk should build a provenance record for the
 run it is about to perform, store it beside the result, and reuse a cached result only when the
 stored record matches. A record is a SHA-256 over the canonical JSON of the resolved configuration,
-the upstream artifacts the run consumes, and (by default) the git commit.
+the upstream artifacts the run consumes, and (by default) the git commit together with a hash of any
+uncommitted change to tracked code. The output trees are left out of that hash because runs rewrite
+the tracked results inside them.
 
 Typical use::
 
@@ -118,6 +120,22 @@ def git_is_dirty(repo_root: str | Path) -> bool | None:
     return None if out is None else bool(out)
 
 
+# Tracked trees the runs rewrite; an uncommitted change there is a result, not a code change.
+CODE_DIFF_EXCLUDED_TREES: tuple[str, ...] = ("outputs", "llm_efe_picbreeder/outputs")
+
+
+def code_diff_sha256(repo_root: str | Path) -> str | None:
+    """SHA-256 of ``git diff HEAD`` over tracked code (output trees excluded); ``None`` when clean.
+
+    Returns ``"unknown"`` if git is unavailable.
+    """
+    excludes = [f":(exclude){t}" for t in CODE_DIFF_EXCLUDED_TREES]
+    out = _git(repo_root, "diff", "HEAD", "--no-color", "--", ".", *excludes)
+    if out is None:
+        return "unknown"
+    return hashlib.sha256(out.encode("utf-8")).hexdigest() if out else None
+
+
 def build_provenance(
     config: Any,
     *,
@@ -135,12 +153,15 @@ def build_provenance(
             ``include_commit`` is False.
         upstream: Identities of artifacts the run consumes (for example ``{"suite_a_ckpt": sha}``).
             A change upstream makes the record stale.
-        include_commit: Hash the git commit. With True, results from another commit are stale,
-            which is what a single-commit set of tables requires.
+        include_commit: Hash the git commit and any uncommitted code change. With True, results from
+            another commit, or from the same commit with different uncommitted code, are stale, which
+            is what a single-commit set of tables requires. A clean checkout hashes exactly as before.
         commit: Override the commit (tests, or a commit recorded elsewhere).
     """
+    commit_given = commit is not None
     if commit is None:
         commit = git_commit(repo_root) if repo_root is not None else "unknown"
+    code_diff = code_diff_sha256(repo_root) if (repo_root is not None and not commit_given) else None
     cfg_json = _to_jsonable(config)
     up_json = _to_jsonable(upstream or {})
     body = {
@@ -149,12 +170,16 @@ def build_provenance(
         "upstream": up_json,
         "git_commit": commit if include_commit else None,
     }
+    # Added only when code is dirty, so records from clean checkouts keep their existing hashes.
+    if include_commit and code_diff is not None:
+        body["code_diff_sha256"] = code_diff
     return {
         "schema": PROVENANCE_SCHEMA,
         "sha256": hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest(),
         "git_commit": commit,
         "commit_in_hash": bool(include_commit),
         "git_dirty": git_is_dirty(repo_root) if repo_root is not None else None,
+        "code_diff_sha256": code_diff,
         "config": cfg_json,
         "upstream": up_json,
     }
@@ -181,6 +206,8 @@ def provenance_status(stored: dict[str, Any] | None, current: dict[str, Any]) ->
         return STATUS_CURRENT, "provenance match"
     diffs = _diff_keys(stored.get("config"), current.get("config"))
     diffs += [f"upstream.{k}" for k in _diff_keys(stored.get("upstream"), current.get("upstream"))]
+    if current.get("commit_in_hash") and stored.get("code_diff_sha256") != current.get("code_diff_sha256"):
+        diffs.append("uncommitted code changes")
     if current.get("commit_in_hash") and stored.get("git_commit") != current.get("git_commit"):
         diffs.append(f"git_commit({str(stored.get('git_commit'))[:8]}->{str(current.get('git_commit'))[:8]})")
     if stored.get("schema") != current.get("schema"):

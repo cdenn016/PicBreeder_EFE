@@ -58,7 +58,7 @@ from llm_efe_picbreeder.engine.branching_archive import (
     get_parent_ids,
 )
 from llm_efe_picbreeder.observer.rff_blr_batch import WhitenedBatchRffBlrObserver
-from llm_efe_picbreeder.teacher.concept_curator import CuratedConceptBank
+from llm_efe_picbreeder.teacher.concept_curator import CuratedConceptBank, concept_consistent_margin
 from llm_efe_picbreeder.teacher.discrete_eot import (
     MultiWrapperDiscreteEoT,
     NaturalnessConfig,
@@ -358,7 +358,8 @@ class FrozenTeacherEoTAdapter:
             s_pos=s_pos,
             s_neg=s_neg,
             u_broad_views=cal["u_broad"],
-            margin_views=cal["margin"],
+            # Concept-consistent across views (audit L5; as Paper 1's VC-10 fix).
+            margin_views=concept_consistent_margin(cal["margin"], s_pos, best_idx),
             u_detail_views=u_detail_views,
             best_concept_idx=best_idx,
             concept_labels=self.concept_labels,
