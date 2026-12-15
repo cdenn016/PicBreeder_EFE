@@ -1097,6 +1097,9 @@ H5_DESCRIPTIVE_ARMS: tuple[str, ...] = ("ufr_efe_graft_sgd",)
 H5_COMPARATORS: tuple[str, ...] = ("continual_lora_qv", "continual_olora_qv", "loreft_r4", "loreft_r1", "dense_mlp_1216")
 H5_ACC_REFS: tuple[str, ...] = ("loreft_r4", "loreft_r1", "continual_olora_qv")
 H5_KILL_DOMINATORS: tuple[str, ...] = ("loreft_r4", "loreft_r1", "continual_olora_qv")
+# Dominators whose stage 2 sweep points are used. ``loreft_r1`` is not in the B2 sweep baselines of either script,
+# so it is always compared at its trained point (audit P3-8); adding it here requires sweeping it too.
+H5_SWEPT_DOMINATORS: tuple[str, ...] = ("loreft_r4", "continual_olora_qv")
 H5_THRESHOLDS: dict[str, float] = {
     "go_acc_ratio": 0.90,
     "kill_acc_ratio": 0.80,
@@ -1114,6 +1117,17 @@ def _arm_cols(arms: Mapping[str, Sequence[Mapping[str, Any]]], arm: str) -> dict
     return {f: [float(s[f]) for s in arms[arm]] for f in H5_FIELDS}
 
 
+def _point_dominates(pt: Mapping[str, Any], *, lift: float, bwt: float, kl: float) -> bool | None:
+    """Whether one achieved sweep point dominates (lift, BWT, KL) jointly; ``None`` when a coordinate is not finite."""
+    try:
+        p_lift, p_bwt, p_kl = float(pt["lift"]), -float(pt["neg_bwt_top1"]), float(pt["collateral_kl"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (p_lift, p_bwt, p_kl)):
+        return None
+    return bool(p_lift >= lift and p_bwt >= bwt and p_kl <= kl)
+
+
 def _matched_dominance(
     sp: Mapping[str, list[float]],
     cmp: Mapping[str, list[float]],
@@ -1121,30 +1135,46 @@ def _matched_dominance(
     sp_lifts: Sequence[float],
     cmp_points_by_seed: Sequence[Sequence[Mapping[str, Any]]] | None,
 ) -> dict[str, Any]:
-    """Seeds where the comparator matches or beats Sparse-DAG on both BWT and WikiText KL.
+    r"""Seeds where the comparator matches or beats Sparse-DAG on BWT and WikiText KL.
 
-    With Pareto sweep points (keys ``lift``, ``neg_bwt_top1``, ``collateral_kl``) the comparator's values are
-    read at Sparse-DAG's trained current-task lift; a seed outside the swept range falls back to the
-    trained point and is counted in ``n_trained_point_fallback``.
+    With sweep points (keys ``lift``, ``neg_bwt_top1``, ``collateral_kl``), seed $i$ is dominated when ONE achieved
+    operating point $p$ of the comparator satisfies all three conditions at once,
+    $\ell_p \ge \ell_{\mathrm{sp},i}$, $\mathrm{BWT}_p \ge \mathrm{BWT}_{\mathrm{sp},i}$ and
+    $\mathrm{KL}_p \le \mathrm{KL}_{\mathrm{sp},i}$. Interpolating BWT and KL on two separate one-dimensional
+    frontiers could pair coordinates from different runs into a point no run achieves (audit P3-8). A seed with no
+    finite sweep point falls back to the trained point and is counted in ``n_trained_point_fallback``.
+
+    Without sweep points (``mode == "trained_point"``) the comparator's trained point is tested on BWT and KL only;
+    its current-task lift is not matched to Sparse-DAG's.
     """
     n = len(sp["bwt_top1_incl_t0"])
     dom: list[bool] = []
+    dominating: list[list[dict[str, Any]]] = []
     fallback = 0
     for i in range(n):
-        c_bwt, c_kl = cmp["bwt_top1_incl_t0"][i], cmp["wiki_kl_t6"][i]
+        s_bwt, s_kl = sp["bwt_top1_incl_t0"][i], sp["wiki_kl_t6"][i]
         if cmp_points_by_seed is not None:
-            pts = cmp_points_by_seed[i]
-            nb = interpolate_at_lift(pts, float(sp_lifts[i]), metric="neg_bwt_top1")
-            kl = interpolate_at_lift(pts, float(sp_lifts[i]), metric="collateral_kl")
-            if math.isfinite(nb) and math.isfinite(kl):
-                c_bwt, c_kl = -float(nb), float(kl)
-            else:
-                fallback += 1
-        dom.append(bool(c_bwt >= sp["bwt_top1_incl_t0"][i] and c_kl <= sp["wiki_kl_t6"][i]))
+            verdicts = [(pt, _point_dominates(pt, lift=float(sp_lifts[i]), bwt=s_bwt, kl=s_kl)) for pt in cmp_points_by_seed[i]]
+            finite = [(pt, v) for pt, v in verdicts if v is not None]
+            if finite:
+                hits = [pt for pt, v in finite if v]
+                dom.append(bool(hits))
+                dominating.append([{k: pt.get(k) for k in ("knob", "value", "lift", "neg_bwt_top1", "collateral_kl")} for pt in hits])
+                continue
+            fallback += 1
+        c_bwt, c_kl = cmp["bwt_top1_incl_t0"][i], cmp["wiki_kl_t6"][i]
+        dom.append(bool(c_bwt >= s_bwt and c_kl <= s_kl))
+        dominating.append([])
     return {
         "dominated_seeds": dom,
         "n_dominated": int(sum(dom)),
         "mode": "matched_current_task_lift" if cmp_points_by_seed is not None else "trained_point",
+        "method": (
+            "joint dominance at one achieved sweep point with lift >= the Sparse-DAG trained lift"
+            if cmp_points_by_seed is not None
+            else "trained-point comparison on BWT and T6 WikiText KL (lift not matched)"
+        ),
+        "dominating_points": dominating if cmp_points_by_seed is not None else None,
         "n_trained_point_fallback": int(fallback if cmp_points_by_seed is not None else n),
     }
 
@@ -1211,7 +1241,10 @@ def score_p3_h5(
     sp_lifts = sp["cur_lift_t1_t6"]
     dominance = {
         c: _matched_dominance(
-            sp, cols[c], sp_lifts=sp_lifts, cmp_points_by_seed=(pareto_points_by_arm or {}).get(c)
+            sp,
+            cols[c],
+            sp_lifts=sp_lifts,
+            cmp_points_by_seed=((pareto_points_by_arm or {}).get(c) if c in H5_SWEPT_DOMINATORS else None),
         )
         for c in H5_KILL_DOMINATORS
         if c in cols
@@ -1265,7 +1298,9 @@ def score_p3_h5(
             "integrity": "zero drop at every step T1..T6 (tolerance 1e-6)",
             "acc_kill": "ratio of seed means (the registered kill gives no seed count)",
             "ppl_kill": "mean over seeds of the per-seed max PPL ratio over T1..T6 (no seed count registered)",
-            "matched_accuracy": "dominance kill uses the stage 2 sweep at the Sparse-DAG trained lift when sweep points exist, else the trained point",
+            "matched_accuracy": "dominance kill: for swept dominators (H5_SWEPT_DOMINATORS) with sweep points, one achieved point must "
+            "reach at least the Sparse-DAG trained lift and match or beat its BWT and T6 WikiText KL jointly; every other "
+            "dominator (loreft_r1, or no sweep) is a trained-point comparison",
         },
         "protocol_version": PROTOCOL_VERSION,
     }
@@ -1338,6 +1373,85 @@ def score_h5_from_payloads(
     pts = pareto_points_per_seed(pareto_by_arm, seeds) if seeds is not None else None
     return score_p3_h5(
         arms_per_seed, me_ppl_max_per_seed=me_ppl_max_per_seed, b2_dormancy_cell=cells.pop(), pareto_points_by_arm=pts
+    )
+
+
+# ---------------------------------------------------------------------------
+# 12b. Random sparse-mask T0 distillation data (audit P3-15)
+# ---------------------------------------------------------------------------
+
+T0_DISTILL_TOKENS_PER_SKILL = 192
+T0_DISTILL_OFF_TOKENS = 512
+
+
+def stratified_t0_distill_coords(
+    u_on: torch.Tensor,
+    mask_on: torch.Tensor,
+    skill_on: torch.Tensor | Sequence[int],
+    u_off: torch.Tensor,
+    mask_off: torch.Tensor,
+    *,
+    seed: int,
+    num_skills: int,
+    tokens_per_skill: int = T0_DISTILL_TOKENS_PER_SKILL,
+    off_tokens: int = T0_DISTILL_OFF_TOKENS,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Distillation inputs for the random sparse-mask control: an equal token slice per skill plus an ``off_dorm`` slice.
+
+    ``u_on`` (B_on, S_on, R) and ``mask_on`` (B_on, S_on) are the on-topic T0 rows and their content masks,
+    ``skill_on`` (B_on,) the skill index of each row; ``u_off`` (B_off, S_off, R) and ``mask_off`` the
+    off-topic dormancy rows. A prefix of the concatenated skill-major tokens covered only the first skills
+    (Gemma-2) or crowded out every off-topic token (Gemma-3), so each skill and the off-topic pool get their
+    own budget, drawn with a ``seed``-dependent permutation. Both scripts call this one rule. A stratum with
+    fewer tokens than its budget contributes all of them; the counts are returned for logging.
+
+    Returns ``(u_distill, info)``: ``u_distill`` has shape (N, R) with
+    N = sum over skills of min(available, tokens_per_skill) + min(available_off, off_tokens).
+    """
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    skills_row = torch.as_tensor(skill_on, dtype=torch.long).reshape(-1)
+    if skills_row.numel() != int(u_on.shape[0]):
+        raise ValueError(f"skill_on has {skills_row.numel()} entries for {int(u_on.shape[0])} on-topic rows")
+    m_on = mask_on.bool()
+    tok_on = u_on[m_on]  # (T_on, R)
+    tok_skill = skills_row.unsqueeze(1).expand_as(m_on)[m_on]  # (T_on,)
+    parts: list[torch.Tensor] = []
+    per_skill: dict[str, int] = {}
+    per_skill_available: dict[str, int] = {}
+    for k in range(int(num_skills)):
+        pool = tok_on[tok_skill == k]
+        take = min(int(pool.shape[0]), int(tokens_per_skill))
+        per_skill_available[str(k)] = int(pool.shape[0])
+        per_skill[str(k)] = int(take)
+        if take > 0:
+            parts.append(pool[torch.randperm(int(pool.shape[0]), generator=gen)[:take]])
+    tok_off = u_off[mask_off.bool()]  # (T_off, R)
+    take_off = min(int(tok_off.shape[0]), int(off_tokens))
+    if take_off > 0:
+        parts.append(tok_off[torch.randperm(int(tok_off.shape[0]), generator=gen)[:take_off]])
+    if not parts:
+        raise ValueError("no content tokens available for the T0 distillation data")
+    u_distill = torch.cat(parts, dim=0)
+    info = {
+        "rule": "stratified_per_skill_plus_off_dorm",
+        "seed": int(seed),
+        "tokens_per_skill_budget": int(tokens_per_skill),
+        "off_tokens_budget": int(off_tokens),
+        "per_skill_tokens": per_skill,
+        "per_skill_available": per_skill_available,
+        "off_dorm_tokens": int(take_off),
+        "off_dorm_available": int(tok_off.shape[0]),
+        "n_tokens": int(u_distill.shape[0]),
+    }
+    return u_distill, info
+
+
+def distill_info_log_line(info: Mapping[str, Any]) -> str:
+    """One log line with the per-skill and off-topic token counts of ``stratified_t0_distill_coords``."""
+    sk = ", ".join(f"S{int(k) + 1}={v}/{info['per_skill_available'][k]}" for k, v in info["per_skill_tokens"].items())
+    return (
+        f"RandSparse T0 distill data (seed {info['seed']}): {info['n_tokens']} tokens | per skill used/available: {sk} | "
+        f"off_dorm {info['off_dorm_tokens']}/{info['off_dorm_available']}"
     )
 
 

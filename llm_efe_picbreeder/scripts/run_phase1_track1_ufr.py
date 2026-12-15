@@ -83,7 +83,7 @@ from llm_efe_picbreeder.diagnostics.stage2_controls import (
     render_matched_adaptation_markdown,
     summarize_port_parity,
 )
-from llm_efe_picbreeder.diagnostics.h4_gates import combine_h4_verdicts, score_h4_gates
+from llm_efe_picbreeder.diagnostics.h4_gates import combine_h4_verdicts, required_wins, score_h4_gates
 from llm_efe_picbreeder.substrates.track1_circuit.algo_symbol_circuit import (
     AlgoSymmetryPermutations,
     build_algo_symbol_dataset,
@@ -812,7 +812,7 @@ def run_benchmark_for_dataset(
 
     # Strict Go/No-Go gate evaluation for this teacher (00_ §5.2–5.3)
     n_seeds = len(seeds)
-    win_thresh = max(1, n_seeds - 1) if n_seeds >= 4 else n_seeds  # 4/5 at n=5
+    win_thresh = required_wins(n_seeds)  # ceil(0.8 n): 4 of 5, 8 of 10, as the registered H4 gates
     gate_lossless = bool(max(all_max_diffs) <= float(audit_cfg.get("layerize_atol", 1e-5)))
     sgd_r2_m, sgd_r2_sd = _sample_mean_sd(all_sgd_r2s)
     sgd_psnr_m, sgd_psnr_sd = _sample_mean_sd(all_sgd_psnrs)

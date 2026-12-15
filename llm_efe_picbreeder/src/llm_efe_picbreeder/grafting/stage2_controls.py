@@ -152,16 +152,20 @@ def _finite_points(points: Iterable[Mapping[str, Any]], metric: str, lift_key: s
 def pareto_frontier(
     points: Iterable[Mapping[str, Any]], *, metric: str, lift_key: str = "lift"
 ) -> list[tuple[float, float]]:
-    r"""Lower-left frontier of (lift, metric): points not dominated by one with $\ge$ lift and $\le$ metric.
+    r"""Swept points on the monotone lower envelope $m^*(t) = \min_{\ell \ge t} m(\ell)$ of (lift, metric).
 
-    Returned sorted by increasing lift; along it the metric is non-decreasing. Duplicate lifts keep the
-    smallest metric.
+    A swept point $(\ell, m)$ is kept when $m = m^*(\ell)$, i.e. no higher-lift point has a strictly smaller
+    metric. Equal-metric points at lower lift are kept, so a flat or all-zero sweep keeps its full lift range
+    instead of collapsing to its top point. Returned sorted by increasing lift; along it the metric is
+    non-decreasing. Duplicate lifts keep the smallest metric.
     """
     pts = sorted(_finite_points(points, metric, lift_key), key=lambda t: (-t[0], t[1]))
     front: list[tuple[float, float]] = []
     best_metric = math.inf
-    for lf, mf in pts:  # descending lift: keep a point only if its metric beats every higher-lift point
-        if mf < best_metric:
+    for lf, mf in pts:  # descending lift: keep a point unless a higher-lift point has a strictly smaller metric
+        if front and lf == front[-1][0]:
+            continue  # same lift, larger or equal metric: the sort already kept the smallest
+        if mf <= best_metric:
             front.append((lf, mf))
             best_metric = mf
     return sorted(front)

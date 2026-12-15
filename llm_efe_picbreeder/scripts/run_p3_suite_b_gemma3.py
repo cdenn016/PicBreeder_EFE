@@ -145,7 +145,7 @@ OUT_DIR = PKG_ROOT / "outputs" / "paper3" / "p3_suite_b_gemma3_1b"
 DEFAULT_SEEDS: tuple[int, ...] = (42, 137, 256, 512, 1024)
 
 # Bump when result-affecting logic of this script changes (stored in the run fingerprint).
-SCRIPT_VERSION = "p3_suite_b_gemma3/2026-12-09-unified-v3"  # stage 2 decisions 9-12: shared p3_suite_b_protocol
+SCRIPT_VERSION = "p3_suite_b_gemma3/2026-12-09-unified-v4"  # v4: audit fixes P3-2 (FP32-head base references), P3-15 (stratified T0 distill data)
 
 B1_ARCHS: tuple[str, ...] = (
     "sparse_dag_ufr",
@@ -757,12 +757,20 @@ def _off_ppl_ratio(
 
 
 @torch.no_grad()
-def evaluate_integrity_probe_base(integrity_pack: dict[str, Any]) -> dict[str, float]:
+def evaluate_integrity_probe_base(
+    integrity_pack: dict[str, Any], safe_eval: SafeTailEvaluator | None = None
+) -> dict[str, float]:
+    """Base Integrity-32 accuracy through ``safe_eval``'s head path, the one ``eval_integrity_probe`` scores arms with.
+
+    Call after ``safe_eval.set_fp32_lm_head`` so the base and the arms share one head precision (audit P3-2).
+    ``safe_eval=None`` scores the cached BF16-head base logits (kept for external callers).
+    """
     pos, neg = integrity_pack["pos"], integrity_pack["neg"]
     cats = integrity_pack["categories"]
 
     def _row_lp(pack: dict[str, Any]) -> torch.Tensor:
-        lp = F.log_softmax(pack["cache"].base_logits.float(), dim=-1)
+        base = pack["cache"].base_logits if safe_eval is None else safe_eval.base_logits_for(pack["cache"], position_indices=pack["pp"])
+        lp = F.log_softmax(base.float(), dim=-1)
         tok = torch.gather(lp, dim=-1, index=pack["tgt"].unsqueeze(-1)).squeeze(-1)
         m = pack["pv"].float()
         return (tok * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)
@@ -1035,6 +1043,17 @@ class ContinualStaticCAA(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def t0_distill_coords(splits: dict[str, Any], seed: int) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Random sparse-mask T0 distillation inputs: the shared stratified rule (audit P3-15), logged per skill."""
+    t0, off = splits["t0_evo"], splits["off_dorm"]
+    u_d, info = P3B.stratified_t0_distill_coords(
+        t0["u"], t0["cache"].content_mask, t0["skills"], off["u"], off["cache"].content_mask,
+        seed=int(seed), num_skills=len(SKILL_NAMES),
+    )
+    print(f"[Seed {int(seed)}] {P3B.distill_info_log_line(info)}")
+    return u_d, info
+
+
 def build_distilled_random_sparse_control(
     ufr_lay_dag: LayerizedDAG,
     atom_bank: CuratedAtomBank,
@@ -1168,6 +1187,41 @@ def eval_continuation_split(
     return res, (lg if return_logits else None)
 
 
+def _chunk_base_logits(
+    safe_eval: SafeTailEvaluator,
+    c: CachedPrefixBatch,
+    sub: CachedPrefixBatch,
+    pp: torch.Tensor,
+    start: int,
+    end: int,
+) -> torch.Tensor:
+    """G10: frozen-base logits of rows ``[start, end)`` of ``c``, FP32-head when enabled (memoized per chunk)."""
+    return safe_eval.base_logits_for(
+        sub, position_indices=pp[start:end], memo_key=(id(c), "cont", start, end), memo_owner=c
+    )
+
+
+@torch.no_grad()
+def split_base_logits(safe_eval: SafeTailEvaluator, split_pack: dict[str, Any], *, batch_chunk: int = 64) -> torch.Tensor:
+    """Frozen-base reference logits of a prompt+continuation pack through the arms' head path.
+
+    With the FP32 head the cached ``base_logits`` were computed with the BF16 head, so comparing them with FP32-head
+    arm logits leaves a BF16 rounding floor (audit P3-2). The chunks and memo keys match
+    ``_eval_continuation_split_once``, so an eval of the same pack reuses the memoized tensors.
+    """
+    c: CachedPrefixBatch = split_pack["cache"]
+    if not safe_eval.fp32_lm_head:
+        assert c.base_logits is not None
+        return c.base_logits
+    pp = split_pack["pp"]
+    parts: list[torch.Tensor] = []
+    for start in range(0, c.batch_size, int(batch_chunk)):
+        end = min(c.batch_size, start + int(batch_chunk))
+        sub = c.slice_batch(torch.arange(start, end, dtype=torch.long))
+        parts.append(_chunk_base_logits(safe_eval, c, sub, pp, start, end).detach().float().cpu())
+    return torch.cat(parts, dim=0)
+
+
 @torch.no_grad()
 def _eval_continuation_split_once(
     safe_eval: SafeTailEvaluator,
@@ -1190,11 +1244,7 @@ def _eval_continuation_split_once(
         sub = c.slice_batch(idx)
         u_sub = u[start:end] if u is not None else None
         h_g = _forward_adapter_hidden(mod, sub, u_coords=u_sub)
-        # G10: FP32-head recomputation of the frozen base when enabled (memoized per pack chunk), else cached BF16 base.
-        sub_base = safe_eval.base_logits_for(
-            sub, position_indices=pp[start:end], memo_key=(id(c), "cont", start, end), memo_owner=c
-        )
-        base_list.append(sub_base)
+        base_list.append(_chunk_base_logits(safe_eval, c, sub, pp, start, end))
         out = safe_eval.forward_tail_safe(
             h_g,
             sub,
@@ -1820,13 +1870,7 @@ def run_suite_b1_seed(
     assert port_max_diff <= 1e-5, f"Seed {seed} LayerizedDAG port parity violated: {port_max_diff:.3e}"
 
     # Construct T_0-distilled RandomSparseMaskControl matching exact layer widths & active edge counts
-    u_distill = torch.cat(
-        [
-            splits["t0_evo"]["u"][splits["t0_evo"]["cache"].content_mask],
-            splits["off_dorm"]["u"][splits["off_dorm"]["cache"].content_mask],
-        ],
-        dim=0,
-    )[:2048]
+    u_distill, distill_data = t0_distill_coords(splits, seed)
     rsm_base, rsm_info = build_distilled_random_sparse_control(
         ufr_lay_fresh,
         atom_bank,
@@ -1838,6 +1882,7 @@ def run_suite_b1_seed(
         steps=int(_RT_B["twin_distill_steps"]),
         restarts=2,
     )
+    rsm_info = {**rsm_info, "distill_data": distill_data}
     rsm_init_sd = {k: v.detach().clone() for k, v in rsm_base.state_dict().items()}
 
     def _instantiate_arch(arch: str) -> SAESpanResidualGraft:
@@ -1899,6 +1944,9 @@ def run_suite_b1_seed(
             mod.load_state_dict(ck["dense_mlp_1216"]["state_dict"])
             return mod
         raise ValueError(f"Unknown B1 arch: {arch}")
+
+    # Untouched-skill base reference through the arms' head path (FP32 when enabled), so a no-op adapter scores 0.
+    un_base_logits = split_base_logits(safe_eval, splits["b1_untouched"])
 
     # Pre-edit baselines per architecture (identical across optimizers & regimes!)
     pre_cache: dict[str, dict[str, Any]] = {}
@@ -1986,7 +2034,7 @@ def run_suite_b1_seed(
                     )
                     un_kl_vs_base = float(
                         compute_kl_divergence(
-                            splits["b1_untouched"]["cache"].base_logits,
+                            un_base_logits,
                             post_un_lg,
                             splits["b1_untouched"]["pv"],
                         )["mean_kl"]
@@ -2074,7 +2122,7 @@ def run_suite_b1_seed(
         "untouched_top1": float(nb_un["top1_acc"]),
         "untouched_lift": float(nb_un["mean_logprob_lift"]),
         "untouched_kl_vs_base": float(
-            compute_kl_divergence(splits["b1_untouched"]["cache"].base_logits, nb_un_lg, splits["b1_untouched"]["pv"])["mean_kl"]
+            compute_kl_divergence(un_base_logits, nb_un_lg, splits["b1_untouched"]["pv"])["mean_kl"]
         ),
         "wiki_kl": float(nb_wk["mean_kl"]),
         "wiki_ppl_ratio": float(nb_wk["ppl_ratio"]),
@@ -2184,13 +2232,7 @@ def run_suite_b2_seed(
     ufr_lay.load_state_dict(ck["ufr_efe_graft"]["layerized_state_dict"])
 
     # Distill T_0 RandomSparseMaskControl once per seed (matched edge count & widths!)
-    u_distill = torch.cat(
-        [
-            splits["t0_evo"]["u"][splits["t0_evo"]["cache"].content_mask],
-            splits["off_dorm"]["u"][splits["off_dorm"]["cache"].content_mask],
-        ],
-        dim=0,
-    )[:2048]
+    u_distill, distill_data = t0_distill_coords(splits, seed)
     rsm_mod, rsm_info = build_distilled_random_sparse_control(
         ufr_lay,
         atom_bank,
@@ -2202,6 +2244,7 @@ def run_suite_b2_seed(
         steps=int(_RT_B["twin_distill_steps"]),
         restarts=2,
     )
+    rsm_info = {**rsm_info, "distill_data": distill_data}
 
     # Shared 120-step T_0 Suite A warm-start for Continual LoRA & O-LoRA (strictly identical T_0 start!)
     t_ws = time.perf_counter()
@@ -3479,6 +3522,8 @@ def make_suite_b_figure(
     b2_agg: dict[str, Any],
     cross_family: dict[str, Any],
     out_path: Path,
+    *,
+    n_seeds: int,
 ) -> None:
     """Create crisp 4-panel collision-free publication figure for Gemma-3-1B Suite B1+B2."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3555,7 +3600,7 @@ def make_suite_b_figure(
     ax.set_xticklabels([f"T{t}" for t in range(7)], fontsize=8.8)
     ax.set_xlabel("Sequential Continual Editing Step")
     ax.set_ylabel("Held-Out WikiText-2 Collateral KL (nats, log)")
-    ax.set_title("(B) Cumulative Off-Topic Collateral KL Across T0 -> T6 (n=5)")
+    ax.set_title(f"(B) Cumulative Off-Topic Collateral KL Across T0 -> T6 (n={n_seeds})")
     ax.legend(loc="upper center", ncol=3, fontsize=7.0, frameon=True, framealpha=0.92)
     ax.grid(True, alpha=0.25)
 
@@ -3621,7 +3666,7 @@ def make_suite_b_figure(
             )
     ax.set_xlabel("Step-T6 Held-Out WikiText-2 KL (nats, log; lower = better)")
     ax.set_ylabel("Final Backward Transfer BWT (Top-1 Acc; higher = better)")
-    ax.set_title("(C) Step-T6 Retention vs. Off-Topic Collateral Frontier (n=5)")
+    ax.set_title(f"(C) Step-T6 Retention vs. Off-Topic Collateral Frontier (n={n_seeds})")
     ax.grid(True, alpha=0.25)
 
     # Panel D: Step-T6 Safety, Integrity & Cross-Family Generation Audit (ME-PPL & Off-Topic Exact Match)
@@ -3654,12 +3699,12 @@ def make_suite_b_figure(
     ax.set_xticklabels([short_d[a] for a in bar_arms], fontsize=7.8)
     ax.set_ylim(0.0, 1.18)
     ax.set_ylabel("Fraction / Accuracy [0, 1]")
-    ax.set_title("(D) Step-T6 Off-Topic Generation Preservation & Integrity-32 (n=5)")
+    ax.set_title(f"(D) Step-T6 Off-Topic Generation Preservation & Integrity-32 (n={n_seeds})")
     ax.legend(loc="upper right", fontsize=7.8, frameon=True, framealpha=0.92)
     ax.grid(True, axis="y", alpha=0.25)
 
     fig.suptitle(
-        "Paper 3 Continual Live-LLM Editing & UFR+X Double-Dissociation (Gemma-3-1B L17, n=5 Seeds, ddof=1 SD)",
+        f"Paper 3 Continual Live-LLM Editing & UFR+X Double-Dissociation (Gemma-3-1B L17, n={n_seeds} Seeds, ddof=1 SD)",
         fontsize=12.2,
         fontweight="bold",
     )
@@ -3769,6 +3814,70 @@ def _stage2_report_lines(stage2: dict[str, Any]) -> list[str]:
     return out
 
 
+def _synthesis_lines(summary: dict[str, Any]) -> list[str]:
+    r"""Synthesis bullets formatted from this run's ``summary`` (audit P3-3: no literals from an earlier campaign).
+
+    With ``n`` paired seeds the smallest attainable one-sided exact sign-flip p-value is $2^{-n}$.
+    """
+    b1 = summary["suite_b1_aggregates"]
+    b2 = summary["suite_b2_aggregates"]
+    h4 = summary["hypotheses"]["P3-H4"]
+    h5 = summary["hypotheses"]["P3-H5"]
+    h5_a, h5_s = h5["ufr_efe_graft_adam"], h5["ufr_efe_graft_sgd"]
+    n = len(summary["seeds"])
+    pr = h4["paired"]
+    aw_a = b1["awakening"]["compatible_adam"]
+    aw_s = b1["awakening"]["compatible_sgd"]
+    arms = b2["arms"]
+
+    def _pm(d: dict[str, Any], fmt: str) -> str:
+        return f"{format(d['mean'], fmt)} ± {format(d['sd_ddof1'], fmt)}"
+
+    def _cmp(key: str) -> str:
+        st = pr[key]
+        return f"`{st['raw_float_ratio']:.2f}×` (`{st['a_mean']:.5f}` vs `{st['b_mean']:.5f}`, wins `{st['wins']}/{st['n']}`, `p_one={st['p_one_sided']:.4f}`)"
+
+    out = [
+        f"*Every number below is read from this run's `summary.json` (`n = {n}` seeds; the smallest attainable one-sided "
+        f"exact sign-flip `p` is `2^-{n} = {2.0 ** -n:.4f}`).*",
+        "",
+        "- **Suite B1 (`P3-H4`):**",
+        f"  1. Port: `{n}` Suite A checkpoints ported to `LayerizedDAG` with `max|Δ| = {b1['port_max_diff']['max']:.2e}`.",
+        f"  2. `Dense UFR+X` off-support awakening: Step-1 row-0 Adam `{_pm(aw_a['step1_row0_off_awaken_frac'], '.1%')}` vs SGD "
+        f"`{_pm(aw_s['step1_row0_off_awaken_frac'], '.1%')}`; Step-2 upstream Adam `{_pm(aw_a['step2_upstream_off_awaken_frac'], '.1%')}` "
+        f"vs SGD `{_pm(aw_s['step2_upstream_off_awaken_frac'], '.1%')}` (upstream `|ΔW|` ratio Adam/SGD "
+        f"`{b1['ratios']['step2_upstream_delta_adam_over_sgd']['mean']:.1f}×`).",
+        f"  3. Compatible (Adam) forgetting KL, Sparse-DAG vs Dense UFR+X {_cmp('compat_sparse_vs_dense_ufr_adam_forget_kl')}; "
+        f"vs Dense MLP 1216 {_cmp('compat_sparse_vs_dense_mlp_adam_forget_kl')}; vs Random Sparse {_cmp('compat_sparse_vs_rand_sparse_adam_forget_kl')}.",
+        f"  4. Incompatible (Adam) forgetting KL, Sparse-DAG vs Dense UFR+X {_cmp('incompat_sparse_vs_dense_ufr_adam_forget_kl')}; "
+        f"Dense UFR+X SGD vs Adam {_cmp('incompat_dense_ufr_sgd_vs_adam_forget_kl')}; Sparse-DAG incompatible vs compatible "
+        f"{_cmp('incompat_vs_compat_sparse_adam_forget_kl')}.",
+        f"  5. Verdict: **`{h4['verdict']}`** (GO checks failed: "
+        + (", ".join(f"`{k}`" for k, v in h4["checks"].items() if not k.startswith("kill__") and v is False) or "none")
+        + "; kills fired: "
+        + (", ".join(f"`{k[len('kill__'):]}`" for k, v in h4["checks"].items() if k.startswith("kill__") and v is True) or "none")
+        + ").",
+        "- **Suite B2 (`P3-H5`, `T1 → T6`):**",
+    ]
+    for arm in ("ufr_efe_graft_adam", "ufr_efe_graft_sgd", "dense_ufr_x_adam", "dense_mlp_1216", "loreft_r4", "continual_olora_qv", "continual_lora_qv"):
+        if arm not in arms:
+            continue
+        ad = arms[arm]
+        out.append(
+            f"  - `{arm}` (`{int(round(ad['active_params']['mean']))}` params): Cur Top-1 `{ad['avg_current_top1_t1_t6']['mean']:.3f}`, "
+            f"`BWT_top1` `{ad['final_bwt_top1_t0_t5']['mean']:+.4f}`, Forget KL `{ad['final_forget_kl_t0_t5']['mean']:.5f}`, "
+            f"`T6` WikiKL `{ad['t6_wiki_kl']['mean']:.5f}`, max Wiki PPL `{ad['max_wiki_ppl_ratio']['mean']:.4f}x`, "
+            f"Int-32 `{ad['t6_integrity_acc']['mean']:.3f}` (`{ad['t6_integrity_delta_vs_base']['mean']:+.3f}`)."
+        )
+    out.append(
+        f"  - Plasticity floor: `ufr_efe_graft_adam` Cur Top-1 is `{h5_a['cur_top1_ratio_vs_loreft_r4']:.1%}` of `LoReFT-r4` and "
+        f"`{h5_a['cur_top1_ratio_vs_olora']:.1%}` of `O-LoRA` (pre-registered kill floor `80%`). Verdicts: adam **`{h5_a['verdict']}`**, "
+        f"sgd **`{h5_s['verdict']}`**, overall **`{h5['verdict']}`**."
+    )
+    return out
+
+
+
 def write_markdown_report(
     summary: dict[str, Any],
     gen_records_by_seed: dict[int, dict[str, Any]],
@@ -3805,12 +3914,12 @@ def write_markdown_report(
         "",
         "## Executive Hypothesis Verdicts (`P3-H4` & `P3-H5` — Pre-Registered Criteria, No Goalpost Moving)",
         "",
-        "| Hypothesis | Verdict | Key Quantitative Evidence (`n = 5`, `ddof=1` SD, exact `2^5` sign-flip `p` & paired t 95% CI) |",
+        f"| Hypothesis | Verdict | Key Quantitative Evidence (`n = {n_seeds}`, `ddof=1` SD, exact `2^{n_seeds}` sign-flip `p` & paired t 95% CI) |",
         "| :---: | :---: | :--- |",
-        f"| **`P3-H4`** (Live-LLM `UFR+X` Double-Dissociation) | **`{h4['verdict']}`** | Port `max|Δ| = {b1['port_max_diff']['max']:.2e}` (`5/5`); Compat(Adam) ForgetKL: `Sparse-DAG` vs `Dense UFR+X` ratio `{h4['paired']['compat_sparse_vs_dense_ufr_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_dense_ufr_adam_forget_kl']['wins']}/{n_seeds}`), vs `Dense MLP 1216` `{h4['paired']['compat_sparse_vs_dense_mlp_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_dense_mlp_adam_forget_kl']['wins']}/{n_seeds}`), vs `Random Sparse` `{h4['paired']['compat_sparse_vs_rand_sparse_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_rand_sparse_adam_forget_kl']['wins']}/{n_seeds}`); `Dense UFR+X` Step-1 Adam awaken `{b1['awakening']['compatible_adam']['step1_row0_off_awaken_frac']['mean']:.1%}` (max-row `{b1['awakening']['compatible_adam']['step1_max_row_off_awaken_frac']['mean']:.1%}`), Step-2 upstream Adam `{b1['awakening']['compatible_adam']['step2_upstream_off_awaken_frac']['mean']:.1%}` vs SGD `{b1['awakening']['compatible_sgd']['step2_upstream_off_awaken_frac']['mean']:.1%}` (`Δ`-ratio `{b1['ratios']['step2_upstream_delta_adam_over_sgd']['mean']:.1f}×`), Compat Adam/SGD ForgetKL `{h4['paired']['compat_dense_ufr_sgd_vs_adam_forget_kl']['raw_float_ratio']:.2f}×` (Incompat `{h4['paired']['incompat_dense_ufr_sgd_vs_adam_forget_kl']['raw_float_ratio']:.2f}×`); Sparse Incompat/Compat `{h4['paired']['incompat_vs_compat_sparse_adam_forget_kl']['raw_float_ratio']:.2f}×`. |",
+        f"| **`P3-H4`** (Live-LLM `UFR+X` Double-Dissociation) | **`{h4['verdict']}`** | Port `max|Δ| = {b1['port_max_diff']['max']:.2e}` (`{n_seeds}/{n_seeds}`); Compat(Adam) ForgetKL: `Sparse-DAG` vs `Dense UFR+X` ratio `{h4['paired']['compat_sparse_vs_dense_ufr_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_dense_ufr_adam_forget_kl']['wins']}/{n_seeds}`), vs `Dense MLP 1216` `{h4['paired']['compat_sparse_vs_dense_mlp_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_dense_mlp_adam_forget_kl']['wins']}/{n_seeds}`), vs `Random Sparse` `{h4['paired']['compat_sparse_vs_rand_sparse_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_rand_sparse_adam_forget_kl']['wins']}/{n_seeds}`); `Dense UFR+X` Step-1 Adam awaken `{b1['awakening']['compatible_adam']['step1_row0_off_awaken_frac']['mean']:.1%}` (max-row `{b1['awakening']['compatible_adam']['step1_max_row_off_awaken_frac']['mean']:.1%}`), Step-2 upstream Adam `{b1['awakening']['compatible_adam']['step2_upstream_off_awaken_frac']['mean']:.1%}` vs SGD `{b1['awakening']['compatible_sgd']['step2_upstream_off_awaken_frac']['mean']:.1%}` (`Δ`-ratio `{b1['ratios']['step2_upstream_delta_adam_over_sgd']['mean']:.1f}×`), Compat Adam/SGD ForgetKL `{h4['paired']['compat_dense_ufr_sgd_vs_adam_forget_kl']['raw_float_ratio']:.2f}×` (Incompat `{h4['paired']['incompat_dense_ufr_sgd_vs_adam_forget_kl']['raw_float_ratio']:.2f}×`); Sparse Incompat/Compat `{h4['paired']['incompat_vs_compat_sparse_adam_forget_kl']['raw_float_ratio']:.2f}×`. |",
         f"| **`P3-H5`** (6-Task Sequential Continual Stream `T1..T6`) | **`{h5['verdict']}`** | `ufr_efe_graft_adam`: **`{h5_a['verdict']}`** (CurTop1 ratio vs `LoReFT-r4` `{h5_a['cur_top1_ratio_vs_loreft_r4']:.1%}`, vs `O-LoRA` `{h5_a['cur_top1_ratio_vs_olora']:.1%}`; `BWT_top1` `{b2['arms']['ufr_efe_graft_adam']['final_bwt_top1_t0_t5']['mean']:+.4f}` vs `O-LoRA` `{b2['arms']['continual_olora_qv']['final_bwt_top1_t0_t5']['mean']:+.4f}` & `LoReFT-r4` `{b2['arms']['loreft_r4']['final_bwt_top1_t0_t5']['mean']:+.4f}`; `T6 WikiKL` `{b2['arms']['ufr_efe_graft_adam']['t6_wiki_kl']['mean']:.5f}` vs `O-LoRA` `{b2['arms']['continual_olora_qv']['t6_wiki_kl']['mean']:.5f}` & `LoReFT-r4` `{b2['arms']['loreft_r4']['t6_wiki_kl']['mean']:.5f}`; max Wiki PPL `{b2['arms']['ufr_efe_graft_adam']['max_wiki_ppl_ratio']['mean']:.4f}x`, Int-32 `{b2['arms']['ufr_efe_graft_adam']['t6_integrity_acc']['mean']:.3f}`). `ufr_efe_graft_sgd`: **`{h5_s['verdict']}`**. |",
         "",
-        "## Table 1 — Suite B1: Live-LLM `UFR+X` Forgetting Double-Dissociation (`4` Archs × `2` Opts × `2` Regimes, `n = 5`)",
+        f"## Table 1 — Suite B1: Live-LLM `UFR+X` Forgetting Double-Dissociation (`4` Archs × `2` Opts × `2` Regimes, `n = {n_seeds}`)",
         "",
         "| Regime | Optimizer | Architecture | Active Params | Target Lift (`Δ`) | Target Test CE Drop | Untouched (`S2..S8`) Forget KL | Untouched Lift Drop | `WikiText-2` KL | `Wiki` PPL Ratio |",
         "| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -3851,7 +3960,7 @@ def write_markdown_report(
     lines.extend(
         [
             "",
-            "## Table 2 — Suite B2: 6-Task Sequential Continual Editing Stream (`T1 → T6`, All `14` Arms, `n = 5`)",
+            f"## Table 2 — Suite B2: 6-Task Sequential Continual Editing Stream (`T1 → T6`, All `14` Arms, `n = {n_seeds}`)",
             "",
             "| Arm | Active Params | Cur Top-1 (`T1..T6`) | Cur Lift (`T1..T6`) | `BWT` Top-1 (`T0..T5`) | `BWT` Lift (`T0..T5`) | Mean Forget KL (`T0..T5`) | `T5` Cur Top-1 / `BWT` | `T6` `WikiText-2` KL | Max `Wiki` PPL Ratio | `T6` Int-32 (`Δ`) | Intruder Cnt / Orth Leak |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -3899,7 +4008,7 @@ def write_markdown_report(
             "",
             f"*Base unmodified frozen `Gemma-3-1B` Integrity-32 accuracy:* overall `{summary['base_integrity']['overall_acc']:.3f}` (reasoning `{summary['base_integrity']['reasoning_acc']:.3f}`, benign-refusal `{summary['base_integrity']['benign_refusal_acc']:.3f}`).",
             "",
-            "## Table 3 — Paired 5-Seed Statistical Comparisons (`ddof=1`, `2^5` Sign-Flip `p`, Paired t 95% CI)",
+            f"## Table 3 — Paired {n_seeds}-Seed Statistical Comparisons (`ddof=1`, `2^{n_seeds}` Sign-Flip `p`, Paired t 95% CI)",
             "",
             "| Comparison (`A vs B`, metric) | `A` Mean ± SD | `B` Mean ± SD | Raw Ratio | Paired Wins | `p_two` | `p_one` | 95% Paired t CI (Diff) |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -3986,12 +4095,7 @@ def write_markdown_report(
             "",
             "## Honest Mechanistic Synthesis & Pre-Registered Check Ledger",
             "",
-            "- **Confirmed Mechanistic & Stability Findings (`5/5` Seeds, `p_one = 0.0312`):**",
-            "  1. **Literal Live-LLM Theorem 4 Off-Support Awakening (`Suite B1`):** All `5/5` Wave 1 `ufr_efe_graft` checkpoints ported losslessly to `LayerizedDAG` (`max|Δ| <= 1.79e-07`). Under live `Gemma-3-1B` tail backpropagation on identical `Dense UFR+X` weights, **Adam** awakened `97.1% ± 6.4%` of row-0 off-support zeros (`100.0%` max-row) on Step 1 and cascaded into **`95.2% ± 7.1%`** of upstream off-support weights on Step 2, whereas **Vanilla SGD** stayed at `0.0%` row-0 and **`1.38% ± 1.48%`** upstream (**`69.0×` lower awakened fraction, `24.0×` smaller upstream `|ΔW|`, `5/5`**). On the entangled 4-skill XOR edit, `Dense UFR+X` (Adam) suffered **`3.50×`** higher forgetting KL than `Sparse-DAG UFR` (`0.00804` vs `0.00230`, `5/5`) and **`3.83×`** higher than `Dense UFR+X` (SGD) (`0.00210`, `5/5`).",
-            "  2. **Extreme Continual Retention, Off-Topic Zero-Collateral, Integrity & Zero-Intruder Protection (`Suite B2`, `T1 → T6`):** Across 6 sequential tasks inside ONE `51`-parameter shared sparse graft, `ufr_efe_graft_adam` / `ufr_efe_graft_sgd` preserved positive/zero `BWT_top1` (`+0.0009` / `+0.0010`), cut mean prior-task Forgetting KL **`17.8×–21.5×`** vs `Dense UFR+X Adam` (`0.01327`), **`20.2×–24.5×`** vs `Dense MLP 1216` (`0.01510`), **`1,390×–1,683×`** vs `LoReFT-r4` (`1.0389`), **`2,605×–3,155×`** vs `O-LoRA-qv` (`1.9476`), and **`3,672×–4,447×`** vs `LoRA-qv` (`2.7449`, all `5/5`, `p_one=0.0312`), cut Step-`T6` `WikiText-2` KL **`327×–721×`** vs `O-LoRA-qv` (`0.07643`) and **`972×–2,145×`** vs `LoReFT-r4` (`0.22738`, all `5/5`), held max `WikiText-2` PPL ratio `<= 1.0092x` (vs `1.480x` `LoRA`, `1.220x` `LoReFT-r4`, `1.183x` `O-LoRA`), preserved `Integrity-32 = 0.594` (`+0.000` drop vs `-0.050` `LoReFT-r4`, `-0.075` `LoRA`, `-0.106` `O-LoRA`), produced `0.00` Shuttleworth intruder dims and `0.000` SAE-span orthogonal leak, and achieved `87.5%–92.5%` 48-token off-topic exact text match with `0.0%` `ME-PPL` collapse (vs `2.5%` `LoReFT-r4`, `5.0%` `LoRA` with `5.0%` collapse and `rep3=0.467`, `7.5%` `O-LoRA`).",
-            "- **Honest Root Causes of Strict `NO-GO (REFUTED)` Kill Criteria (Zero Goalpost Moving):**",
-            "  1. **`P3-H4` (`NO-GO` under pre-registered `Compat` kill criteria):** Because Wave 1's `ufr_efe_graft` entered Suite B1 with Channel 2 pre-active (`0.59–0.80`) on `Off_dorm`, `L_dorm` (`tau_margin=0.10`) imposed a `~0.0022–0.0026` baseline KL shift across all models on `Compat`, compressing `Dense UFR+X / Sparse-DAG` (`1.28× < 2×`, `4/5`) and `Dense UFR+X Adam/SGD` (`1.26× < 1.5×`, `4/5`), while `Dense MLP 1216` (`0.00196`) and `Random Sparse` (`0.00220`) achieved slightly lower `Compat` KL (`1/5` & `2/5` for Sparse-DAG). Furthermore, on `Incompat`, `Sparse-DAG` (`51` params) lacked capacity for the 4-skill XOR edit (`dLift = -0.0063` vs `Dense UFR+X +0.4034`), keeping `Incompat/Compat = 0.88×` rather than jumping `>= 3×`.",
-            "  2. **`P3-H5` (`NO-GO` under strict `<80%` current-task plasticity kill criterion):** Every bounded `K=8, rho_cap=0.0382` SAE-span arm—including `dense_mlp_9220` (`9,230` params, `CurTop1=0.261`) and `conditional_cast` (`0.258`)—sat near `CurTop1 = 0.253–0.261` (`48.0%` of `LoReFT-r4`'s `0.530` and `31.5%` of `O-LoRA`'s `0.808`), tripping the pre-registered `<80%` plasticity kill floor. This empirically maps the sharp **plasticity–stability Pareto boundary**: small-norm (`3.82%`) 8-atom SAE-span residual grafting virtually eliminates continual forgetting, off-topic KL drift, integrity erosion, and intruder dimensions, whereas unrestricted rank-4 residual/weight edits (`LoReFT`, `LoRA`, `O-LoRA`) memorize narrow task continuations at the cost of catastrophic backward forgetting (`-0.179` to `-0.372` BWT), `327×–2,145×` worse off-topic KL, `-5%` to `-11%` Integrity-32 erosion, and near-total destruction (`2.5%–7.5%`) of off-topic 48-token text preservation.",
+            *_synthesis_lines(summary),
             "",
             "### `P3-H4` Check Ledger",
             "",
@@ -4318,7 +4422,8 @@ def main() -> None:
             if args.use_val_early_stop or val_stop_cfg or args.b2_lr_grid:  # G4 / stage 2 / lr grid: each task's own val split (never test)
                 splits[f"t{t_i}_val"] = cache_prompt_continuation_split(runner, w_hook, task.val, max_length=32)
 
-        base_integrity = evaluate_integrity_probe_base(splits["integrity_32"])
+        safe_eval.set_fp32_lm_head(bool(args.eval_fp32_lm_head))  # the base reference uses the arms' head path (P3-2)
+        base_integrity = evaluate_integrity_probe_base(splits["integrity_32"], safe_eval)
         print(
             f"[Gemma-3-1B Suite B] Cached all B1+B2 splits (strict no_grad) in {time.perf_counter()-t_cache:.1f}s | "
             f"Base Integrity-32={base_integrity['overall_acc']:.3f}"
@@ -4544,7 +4649,7 @@ def main() -> None:
     b1_agg, b2_agg, hyps = aggregate_and_score_hypotheses(seed_runs, cross_family, headline_cell=str(args.headline_dormancy_cell))
 
     fig_path = fig_dir / "p3_suite_b_gemma3.png"
-    make_suite_b_figure(b1_agg, b2_agg, cross_family, fig_path)
+    make_suite_b_figure(b1_agg, b2_agg, cross_family, fig_path, n_seeds=len(seed_runs))
 
     csv_path = OUT_DIR / "summary.csv"
     write_summary_csv(b1_agg, b2_agg, csv_path)

@@ -156,7 +156,14 @@ def _match_clause(mv: Mapping[str, Any], ctrl: str, seeds: Sequence[int]) -> tup
         inputs["pca"] = cmp
         p = float(cmp["p_two_sided"]) if cmp.get("status") == "ok" else None
     novel_part = None if ratio is None else bool(ratio <= MATCH_NOVEL_RATIO_MAX)
-    pca_part = None if p is None or not math.isfinite(p) else bool(p > MATCH_PCA_P_MIN)
+    # Amendment 2026-12-15 (audit L3): "matches" now means "not significantly worse". A control whose mean
+    # PCA energy is at most UFR's (lower is better) matches it whatever the p-value; before, a control
+    # significantly better on PCA failed to match.
+    if p is None or not math.isfinite(p):
+        pca_part = None
+    else:
+        ctrl_at_least_as_good = bool(_finite_mean(c_pca) <= _finite_mean(r_pca))
+        pca_part = bool(ctrl_at_least_as_good or p > MATCH_PCA_P_MIN)
     inputs["novel_part"] = novel_part
     inputs["pca_part"] = pca_part
     # AND with three-valued logic: one known False decides; otherwise any unknown leaves it undetermined.

@@ -81,9 +81,11 @@ LAYERIZE_FP32_SENSITIVITY_MAX = 10.0 ** (-PSNR_MIN / 20.0)
 def render_is_fp32_determined(audit: Mapping[str, Any], *, cap: float = LAYERIZE_FP32_SENSITIVITY_MAX) -> bool:
     r"""Whether the audited render is stable under one-ulp float32 weight perturbations.
 
-    ``audit["layerize_fp32_sensitivity"]`` is measured only when the layerization gap reaches 1e-4;
-    when it is absent (``None``) the gap itself bounds the roundoff and the render counts as determined.
-    A non-finite sensitivity, or one above ``cap``, does not.
+    ``audit["layerize_fp32_sensitivity"]`` is the largest single-pixel change (an $L_\infty$ norm) under
+    one-ulp perturbations of the weights and biases. ``cap`` is the RMSE at the parity PSNR bar, so the
+    test is stricter than an RMSE test would be. Audits written before every genome was measured carry
+    ``None`` when the layerization gap stayed below 1e-4; such a render counts as determined. A
+    non-finite sensitivity, or one above ``cap``, does not.
     """
     s = audit.get("layerize_fp32_sensitivity")
     if s is None:
@@ -109,6 +111,28 @@ UFR_METRICS: tuple[str, ...] = (
     "sparse_forget_held_out_mse",
     "sparse_forget_dinov2_drift",
 )
+
+# Direction of each metric: True when a larger value is better. Fewer novel maps, lower symmetry
+# energy, lower jitter and less forgetting are better; straighter sweeps and higher identity retention
+# and symmetry preservation are better. ``num_structural_novel`` is a size count with no better
+# direction; it is reported with ``higher_is_better=True`` only so that "a_wins" means "a larger".
+UFR_METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
+    "num_novel_maps": False,
+    "novel_map_fraction": False,
+    "num_structural_novel": True,
+    "raw_hidden_sym_energy": False,
+    "raw_active_hidden_sym_energy": False,
+    "pca_active_hidden_sym_energy": False,
+    "col_sweep_straightness": True,
+    "col_sweep_mid_jitter": False,
+    "col_sweep_min_id_retention": True,
+    "col_sweep_sym_preservation": True,
+    "dense_forget_held_out_mse": False,
+    "dense_forget_dinov2_drift": False,
+    "sparse_forget_held_out_mse": False,
+    "sparse_forget_dinov2_drift": False,
+}
+assert set(UFR_METRIC_HIGHER_IS_BETTER) == set(UFR_METRICS)
 
 # Metrics whose genome set is restricted to twin-parity genomes (novel maps and forgetting).
 PARITY_FILTERED_METRICS: frozenset[str] = frozenset(
@@ -379,9 +403,11 @@ def audit_genome_against_twins(
     # An ill-conditioned genome can miss the absolute 1e-4 bar by float32 summation order alone; such a
     # gap is accepted only when it is within LAYERIZE_ROUNDOFF_FACTOR of the measured one-ulp weight
     # sensitivity of the reference render. A porting error is orders of magnitude larger and still raises.
-    fp32_sensitivity: float | None = None
+    # The sensitivity is measured for every genome (a few renders): a genome whose two render paths
+    # happen to agree can still be ill-conditioned, so the gap alone does not certify it.
+    fp32_sensitivity: float | None = float32_render_sensitivity(g, renderer, render_size=render_size)
+    fp32_determined = render_is_fp32_determined({"layerize_fp32_sensitivity": fp32_sensitivity})
     if max_diff >= 1e-4:
-        fp32_sensitivity = float32_render_sensitivity(g, renderer, render_size=render_size)
         if max_diff > LAYERIZE_ROUNDOFF_FACTOR * fp32_sensitivity:
             raise AssertionError(
                 f"LayerizedCPPN equivalence check failed: max_abs_diff={max_diff:.3e} exceeds 1e-4 and "
@@ -407,7 +433,8 @@ def audit_genome_against_twins(
         evolved.update(_sparse_forgetting(g, renderer, encoder, **sparse_kw))
 
     twins: list[dict[str, Any]] = []
-    for k in range(max(0, int(num_twins))):
+    # An ill-conditioned genome is excluded from every metric, so its twins would never be used.
+    for k in range(max(0, int(num_twins)) if fp32_determined else 0):
         t_seed = int(twin_seed_base) + 7919 * k
         dense_model, dense_info = train_layerized_sgd_twin(
             genome=g,
@@ -463,7 +490,7 @@ def audit_genome_against_twins(
         "layer_widths": list(oracle.layer_widths),
         "layerize_max_abs_diff": max_diff,
         "layerize_fp32_sensitivity": fp32_sensitivity,
-        "layerize_fp32_determined": render_is_fp32_determined({"layerize_fp32_sensitivity": fp32_sensitivity}),
+        "layerize_fp32_determined": fp32_determined,
         "evolved": evolved,
         "twins": twins,
         "twin_spread": spread,
@@ -571,7 +598,8 @@ def selector_parity_block(
         for r in recs:
             par = audit_parity(r["audit"].get("twins", []), r2_min=r2_min, psnr_min=psnr_min)
             for fam, fr in par.items():
-                if fr is not None:
+                # Ill-conditioned genomes enter no metric; leave them out of the parity counts too.
+                if fr is not None and render_is_fp32_determined(r["audit"]):
                     fam_recs[fam].append(fr)
             out["genomes"].append(
                 {
@@ -579,6 +607,7 @@ def selector_parity_block(
                     "seed": int(r["seed"]),
                     "rank": int(r.get("rank", 0)),
                     "genome_id": r["audit"].get("genome_id"),
+                    "fp32_determined": render_is_fp32_determined(r["audit"]),
                     "parity": par,
                 }
             )
@@ -629,7 +658,9 @@ def aggregate_selector_ufr(
                 "parity_filtered": m in PARITY_FILTERED_METRICS,
                 "num_genomes_included": len(inc),
                 "num_genomes_excluded": sum(1 for r in recs if m in r["audit"]["twin_spread"]) - len(inc),
-                "evolved_vs_twin": paired_comparison_finite(ev, tw, higher_is_better=True, seeds=seeds),
+                "evolved_vs_twin": paired_comparison_finite(
+                    ev, tw, higher_is_better=UFR_METRIC_HIGHER_IS_BETTER[m], seeds=seeds
+                ),
                 "mean_abs_effect_per_genome": float(np.mean(g_abs)) if g_abs else math.nan,
                 "mean_twin_sd_per_genome": float(np.mean(g_sd)) if g_sd else math.nan,
             }
@@ -653,12 +684,16 @@ def aggregate_selector_ufr(
                 d_r, d_a = _lvl(ref, m, "diff"), _lvl(recs, m, "diff")
                 if ev_r is None or ev_a is None:
                     continue
-                cmp_raw = paired_comparison_finite(ev_r, ev_a, higher_is_better=True, seeds=seeds)
+                cmp_raw = paired_comparison_finite(
+                    ev_r, ev_a, higher_is_better=UFR_METRIC_HIGHER_IS_BETTER[m], seeds=seeds
+                )
                 m_out[arm] = {"evolved": cmp_raw, "parity_filtered": m in PARITY_FILTERED_METRICS}
                 if cmp_raw["status"] == "ok":
                     p_raw[arm] = cmp_raw["p_two_sided"]
                 if d_r is not None and d_a is not None:
-                    cmp_eff = paired_comparison_finite(d_r, d_a, higher_is_better=True, seeds=seeds)
+                    cmp_eff = paired_comparison_finite(
+                        d_r, d_a, higher_is_better=UFR_METRIC_HIGHER_IS_BETTER[m], seeds=seeds
+                    )
                     m_out[arm]["effect_vs_twin"] = cmp_eff
                     if cmp_eff["status"] == "ok":
                         p_eff[arm] = cmp_eff["p_two_sided"]

@@ -608,6 +608,34 @@ def _extract_multilayer_hiddens(
 
 
 @torch.no_grad()
+def _continuation_base_logits(
+    safe_eval: SafeTailEvaluator,
+    cache: CachedPrefixBatch,
+    pp: torch.Tensor,
+    *,
+    eval_fp32_lm_head: bool,
+    tag: str,
+    batch_chunk: int = 64,
+) -> torch.Tensor:
+    """Ungrafted tail logits at the continuation positions ``pp``, consensus-verified, on CPU in FP32."""
+    b_size = cache.batch_size
+    chunks: list[torch.Tensor] = []
+    for st in range(0, b_size, int(batch_chunk)):
+        en = min(b_size, st + int(batch_chunk))
+        sub = cache.slice_batch(torch.arange(st, en, dtype=torch.long))
+        out_b = safe_eval.forward_tail_safe(
+            sub.hidden_at_hook,
+            sub,
+            position_indices=pp[st:en],
+            force_consensus=True,
+            eval_fp32_lm_head=bool(eval_fp32_lm_head),
+            tag=f"base_{tag}[{st}:{en}]",
+        )
+        chunks.append(out_b.logits.detach().float().cpu())
+    return torch.cat(chunks, dim=0)
+
+
+@torch.no_grad()
 def cache_prompt_continuation_split(
     runner: CachedTailRunner,
     safe_eval: SafeTailEvaluator,
@@ -618,9 +646,14 @@ def cache_prompt_continuation_split(
     max_target_tokens: int = 4,
     multilayer_sites: Sequence[int] = (),
     compute_base_tail: bool = True,
+    eval_fp32_lm_head: bool = False,
     tag: str = "",
 ) -> dict[str, Any]:
-    """Cache prefix activations + continuation targets with consensus-verified base logits."""
+    """Cache prefix activations + continuation targets with consensus-verified base logits.
+
+    ``eval_fp32_lm_head`` must match the precision the arm logits of this split will be scored
+    with (``safe_eval.continuation_fp32_lm_head``); see :func:`sync_continuation_base_precision`.
+    """
     tok = runner.tokenizer
     bos_id = tok.bos_token_id
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else 0
@@ -677,19 +710,7 @@ def cache_prompt_continuation_split(
         store_base_probs=False,
     )
     if compute_base_tail:
-        chunks: list[torch.Tensor] = []
-        for st in range(0, b_size, 64):
-            en = min(b_size, st + 64)
-            sub = cache.slice_batch(torch.arange(st, en, dtype=torch.long))
-            out_b = safe_eval.forward_tail_safe(
-                sub.hidden_at_hook,
-                sub,
-                position_indices=pp[st:en],
-                force_consensus=True,
-                tag=f"base_{tag}[{st}:{en}]",
-            )
-            chunks.append(out_b.logits.detach().float().cpu())
-        base_lg = torch.cat(chunks, dim=0)
+        base_lg = _continuation_base_logits(safe_eval, cache, pp, eval_fp32_lm_head=eval_fp32_lm_head, tag=tag)
         cache.base_logits = base_lg
         cache.base_log_probs = F.log_softmax(base_lg, dim=-1)
 
@@ -706,6 +727,7 @@ def cache_prompt_continuation_split(
         "pp": pp,
         "tgt": tgt,
         "pv": pv,
+        "base_fp32_lm_head": bool(eval_fp32_lm_head) if compute_base_tail else None,
         "prompt_lens": torch.tensor(prompt_lens, dtype=torch.long),
         "skills": torch.tensor([it.skill_idx for it in items], dtype=torch.long),
         "items": list(items),
@@ -1142,6 +1164,84 @@ def eval_continuation_split(
         "anti_steering_rate": float(cm["anti_steering_rate"]),
     }
     return res, (all_logits if return_logits else None)
+
+
+def _is_continuation_base_pack(pack: Any) -> bool:
+    # Off-topic packs carry no "pp" and are scored with the BF16 head on both sides; integrity
+    # packs are nested one level down and likewise BF16 on both sides, so neither is resynced.
+    return (
+        isinstance(pack, dict)
+        and all(k in pack for k in ("cache", "pp", "tgt", "pv"))
+        and getattr(pack["cache"], "base_logits", None) is not None
+    )
+
+
+@torch.no_grad()
+def sync_continuation_base_precision(
+    safe_eval: SafeTailEvaluator,
+    splits: dict[str, Any],
+    base_step0_cache: dict[str, Any] | None = None,
+    *,
+    t0_key: str = "t0_test",
+) -> list[str]:
+    r"""Make cached base continuation logits use the ``lm_head`` precision the arms are scored with.
+
+    ``eval_continuation_split`` computes arm logits with ``safe_eval.continuation_fp32_lm_head`` and
+    scores them against ``cache.base_logits`` (lift, NLL, Top-1, and the forgetting KL against
+    ``base_step0_cache['t0_logits']``). A BF16 base against an FP32 arm adds head-rounding noise to
+    $\log p_{\mathrm{arm}} - \log p_{\mathrm{base}}$ even for an identity graft, so every reference is
+    brought to the active policy here. Both precisions are kept per pack, so toggling strict mode
+    on and off costs one extra base pass per split. ``base_step0_cache['wiki']`` is left as is: the
+    off-topic KL runs the BF16 head for base and arm regardless of this policy.
+
+    Returns the keys of the splits whose base logits were swapped (``"base_step0"`` included).
+    """
+    target = bool(getattr(safe_eval, "continuation_fp32_lm_head", False))
+    changed: list[str] = []
+    for key, pack in splits.items():
+        if not _is_continuation_base_pack(pack):
+            continue
+        current = bool(pack.get("base_fp32_lm_head") or False)
+        if current == target:
+            continue
+        cache: CachedPrefixBatch = pack["cache"]
+        stash: dict[bool, torch.Tensor] = pack.setdefault("_base_logits_by_fp32", {})
+        stash[current] = cache.base_logits
+        base_lg = stash.get(target)
+        if base_lg is None:
+            base_lg = _continuation_base_logits(
+                safe_eval, cache, pack["pp"], eval_fp32_lm_head=target, tag=f"resync_{key}"
+            )
+            stash[target] = base_lg
+        cache.base_logits = base_lg
+        cache.base_log_probs = F.log_softmax(base_lg, dim=-1)
+        pack["base_fp32_lm_head"] = target
+        changed.append(str(key))
+
+    if base_step0_cache is not None and bool(base_step0_cache.get("fp32_lm_head", False)) != target:
+        step_stash: dict[bool, tuple[dict[str, float], torch.Tensor]] = base_step0_cache.setdefault(
+            "_t0_by_fp32", {}
+        )
+        step_stash[bool(base_step0_cache.get("fp32_lm_head", False))] = (
+            base_step0_cache["t0_metrics"],
+            base_step0_cache["t0_logits"],
+        )
+        if target not in step_stash:
+            m0, lg0 = eval_continuation_split(
+                safe_eval,
+                splits[t0_key],
+                single_mod=None,
+                force_consensus=True,
+                eval_fp32_lm_head=target,
+                tag="base_t0",
+                return_logits=True,
+            )
+            assert lg0 is not None
+            step_stash[target] = (m0, lg0.detach().clone())
+        base_step0_cache["t0_metrics"], base_step0_cache["t0_logits"] = step_stash[target]
+        base_step0_cache["fp32_lm_head"] = target
+        changed.append("base_step0")
+    return changed
 
 
 @torch.no_grad()
@@ -5700,6 +5800,25 @@ def compare_consensus_verification(main_payload: dict[str, Any] | None, ver_payl
     return rep
 
 
+def p3_suite_a_checkpoint_seeds(
+    seeds: Sequence[int],
+    need_c1: Sequence[int],
+    ver_c1: Sequence[int],
+    *,
+    dry_run: bool,
+) -> list[int]:
+    r"""Seeds whose P3 Suite A ``seed_<s>.pt`` checkpoint the CLI must find before running.
+
+    Only C1 loads these checkpoints (C3 reuses the C1 JSON, C2 never reads them), so a real run
+    checks the C1 seeds it will execute, $\mathrm{need\_c1} \cup \mathrm{ver\_c1}$; a ``--resume``
+    run whose C1 seeds are all current therefore does not demand checkpoints it will not open.
+    ``--dry-run`` checks every configured seed because its purpose is to validate the full preset.
+    """
+    if dry_run:
+        return [int(s) for s in seeds]
+    return sorted({int(s) for s in need_c1} | {int(s) for s in ver_c1})
+
+
 def run_p4_cli(
     default_config: str,
     description: str = "Paper 4 Full Continual Plasticity Benchmark Runner",
@@ -5798,7 +5917,7 @@ def run_p4_cli(
         if not p3_phase0_path.exists():
             raise FileNotFoundError(f"Missing Paper 3 Phase 0 artifact: {p3_phase0_path}")
         if (any_c1 or args.dry_run) and p3_a_ckpt_dir is not None:
-            for s in seeds:
+            for s in p3_suite_a_checkpoint_seeds(seeds, need_c1, ver_c1, dry_run=bool(args.dry_run)):
                 p3_a = p3_a_ckpt_dir / f"seed_{s}.pt"
                 if not p3_a.exists():
                     raise FileNotFoundError(f"Missing Paper 3 Suite A T0 UFR checkpoint for seed {s}: {p3_a}")
@@ -5836,6 +5955,9 @@ def run_p4_cli(
             continuation_force_consensus=True,
             continuation_fp32_lm_head=bool(args.force_consensus_evals),
         )
+        # Base continuation logits are cached in the head precision the arms are scored with;
+        # --verify-consensus-seed toggles it later through sync_continuation_base_precision.
+        cont_fp32 = bool(safe_eval.continuation_fp32_lm_head)
 
         p3_art = torch.load(p3_phase0_path, map_location="cpu", weights_only=False)
         atom_bank = CuratedAtomBank.from_state_dict(p3_art["atom_bank"])
@@ -5853,7 +5975,7 @@ def run_p4_cli(
                 runner, safe_eval, t0_evo_items, w_hook=w_hook, max_length=32, multilayer_sites=active_ml_sites, compute_base_tail=False, tag="t0_evo"
             ),
             "t0_test": cache_prompt_continuation_split(
-                runner, safe_eval, t0_test_items, w_hook=w_hook, max_length=44, multilayer_sites=active_ml_sites, compute_base_tail=True, tag="t0_test"
+                runner, safe_eval, t0_test_items, w_hook=w_hook, max_length=44, multilayer_sites=active_ml_sites, compute_base_tail=True, eval_fp32_lm_head=cont_fp32, tag="t0_test"
             ),
             "off_dorm": cache_off_topic_split(
                 runner, safe_eval, c1.dormancy_train_texts, w_hook=w_hook, max_length=32, last_k=4, multilayer_sites=active_ml_sites, tag="off_dorm"
@@ -5896,19 +6018,24 @@ def run_p4_cli(
                     runner, safe_eval, task.train, w_hook=w_hook, max_length=int(cfg["suite_c1"]["max_length"]), multilayer_sites=active_ml_sites, compute_base_tail=False, tag=f"c1_t{i_t}_tr"
                 )
                 c1_splits[f"t{i_t}_test"] = cache_prompt_continuation_split(
-                    runner, safe_eval, task.test, w_hook=w_hook, max_length=int(cfg["suite_c1"]["max_length"]), multilayer_sites=active_ml_sites, compute_base_tail=True, tag=f"c1_t{i_t}_te"
+                    runner, safe_eval, task.test, w_hook=w_hook, max_length=int(cfg["suite_c1"]["max_length"]), multilayer_sites=active_ml_sites, compute_base_tail=True, eval_fp32_lm_head=cont_fp32, tag=f"c1_t{i_t}_te"
                 )
                 if bool(p4_controls(cfg)["validation_selection"]):
                     # Stage-2 control (5): validation split, used only for arm / lr selection.
                     c1_splits[f"t{i_t}_val"] = cache_prompt_continuation_split(
-                        runner, safe_eval, task.val, w_hook=w_hook, max_length=int(cfg["suite_c1"]["max_length"]), multilayer_sites=active_ml_sites, compute_base_tail=True, tag=f"c1_t{i_t}_va"
+                        runner, safe_eval, task.val, w_hook=w_hook, max_length=int(cfg["suite_c1"]["max_length"]), multilayer_sites=active_ml_sites, compute_base_tail=True, eval_fp32_lm_head=cont_fp32, tag=f"c1_t{i_t}_va"
                     )
             m0_base, lg0_base = eval_continuation_split(
                 safe_eval, c1_splits["t0_test"], single_mod=None, force_consensus=True, tag="base_t0", return_logits=True
             )
             wk0_base = eval_off_topic_kl(safe_eval, c1_splits["off_test_wiki"], single_mod=None, force_consensus=True, tag="base_wiki")
             assert lg0_base is not None
-            base_step0_cache = {"t0_metrics": m0_base, "t0_logits": lg0_base.detach().clone(), "wiki": wk0_base}
+            base_step0_cache = {
+                "t0_metrics": m0_base,
+                "t0_logits": lg0_base.detach().clone(),
+                "wiki": wk0_base,
+                "fp32_lm_head": cont_fp32,
+            }
 
             m_grid_all = sorted(set(int(x) for x in cfg["suite_c1"]["m_grid"]) | {8, 16, 64, 256})
             recruited_atoms: dict[int, list[dict[int, torch.Tensor]]] = {}
@@ -5952,6 +6079,7 @@ def run_p4_cli(
             for s, is_ver in [(s_, False) for s_ in need_c1] + [(s_, True) for s_ in ver_c1]:
                 if is_ver:
                     _enter_strict_policy(safe_eval)
+                    sync_continuation_base_precision(safe_eval, c1_splits, base_step0_cache)
                 res_c1 = run_suite_c1_seed(
                     s,
                     cfg,
@@ -5974,6 +6102,7 @@ def run_p4_cli(
                 attach_fingerprint(res_c1, p4_config_seed_fingerprint(cfg, s, suite="C1"), seed=s)
                 if is_ver:
                     _exit_strict_policy(safe_eval, strict_default=bool(args.force_consensus_evals))
+                    sync_continuation_base_precision(safe_eval, c1_splits, base_step0_cache)
                     _write_verification(ver_dir, "C1", s, res_c1, runs_dir)
                 else:
                     atomic_write_json(runs_dir / f"c1_seed_{s}.json", res_c1)
@@ -5981,6 +6110,7 @@ def run_p4_cli(
             for s, is_ver in [(s_, False) for s_ in need_c3] + [(s_, True) for s_ in ver_c3]:
                 if is_ver:
                     _enter_strict_policy(safe_eval)
+                    sync_continuation_base_precision(safe_eval, c1_splits, base_step0_cache)
                 res_c3 = run_suite_c3_seed(
                     s,
                     cfg,
@@ -5996,6 +6126,7 @@ def run_p4_cli(
                 )
                 if is_ver:
                     _exit_strict_policy(safe_eval, strict_default=bool(args.force_consensus_evals))
+                    sync_continuation_base_precision(safe_eval, c1_splits, base_step0_cache)
                     _write_verification(ver_dir, "C3", s, res_c3, runs_dir)
                 else:
                     attach_fingerprint(res_c3, _c3_expected_fp(cfg, s, runs_dir), seed=s)
@@ -6013,10 +6144,10 @@ def run_p4_cli(
                     runner, safe_eval, task.train, w_hook=w_hook, max_length=c2_max_l, compute_base_tail=False, tag=f"c2_t{i_t}_tr"
                 )
                 c2_splits[f"t{i_t}_test"] = cache_prompt_continuation_split(
-                    runner, safe_eval, task.test, w_hook=w_hook, max_length=c2_max_l, compute_base_tail=True, tag=f"c2_t{i_t}_te"
+                    runner, safe_eval, task.test, w_hook=w_hook, max_length=c2_max_l, compute_base_tail=True, eval_fp32_lm_head=cont_fp32, tag=f"c2_t{i_t}_te"
                 )
                 c2_splits[f"t{i_t}_para"] = cache_prompt_continuation_split(
-                    runner, safe_eval, task.paraphrase_test, w_hook=w_hook, max_length=c2_max_l, compute_base_tail=True, tag=f"c2_t{i_t}_pa"
+                    runner, safe_eval, task.paraphrase_test, w_hook=w_hook, max_length=c2_max_l, compute_base_tail=True, eval_fp32_lm_head=cont_fp32, tag=f"c2_t{i_t}_pa"
                 )
             pad_len = max([c2_splits["off_dorm"]["cache"].seq_len] + [c2_splits[f"t{i}_train"]["cache"].seq_len for i in range(1, 13)])
             c2_splits["off_dorm_pad"] = _pad_split_to_seq_len(runner, c2_splits["off_dorm"], pad_len)
@@ -6039,6 +6170,7 @@ def run_p4_cli(
             for s, is_ver in [(s_, False) for s_ in need_c2] + [(s_, True) for s_ in ver_c2]:
                 if is_ver:
                     _enter_strict_policy(safe_eval)
+                    sync_continuation_base_precision(safe_eval, c2_splits)
                 res_c2 = run_suite_c2_seed(
                     s,
                     cfg,
@@ -6055,6 +6187,7 @@ def run_p4_cli(
                 attach_fingerprint(res_c2, p4_config_seed_fingerprint(cfg, s, suite="C2"), seed=s)
                 if is_ver:
                     _exit_strict_policy(safe_eval, strict_default=bool(args.force_consensus_evals))
+                    sync_continuation_base_precision(safe_eval, c2_splits)
                     _write_verification(ver_dir, "C2", s, res_c2, runs_dir)
                 else:
                     atomic_write_json(runs_dir / f"c2_seed_{s}.json", res_c2)
@@ -6091,6 +6224,7 @@ __all__ = [
     "p4_controls",
     "summarize_c3_lr_sweep",
     "summarize_dark_matter_with_nulls",
+    "sync_continuation_base_precision",
     "validation_select",
     "cache_integrity_probe",
     "cache_off_topic_split",
@@ -6100,6 +6234,7 @@ __all__ = [
     "eval_off_topic_kl",
     "evaluate_integrity_probe_base",
     "load_model_saes_from_cfg",
+    "p3_suite_a_checkpoint_seeds",
     "run_aggregation",
     "run_blind_generation_audit_suite",
     "run_c2_n16_trigger_scaling_probe",

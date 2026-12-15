@@ -371,8 +371,14 @@ class EvolutionRunner:
         self._archive_stats = IncrementalArchiveStats(dim=self.encoder.dim, initial_capacity=256)
 
     def _encode_with_encoder(self, enc: BaseEncoder, images: torch.Tensor) -> EncodedBatch:
+        # Views are needed when the shift penalty is on, and also when the observer consumes the views
+        # itself even at alpha_jit = 0: the EoT observer averages over them, and the RND ensemble trains
+        # on view targets (use_view_targets). The zero-penalty RFF-BLR lens arm keeps a single view.
+        observer_uses_views = bool(getattr(self.observer, "use_eot", False)) or (
+            str(self.cfg.observer.kind) == "rnd_ensemble"
+        )
         use_jitter = (
-            self.cfg.encoder.alpha_jit > 0.0
+            (self.cfg.encoder.alpha_jit > 0.0 or observer_uses_views)
             and self.cfg.encoder.jitter_views >= 1
             and self.cfg.encoder.jitter_max_shift_px > 0.0
         )

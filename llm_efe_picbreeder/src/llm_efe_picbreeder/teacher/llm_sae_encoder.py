@@ -226,7 +226,11 @@ class LLMTeacherSAEEncoder:
                 raise ValueError(
                     f"SAE d_model ({sae.d_model}) != LLM d_model ({self.d_model})."
                 )
-            self.sae = sae.to(device=self.device, dtype=self.dtype)
+            # nn.Module.to() converts in place; copy first so the caller's SAE keeps its dtype and device.
+            needs_cast = any(
+                prm.dtype != self.dtype or prm.device != torch.device(self.device) for prm in sae.parameters()
+            )
+            self.sae = (copy.deepcopy(sae) if needs_cast else sae).to(device=self.device, dtype=self.dtype)
             self.sae.eval()
 
         self._prefix_cache: dict[str, PrefixKVCache] = {}

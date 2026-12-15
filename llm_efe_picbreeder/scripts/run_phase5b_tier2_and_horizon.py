@@ -58,6 +58,7 @@ import torch.nn.functional as F
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from efe_picbreeder.stats import paired_t_interval
+from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
 from llm_efe_picbreeder.diagnostics.stage2_controls import export_blinded_audit
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
@@ -99,6 +100,7 @@ from llm_efe_picbreeder.teacher.concept_curator import (
     CuratedConceptBank,
     CurationConfig,
     DiffMeanProbeBank,
+    concept_consistent_margin,
     curate_concept_bank,
 )
 from llm_efe_picbreeder.teacher.discrete_eot import (
@@ -849,7 +851,8 @@ class SharedBankTeacherCache:
             s_pos=s_pos,
             s_neg=s_neg,
             u_broad_views=u_broad,
-            margin_views=margin,
+            # Concept-consistent across views (audit L5; as Paper 1's VC-10 fix).
+            margin_views=concept_consistent_margin(margin, s_pos, best_c),
             u_detail_views=u_detail,
             best_concept_idx=best_c,
             concept_labels=self.concept_labels,
@@ -2656,6 +2659,8 @@ def evaluate_verdicts(
         t8_c = arm_summaries["llm_mut_cascading_3600"]["top8_u_detail_v5_tight"]["mean"]
         t8_f = arm_summaries["llm_mut_flat_3600"]["top8_u_detail_v5_tight"]["mean"]
         t8_wins = c_vs_f["top8_u_detail_v5_tight"]["a_wins"]
+        n_a = int(c_vs_f["top8_u_detail_v5_tight"]["n"])
+        need_a = required_wins(n_a)
         t16_c = arm_summaries["llm_mut_cascading_3600"]["top16_u_detail_v5_tight"]["mean"]
         t16_f = arm_summaries["llm_mut_flat_3600"]["top16_u_detail_v5_tight"]["mean"]
         t16_wins = c_vs_f["top16_u_detail_v5_tight"]["a_wins"]
@@ -2663,17 +2668,17 @@ def evaluate_verdicts(
         oc = arm_summaries["llm_mut_cascading_3600"]["outer_cascades_all_time"]["mean"]
         chains = arm_summaries["llm_mut_cascading_3600"]["burst_to_burst_chains"]["mean"]
         par_a = parity_audit.get("exp_a", {}).get("all_seeds_exact_match", False)
-        if par_a and ((t8_wins >= 4 and t8_c > t8_f + 0.01) or (t16_wins >= 4 and t16_c > t16_f + 0.01) or (n_wins >= 4 and n_c > n_f)):
+        if par_a and ((t8_wins >= need_a and t8_c > t8_f + 0.01) or (t16_wins >= need_a and t16_c > t16_f + 0.01) or (n_wins >= need_a and n_c > n_f)):
             exp_a_v = (
-                f"GO (CASCADING PULLS AHEAD AT 3,600 EVALS: Niches {n_c:.1f} vs {n_f:.1f} [{n_wins}/5], "
-                f"Top-8 {t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/5], Top-16 {t16_c:.3f} vs {t16_f:.3f} [{t16_wins}/5], "
+                f"GO (CASCADING PULLS AHEAD AT 3,600 EVALS: Niches {n_c:.1f} vs {n_f:.1f} [{n_wins}/{n_a}], "
+                f"Top-8 {t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/{n_a}], Top-16 {t16_c:.3f} vs {t16_f:.3f} [{t16_wins}/{n_a}], "
                 f"Ret={ret*100:.0f}%, OuterCasc={oc:.1f}, Chains={chains:.1f})"
             )
         else:
             exp_a_v = (
                 f"HONEST MIXED / PARTIAL AT 3,600 EVALS (EXACT PARITY={par_a}; "
-                f"Niches {n_c:.1f} vs {n_f:.1f} [{n_wins}/5], Top-8 {t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/5], "
-                f"Top-16 {t16_c:.3f} vs {t16_f:.3f} [{t16_wins}/5], Ret={ret*100:.0f}%, OuterCasc={oc:.1f}, Chains={chains:.1f})"
+                f"Niches {n_c:.1f} vs {n_f:.1f} [{n_wins}/{n_a}], Top-8 {t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/{n_a}], "
+                f"Top-16 {t16_c:.3f} vs {t16_f:.3f} [{t16_wins}/{n_a}], Ret={ret*100:.0f}%, OuterCasc={oc:.1f}, Chains={chains:.1f})"
             )
     else:
         exp_a_v = "PENDING"
@@ -2684,6 +2689,7 @@ def evaluate_verdicts(
         nm = arm_summaries["gemma2_2b_matryoshka_32k"]["valid_niches_v5_tight"]["mean"]
         nj = arm_summaries["gemma2_2b_jumprelu_16k"]["valid_niches_v5_tight"]["mean"]
         n_wins_b = m_vs_j["valid_niches_v5_tight"]["a_wins"]
+        n_b = int(m_vs_j["valid_niches_v5_tight"]["n"])
         wm = arm_summaries["gemma2_2b_matryoshka_32k"]["discovered_wdec_mean_abs_cos"]["mean"]
         wj = arm_summaries["gemma2_2b_jumprelu_16k"]["discovered_wdec_mean_abs_cos"]["mean"]
         w_wins = m_vs_j["discovered_wdec_mean_abs_cos"]["a_wins"]
@@ -2692,17 +2698,17 @@ def evaluate_verdicts(
         j_wins = m_vs_j["evolved_cofiring_jaccard_mean"]["a_wins"]
         t8m = arm_summaries["gemma2_2b_matryoshka_32k"]["top8_u_detail_v5_tight"]["mean"]
         t8j = arm_summaries["gemma2_2b_jumprelu_16k"]["top8_u_detail_v5_tight"]["mean"]
-        if (w_wins >= 4 or j_wins >= 4) and nm >= 30.0 and nj >= 30.0:
+        if (w_wins >= required_wins(n_b) or j_wins >= required_wins(n_b)) and nm >= 30.0 and nj >= 30.0:
             exp_b_v = (
                 f"GO (TIER-2 SCALEUP VERIFIED & MATRYOSHKA REDUCES REDUNDANCY: "
-                f"Niches {nm:.1f} vs {nj:.1f} [{n_wins_b}/5], Top-8 {t8m:.3f} vs {t8j:.3f}, "
-                f"W_dec |cos| {wm:.4f} vs {wj:.4f} [{w_wins}/5], Co-Fire Jaccard {jm:.4f} vs {jj:.4f} [{j_wins}/5])"
+                f"Niches {nm:.1f} vs {nj:.1f} [{n_wins_b}/{n_b}], Top-8 {t8m:.3f} vs {t8j:.3f}, "
+                f"W_dec |cos| {wm:.4f} vs {wj:.4f} [{w_wins}/{n_b}], Co-Fire Jaccard {jm:.4f} vs {jj:.4f} [{j_wins}/{n_b}])"
             )
         else:
             exp_b_v = (
-                f"HONEST MIXED / PARTIAL (TIER-2 SCALEUP: Niches {nm:.1f} vs {nj:.1f} [{n_wins_b}/5], "
-                f"Top-8 {t8m:.3f} vs {t8j:.3f}, W_dec |cos| {wm:.4f} vs {wj:.4f} [{w_wins}/5], "
-                f"Co-Fire Jaccard {jm:.4f} vs {jj:.4f} [{j_wins}/5])"
+                f"HONEST MIXED / PARTIAL (TIER-2 SCALEUP: Niches {nm:.1f} vs {nj:.1f} [{n_wins_b}/{n_b}], "
+                f"Top-8 {t8m:.3f} vs {t8j:.3f}, W_dec |cos| {wm:.4f} vs {wj:.4f} [{w_wins}/{n_b}], "
+                f"Co-Fire Jaccard {jm:.4f} vs {jj:.4f} [{j_wins}/{n_b}])"
             )
     else:
         exp_b_v = "PENDING"

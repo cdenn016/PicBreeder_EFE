@@ -250,7 +250,9 @@ def pareto_lower_frontier(points: Sequence[Sequence[float]], *, include_origin: 
     frontier: list[tuple[float, float]] = []
     best = math.inf
     for a, i in pts:
-        if i < best:
+        # ``<=`` keeps a tie at lower adaptation (e.g. the origin beside a zero-interference point), as the
+        # docstring states; interference along the frontier stays nondecreasing.
+        if i <= best:
             frontier.append((a, i))
             best = i
     frontier.reverse()

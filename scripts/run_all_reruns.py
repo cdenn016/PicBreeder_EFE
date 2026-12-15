@@ -155,6 +155,9 @@ class Step:
     control_args: tuple[str, ...] = ()
     control_only: bool = False
     resume_args: tuple[str, ...] = ()
+    # Flags that make a script that reuses results by default start from scratch. They are passed on
+    # every attempt except a ``--resume-interrupted`` retry.
+    fresh_args: tuple[str, ...] = ()
     needs_network: bool = False
     in_manifest: bool = True
     notes: str = ""
@@ -270,7 +273,7 @@ def default_steps() -> list[Step]:
              needs=("p1_exaptation_bursts",), outputs=("outputs/paper1/phase12_object_ufr",), estimate_h=0.03, **p1),
         Step("p1_weight_space", title="Table A3, weight space", script=f"{P1}/run_weight_space_experiment.py",
              needs=("p1_hero_run", "p1_ablations_legacy"), outputs=("outputs/paper1/weight_space",), estimate_h=0.03,
-             seed_mode="preset_ten_seed_only", needs_10seed=("p1_ufr_forgetting", "p1_ablations"),
+             seed_mode="preset_ten_seed_only", needs_10seed=("p1_hero_run", "p1_ufr_forgetting", "p1_ablations"),
              outputs_10seed=("outputs/paper1/weight_space_10seed",),
              args_10seed=("--output-dir", "outputs/paper1/weight_space_10seed",
                           "--ufr-runs-dir", "outputs/paper1/ufr_forgetting_10seed/runs",
@@ -295,9 +298,9 @@ def default_steps() -> list[Step]:
              args=("--stage", "block3", "--ablation-runs-dir", "outputs/paper1/ablations_5seed/runs",
                    "--output-dir", "outputs/paper1/rff_vs_exact_gp", "--num-threads", "6"),
              needs=("p1_ablations",), outputs=("outputs/paper1/rff_vs_exact_gp",), estimate_h=0.1, thread_flag="--num-threads",
-             outputs_10seed=("outputs/paper1/rff_vs_exact_gp_10seed",),
-             args_10seed=("--ablation-runs-dir", "outputs/paper1/ablations_10seed/runs",
-                          "--output-dir", "outputs/paper1/rff_vs_exact_gp_10seed"), estimate_10seed_h=0.1,
+             ten_seed_refusal="block 3 analyses the single seed-42 archive against four fixed held-out seeds, so a "
+                              "ten-seed preset only repeats the registered result (the 2026-12-12 supplementary "
+                              "output rff_vs_exact_gp_10seed equals it except for the source path and wall time)",
              notes="block 3 of run_r2_verify_p1.py on the Table 1 full_rff_blr runs (seed 42 archive, seeds 137 256 512 "
                    "1024 held out); the manuscript's N = 200 to 2,400 RFF-to-GP variance ratios; estimate is a guess",
              cuda_capable=False, paper="p1"),
@@ -307,7 +310,9 @@ def default_steps() -> list[Step]:
         Step("p1c_exaptation_budget_matched", title="Stage 2 control: budget-matched exaptation controls",
              script=f"{P1}/run_exaptation_bursts.py", args=("--budget-matched-controls",), needs=("p1_branching_2000",),
              outputs=("outputs/paper1/phase11_exaptation/budget_matched",), seed_mode="preset", control_only=True,
-             notes="cost not measured; possibly thousands of generations", **p1),
+             fresh_args=("--no-resume",),
+             notes="cost not measured; possibly thousands of generations. The script reuses runs whose provenance "
+                   "(commit included) matches unless --no-resume is given, so fresh attempts pass it", **p1),
         Step("p1x_factorial_ufr", "p1", "Factored-representation ingredient factorial (pre-registration 2026-12-11)",
              f"{P1}/run_factorial_ufr.py",
              ("--targets-runs-dir", "outputs/paper1/ufr_forgetting_10seed/runs", "--hero42-run-dir", "outputs/paper1/hero_run",
@@ -610,6 +615,8 @@ def build_command(step: Step, cfg: RunConfig, *, resume: bool = False) -> list[s
         args += list(extra)
     if resume and step.resume_args:
         args += list(step.resume_args)
+    if step.fresh_args and not resume:
+        args += list(step.fresh_args)
     dev = effective_device(step, cfg)
     if step.cuda_capable:
         args += ["--device", dev]
@@ -1001,6 +1008,14 @@ def write_step_manifest(step: Step, steps: Sequence[Step], cfg: RunConfig, rec: 
             st = f.stat()
             files[rel] = {"sha256": _sha256(f), "size": st.st_size, "mtime": st.st_mtime,
                           "written_by_step": st.st_mtime >= start - 2.0}
+            if not files[rel]["written_by_step"]:
+                # A file kept from an earlier attempt of this step (a script-level resume): name that attempt.
+                for att in rec.get("previous_attempts") or ():
+                    a0, a1 = _parse_time(att.get("started_at")), _parse_time(att.get("ended_at"))
+                    if a0 is not None and st.st_mtime >= a0 - 2.0 and (a1 is None or st.st_mtime <= a1 + 2.0):
+                        files[rel]["written_by_attempt"] = {"started_at": att.get("started_at"),
+                                                            "git_commit": att.get("git_commit")}
+                        break
     man = {"step": step.id, "git_commit": rec.get("git_commit"), "device": rec.get("device"),
            "started_at": rec.get("started_at"), "ended_at": rec.get("ended_at"), "command": rec.get("command"),
            "files": files}
@@ -1033,7 +1048,10 @@ def provenance_check(state: Mapping[str, Any], steps: Sequence[Step], cfg: RunCo
         current = {f.relative_to(repo_root).as_posix(): f for rd in step_outputs(step, cfg)
                    for f in _iter_files(repo_root / rd)}
         current = {k: v for k, v in current.items() if not k.startswith(excl)}
-        stale = [k for k, v in man["files"].items() if not v.get("written_by_step")]
+        # A file kept from an earlier attempt is fine when that attempt ran at the campaign commit (a
+        # resume the script verified); otherwise, or when no attempt can be named, it is reported.
+        stale = [k for k, v in man["files"].items() if not v.get("written_by_step")
+                 and not _commit_matches(str((v.get("written_by_attempt") or {}).get("git_commit")), commit)]
         missing = [k for k in man["files"] if k not in current]
         unrecorded = [k for k in current if k not in man["files"]]
         changed = [k for k, v in man["files"].items() if k in current and current[k].stat().st_size != v["size"]]
@@ -1331,6 +1349,10 @@ def run(
         record_override(state, "--break-lock", {})
 
     mirror = OutputMirror(repo_root, args.output_root)
+    # Nothing is written to state.json until every pre-flight refusal has passed: a refused session must
+    # not fix a new campaign's commit and settings, or turn the next session into a continuation that
+    # skips the dirty-code guard.
+    session_committed = False
     try:
         if args.output_root is not None:
             print(f"[sync] restoring output trees from {args.output_root}", flush=True)
@@ -1347,7 +1369,6 @@ def run(
             if sid in recs:
                 recs[sid]["status"] = "pending"
                 recs[sid]["note"] = "marked for rerun"
-        save_state(state_path, state)
 
         pending = [s for s in selected if recs.get(s.id, {}).get("status") != "completed"]
         completed = {sid for sid, r in recs.items() if r.get("status") == "completed"}
@@ -1366,7 +1387,6 @@ def run(
             state.setdefault("external_dependencies", []).append({
                 "at": _now(), "state_file": str(args.deps_from_state), "git_commit": ext_state.get("git_commit"),
                 "settings": ext_state.get("settings"), "steps": used})
-            save_state(state_path, state)
         missing_deps = sorted({f"{s.id} needs {d}" for s in pending for d in needs_of[s.id]
                                if d not in completed and d not in selected_ids})
         if missing_deps:
@@ -1378,6 +1398,7 @@ def run(
                 return refuse(f"steps use more threads than --thread-budget {args.thread_budget}: {over}. "
                               "Raise the budget, lower --threads, or run them with --jobs 1.")
         if not pending:
+            session_committed = True
             print("Nothing to run: every selected step is completed.", flush=True)
         else:
             campaign_ts = _parse_time(state["campaign_started_at"]) or 0.0
@@ -1395,6 +1416,8 @@ def run(
                                   f"reuse as caches: {summary}. Move them out of the checkout or pass --allow-stale-outputs.")
                 record_override(state, "--allow-stale-outputs", summary)
 
+            session_committed = True
+            save_state(state_path, state)
             devices = sorted({effective_device(s, cfg) for s in pending})
             det_threads = args.determinism_threads or args.threads or min(8, os.cpu_count() or 1)
             det_by_device: dict[str, dict[str, Any]] = {}
@@ -1435,20 +1458,23 @@ def run(
             def start(s: Step) -> None:
                 prev = recs.get(s.id, {})
                 # A failed step also resumes: its scripts reuse only per-run checkpoints whose config fingerprint matches.
-                retry_resume = bool(args.resume_interrupted and s.resume_args and prev.get("status") in ("interrupted", "failed"))
+                retry_resume = bool(args.resume_interrupted and (s.resume_args or s.fresh_args)
+                                    and prev.get("status") in ("interrupted", "failed"))
                 cmd = build_command(s, cfg, resume=retry_resume)
                 dev = effective_device(s, cfg)
                 thr, thr_src = step_thr[s.id]
                 log_path = log_dir / f"{s.id}.attempt{int(prev.get('attempts', 0)) + 1}.log"
+                # The checkout can move during a long campaign; record the commit each step actually ran.
+                step_commit = git.commit()
                 rec = {
                     "status": "running", "attempts": int(prev.get("attempts", 0)) + 1, "started_at": _now(), "ended_at": None,
-                    "exit_code": None, "log_path": str(log_path), "git_commit": commit, "device": dev,
+                    "exit_code": None, "log_path": str(log_path), "git_commit": step_commit, "device": dev,
                     "accelerator": accel if dev == cfg.device else probe_cpu_name(runtime),
                     "torch_version": runtime.get("torch"), "determinism_check": det_by_device.get(dev),
                     "command": cmd, "script_resume_used": retry_resume, "host": socket.gethostname(),
                     "threads": thr, "threads_source": thr_src,
                     "previous_attempts": prev.get("previous_attempts", []) + ([{k: prev.get(k) for k in
-                                                                                ("status", "started_at", "ended_at", "exit_code", "log_path")}]
+                                                                                ("status", "started_at", "ended_at", "exit_code", "log_path", "git_commit")}]
                                                                               if prev else []),
                 }
                 recs[s.id] = rec
@@ -1456,7 +1482,7 @@ def run(
                 env = step_env(s, cfg, online=args.online, repo_root=repo_root)
                 fh = log_path.open("w", encoding="utf-8")
                 try:
-                    fh.write(f"# {s.id} attempt {rec['attempts']} at {rec['started_at']} commit {commit} device {dev}\n"
+                    fh.write(f"# {s.id} attempt {rec['attempts']} at {rec['started_at']} commit {step_commit} device {dev}\n"
                              f"# $ {shlex.join(cmd)}\n")
                     fh.flush()
                     proc = subprocess.Popen(cmd, cwd=str(repo_root), env=env, stdout=fh, stderr=subprocess.STDOUT)
@@ -1561,7 +1587,8 @@ def run(
         return EXIT_INTERRUPTED
     finally:
         try:
-            save_state(state_path, state)
+            if session_committed:
+                save_state(state_path, state)
         finally:
             if args.output_root is not None:
                 mirror.mirror()

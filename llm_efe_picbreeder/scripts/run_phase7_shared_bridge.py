@@ -67,6 +67,7 @@ import torch.nn.functional as F
 import yaml
 
 from efe_picbreeder.provenance import build_provenance
+from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
 from llm_efe_picbreeder.diagnostics.layerize_dag import LayerizedDAG
 from llm_efe_picbreeder.diagnostics.stage2_controls import (
     PARITY_PSNR_MIN_DB,
@@ -787,7 +788,7 @@ def aggregate_5seed_results(
         paired[name] = paired_seed_stats(va, vb, higher_is_better=hib, n_bootstrap=n_bootstrap, seed=42).to_dict()
 
     # Honest programmatic Go/No-Go gate evaluation (ZERO fudging!)
-    min_wins_strong = max(1, n - 1)  # 4/5 or 5/5 for 5 seeds
+    min_wins_strong = required_wins(n)  # ceil(0.8 n): 4 of 5, 8 of 10
     gates = {
         "lossless_ports_all_le_1e5": bool(max(all_port_diffs) <= 1e-5),
         "twin_parity_r2_ge_095": bool(

@@ -2104,15 +2104,15 @@ def test_g2_run_fingerprint_detects_changed_hyperparameters(tmp_path) -> None:
     args = types.SimpleNamespace(**{k: 1 for k in mod._FP_ARG_KEYS})
     ck = tmp_path / "seed_42.pt"
     ck.write_bytes(b"ckpt-v1")
-    fp1 = mod.compute_run_fingerprint("b2", 42, args, {"suite_b2": {"steps_per_task": 40}}, ck)
-    ok, why = mod.fingerprint_matches(fp1, mod.compute_run_fingerprint("b2", 42, args, {"suite_b2": {"steps_per_task": 40}}, ck))
+    fp1 = mod.compute_run_fingerprint("b2", 42, args, ck)
+    ok, why = mod.fingerprint_matches(fp1, mod.compute_run_fingerprint("b2", 42, args, ck))
     assert ok, why
     args.b2_steps = 999
-    ok2, why2 = mod.fingerprint_matches(fp1, mod.compute_run_fingerprint("b2", 42, args, {"suite_b2": {"steps_per_task": 40}}, ck))
+    ok2, why2 = mod.fingerprint_matches(fp1, mod.compute_run_fingerprint("b2", 42, args, ck))
     assert not ok2 and "hyperparams" in why2
     args.b2_steps = 1
     ck.write_bytes(b"ckpt-v2")  # stale Suite A checkpoint -> mismatch
-    ok3, why3 = mod.fingerprint_matches(fp1, mod.compute_run_fingerprint("b2", 42, args, {"suite_b2": {"steps_per_task": 40}}, ck))
+    ok3, why3 = mod.fingerprint_matches(fp1, mod.compute_run_fingerprint("b2", 42, args, ck))
     assert not ok3 and "wave1_ckpt_sha256" in why3
     ok4, why4 = mod.fingerprint_matches(None, fp1)
     assert not ok4 and "legacy" in why4

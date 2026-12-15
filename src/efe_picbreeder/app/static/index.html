@@ -628,6 +628,11 @@
   <script>
     // ---------- Utilities ----------
     const $ = (sel) => document.querySelector(sel);
+    // The server maps non-finite scores to null; show a dash instead of throwing on null.toFixed.
+    function fmtNum(v, digits) {
+      return (typeof v === "number" && Number.isFinite(v)) ? v.toFixed(digits) : "\u2013";
+    }
+
     function escapeHtml(value) {
       return String(value ?? "")
         .replace(/&/g, "&amp;")
@@ -871,8 +876,8 @@
     function renderHybridState(state) {
       hybridLoaded = true;
       $("#st-gen").textContent = String(state.generation);
-      $("#st-bald").textContent = state.stats.bald_mean.toFixed(4);
-      $("#st-prag").textContent = state.stats.pragmatic_mean.toFixed(3);
+      $("#st-bald").textContent = fmtNum(state.stats.bald_mean, 4);
+      $("#st-prag").textContent = fmtNum(state.stats.pragmatic_mean, 3);
       $("#st-prefs").textContent = `${state.preference_count} (+${state.starred_indices.length})`;
       $("#st-obs").textContent = String(state.observer_updates);
 
@@ -890,9 +895,9 @@
             <div class="star-badge">${c.starred ? "★" : "☆"}</div>
           </div>
           <div class="cand-meta">
-            <span>BALD <span class="hi">${escapeHtml(c.bald.toFixed(3))}</span></span>
-            <span>u_C <span class="hi">${escapeHtml(c.pragmatic.toFixed(2))}</span></span>
-            <span>Score <span class="score-hi">${c.hybrid_score >= 0 ? "+" : ""}${escapeHtml(c.hybrid_score.toFixed(2))}</span></span>
+            <span>BALD <span class="hi">${escapeHtml(fmtNum(c.bald, 3))}</span></span>
+            <span>u_C <span class="hi">${escapeHtml(fmtNum(c.pragmatic, 2))}</span></span>
+            <span>Score <span class="score-hi">${Number.isFinite(c.hybrid_score) && c.hybrid_score >= 0 ? "+" : ""}${escapeHtml(fmtNum(c.hybrid_score, 2))}</span></span>
             <span>${escapeHtml(c.num_nodes)}n/${escapeHtml(c.num_conns)}e</span>
           </div>
         `;

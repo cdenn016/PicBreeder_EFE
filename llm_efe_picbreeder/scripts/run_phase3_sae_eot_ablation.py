@@ -60,6 +60,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 from efe_picbreeder.stats import paired_t_interval
+from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
 from llm_efe_picbreeder.diagnostics.stage2_controls import export_blinded_audit
 
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
@@ -2200,7 +2201,7 @@ def evaluate_h2_quantitative_gates(
             "archive_v5_wins": f"{p_arch['a_wins']}/{p_arch['n']}",
             "valid_niches_v5_ratio": r_nich,
             "valid_niches_v5_wins": f"{p_nich['a_wins']}/{p_nich['n']}",
-            "threshold": f">= {min_r:.1f}x (5/5)",
+            "threshold": f">= {min_r:.1f}x (all {p_eval['n']} seeds)",
             "passed_strict_eval_yield": bool(r_eval >= min_r and p_eval["a_wins"] == p_eval["n"]),
             "passed_strict_archive_yield": bool(r_arch >= min_r and p_arch["a_wins"] == p_arch["n"]),
             "passed_valid_niches_3x": bool(r_nich >= min_r and p_nich["a_wins"] == p_nich["n"]),
@@ -2227,13 +2228,13 @@ def evaluate_h2_quantitative_gates(
             "threshold": f"Delta_comp > {thr:.2f} & beats Null",
             "passed": bool(
                 full_dc2 > thr
-                and p_u5["a_wins"] >= 4
-                and p_nich["a_wins"] >= 4
-                and p_dc2["a_wins"] >= 4
+                and p_u5["a_wins"] >= required_wins(p_u5["n"])
+                and p_nich["a_wins"] >= required_wins(p_nich["n"])
+                and p_dc2["a_wins"] >= required_wins(p_dc2["n"])
             ),
         }
 
-    # Gate 3: Cuts multi-view V_audit=5 FP rate >= 2.5x vs No-EoT (>= 4/5)
+    # Gate 3: Cuts multi-view V_audit=5 FP rate >= 2.5x vs No-EoT (>= ceil(0.8 n) of n seeds)
     if "no_eot_single_view" in paired_vs_full:
         p_fp = paired_vs_full["no_eot_single_view"]["fp_rate_v5_vs_v1_raw_pct"]
         p_ho3 = paired_vs_full["no_eot_single_view"]["fp_rate_ho3_vs_v1_raw_pct"]
@@ -2247,8 +2248,8 @@ def evaluate_h2_quantitative_gates(
             "v5_wins": f"{p_fp['a_wins']}/{p_fp['n']}",
             "ho3_reduction_ratio": red_ho3,
             "ho3_wins": f"{p_ho3['a_wins']}/{p_ho3['n']}",
-            "threshold": f">= {min_red:.1f}x reduction (>= 4/5)",
-            "passed": bool(red_v5 >= min_red and p_fp["a_wins"] >= 4),
+            "threshold": f">= {min_red:.1f}x reduction (>= {required_wins(p_fp['n'])}/{p_fp['n']})",
+            "passed": bool(red_v5 >= min_red and p_fp["a_wins"] >= required_wins(p_fp["n"])),
         }
 
     # Gate 4: Beats Naive All-SAE LSE & Naive Z-Score SAE on valid niches (5/5)
@@ -2279,7 +2280,7 @@ def evaluate_h2_quantitative_gates(
             "full_lag10": _get("full_curated_sae_eot", "lag10_revisit_rate"),
             "fixed_lag10": _get("fixed_single_concept", "lag10_revisit_rate"),
             "revisit_wins": f"{p_rev['a_wins']}/{p_rev['n']}",
-            "passed": bool(p_n["a_wins"] == p_n["n"] and p_rev["a_wins"] >= 4),
+            "passed": bool(p_n["a_wins"] == p_n["n"] and p_rev["a_wins"] >= required_wins(p_rev["n"])),
         }
 
     # Gate 6: Beats No-BALD Pragmatic-Only on niche breadth / diversity / revisit
@@ -2291,7 +2292,7 @@ def evaluate_h2_quantitative_gates(
             "niche_wins": f"{p_n['a_wins']}/{p_n['n']}",
             "erank_wins": f"{p_er['a_wins']}/{p_er['n']}",
             "revisit_wins": f"{p_rev['a_wins']}/{p_rev['n']}",
-            "passed": bool(p_n["a_wins"] >= 4 or p_er["a_wins"] >= 4),
+            "passed": bool(p_n["a_wins"] >= required_wins(p_n["n"]) or p_er["a_wins"] >= required_wins(p_er["n"])),
         }
 
     return gates
@@ -2818,7 +2819,7 @@ def render_phase3_markdown_report(
     # Section 2: Exact Paired 5-Seed Statistics
     lines.append("## 2. Exact 5-Seed Paired Statistics (`Full` vs. Every Control; `2^5 = 32` Sign-Flip & Paired t 95% CI)")
     lines.append("")
-    lines.append("| Control Regime | Metric | Full Mean | Control Mean | Raw Ratio | Paired Diff (Full - Ctrl) | 95% Paired t CI | Wins (k/5) | Sign-Flip p (2-sided / 1-sided) |")
+    lines.append("| Control Regime | Metric | Full Mean | Control Mean | Raw Ratio | Paired Diff (Full - Ctrl) | 95% Paired t CI | Wins (k/n) | Sign-Flip p (2-sided / 1-sided) |")
     lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     key_comp_metrics = [
         ("valid_niches_v5", "Valid Niches (V5)", 2),

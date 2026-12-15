@@ -743,7 +743,9 @@ class ContinualEditRetentionBenchmark:
                     after_scores,
                     c_t,
                     prev_edited,
-                    probed_indices=ordered_concepts,
+                    # All M concepts minus the target, as in the other shared-artifact arms (ordered_concepts is
+                    # a local of run_continual_lora_sft and undefined here).
+                    probed_indices=None,
                 )
                 prev_edited.add(c_t)
                 steps.append(
@@ -1556,17 +1558,16 @@ class CrossFamilyTransferAuditor:
         pos_frac = float(sum(1 for z in target_zs if z > 0.0) / n_e)
         mean_auroc = float(sum(concept_aurocs) / len(concept_aurocs)) if concept_aurocs else 0.5
 
-        # Exact 2^n sign-flip test if n <= n_perm_max_exact, else 10k Monte Carlo sign-flip test
-        if n_e <= n_perm_max_exact:
-            p_two, p_one = exact_sign_flip_pvalue(target_zs, higher_is_better=True)
-        else:
-            z_t = torch.tensor(target_zs, dtype=torch.float64)
-            gen = torch.Generator(device="cpu").manual_seed(int(seed))
-            signs = torch.randint(0, 2, (int(n_mc_perms), n_e), generator=gen).double() * 2.0 - 1.0
-            perm_means = (signs * z_t.unsqueeze(0)).mean(dim=1)
-            obs_abs = abs(mean_z)
-            p_two = float(((perm_means.abs() >= obs_abs - 1e-15).sum().item() + 1) / (n_mc_perms + 1))
-            p_one = float(((perm_means >= mean_z - 1e-15).sum().item() + 1) / (n_mc_perms + 1))
+        # Exact 2^n sign-flip test if n <= n_perm_max_exact, else a seeded Monte Carlo sign-flip test. The
+        # shared helper returns NaN for a non-finite z instead of letting every comparison fail and the p-value
+        # fall to its floor (audit L8); for finite input it computes exactly what this block did before.
+        p_two, p_one = exact_sign_flip_pvalue(
+            target_zs,
+            higher_is_better=True,
+            max_exact_n=int(n_perm_max_exact),
+            n_mc_perms=int(n_mc_perms),
+            seed=int(seed),
+        )
 
         return CrossFamilyTransferReport(
             external_model_name=self.external_model_name,

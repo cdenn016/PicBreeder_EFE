@@ -559,9 +559,13 @@ def test_ten_seed_presets_differ_only_in_seeds_and_outputs(stem: str) -> None:
         assert len(set(added.values())) == len(added)
         assert not set(added.values()) & {int(v) for v in b2["fixed_single_concept_target_sae_ids"].values()}
         t2["fixed_single_concept_target_sae_ids"] = {k: v for k, v in tt.items() if int(k) in base["experiment"]["seeds"]}
+    if "moments_cache" in ten.get("naive_zscore_corpus", {}):
+        # A cache file the run writes lives in that run's own output folder (audit S7).
+        assert ten["naive_zscore_corpus"]["moments_cache"].startswith(ten["experiment"]["output_dir"] + "/")
     for d in (b2, t2):
         d["experiment"].pop("seeds")
         d["experiment"].pop("output_dir")
+        d.get("naive_zscore_corpus", {}).pop("moments_cache", None)
         d.get("teacher", {}).pop("phase3b_runs_dir", None)
     assert b2 == t2
 

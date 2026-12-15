@@ -50,9 +50,10 @@ def sign_flip_pvalues(diffs: Sequence[float] | np.ndarray, *, rel_tol: float = 1
     r"""Exact sign-flip p-values ``(p_two_sided, p_one_sided_greater, p_one_sided_less)``.
 
     The statistic is $S = \sum_i d_i$. All $2^n$ sign assignments $s$ are enumerated and
-    $p_{	ext{two}} = 2^{-n}\,\#\{s : |S_s| \ge |S_{	ext{obs}}|\}$, with
-    $p_{>} = 2^{-n}\,\#\{s : S_s \ge S_{	ext{obs}}\}$ and $p_{<}$ defined symmetrically.
-    Sums within ``rel_tol * max(1, sum|d|)`` of the observed one count as extreme. This is the
+    $p_{\text{two}} = 2^{-n}\,\#\{s : |S_s| \ge |S_{\text{obs}}|\}$, with
+    $p_{>} = 2^{-n}\,\#\{s : S_s \ge S_{\text{obs}}\}$ and $p_{<}$ defined symmetrically.
+    Sums within ``rel_tol * sum|d|`` of the observed one count as extreme, a tolerance relative to the
+    scale of the differences so that the test is invariant to rescaling ``diffs``. This is the
     single enumeration every script-level helper delegates to.
 
     Raises:
@@ -63,7 +64,7 @@ def sign_flip_pvalues(diffs: Sequence[float] | np.ndarray, *, rel_tol: float = 1
     if n > MAX_EXACT_N:
         raise ValueError(f"exact enumeration supports n <= {MAX_EXACT_N}; got {n}")
     s_obs = float(d.sum())
-    tol = rel_tol * max(1.0, float(np.abs(d).sum()))
+    tol = rel_tol * float(np.abs(d).sum())  # scale-relative; 0 for an all-zero vector, where 0 >= 0 holds
     signs = np.array(list(itertools.product((1.0, -1.0), repeat=n)), dtype=np.float64)  # (2^n, n)
     s_perm = signs @ d  # (2^n,)
     total = float(s_perm.size)

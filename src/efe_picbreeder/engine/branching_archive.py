@@ -295,8 +295,14 @@ class MultiNicheBranchingArchive:
         clip_embedding: torch.Tensor | None = None,
         u_detail_eot: float | None = None,
         frontier_score: float | None = None,
+        include_in_frontier: bool = True,
     ) -> dict[str, bool]:
-        """Consider a candidate genome for concept-niche and/or epistemic-frontier archiving."""
+        """Consider a candidate genome for concept-niche and/or epistemic-frontier archiving.
+
+        The frontier pool ranks by ``frontier_score`` (a within-generation BALD z-score), falling back to
+        raw ``bald_score`` when it is absent. A caller that has no score on the pool's scale passes
+        ``include_in_frontier=False`` so that raw and standardized scores are never mixed in one pool.
+        """
         self.total_insertions += 1
         m_val = float(eot_margin)
         u_val = float(u_eot)
@@ -371,7 +377,7 @@ class MultiNicheBranchingArchive:
         # D2: Compare on stationary frontier_score (e.g. within-gen BALD z-score) instead
         # of raw decaying insertion-time BALD so the frontier pool does not freeze after ~gen 12.
         will_add_frontier = False
-        if all(e.genome.genome_id != gid for e in self.frontier_pool):
+        if include_in_frontier and all(e.genome.genome_id != gid for e in self.frontier_pool):
             if len(self.frontier_pool) < self.max_frontier_size or (f_val, m_val) > self._frontier_rank_key(
                 self.frontier_pool[-1]
             ):
@@ -817,7 +823,9 @@ class BranchingEvolutionRunner:
                 abstract_prompts=ABSTRACT_CONTROL_PROMPTS_10,
                 abstract_labels=ABSTRACT_CONTROL_LABELS_10,
                 dino_dim=dino_dim,
+                lambda_epi=float(cfg.observer.lambda_epi),
                 lambda_prag=self.lambda_prag,
+                use_eot=bool(cfg.observer.use_eot),
                 tau=self.tau,
                 gamma_amb=self.gamma_amb,
                 num_features=cfg.observer.rff_dim,
@@ -829,6 +837,13 @@ class BranchingEvolutionRunner:
                 seed=cfg.evolution.seed,
                 device=self.device,
             )
+
+        # The observer is authoritative for its scoring weights: a prebuilt observer may differ from cfg.
+        self.lambda_epi = float(self.observer.lambda_epi)
+        self.lambda_prag = float(self.observer.lambda_prag)
+        self.use_eot = bool(self.observer.use_eot)
+        self.tau = float(self.observer.tau)
+        self.gamma_amb = float(self.observer.gamma_amb)
 
         self.detail_scorer: MultiConceptDetailScorer | None = detail_scorer
         resolved_rank_by = (
@@ -845,6 +860,7 @@ class BranchingEvolutionRunner:
                 gamma_amb=self.gamma_amb,
             )
 
+        self._resolved_rank_by: str = resolved_rank_by
         self.archive = MultiNicheBranchingArchive(
             margin_threshold=resolved_margin,
             elites_per_niche=resolved_elites,
@@ -895,6 +911,11 @@ class BranchingEvolutionRunner:
         if ckpt_path is not None:
             self._try_resume(ckpt_path)
         else:
+            # A fresh start must not inherit rows or checkpoints from an earlier run in this directory:
+            # RunLogger appends, and a later resume would pick up a stale higher-generation checkpoint.
+            self._truncate_metrics_from(0)
+            for stale in sorted((self.output_dir / "checkpoints").glob("gen_*.pt")):
+                stale.unlink()
             # Pre-seed internal DINOv2 RFF-BLR on trivial stimuli (fresh runs only; skip CLIP)
             if cfg.observer.preseed_trivial:
                 trivial_imgs = make_trivial_stimuli(
@@ -1054,6 +1075,12 @@ class BranchingEvolutionRunner:
         self.tau = float(self.observer.tau)
         self.gamma_amb = float(self.observer.gamma_amb)
         self.archive.load_state_dict(state["archive"])
+        if self.archive.rank_by != self._resolved_rank_by:
+            raise ValueError(
+                f"Checkpoint {path} ranks its archive by {self.archive.rank_by!r}, but this runner "
+                f"resolved {self._resolved_rank_by!r}; pass archive_rank_by (and detail_scorer) consistent "
+                "with the checkpoint, or start fresh."
+            )
         saved_gens = state.get("archive_gens", [])
         if state.get("archive_dino_embeddings") is not None:
             dino_t = state["archive_dino_embeddings"]
@@ -1542,9 +1569,12 @@ class BranchingEvolutionRunner:
             "render_size": self.cfg.cppn.render_size,
             "color_mode": self.cfg.cppn.color_mode,
             "seed": self.cfg.evolution.seed,
+            "lambda_epi": self.lambda_epi,
             "lambda_prag": self.lambda_prag,
+            "use_eot": self.use_eot,
             "tau": self.tau,
             "gamma_amb": self.gamma_amb,
+            "config_fingerprint": self.config_fingerprint,
             "num_concrete_concepts": len(self.observer.concept_labels),
             "num_abstract_controls": len(self.observer.abstract_labels),
             "branch_interval": self.branch_interval,

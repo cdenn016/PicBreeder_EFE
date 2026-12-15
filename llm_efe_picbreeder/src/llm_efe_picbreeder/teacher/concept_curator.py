@@ -71,6 +71,27 @@ def _is_semantic_token_piece(piece: str) -> bool:
     return cleaned.lower() not in ENGLISH_STOPWORDS
 
 
+
+def concept_consistent_margin(
+    margin_views: torch.Tensor, s_pos: torch.Tensor, best_concept_idx: torch.Tensor
+) -> torch.Tensor:
+    r"""Per-view margin of one concept: $s_{\text{pos}}[b, v, c_b] - \max_a s_{\text{neg}}[b, v, a]$.
+
+    ``score_calibrated`` returns ``margin = max_c s_pos - max_a s_neg`` per view, so each view may pick a
+    different concept, and an EoT aggregate over views then rewards concept flipping. Replacing the per-view
+    maximum by the score of the concept chosen from the view mean (``best_concept_idx``) keeps any additive
+    naturalness term already in ``margin_views``.
+
+    Args:
+        margin_views: ``(B, V)`` per-view margins from ``score_calibrated``.
+        s_pos: ``(B, V, M)`` positive concept scores.
+        best_concept_idx: ``(B,)`` concept index per item.
+    """
+    max_pos = s_pos.max(dim=-1).values  # (B, V)
+    idx = best_concept_idx.to(device=s_pos.device, dtype=torch.long).view(-1, 1, 1).expand(-1, s_pos.shape[1], 1)
+    s_fixed = s_pos.gather(-1, idx).squeeze(-1)  # (B, V)
+    return margin_views - max_pos + s_fixed
+
 @dataclass
 class DiffMeanProbeBank:
     """Calibrated whitened-space DiffMean linear probes mapped onto ``(0, 1)``."""

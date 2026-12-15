@@ -108,6 +108,21 @@ def test_pareto_frontier_drops_dominated_points_and_interpolates_without_extrapo
     assert math.isnan(interpolate_at_lift(pts, -0.1, metric="forget_kl"))
 
 
+def test_pareto_frontier_keeps_flat_and_zero_sweeps_as_lower_envelope() -> None:
+    """P3-7: equal-metric points at lower lift stay on m*(t) = min_{l >= t} m(l)."""
+    def _rec(lift: float, kl: float) -> dict[str, Any]:
+        return pareto_record(arm="a", knob="k", value=lift, lift=lift, forget_kl=kl, collateral_kl=0.0)
+
+    flat = [_rec(0.1, 0.0), _rec(0.3, 0.0)]
+    assert pareto_frontier(flat, metric="forget_kl") == [(0.1, 0.0), (0.3, 0.0)]
+    assert interpolate_at_lift(flat, 0.2, metric="forget_kl") == pytest.approx(0.0)
+    assert matched_lift_targets({0: flat}, {0: flat}, metric="forget_kl", n_targets=3) == pytest.approx([0.1, 0.2, 0.3])
+    # Plateau then rise; a higher-metric point below the plateau is dominated; duplicate lift keeps the smaller metric
+    mixed = [_rec(0.1, 0.5), _rec(0.2, 0.2), _rec(0.3, 0.2), _rec(0.3, 0.4), _rec(0.5, 0.6)]
+    assert pareto_frontier(mixed, metric="forget_kl") == [(0.2, 0.2), (0.3, 0.2), (0.5, 0.6)]
+    assert interpolate_at_lift(mixed, 0.25, metric="forget_kl") == pytest.approx(0.2)
+
+
 def test_compare_at_matched_lift_pairs_seeds_on_the_common_lift_range() -> None:
     def _curve(slope: float, max_lift: float) -> list[dict[str, Any]]:
         return [

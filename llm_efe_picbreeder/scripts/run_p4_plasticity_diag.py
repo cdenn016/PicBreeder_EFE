@@ -2703,10 +2703,19 @@ def main() -> None:
     # Verify piecewise multi-layer tail parity against single-layer cached base_logits
     with torch.no_grad():
         c1 = splits["t1_test"]["cache"]
-        ml_out = safe_eval._run_tail_once(
-            splits["t1_test"]["h_layers"][13],
+        # Run L14..L(N-1) explicitly: ``_run_tail_once(layer_grafts={})`` treats an empty dict as
+        # "no graft" and restarts at ``runner.num_prefix_layers`` (L18 for hook_layer=17), which
+        # would skip L14-L17. ``h_layers[13]`` is resid_post of L13 (see _extract_multi_layer_hiddens),
+        # so the next layer is 14 whatever ``hook_site`` says.
+        h13_tail, _ = runner._run_layers(
+            splits["t1_test"]["h_layers"][13].to(device=runner.device, dtype=runner.dtype),
+            14,
+            runner.num_layers,
+            c1.tail_ctx,
+        )
+        ml_out = safe_eval._project_tail_hidden(
+            h13_tail,
             c1,
-            layer_grafts={},
             position_indices=splits["t1_test"]["pp"],
         )
         ml_diff = float((ml_out.logits.float() - c1.base_logits.float()).abs().max().item())
