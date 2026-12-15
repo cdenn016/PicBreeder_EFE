@@ -738,3 +738,7 @@ Not recomputable from stored outputs:
 - **Selector table:** its twin columns need the twins retrained. The 49 audits took about 36 hours on 8 threads, mostly dense and sparse twin training. Uniform-random genomes take about 2 hours each.
 
 `tests/test_exaptation.py::test_load_niche_stepping_stone_from_phase10_checkpoint` fails independently of these changes: it looks for the *dragonfly* stone, which the recomputed 2,000-generation archive does not contain.
+
+## TODO
+
+- [ ] Retrain the selector-UFR dense twins so that the selector table's twin columns use all-unit counts and live-unit symmetry. Size: about 20 hours on 8 threads for dense twins only. Write to a new output folder, then update the Paper 1 selector table and remove its caption caveat. Not started: it needs a go-ahead when the machine can spare 20 hours.
