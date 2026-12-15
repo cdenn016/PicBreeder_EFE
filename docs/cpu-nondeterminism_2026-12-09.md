@@ -86,3 +86,5 @@ Consequences:
 With EXPO disabled (memory at its JEDEC default) the author reran the AVX2-capped check (`ATEN_CPU_CAPABILITY=avx2`, `ONEDNN_MAX_CPU_ISA=AVX2`, PyTorch `2.11.0+cpu`, 8 threads, 120 passes): 0 of 119 repeat passes differed in FP32 and 0 of 119 in BF16, bit for bit. The same configuration at the overclock profile had given 12 and 119. FP32 passes took 0.446 s against 0.337 s before, consistent with slower memory.
 
 The uncapped default path (AVX-512 and the native BF16 kernels, which the experiments use) was then run at default memory speed with the same settings: 0 of 119 repeat passes differed in FP32 and 0 of 119 in BF16, bit for bit, at 0.368 s and 0.253 s per pass. Both instruction-set paths are now deterministic on this machine, so the memory overclock profile was the cause. A Memtest86+ run of at least four passes at the default setting has not yet been recorded here and remains the remaining confirmation.
+
+Update (2026-12-15): The author completed the four-pass Memtest86+ check at default memory speed with zero errors, closing the remaining hardware confirmation noted in the prior paragraph.

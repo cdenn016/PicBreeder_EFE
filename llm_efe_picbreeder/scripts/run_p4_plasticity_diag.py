@@ -2462,8 +2462,6 @@ def write_markdown_report(
         "",
         f"> **{SUPERSEDED_TITLE}.** {SUPERSEDED_BODY}",
         "",
-        "---",
-        "",
         "# Paper 4 Plasticity Frontier and SAE Dark-Matter Diagnostic Report (Gemma-3-1B, Seed 42)",
         "",
         f"- **Timestamp (UTC):** `{summary['timestamp_utc']}`",
@@ -2488,23 +2486,31 @@ def write_markdown_report(
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
+    def _fmt_opt(val: Any, spec: str, suffix: str = "") -> str:
+        if val is None:
+            return "n/a"
+        fval = float(val)
+        if not math.isfinite(fval):
+            return "n/a"
+        return f"{format(fval, spec)}{suffix}"
+
     for k, _, _ in P3_ANCHOR_ARMS:
         s = anchors[k]
         lines.append(
-            f"| `P3_ref` (pre-fix, unverified) | `{k}` | `{int(s['active_params'])}` | `{s['avg_current_top1_t1_t6']:.3f}` | "
-            f"`{s['final_avg_top1_t1_t6']:.3f}` | `{s['avg_current_lift_t1_t6']:+.3f}` | "
-            f"`{s['final_bwt_top1_t0_t5']:+.4f}` | `{s['final_forget_kl_t0_t5']:.5f}` | "
-            f"`{s['t6_wiki_kl']:.5f}` | `{s['max_wiki_ppl_ratio']:.4f}x` | `{s['t6_integrity_acc']:.3f}` | "
-            f"`{s['t6_subspace_orth_leak']:.3f}` | `n/a` |"
+            f"| `P3_ref` (pre-fix, unverified) | `{k}` | `{int(s['active_params'])}` | `{_fmt_opt(s.get('avg_current_top1_t1_t6'), '.3f')}` | "
+            f"`{_fmt_opt(s.get('final_avg_top1_t1_t6'), '.3f')}` | `{_fmt_opt(s.get('avg_current_lift_t1_t6'), '+.3f')}` | "
+            f"`{_fmt_opt(s.get('final_bwt_top1_t0_t5'), '+.4f')}` | `{_fmt_opt(s.get('final_forget_kl_t0_t5'), '.5f')}` | "
+            f"`{_fmt_opt(s.get('t6_wiki_kl'), '.5f')}` | `{_fmt_opt(s.get('max_wiki_ppl_ratio'), '.4f', 'x')}` | `{_fmt_opt(s.get('t6_integrity_acc'), '.3f')}` | "
+            f"`{_fmt_opt(s.get('t6_subspace_orth_leak'), '.3f')}` | `n/a` |"
         )
     for k, rec in diag.items():
         s = rec["summary"]
         lines.append(
-            f"| `{s['block']}` | `{k}` | `{int(s['active_params'])}` | `{s['avg_current_top1_t1_t6']:.3f}` | "
-            f"`{s['final_avg_top1_t1_t6']:.3f}` | `{s['avg_current_lift_t1_t6']:+.3f}` | "
-            f"`{s['final_bwt_top1_t0_t5']:+.4f}` | `{s['final_forget_kl_t0_t5']:.5f}` | "
-            f"`{s['t6_wiki_kl']:.5f}` | `{s['max_wiki_ppl_ratio']:.4f}x` | `{s['t6_integrity_acc']:.3f}` | "
-            f"`{s['t6_subspace_orth_leak']:.3f}` | `{s['t1_mean_rel_edit_norm']:.3f}` |"
+            f"| `{s['block']}` | `{k}` | `{int(s['active_params'])}` | `{_fmt_opt(s.get('avg_current_top1_t1_t6'), '.3f')}` | "
+            f"`{_fmt_opt(s.get('final_avg_top1_t1_t6'), '.3f')}` | `{_fmt_opt(s.get('avg_current_lift_t1_t6'), '+.3f')}` | "
+            f"`{_fmt_opt(s.get('final_bwt_top1_t0_t5'), '+.4f')}` | `{_fmt_opt(s.get('final_forget_kl_t0_t5'), '.5f')}` | "
+            f"`{_fmt_opt(s.get('t6_wiki_kl'), '.5f')}` | `{_fmt_opt(s.get('max_wiki_ppl_ratio'), '.4f', 'x')}` | `{_fmt_opt(s.get('t6_integrity_acc'), '.3f')}` | "
+            f"`{_fmt_opt(s.get('t6_subspace_orth_leak'), '.3f')}` | `{_fmt_opt(s.get('t1_mean_rel_edit_norm'), '.3f')}` |"
         )
 
     lines.extend(
