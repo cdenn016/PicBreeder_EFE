@@ -35,7 +35,7 @@ observer:
   sigma0_sq: 0.05
 
 diagnostics:
-  output_dir: outputs/phase5
+  output_dir: outputs/paper1/phase5
   exp_name: rff_dinov2_clip
   grid_interval: 20
   checkpoint_interval: 100

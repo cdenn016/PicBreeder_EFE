@@ -1346,7 +1346,7 @@ def main() -> None:
     parser.add_argument("--generations", type=int, default=200)
     parser.add_argument("--render-size", type=int, default=112)
     parser.add_argument("--update-steps", type=int, default=10)
-    parser.add_argument("--output-dir", type=str, default="outputs/ablations_5seed")
+    parser.add_argument("--output-dir", type=str, default="outputs/paper1/ablations_5seed")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--num-threads", type=int, default=3, help="Pin CPU intra-op threads (<=0 leaves default).")
     parser.add_argument("--no-cpu-bf16", action="store_true", help="Disable CPU bfloat16 autocast.")

@@ -27,14 +27,14 @@ pop_size=48, M=12, pinned CPU threads=3):
        paired seed win counts, exact two-sided sign-flip permutation p-values
        (2^5 = 32), and paired Student-t 95% intervals on the mean difference.
      - Renders:
-       * ``outputs/phase12_cascading_5seed/cascading_vs_flat_512.png``
-       * ``outputs/phase12_cascading_5seed/cascading_lineage_graph.png``
-       * ``outputs/phase12_cascading_5seed/summary.json``
-       * ``outputs/phase12_cascading_5seed/summary.csv``
+       * ``outputs/paper1/phase12_cascading_5seed/cascading_vs_flat_512.png``
+       * ``outputs/paper1/phase12_cascading_5seed/cascading_lineage_graph.png``
+       * ``outputs/paper1/phase12_cascading_5seed/summary.json``
+       * ``outputs/paper1/phase12_cascading_5seed/summary.csv``
 
 Usage:
     python scripts/run_cascading_exaptation.py --seeds 42 137 256 512 1024 \
-        --output-dir outputs/phase12_cascading_5seed --num-threads 3
+        --output-dir outputs/paper1/phase12_cascading_5seed --num-threads 3
 """
 
 from __future__ import annotations
@@ -128,7 +128,7 @@ from efe_picbreeder.observer.semantic_efe import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUTPUT_DIR = Path("outputs/phase12_cascading_5seed")
+DEFAULT_OUTPUT_DIR = Path("outputs/paper1/phase12_cascading_5seed")
 DEFAULT_SEEDS: tuple[int, ...] = (42, 137, 256, 512, 1024)
 DINOV2_MODEL = "facebook/dinov2-small"
 CLIP_MODEL = "openai/clip-vit-base-patch32"
@@ -218,7 +218,7 @@ def _build_experiment_config(
     pop_size: int = 48,
     num_parents: int = 12,
     seed: int = 42,
-    output_dir: str = "outputs/phase12_cascading_5seed",
+    output_dir: str = "outputs/paper1/phase12_cascading_5seed",
     exp_name: str = "run",
     grid_interval: int = 50,
     checkpoint_interval: int = 100,

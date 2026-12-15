@@ -1,7 +1,7 @@
 """Round-2 Step 2 Verification: Paper 1 Clean Matched-Code, Matched-LR,
 Structural-Only B1, and Real-DINOv2 H1 Audit.
 
-Stages (each writes under ``outputs/r2_verify_p1/``):
+Stages (each writes under ``outputs/paper1/r2_verify_p1/``):
   block1   C2: Fresh matched-code 5-seed visual EFE RFF-BLR (200 gens, N=48,
            M=12, RGB 112x112) on HEAD dcc2d0f, with apples-to-apples comparison
            against Wave C post-fix Baseline A and Option B.
@@ -67,7 +67,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from efe_picbreeder.stats import sign_flip_pvalues  # noqa: E402
 
-OUT_DIR = REPO_ROOT / "outputs" / "r2_verify_p1"
+OUT_DIR = REPO_ROOT / "outputs" / "paper1" / "r2_verify_p1"
 SEEDS5 = [42, 137, 256, 512, 1024]
 SEEDS3 = [42, 137, 256]
 
@@ -246,9 +246,9 @@ def stage_block1(args: argparse.Namespace) -> None:
 
     # Load Wave C matched-code Baseline A and Option B plus pre-fix RFF-BLR reference
     rff_fresh_abl = json.loads((abl_out / "summary.json").read_text(encoding="utf-8"))
-    wc_abl = json.loads((REPO_ROOT / "outputs" / "wave_c_p1_reverify" / "ablations" / "summary.json").read_text(encoding="utf-8"))
-    wc_posteval = json.loads((REPO_ROOT / "outputs" / "wave_c_p1_reverify" / "posteval.json").read_text(encoding="utf-8"))
-    pre_abl = json.loads((REPO_ROOT / "outputs" / "ablations_5seed" / "summary.json").read_text(encoding="utf-8"))
+    wc_abl = json.loads((REPO_ROOT / "outputs" / "paper1" / "wave_c_p1_reverify" / "ablations" / "summary.json").read_text(encoding="utf-8"))
+    wc_posteval = json.loads((REPO_ROOT / "outputs" / "paper1" / "wave_c_p1_reverify" / "posteval.json").read_text(encoding="utf-8"))
+    pre_abl = json.loads((REPO_ROOT / "outputs" / "paper1" / "ablations_5seed" / "summary.json").read_text(encoding="utf-8"))
 
     # Build unified per-seed table across arms
     abl_metric_keys = [
@@ -1407,10 +1407,10 @@ def main() -> None:
         "--ablation-runs-dir",
         type=str,
         default=None,
-        help="Block 3 only: repo-relative runs folder of a Table 1 ablation (e.g. outputs/ablations_5seed/runs) "
-        "instead of block 1's outputs/r2_verify_p1/ablations/runs.",
+        help="Block 3 only: repo-relative runs folder of a Table 1 ablation (e.g. outputs/paper1/ablations_5seed/runs) "
+        "instead of block 1's outputs/paper1/r2_verify_p1/ablations/runs.",
     )
-    parser.add_argument("--output-dir", type=str, default=None, help="Repo-relative output folder (default outputs/r2_verify_p1).")
+    parser.add_argument("--output-dir", type=str, default=None, help="Repo-relative output folder (default outputs/paper1/r2_verify_p1).")
     args = parser.parse_args()
 
     global OUT_DIR

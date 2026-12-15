@@ -57,7 +57,7 @@ from llm_efe_picbreeder.teacher.discrete_eot import NaturalnessConfig, compute_r
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-PHASE0_PT = REPO_ROOT / "llm_efe_picbreeder" / "outputs" / "phase0_sanity_gemma3_1b" / "whitening_and_concepts.pt"
+PHASE0_PT = REPO_ROOT / "llm_efe_picbreeder" / "outputs" / "shared" / "phase0_sanity_gemma3_1b" / "whitening_and_concepts.pt"
 
 
 # ---------------------------------------------------------------------------

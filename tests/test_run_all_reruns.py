@@ -537,14 +537,14 @@ def test_ten_seed_kumar_reads_the_ten_seed_ufr_runs_and_five_seed_commands_are_u
     steps = {s.id: s for s in rar.default_steps()}
     ten = rar.RunConfig(seed_preset="dev5_plus_fresh5")
     kumar = rar.build_command(steps["p1_kumar"], ten)
-    assert kumar[kumar.index("--ufr-runs-dir") + 1] == "outputs/ufr_forgetting_10seed/runs"
-    assert kumar[kumar.index("--output-dir") + 1] == "outputs/kumar_alignment_10seed"
+    assert kumar[kumar.index("--ufr-runs-dir") + 1] == "outputs/paper1/ufr_forgetting_10seed/runs"
+    assert kumar[kumar.index("--output-dir") + 1] == "outputs/paper1/kumar_alignment_10seed"
     ufr = rar.build_command(steps["p1_ufr_forgetting"], ten)
-    assert ufr[ufr.index("--output-dir") + 1] == "outputs/ufr_forgetting_10seed"
+    assert ufr[ufr.index("--output-dir") + 1] == "outputs/paper1/ufr_forgetting_10seed"
     phase5 = rar.build_command(steps["p1_phase5"], ten)
     assert "--seed" not in phase5 and phase5[phase5.index("--seed-preset") + 1] == "dev5_plus_fresh5"
     gp = rar.build_command(steps["p1_rff_vs_exact_gp"], ten)
-    assert gp[gp.index("--ablation-runs-dir") + 1] == "outputs/ablations_10seed/runs"
+    assert gp[gp.index("--ablation-runs-dir") + 1] == "outputs/paper1/ablations_10seed/runs"
     # Registered (five-seed) commands carry none of the ten-seed options.
     reg = rar.RunConfig()
     for sid in TEN_SEED_P1_STEPS:
@@ -561,17 +561,17 @@ def test_ten_seed_weight_space_command_outputs_and_needs() -> None:
     ten = rar.RunConfig(seed_preset="dev5_plus_fresh5", with_controls=True, threads=8)
     cmd = rar.build_command(ws, ten)
     assert cmd[1] == "scripts/run_weight_space_experiment.py"
-    assert cmd[cmd.index("--output-dir") + 1] == "outputs/weight_space_10seed"
-    assert cmd[cmd.index("--ufr-runs-dir") + 1] == "outputs/ufr_forgetting_10seed/runs"
-    assert cmd[cmd.index("--ablation-runs-dir") + 1] == "outputs/ablations_10seed/runs"
+    assert cmd[cmd.index("--output-dir") + 1] == "outputs/paper1/weight_space_10seed"
+    assert cmd[cmd.index("--ufr-runs-dir") + 1] == "outputs/paper1/ufr_forgetting_10seed/runs"
+    assert cmd[cmd.index("--ablation-runs-dir") + 1] == "outputs/paper1/ablations_10seed/runs"
     assert cmd[cmd.index("--seed-preset") + 1] == "dev5_plus_fresh5"
-    assert rar.step_outputs(ws, ten) == ("outputs/weight_space_10seed",)
+    assert rar.step_outputs(ws, ten) == ("outputs/paper1/weight_space_10seed",)
     assert set(rar.step_needs(ws, ten)) == {"p1_ufr_forgetting", "p1_ablations"}
     # fresh10 reads and writes its own tree.
     fresh = rar.build_command(ws, rar.RunConfig(seed_preset="fresh10"))
-    assert fresh[fresh.index("--output-dir") + 1] == "outputs/weight_space_fresh10"
-    assert fresh[fresh.index("--ufr-runs-dir") + 1] == "outputs/ufr_forgetting_fresh10/runs"
-    assert fresh[fresh.index("--ablation-runs-dir") + 1] == "outputs/ablations_fresh10/runs"
+    assert fresh[fresh.index("--output-dir") + 1] == "outputs/paper1/weight_space_fresh10"
+    assert fresh[fresh.index("--ufr-runs-dir") + 1] == "outputs/paper1/ufr_forgetting_fresh10/runs"
+    assert fresh[fresh.index("--ablation-runs-dir") + 1] == "outputs/paper1/ablations_fresh10/runs"
     # The ten-seed producers precede the step, so the scheduler can order them.
     order = [s.id for s in rar.default_steps()]
     assert order.index("p1_ufr_forgetting") < order.index("p1_weight_space")
@@ -583,7 +583,7 @@ def test_five_seed_weight_space_command_is_unchanged() -> None:
     for cfg in (rar.RunConfig(), rar.RunConfig(seed_preset="dev5"), rar.RunConfig(with_controls=True)):
         cmd = rar.build_command(ws, cfg)
         assert cmd[1:] == ["scripts/run_weight_space_experiment.py", "--device", "cpu"], cmd
-        assert rar.step_outputs(ws, cfg) == ("outputs/weight_space",)
+        assert rar.step_outputs(ws, cfg) == ("outputs/paper1/weight_space",)
         assert rar.step_needs(ws, cfg) == ("p1_hero_run", "p1_ablations_legacy")
 
 
@@ -617,13 +617,13 @@ def test_paper4_campaign_runs_its_own_preflight_over_a_failed_one_in_the_main_st
 def test_new_paper1_steps_have_their_own_folders() -> None:
     steps = {s.id: s for s in rar.default_steps()}
     san = steps["p1_sanity_checks"]
-    assert san.script == "scripts/run_sanity_checks.py" and san.outputs == ("outputs/sanity_checks",)
+    assert san.script == "scripts/run_sanity_checks.py" and san.outputs == ("outputs/paper1/sanity_checks",)
     cmd = rar.build_command(san, rar.RunConfig())
-    assert cmd[cmd.index("--save-dir") + 1] == "outputs/sanity_checks"
+    assert cmd[cmd.index("--save-dir") + 1] == "outputs/paper1/sanity_checks"
     gp = steps["p1_rff_vs_exact_gp"]
-    assert "p1_ablations" in gp.needs and gp.outputs == ("outputs/rff_vs_exact_gp",)
+    assert "p1_ablations" in gp.needs and gp.outputs == ("outputs/paper1/rff_vs_exact_gp",)
     cmd = rar.build_command(gp, rar.RunConfig())
-    assert cmd[cmd.index("--ablation-runs-dir") + 1] == "outputs/ablations_5seed/runs"
+    assert cmd[cmd.index("--ablation-runs-dir") + 1] == "outputs/paper1/ablations_5seed/runs"
     others = [o for s in rar.default_steps() if s.id not in ("p1_sanity_checks", "p1_rff_vs_exact_gp")
               for o in s.outputs]
     for o in (*san.outputs, *gp.outputs):
@@ -674,14 +674,14 @@ def test_factorial_step_runs_only_under_the_ten_seed_preset(tmp_path: Path, caps
     ten = rar.RunConfig(seed_preset="dev5_plus_fresh5", with_controls=True, threads=8)
     cmd = rar.build_command(fac, ten)
     assert cmd[1] == "scripts/run_factorial_ufr.py" and "--device" not in cmd
-    assert cmd[cmd.index("--targets-runs-dir") + 1] == "outputs/ufr_forgetting_10seed/runs"
+    assert cmd[cmd.index("--targets-runs-dir") + 1] == "outputs/paper1/ufr_forgetting_10seed/runs"
     assert cmd[cmd.index("--seed-preset") + 1] == "dev5_plus_fresh5"
-    assert cmd[cmd.index("--output-dir") + 1] == "outputs/factorial_ufr"
-    assert cmd[cmd.index("--pilot-json") + 1] == "outputs/factorial_ufr_pilot/pilot.json"
-    assert cmd[cmd.index("--neat-tuning-json") + 1] == "outputs/factorial_ufr_tuning/tuning.json"
-    assert not rar.outputs_overlap(rar.step_outputs(fac, ten), ["outputs/factorial_ufr_pilot", "outputs/factorial_ufr_tuning"])
+    assert cmd[cmd.index("--output-dir") + 1] == "outputs/paper1/factorial_ufr"
+    assert cmd[cmd.index("--pilot-json") + 1] == "outputs/paper1/factorial_ufr_pilot/pilot.json"
+    assert cmd[cmd.index("--neat-tuning-json") + 1] == "outputs/paper1/factorial_ufr_tuning/tuning.json"
+    assert not rar.outputs_overlap(rar.step_outputs(fac, ten), ["outputs/paper1/factorial_ufr_pilot", "outputs/paper1/factorial_ufr_tuning"])
     assert rar.build_command(fac, ten, resume=True)[-1] == "--resume"
-    assert rar.step_outputs(fac, ten) == ("outputs/factorial_ufr",)
+    assert rar.step_outputs(fac, ten) == ("outputs/paper1/factorial_ufr",)
     assert "p1_ufr_forgetting" in rar.step_needs(fac, ten)
     assert rar.step_threads(fac, ten) == (16, "script pin")
     assert fac.estimate_h is not None
@@ -730,17 +730,17 @@ def test_ten_seed_script_options_point_at_the_ten_seed_tree() -> None:
         return mod
 
     kumar = load("run_kumar_alignment")
-    assert kumar.hero_checkpoint_location(137)[0] == REPO_ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137"
-    p = kumar.build_parser().parse_args(["--seed-preset", "dev5_plus_fresh5", "--output-dir", "outputs/kumar_alignment_10seed",
-                                         "--ufr-runs-dir", "outputs/ufr_forgetting_10seed/runs"])
-    assert p.output_dir == "outputs/kumar_alignment_10seed"
+    assert kumar.hero_checkpoint_location(137)[0] == REPO_ROOT / "outputs" / "paper1" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137"
+    p = kumar.build_parser().parse_args(["--seed-preset", "dev5_plus_fresh5", "--output-dir", "outputs/paper1/kumar_alignment_10seed",
+                                         "--ufr-runs-dir", "outputs/paper1/ufr_forgetting_10seed/runs"])
+    assert p.output_dir == "outputs/paper1/kumar_alignment_10seed"
     kumar._use_ufr_runs_dir(p.ufr_runs_dir)
-    ten = REPO_ROOT / "outputs" / "ufr_forgetting_10seed" / "runs"
+    ten = REPO_ROOT / "outputs" / "paper1" / "ufr_forgetting_10seed" / "runs"
     assert kumar.hero_checkpoint_location(137)[0] == ten / "full_rff_blr_hsv_seed137"
     assert kumar.hero_checkpoint_location(2027)[0] == ten / "full_rff_blr_hsv_seed2027"
-    assert kumar.hero_checkpoint_location(42)[0] == REPO_ROOT / "outputs" / "hero_run"
+    assert kumar.hero_checkpoint_location(42)[0] == REPO_ROOT / "outputs" / "paper1" / "hero_run"
     ufr = load("run_ufr_forgetting")
-    assert ufr.build_parser().parse_args([]).output_dir == "outputs/ufr_forgetting"
+    assert ufr.build_parser().parse_args([]).output_dir == "outputs/paper1/ufr_forgetting"
 
 
 def test_dependencies_completed_in_another_campaign_are_accepted(tmp_path: Path) -> None:

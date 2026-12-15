@@ -7,9 +7,9 @@ and Track 2A (autonomously evolved coherent English concepts in frozen
 1. Encodes all autonomously evolved Track-2A coherent propositions + clean
    WikiText-2 train + strictly held-out unseen WikiText-2 val+test passages ONCE
    via frozen ``Gemma-3-1B (L17)`` + ``Gemma Scope 2 (16k)`` + Phase-0 whitening
-   (cached under ``outputs/phase7_shared_bridge/cache/``).
+   (cached under ``outputs/paper2/phase7_shared_bridge/cache/``).
 2. For each of 5 matched seeds ``[42, 137, 256, 512, 1024]`` (resumable via
-   ``--resume`` per-seed checkpoints under ``outputs/phase7_shared_bridge/runs/``):
+   ``--resume`` per-seed checkpoints under ``outputs/paper2/phase7_shared_bridge/runs/``):
    - Extracts the seed's top ``C_bridge = 8`` autonomously discovered Track-2A
      concepts and train-fitted frozen ZCA-whitened inputs ``X in R^{N x 8}``.
    - Evolves ONE unified 8-output shared-weight NEAT DAG under BOTH arms at exact
@@ -1171,7 +1171,7 @@ def write_markdown_report(
         f"**Timestamp (UTC):** `{now_utc}`  ",
         f"**Seeds:** `{agg['seeds']}` (`n={agg['n_seeds']}`, `ddof=1` sample SD, exact `2^{agg['n_seeds']}={1 << agg['n_seeds']}` sign-flip p-values, 10,000-resample paired bootstrap 95% CIs)  ",
         f"**Frozen Teacher:** `google/gemma-3-1b-pt` (`L17 resid_post`) + `google/gemma-scope-2-1b-pt` (`16k JumpReLU`, `apply_b_dec=False`) + Phase-0 Frozen Whitening + Train-Fitted ZCA (`r=8 -> C=8`)  ",
-        f"**Corpus:** Autonomously evolved Track-2A coherent propositions (`outputs/phase3b_deepity_cure/runs/`) + clean WikiText-2 `train` (`N_train={seed_runs[0]['n_train']}`) & strictly held-out unseen WikiText-2 `val+test` (`N_val={seed_runs[0]['n_val']}`)  ",
+        f"**Corpus:** Autonomously evolved Track-2A coherent propositions (`outputs/paper2/phase3b_deepity_cure/runs/`) + clean WikiText-2 `train` (`N_train={seed_runs[0]['n_train']}`) & strictly held-out unseen WikiText-2 `val+test` (`N_val={seed_runs[0]['n_val']}`)  ",
         f"**Total Wall Time:** `{total_wall_time_s:.1f} s` (cached teacher extraction: `{extraction_wall_time_s:.1f} s`)  ",
         f"**Zero-Leak Audit:** `{'PASSED' if leak_report['passed'] else 'FAILED'}` (`{leak_report['leak_count']}` hits across `{leak_report['scanned_files']}` scanned files)  ",
         f"**Overall Brutally Honest Verdict:** **`{agg['verdict']}`**",

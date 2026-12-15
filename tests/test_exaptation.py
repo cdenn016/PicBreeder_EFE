@@ -226,6 +226,7 @@ def test_load_niche_stepping_stone_from_phase10_checkpoint() -> None:
     ckpt_path = (
         Path(__file__).resolve().parents[1]
         / "outputs"
+        / "paper1"
         / "phase10_branching_vitb16_2000"
         / "checkpoints"
         / "gen_1999.pt"

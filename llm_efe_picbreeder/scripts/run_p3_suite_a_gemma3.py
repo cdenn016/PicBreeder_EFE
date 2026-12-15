@@ -1,7 +1,7 @@
 """Paper 3 Suite A (P3-H1..H3) on Gemma-3-1B: thin wrapper over the shared Suite A protocol.
 
 Model: ``google/gemma-3-1b-pt`` (hook ``L17 -> L18..L25``, deeper ``L22``, Gemma Scope 2 16k with
-``apply_b_dec=False``), read from ``outputs/p3_phase0_sanity/gemma3_1b_artifacts.pt``.
+``apply_b_dec=False``), read from ``outputs/paper3/p3_phase0_sanity/gemma3_1b_artifacts.pt``.
 
 Every protocol choice (evolution, observer, radial cap, baselines and their selection, evaluation, generation
 audit, hypothesis scoring, summary schema, resume) lives in ``llm_efe_picbreeder.grafting.p3_suite_a_protocol`` and
@@ -9,7 +9,7 @@ is shared with ``run_p3_suite_a_gemma2.py``. This file holds only the model spec
 ``docs/p3-protocol-differences.md``) and the script version that enters every run fingerprint. The protocol
 settings are read from ``configs/p3_gemma3_1b_full.yaml``.
 
-Outputs (repo-relative): ``llm_efe_picbreeder/outputs/p3_suite_a_gemma3_1b/{runs,checkpoints,figures}``,
+Outputs (repo-relative): ``llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma3_1b/{runs,checkpoints,figures}``,
 ``summary.json``, ``summary.csv``, ``blind_gen_audit.json`` and ``P3_SUITE_A_GEMMA3_REPORT.md``.
 """
 

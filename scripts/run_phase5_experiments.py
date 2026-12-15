@@ -11,10 +11,10 @@ Evaluates all 4 regimes uniformly in both frozen DINOv2 (``facebook/dinov2-small
 and frozen CLIP (``openai/clip-vit-base-patch32``, d=512) spaces, computes archive KoLeo
 (both native observer space and uniform DINOv2 space), CPPN structural complexity, and
 lag-10 revisit rate, and generates:
-- ``outputs/phase5/summary.json``
-- ``outputs/phase5/summary.csv``
-- ``outputs/phase5/figures/phase5_comparison.png``
-- ``outputs/phase5/figures/lineage_<regime>_seed42.png``
+- ``outputs/paper1/phase5/summary.json``
+- ``outputs/paper1/phase5/summary.csv``
+- ``outputs/paper1/phase5/figures/phase5_comparison.png``
+- ``outputs/paper1/phase5/figures/lineage_<regime>_seed42.png``
 
 ``--seeds`` or ``--seed-preset`` (for example ``dev5_plus_fresh5``) runs the same single-seed
 experiment once per seed into ``<output-dir>/seed<seed>/`` and pools the seeds in
@@ -599,7 +599,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--num-parents", type=int, default=12)
     parser.add_argument("--generations", type=int, default=100)
     parser.add_argument("--render-size", type=int, default=112)
-    parser.add_argument("--output-dir", type=str, default="outputs/phase5")
+    parser.add_argument("--output-dir", type=str, default="outputs/paper1/phase5")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--resume", action="store_true", help="Reuse completed runs on disk.")
     args = parser.parse_args(argv)

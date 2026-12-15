@@ -57,7 +57,7 @@ python scripts/run_all_reruns.py --device cpu --only s0_p3_phase0 p3_suite_a_gem
 python scripts/run_all_reruns.py --status --state-file runs/rerun_campaign/state.json
 ```
 
-| Item | Step | Script | Output folder (`llm_efe_picbreeder/outputs/`) | Summary and report |
+| Item | Step | Script | Output folder (`llm_efe_picbreeder/outputs/paper3/`) | Summary and report |
 | :--- | :--- | :--- | :--- | :--- |
 | Phase 0 atom bank and splits | `s0_p3_phase0` | `run_p3_phase0_sanity.py` | `p3_phase0_sanity` | `summary.json`, `PHASE0_SANITY_REPORT.md` |
 | Suite A, Gemma-3-1B | `p3_suite_a_gemma3` | `run_p3_suite_a_gemma3.py` | `p3_suite_a_gemma3_1b` | `summary.json`, `summary.csv`, `blind_gen_audit.json`, `P3_SUITE_A_GEMMA3_REPORT.md` |

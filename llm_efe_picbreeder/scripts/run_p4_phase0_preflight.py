@@ -22,7 +22,7 @@ benchmarks on ``google/gemma-3-1b-pt`` and ``google/gemma-2-2b``:
      the Gemma-3-1B multi-layer ``forward_tail_safe(layer_grafts=...)`` path is exercised.
   5. Runs cross-SAE baseline coherence & coverage check at identical ``Gemma-2-2B L20``
      activations comparing ``32k Matryoshka`` vs. ``16k Gemma Scope 1 L0=38``!
-  6. Saves clean JSON + Markdown report to ``outputs/p4_phase0_preflight/`` verified
+  6. Saves clean JSON + Markdown report to ``outputs/paper4/p4_phase0_preflight/`` verified
      by ``assert_clean_report_text`` (0 em-dashes, 0 ``\\operatorname``, 0 path leaks!).
 """
 
@@ -74,7 +74,7 @@ from llm_efe_picbreeder.plasticity import (
 )
 
 PKG_ROOT = Path(__file__).resolve().parents[1]
-OUT_DIR = PKG_ROOT / "outputs" / "p4_phase0_preflight"
+OUT_DIR = PKG_ROOT / "outputs" / "paper4" / "p4_phase0_preflight"
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -684,7 +684,7 @@ def main() -> None:
     with open(OUT_DIR / "PHASE0_PREFLIGHT_REPORT.md", "w", encoding="utf-8") as f:
         f.write(md_text)
 
-    print(f"[Phase 0] Saved outputs to llm_efe_picbreeder/outputs/p4_phase0_preflight/ | Verdict: {summary['overall_verdict']}")
+    print(f"[Phase 0] Saved outputs to llm_efe_picbreeder/outputs/paper4/p4_phase0_preflight/ | Verdict: {summary['overall_verdict']}")
     if not all_go:
         raise SystemExit(1)
 

@@ -114,7 +114,7 @@ python scripts/run_all_reruns.py --device cpu --papers shared p2   # shared Phas
 python scripts/run_all_reruns.py --status --state-file runs/rerun_campaign/state.json
 ```
 
-`scripts/launch_supplementary.ps1` runs the later Paper 4 campaign and the supplementary campaign, which includes Paper 2 Phase 1 on its ten-seed config with the matched-adaptation control. The Paper 2 steps, their output folders (under `llm_efe_picbreeder/outputs/`) and the summary files they write:
+`scripts/launch_supplementary.ps1` runs the later Paper 4 campaign and the supplementary campaign, which includes Paper 2 Phase 1 on its ten-seed config with the matched-adaptation control. The Paper 2 steps, their output folders (Phase 0 under `llm_efe_picbreeder/outputs/shared/`, Paper 2 under `llm_efe_picbreeder/outputs/paper2/`; [`outputs/INDEX.md`](../outputs/INDEX.md) covers every paper) and the summary files they write:
 
 | Item | Step | Script | Registered output | Ten-seed output | Summary and report |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -166,7 +166,7 @@ llm_efe_picbreeder/
 │       └── track3_shared_bridge/ # Track 3 shared-weight concept router and rank-4 LoRA
 ├── scripts/                      # CLI runners for Papers 2 to 4
 ├── tests/                        # Unit, parity and regression tests
-└── outputs/                      # summary.json, summary.csv, reports and figures written by the runs
+└── outputs/                      # shared/, paper2/, paper3/, paper4/: summaries, reports and figures written by the runs
 ```
 
 ## 9. Citation and license

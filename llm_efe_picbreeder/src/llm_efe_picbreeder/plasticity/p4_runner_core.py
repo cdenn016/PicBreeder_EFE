@@ -4005,7 +4005,7 @@ def run_suite_c3_seed(
         )
 
     # Populate optional low-rho UFR anchor strictly from fresh post-audit Suite C1 JSON
-    # (NEVER reads stale pre-fix outputs/p3_suite_b_*/runs/seed_*.json!)
+    # (NEVER reads stale pre-fix outputs/paper3/p3_suite_b_*/runs/seed_*.json!)
     p3_low_rho_anchors: dict[str, Any] = {}
     c1_anchor_data: dict[str, Any] | None = c1_run
     if c1_anchor_data is None and c1_runs_dir is not None:
@@ -5755,7 +5755,7 @@ def run_p4_cli(
         p3_a_ckpt_dir = _resolve_repo_path(exp_cfg["p3_suite_a_ckpt_dir"])
     elif exp_cfg.get("p3_suite_b_runs_dir"):
         # Legacy YAML key used strictly to derive sibling Suite A T_0 UFR checkpoint dir;
-        # ZERO pre-fix outputs/p3_suite_b_*/runs/seed_*.json files are ever checked or read!
+        # ZERO pre-fix outputs/paper3/p3_suite_b_*/runs/seed_*.json files are ever checked or read!
         _legacy_b = _resolve_repo_path(exp_cfg["p3_suite_b_runs_dir"])
         p3_a_ckpt_dir = _legacy_b.parent.parent / _legacy_b.parent.name.replace("suite_b", "suite_a") / "checkpoints"
 
@@ -5793,7 +5793,7 @@ def run_p4_cli(
     any_c1, any_c2, any_c3 = bool(need_c1 or ver_c1), bool(need_c2 or ver_c2), bool(need_c3 or ver_c3)
 
     # Guard .pt / Phase-0 checks behind active execution (so --suite aggregate never fails! — LG-31).
-    # NEVER require or load pre-fix outputs/p3_suite_b_*/runs/seed_*.json!
+    # NEVER require or load pre-fix outputs/paper3/p3_suite_b_*/runs/seed_*.json!
     if any_c1 or any_c2 or any_c3 or args.dry_run:
         if not p3_phase0_path.exists():
             raise FileNotFoundError(f"Missing Paper 3 Phase 0 artifact: {p3_phase0_path}")

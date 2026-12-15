@@ -35,7 +35,7 @@ comparison. The ``wide_control`` block compares the layerized EFE object with ea
 novel-map fraction, held-out dense forgetting MSE and DINOv2 drift over the objects whose wide twin of
 that width is at parity (exact sign-flip p, paired t interval). The control is not parameter-matched.
 
-Outputs in ``outputs/phase12_object_ufr/``:
+Outputs in ``outputs/paper1/phase12_object_ufr/``:
   - ``models/{obj}_{layerized_sgd,relu_mlp}.pt`` (and ``models/{obj}_relu_mlp_w{k}.pt`` for the wide control)
   - ``object_internal_maps_showdown.png``  (Kumar Figs. 5/14/18/24 across eye, apple, mushroom)
   - ``object_weight_sweeps_showdown.png``  (7-frame 256x256 paired column sweeps: eye & apple)
@@ -102,8 +102,8 @@ from efe_picbreeder.provenance import build_provenance, file_sha256, run_is_reus
 
 OBJECTS: tuple[str, ...] = ("eye", "apple", "mushroom")
 OBJECT_SEEDS: dict[str, int] = {"eye": 1201, "apple": 1202, "mushroom": 1203}
-BURSTS_DIR = ROOT / "outputs" / "phase11_exaptation" / "bursts"
-OUT_DIR = ROOT / "outputs" / "phase12_object_ufr"
+BURSTS_DIR = ROOT / "outputs" / "paper1" / "phase11_exaptation" / "bursts"
+OUT_DIR = ROOT / "outputs" / "paper1" / "phase12_object_ufr"
 # Twins that must all reach parity for an object's novel-map and forgetting values to be used.
 PARITY_REQUIRED_TWINS: tuple[str, ...] = ("layerized_sgd", "relu_mlp")
 # Aggregate keys restricted to parity objects (novel maps and forgetting, as in Paper 2).
@@ -1328,7 +1328,7 @@ def main(argv: list[str] | None = None) -> None:
     }
 
     # Stage 4: Render both publication-grade figures
-    print("\n[Phase 12A] Stage 3: Rendering publication figures in outputs/phase12_object_ufr/...", flush=True)
+    print("\n[Phase 12A] Stage 3: Rendering publication figures in outputs/paper1/phase12_object_ufr/...", flush=True)
     maps_fig_path = OUT_DIR / "object_internal_maps_showdown.png"
     save_object_internal_maps_showdown(vis_bundles, maps_fig_path)
     print(f"  -> Saved {maps_fig_path}", flush=True)

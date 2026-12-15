@@ -1,7 +1,7 @@
 """Phase 10B CPU Scale-Up Analysis Script (120-gen vs 500-gen).
 
 Performs:
-1. 120-gen (outputs/phase10_branching) vs 500-gen (outputs/phase10_branching_500)
+1. 120-gen (outputs/paper1/phase10_branching) vs 500-gen (outputs/paper1/phase10_branching_500)
    quantitative scaling comparison & trajectory milestones.
 2. Phase 8 LayerizedCPPN UFR audit (extract_layer_maps_and_pca +
    run_layer_column_sweeps via audit_genome_kumar_ufr) on the top 3 highest-margin
@@ -447,8 +447,8 @@ def extract_milestones(records: Sequence[dict[str, Any]], gens: Sequence[int]) -
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze Phase 10B/10C CPU Scale-Up.")
-    parser.add_argument("--dir-120", type=str, default=str(REPO_ROOT / "outputs" / "phase10_branching"))
-    parser.add_argument("--dir-500", type=str, default=str(REPO_ROOT / "outputs" / "phase10_branching_500"))
+    parser.add_argument("--dir-120", type=str, default=str(REPO_ROOT / "outputs" / "paper1" / "phase10_branching"))
+    parser.add_argument("--dir-500", type=str, default=str(REPO_ROOT / "outputs" / "paper1" / "phase10_branching_500"))
     parser.add_argument(
         "--input-dir",
         type=str,

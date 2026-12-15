@@ -226,7 +226,6 @@ class ExplorerState:
         self.project_root = (
             Path(project_root).resolve() if project_root is not None else _default_project_root()
         )
-        self.outputs_dir = (self.project_root / "outputs").resolve()
         self.device = resolve_device(device)
         self.encoder_backend = str(encoder_backend).lower()
 
@@ -250,6 +249,12 @@ class ExplorerState:
 
     def is_hybrid_initialized(self) -> bool:
         return bool(self.session.initialized)
+
+    @property
+    def outputs_dir(self) -> Path:
+        """Paper 1 results folder: ``outputs/paper1/`` when it exists, else a flat ``outputs/`` tree."""
+        paper1_dir = self.project_root / "outputs" / "paper1"
+        return (paper1_dir if paper1_dir.is_dir() else self.project_root / "outputs").resolve()
 
     # ------------------------------------------------------------------
     # Tab 1: Checkpoints & Live Weight-Space Articulator
@@ -307,7 +312,7 @@ class ExplorerState:
                     "id": rel,
                     "label": label,
                     "group": group,
-                    "path": f"outputs/{rel}",
+                    "path": (self.outputs_dir / rel).relative_to(self.project_root.resolve()).as_posix(),
                 }
             )
         return result

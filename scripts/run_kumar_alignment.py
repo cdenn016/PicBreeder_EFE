@@ -15,8 +15,8 @@ Diagnostics per seed & condition (frozen DINOv2-S/14 @ 112x112):
     right-half ``warm_shift``, 150 Adam steps, ``lr=3e-3`` on identical parameter counts)
 
 Seeds: ``--seeds`` / ``--seed-preset`` (``efe_picbreeder.seeds``); default ``[42, 137, 256]``. Seed 42
-uses ``outputs/hero_run``; every other seed uses the run that ``scripts/run_ufr_forgetting.py`` writes,
-``outputs/ufr_forgetting/runs/full_rff_blr_hsv_seed{seed}``.
+uses ``outputs/paper1/hero_run``; every other seed uses the run that ``scripts/run_ufr_forgetting.py`` writes,
+``outputs/paper1/ufr_forgetting/runs/full_rff_blr_hsv_seed{seed}``.
 
 Twin parity (stage 2 rule shared with Paper 2, thresholds in
 ``efe_picbreeder.diagnostics.twin_parity``): each seed's hero has K = 2 required twins (the layerized
@@ -36,7 +36,7 @@ pre-specified comparison. The ``wide_control`` block compares the EFE hero with 
 novel-map fraction, held-out forgetting MSE and DINOv2 drift over the seeds whose wide twin of that
 width is at parity (exact sign-flip p, paired t interval). The control is not parameter-matched.
 
-Outputs in ``outputs/kumar_alignment/``:
+Outputs in ``outputs/paper1/kumar_alignment/``:
   - ``summary.json``
   - ``internal_feature_maps_seed{S}.png`` and ``column_sweeps_seed{S}.png`` (S = 42 if run, else the first seed)
   - ``kumar_metrics_3seed.png`` (all requested seeds, despite the historical file name)
@@ -103,13 +103,13 @@ from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds
 MATCHED_GENERATIONS = 150
 MATCHED_CKPT_NAME = f"gen_{MATCHED_GENERATIONS - 1:04d}.pt"
 HERO_CHECKPOINTS: dict[int, tuple[Path, str]] = {
-    42: (ROOT / "outputs" / "hero_run", MATCHED_CKPT_NAME),
-    137: (ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137", MATCHED_CKPT_NAME),
-    256: (ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256", MATCHED_CKPT_NAME),
+    42: (ROOT / "outputs" / "paper1" / "hero_run", MATCHED_CKPT_NAME),
+    137: (ROOT / "outputs" / "paper1" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137", MATCHED_CKPT_NAME),
+    256: (ROOT / "outputs" / "paper1" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256", MATCHED_CKPT_NAME),
 }
 DEFAULT_SEEDS: list[int] = [42, 137, 256]
 # Hero runs of seeds outside the table; ``--ufr-runs-dir`` replaces it (and the table's 137 and 256 rows).
-UFR_RUNS_DIR: Path = ROOT / "outputs" / "ufr_forgetting" / "runs"
+UFR_RUNS_DIR: Path = ROOT / "outputs" / "paper1" / "ufr_forgetting" / "runs"
 # Seeds of the current run; ``main`` replaces the contents from ``--seeds`` / ``--seed-preset``.
 SEEDS: list[int] = list(DEFAULT_SEEDS)
 # Twins that must all reach parity for a seed's novel-map and forgetting values to be used.
@@ -945,7 +945,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         nargs="+",
         default=list(DEFAULT_SEEDS),
-        help="Hero seeds (default: 42 137 256). Non-table seeds read outputs/ufr_forgetting/runs/full_rff_blr_hsv_seed{seed}.",
+        help="Hero seeds (default: 42 137 256). Non-table seeds read outputs/paper1/ufr_forgetting/runs/full_rff_blr_hsv_seed{seed}.",
     )
     add_seed_preset_argument(parser)
     parser.add_argument(
@@ -961,9 +961,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=list(DEFAULT_WIDE_FACTORS),
         help="Hidden-width multipliers of the wide ReLU twins (default: 2 4).",
     )
-    parser.add_argument("--output-dir", type=str, default="outputs/kumar_alignment", help="Repo-relative output folder.")
+    parser.add_argument("--output-dir", type=str, default="outputs/paper1/kumar_alignment", help="Repo-relative output folder.")
     parser.add_argument("--ufr-runs-dir", type=str, default=None,
-                        help="Repo-relative run_ufr_forgetting.py runs folder for every seed but 42 (default: outputs/ufr_forgetting/runs).")
+                        help="Repo-relative run_ufr_forgetting.py runs folder for every seed but 42 (default: outputs/paper1/ufr_forgetting/runs).")
     return parser
 
 
@@ -1287,7 +1287,7 @@ def main(argv: list[str] | None = None) -> None:
     }
 
     # Stage 4: Generate publication figures
-    print("\n[Phase 8] Stage 3: Generating figures in outputs/kumar_alignment/...", flush=True)
+    print("\n[Phase 8] Stage 3: Generating figures in outputs/paper1/kumar_alignment/...", flush=True)
     save_internal_feature_maps_figure(
         efe_maps=seed42_bundle["layerized_efe"]["maps_rep"],
         sgd_maps=seed42_bundle["layerized_sgd"]["maps_rep"],

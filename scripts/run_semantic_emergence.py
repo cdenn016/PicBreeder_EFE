@@ -235,32 +235,32 @@ def audit_existing_pure_efe_archives(
     clip_scorer: CLIPSemanticScorer,
     device: torch.device,
     render_size: int = 112,
-    out_dir: Path = ROOT / "outputs" / "semantic_emergence",
+    out_dir: Path = ROOT / "outputs" / "paper1" / "semantic_emergence",
 ) -> dict[str, Any]:
     """Audit all existing Pure-Epistemic EFE checkpoints and winner archives with CLIP."""
     print("[Stage 1] Auditing existing Pure-Epistemic EFE archives with frozen CLIP...", flush=True)
     t0 = time.perf_counter()
 
     archive_specs: list[tuple[str, str, Path]] = [
-        ("hero_winner_archive_200g", "winner_archive", ROOT / "outputs" / "hero_run"),
-        ("hero_ckpt_gen0049", "checkpoint", ROOT / "outputs" / "hero_run" / "checkpoints" / "gen_0049.pt"),
-        ("hero_ckpt_gen0099", "checkpoint", ROOT / "outputs" / "hero_run" / "checkpoints" / "gen_0099.pt"),
-        ("hero_ckpt_gen0149", "checkpoint", ROOT / "outputs" / "hero_run" / "checkpoints" / "gen_0149.pt"),
-        ("hero_ckpt_gen0199", "checkpoint", ROOT / "outputs" / "hero_run" / "checkpoints" / "gen_0199.pt"),
+        ("hero_winner_archive_200g", "winner_archive", ROOT / "outputs" / "paper1" / "hero_run"),
+        ("hero_ckpt_gen0049", "checkpoint", ROOT / "outputs" / "paper1" / "hero_run" / "checkpoints" / "gen_0049.pt"),
+        ("hero_ckpt_gen0099", "checkpoint", ROOT / "outputs" / "paper1" / "hero_run" / "checkpoints" / "gen_0099.pt"),
+        ("hero_ckpt_gen0149", "checkpoint", ROOT / "outputs" / "paper1" / "hero_run" / "checkpoints" / "gen_0149.pt"),
+        ("hero_ckpt_gen0199", "checkpoint", ROOT / "outputs" / "paper1" / "hero_run" / "checkpoints" / "gen_0199.pt"),
         (
             "phase4_rgb_rff_seed42_gen0099",
             "checkpoint",
-            ROOT / "outputs" / "ablations" / "runs" / "full_rff_blr_seed42" / "checkpoints" / "gen_0099.pt",
+            ROOT / "outputs" / "paper1" / "ablations" / "runs" / "full_rff_blr_seed42" / "checkpoints" / "gen_0099.pt",
         ),
         (
             "hsv_rff_seed137_gen0149",
             "checkpoint",
-            ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137" / "checkpoints" / "gen_0149.pt",
+            ROOT / "outputs" / "paper1" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed137" / "checkpoints" / "gen_0149.pt",
         ),
         (
             "hsv_rff_seed256_gen0149",
             "checkpoint",
-            ROOT / "outputs" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256" / "checkpoints" / "gen_0149.pt",
+            ROOT / "outputs" / "paper1" / "ufr_forgetting" / "runs" / "full_rff_blr_hsv_seed256" / "checkpoints" / "gen_0149.pt",
         ),
     ]
 
@@ -2517,13 +2517,13 @@ def main() -> None:
         "--out-dir",
         dest="output_dir",
         type=str,
-        default=str(ROOT / "outputs" / "semantic_emergence"),
+        default=str(ROOT / "outputs" / "paper1" / "semantic_emergence"),
         help="Output directory (repo-relative or absolute).",
     )
     parser.add_argument(
         "--skip-stage1",
         action="store_true",
-        help="Skip Stage 1 audit of pre-existing outputs/hero_run archives.",
+        help="Skip Stage 1 audit of pre-existing outputs/paper1/hero_run archives.",
     )
     parser.add_argument(
         "--resume",

@@ -75,13 +75,13 @@ $P4Common = @(
 ) + $P4Steps
 # Output folders of the three Paper 4 steps and the only old files the p4 campaign may overwrite.
 $P4Outputs = @(
-    "llm_efe_picbreeder/outputs/p4_phase0_preflight",
-    "llm_efe_picbreeder/outputs/p4_gemma3_1b",
-    "llm_efe_picbreeder/outputs/p4_gemma2_2b"
+    "llm_efe_picbreeder/outputs/paper4/p4_phase0_preflight",
+    "llm_efe_picbreeder/outputs/paper4/p4_gemma3_1b",
+    "llm_efe_picbreeder/outputs/paper4/p4_gemma2_2b"
 )
 $P4AllowedOldFiles = @(
-    "llm_efe_picbreeder/outputs/p4_phase0_preflight/summary.json",
-    "llm_efe_picbreeder/outputs/p4_phase0_preflight/PHASE0_PREFLIGHT_REPORT.md"
+    "llm_efe_picbreeder/outputs/paper4/p4_phase0_preflight/summary.json",
+    "llm_efe_picbreeder/outputs/paper4/p4_phase0_preflight/PHASE0_PREFLIGHT_REPORT.md"
 )
 
 function Write-Line {

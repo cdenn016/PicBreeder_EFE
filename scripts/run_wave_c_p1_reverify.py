@@ -1,6 +1,6 @@
 """Wave C: Paper 1 targeted post-audit re-verification (Before-Fix vs. After-Fix).
 
-Stages (each writes under ``outputs/wave_c_p1_reverify/``):
+Stages (each writes under ``outputs/paper1/wave_c_p1_reverify/``):
   calib       VC-01 5-stimulus sanity check, VC-02 d=384 unit-sphere calibration
               and DINOv2 Check 1/2 sanity checks, and VE-01 protected_tail test.
   ablations   VC-01 / VC-02: 5-seed x 200-gen matched-budget Table-1 re-run of
@@ -65,7 +65,7 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from efe_picbreeder.stats import sign_flip_pvalues  # noqa: E402
 
-OUT_DIR = REPO_ROOT / "outputs" / "wave_c_p1_reverify"
+OUT_DIR = REPO_ROOT / "outputs" / "paper1" / "wave_c_p1_reverify"
 SEEDS5 = [42, 137, 256, 512, 1024]
 SEEDS3 = [42, 137, 256]
 
@@ -467,11 +467,11 @@ def stage_posteval(args: argparse.Namespace) -> None:
     renderer = CPPNRenderer(CPPNConfig(render_size=112, color_mode="rgb"), device=torch.device("cpu"))
 
     sources = {
-        "baseline_a_prefix": REPO_ROOT / "outputs" / "ablations_5seed" / "runs" / "baseline_a_pixel_surprisal_seed{seed}",
+        "baseline_a_prefix": REPO_ROOT / "outputs" / "paper1" / "ablations_5seed" / "runs" / "baseline_a_pixel_surprisal_seed{seed}",
         "baseline_a_postfix": OUT_DIR / "ablations" / "runs" / "baseline_a_pixel_surprisal_seed{seed}",
-        "option_b_prefix": REPO_ROOT / "outputs" / "ablations_5seed" / "runs" / "full_ensemble_replay_seed{seed}",
+        "option_b_prefix": REPO_ROOT / "outputs" / "paper1" / "ablations_5seed" / "runs" / "full_ensemble_replay_seed{seed}",
         "option_b_postfix": OUT_DIR / "ablations" / "runs" / "full_ensemble_replay_seed{seed}",
-        "rff_blr_ref": REPO_ROOT / "outputs" / "ablations_5seed" / "runs" / "full_rff_blr_seed{seed}",
+        "rff_blr_ref": REPO_ROOT / "outputs" / "paper1" / "ablations_5seed" / "runs" / "full_rff_blr_seed{seed}",
     }
 
     per_arm: dict[str, dict[str, Any]] = {}
@@ -616,7 +616,7 @@ def stage_kumar(args: argparse.Namespace) -> None:
     encoder = DINOv2Encoder(model_name="facebook/dinov2-small", device=device, pooling="cls", cpu_bf16=True)
     sweep_deltas = torch.linspace(-SWEEP_DELTA_MAX, SWEEP_DELTA_MAX, steps=SWEEP_STEPS)
 
-    existing_models_dir = REPO_ROOT / "outputs" / "kumar_alignment" / "models"
+    existing_models_dir = REPO_ROOT / "outputs" / "paper1" / "kumar_alignment" / "models"
     per_seed: dict[str, Any] = {}
 
     for sd in SEEDS3:
@@ -726,9 +726,9 @@ def stage_kumar(args: argparse.Namespace) -> None:
             )
 
         # Sparse-DAG UFR vs FER forgetting on the exact same matched gen_0149.pt genome
-        # Seeds 137 & 256 were already evaluated at gen_0149.pt in outputs/ufr_forgetting/summary.json;
+        # Seeds 137 & 256 were already evaluated at gen_0149.pt in outputs/paper1/ufr_forgetting/summary.json;
         # Seed 42 is fitted & evaluated fresh at gen_0149.pt (replacing pre-fix gen_0199.pt).
-        ufr_cached_p = REPO_ROOT / "outputs" / "ufr_forgetting" / "summary.json"
+        ufr_cached_p = REPO_ROOT / "outputs" / "paper1" / "ufr_forgetting" / "summary.json"
         ufr_cached = json.loads(ufr_cached_p.read_text(encoding="utf-8")) if ufr_cached_p.exists() else {}
         cached_sd = ufr_cached.get("per_seed", {}).get(str(sd))
         if (
@@ -852,12 +852,12 @@ def stage_report(args: argparse.Namespace) -> None:
     print("[wave-c report] Aggregating Before-Fix vs. After-Fix report...", flush=True)
     calib = json.loads((OUT_DIR / "calib.json").read_text(encoding="utf-8"))
     posteval = json.loads((OUT_DIR / "posteval.json").read_text(encoding="utf-8"))
-    abl_pre = json.loads((REPO_ROOT / "outputs" / "ablations_5seed" / "summary.json").read_text(encoding="utf-8"))
+    abl_pre = json.loads((REPO_ROOT / "outputs" / "paper1" / "ablations_5seed" / "summary.json").read_text(encoding="utf-8"))
     abl_post = json.loads((OUT_DIR / "ablations" / "summary.json").read_text(encoding="utf-8"))
-    casc_pre = json.loads((REPO_ROOT / "outputs" / "phase12_cascading_5seed" / "summary.json").read_text(encoding="utf-8"))
+    casc_pre = json.loads((REPO_ROOT / "outputs" / "paper1" / "phase12_cascading_5seed" / "summary.json").read_text(encoding="utf-8"))
     casc_post = json.loads((OUT_DIR / "cascading" / "summary.json").read_text(encoding="utf-8"))
-    kumar_pre = json.loads((REPO_ROOT / "outputs" / "kumar_alignment" / "summary.json").read_text(encoding="utf-8"))
-    ufr_pre = json.loads((REPO_ROOT / "outputs" / "ufr_forgetting" / "summary.json").read_text(encoding="utf-8"))
+    kumar_pre = json.loads((REPO_ROOT / "outputs" / "paper1" / "kumar_alignment" / "summary.json").read_text(encoding="utf-8"))
+    ufr_pre = json.loads((REPO_ROOT / "outputs" / "paper1" / "ufr_forgetting" / "summary.json").read_text(encoding="utf-8"))
     kumar_post = json.loads((OUT_DIR / "kumar" / "summary.json").read_text(encoding="utf-8"))
 
     # Helper to compute paired p-value between two ablation summary dicts on a metric key

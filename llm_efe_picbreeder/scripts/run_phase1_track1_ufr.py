@@ -108,7 +108,7 @@ from llm_efe_picbreeder.teacher.pure_sae import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CFG_PATH = PKG_ROOT / "configs" / "tier1_gemma3_1b_track1.yaml"
-DEFAULT_OUT_DIR = PKG_ROOT / "outputs" / "phase1_track1"
+DEFAULT_OUT_DIR = PKG_ROOT / "outputs" / "paper2" / "phase1_track1"
 
 
 def _repo_rel_posix(path: Path) -> str:

@@ -24,7 +24,7 @@ All 3 regimes are evaluated uniformly at completion using:
   - Kumar-exact Phase 8 LayerizedCPPN UFR audit on Top-3 diverse elites per run
     (15 elites per regime across 5 seeds, 45 total)
 
-Outputs saved into --output-dir (default outputs/phase10_ablation_5seed/):
+Outputs saved into --output-dir (default outputs/paper1/phase10_ablation_5seed/):
   - <regime>/seed_<seed>/ (checkpoints, metrics.jsonl, summary.json, uniform_eval.json)
   - summary.json & summary.csv (per-run + N-seed mean +/- std + paired win counts,
     exact two-sided sign-flip permutation p-values, and paired Student-t 95% intervals)
@@ -35,7 +35,7 @@ All saved paths are strictly repo-relative POSIX paths.
 
 Usage:
     python scripts/run_phase10_ablation.py --seeds 42 137 256 512 1024 --generations 200 \
-        --output-dir outputs/phase10_ablation_5seed --num-threads 3 --resume
+        --output-dir outputs/paper1/phase10_ablation_5seed --num-threads 3 --resume
 """
 
 from __future__ import annotations
@@ -1932,7 +1932,7 @@ def parse_args() -> argparse.Namespace:
         description="Run Phase 10E controlled multi-seed x 3-regime 200-gen ablation."
     )
     parser.add_argument("--config", type=str, default="configs/semantic_branching_efe.yaml")
-    parser.add_argument("--output-dir", type=str, default="outputs/phase10_ablation_5seed")
+    parser.add_argument("--output-dir", type=str, default="outputs/paper1/phase10_ablation_5seed")
     parser.add_argument(
         "--generations",
         type=int,

@@ -2,9 +2,9 @@
 
 Evaluates automated EFE-RFF-BLR evolution (HSV) vs. exact-topology pixel-identical
 SGD Twins (PSNR >= 30 dB) across 3 matched seeds [42, 137, 256] (all at 150 gens):
-  - Seed 42:  Reuses ``outputs/hero_run/checkpoints/gen_0149.pt`` (matched 150 gens)
-  - Seed 137: Evolves 150-gen HSV ``full_rff_blr`` into ``outputs/ufr_forgetting/runs/``
-  - Seed 256: Evolves 150-gen HSV ``full_rff_blr`` into ``outputs/ufr_forgetting/runs/``
+  - Seed 42:  Reuses ``outputs/paper1/hero_run/checkpoints/gen_0149.pt`` (matched 150 gens)
+  - Seed 137: Evolves 150-gen HSV ``full_rff_blr`` into ``outputs/paper1/ufr_forgetting/runs/``
+  - Seed 256: Evolves 150-gen HSV ``full_rff_blr`` into ``outputs/paper1/ufr_forgetting/runs/``
 
 Runs all 4 diagnostics per seed on both EFE Hero and SGD Twin:
   1. Coordinate Single-Weight Sweep (Phase 6 baseline, top-8 active weights)
@@ -29,8 +29,8 @@ sparse twin reached under the fixed schedule (the better of the two ``train_sgd_
 Training is unchanged.
 
 Outputs:
-  - ``outputs/ufr_forgetting/summary.json``
-  - ``outputs/ufr_forgetting/ufr_forgetting_results.png``
+  - ``outputs/paper1/ufr_forgetting/summary.json``
+  - ``outputs/paper1/ufr_forgetting/ufr_forgetting_results.png``
 """
 
 from __future__ import annotations
@@ -199,7 +199,7 @@ def ensure_evolved_run(
     """Return ``(run_dir, ckpt_name)`` for a seed at the matched horizon, evolving if needed."""
     matched_ckpt = f"gen_{NEW_RUN_GENERATIONS - 1:04d}.pt"
     if seed == 42:
-        return ROOT / "outputs" / "hero_run", matched_ckpt
+        return ROOT / "outputs" / "paper1" / "hero_run", matched_ckpt
 
     run_dir = runs_dir / f"full_rff_blr_hsv_seed{seed}"
     ckpt_name = matched_ckpt
@@ -658,7 +658,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     parser.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS), help="Hero seeds (default: 42 137 256).")
     add_seed_preset_argument(parser)
-    parser.add_argument("--output-dir", type=str, default="outputs/ufr_forgetting",
+    parser.add_argument("--output-dir", type=str, default="outputs/paper1/ufr_forgetting",
                         help="Repo-relative output folder; heroes of seeds other than 42 are evolved into <output-dir>/runs.")
     return parser
 

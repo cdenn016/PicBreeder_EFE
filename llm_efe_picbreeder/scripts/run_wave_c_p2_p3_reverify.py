@@ -1,7 +1,7 @@
 """Wave C: Paper 2 & Paper 3 targeted post-audit re-verification (Before-Fix vs. After-Fix).
 
 Read-only with respect to ``src/``, ``configs/``, ``tests/``, existing ``scripts/`` and existing
-``outputs/``. Every artifact is written under ``outputs/wave_c_p2_p3_reverify/``.
+``outputs/``. Every artifact is written under ``outputs/shared/wave_c_p2_p3_reverify/``.
 
 Parts (``--part``):
   lc02    Track 1 ufr_suite dense-twin forgetting measured vs. each twin's own ``init_pred``.
@@ -50,7 +50,7 @@ except RuntimeError:
 PKG_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = PKG_ROOT.parent
 SCRIPTS_DIR = PKG_ROOT / "scripts"
-OUT_ROOT = PKG_ROOT / "outputs" / "wave_c_p2_p3_reverify"
+OUT_ROOT = PKG_ROOT / "outputs" / "shared" / "wave_c_p2_p3_reverify"
 SEEDS = [42, 137, 256, 512, 1024]
 
 if str(PKG_ROOT / "src") not in sys.path:
@@ -285,7 +285,7 @@ def run_lc02(out_dir: Path, teachers: Sequence[str]) -> None:
             "burst_lambda_epi", "init_hidden_nodes", "init_sparse_inputs", "max_nodes", "max_conns"]}
     )
     audit_cfg = dict(cfg["audit"])
-    cache_dir = PKG_ROOT / "outputs" / "phase1_track1" / "cache"
+    cache_dir = PKG_ROOT / "outputs" / "paper2" / "phase1_track1" / "cache"
     for tkey in teachers:
         t0 = time.perf_counter()
         records.clear()
@@ -332,7 +332,7 @@ def run_ls03(out_dir: Path) -> None:
     )
 
     t0 = time.perf_counter()
-    runs_dir = PKG_ROOT / "outputs" / "phase6_track2b_dsl" / "runs"
+    runs_dir = PKG_ROOT / "outputs" / "paper2" / "phase6_track2b_dsl" / "runs"
     per_seed: list[dict[str, Any]] = []
     for seed in SEEDS:
         d = json.loads((runs_dir / f"cascading_ast_stitch_seed{seed}.json").read_text(encoding="utf-8"))
@@ -415,9 +415,9 @@ def run_ls06(out_dir: Path) -> None:
 
     t0 = time.perf_counter()
     cfg = yaml.safe_load((PKG_ROOT / "configs" / "phase7_shared_bridge.yaml").read_text(encoding="utf-8"))
-    cache_path = PKG_ROOT / "outputs" / "phase7_shared_bridge" / "cache" / "track3_gemma3_1b_bridge_cache.pt"
+    cache_path = PKG_ROOT / "outputs" / "paper2" / "phase7_shared_bridge" / "cache" / "track3_gemma3_1b_bridge_cache.pt"
     corpus_cache = torch.load(cache_path, map_location="cpu", weights_only=False)
-    p3b_runs_dir = PKG_ROOT / "outputs" / "phase3b_deepity_cure" / "runs"
+    p3b_runs_dir = PKG_ROOT / "outputs" / "paper2" / "phase3b_deepity_cure" / "runs"
     seed_results: list[dict[str, Any]] = []
     for seed in SEEDS:
         sr = p7.run_single_seed(int(seed), corpus_cache, cfg, phase3b_runs_dir=p3b_runs_dir)
@@ -433,7 +433,7 @@ def run_ls06(out_dir: Path) -> None:
         )
 
     agg = p7.aggregate_5seed_results(seed_results, n_bootstrap=int(cfg.get("audit", {}).get("bootstrap_resamples", 10_000)))
-    pre_summary = json.loads((PKG_ROOT / "outputs" / "phase7_shared_bridge" / "summary.json").read_text(encoding="utf-8"))
+    pre_summary = json.loads((PKG_ROOT / "outputs" / "paper2" / "phase7_shared_bridge" / "summary.json").read_text(encoding="utf-8"))
     payload = {
         "part": "ls06_track3_shared_bridge",
         "timestamp_utc": stamp(),
@@ -476,7 +476,7 @@ def run_lc04(out_dir: Path) -> None:
     # 1. LC-05: Clean NaiveZScoreSaeScorer (-inf dead mask) vs Pre-Fix formula
     # ------------------------------------------------------------------
     nz_ckpt = torch.load(
-        PKG_ROOT / "outputs" / "phase3_sae_eot" / "naive_zscore_moments.pt",
+        PKG_ROOT / "outputs" / "paper2" / "phase3_sae_eot" / "naive_zscore_moments.pt",
         map_location="cpu",
         weights_only=False,
     )
@@ -505,7 +505,7 @@ def run_lc04(out_dir: Path) -> None:
     # 2. Load Gemma-3-1B + Gemma Scope 2 16k SAE ONCE for 3B, 5B-A, 6, & real LC-05
     # ------------------------------------------------------------------
     p0_ckpt = torch.load(
-        PKG_ROOT / "outputs" / "phase0_sanity_gemma3_1b" / "whitening_and_concepts.pt",
+        PKG_ROOT / "outputs" / "shared" / "phase0_sanity_gemma3_1b" / "whitening_and_concepts.pt",
         map_location="cpu",
         weights_only=False,
     )
@@ -541,7 +541,7 @@ def run_lc04(out_dir: Path) -> None:
         runs_3b[arm] = {}
         for s in SEEDS:
             runs_3b[arm][s] = json.loads(
-                (PKG_ROOT / "outputs" / "phase3b_deepity_cure" / "runs" / f"{arm}_seed{s}.json").read_text(
+                (PKG_ROOT / "outputs" / "paper2" / "phase3b_deepity_cure" / "runs" / f"{arm}_seed{s}.json").read_text(
                     encoding="utf-8"
                 )
             )
@@ -610,7 +610,7 @@ def run_lc04(out_dir: Path) -> None:
     for arm in ("llm_mut_cascading_3600", "llm_mut_flat_3600"):
         runs_5b_a[arm] = {
             s: json.loads(
-                (PKG_ROOT / "outputs" / "phase5b_tier2_and_horizon" / "runs" / f"{arm}_seed{s}.json").read_text(
+                (PKG_ROOT / "outputs" / "paper2" / "phase5b_tier2_and_horizon" / "runs" / f"{arm}_seed{s}.json").read_text(
                     encoding="utf-8"
                 )
             )
@@ -650,7 +650,7 @@ def run_lc04(out_dir: Path) -> None:
     for arm in p6_arms:
         all_runs_6[arm] = [
             json.loads(
-                (PKG_ROOT / "outputs" / "phase6_track2b_dsl" / "runs" / f"{arm}_seed{s}.json").read_text(encoding="utf-8")
+                (PKG_ROOT / "outputs" / "paper2" / "phase6_track2b_dsl" / "runs" / f"{arm}_seed{s}.json").read_text(encoding="utf-8")
             )
             for s in SEEDS
         ]
@@ -706,7 +706,7 @@ def run_lc04(out_dir: Path) -> None:
     # 3. Phase 5B Exp B (Gemma-2-2B Matryoshka vs JumpReLU) clean ISTA + Xfam
     # ------------------------------------------------------------------
     prep_g2 = torch.load(
-        PKG_ROOT / "outputs" / "phase5b_tier2_and_horizon" / "runs" / "gemma2_2b_shared_prep.pt",
+        PKG_ROOT / "outputs" / "paper2" / "phase5b_tier2_and_horizon" / "runs" / "gemma2_2b_shared_prep.pt",
         map_location="cpu",
         weights_only=False,
     )
@@ -741,7 +741,7 @@ def run_lc04(out_dir: Path) -> None:
     for arm in ("gemma2_2b_matryoshka_32k", "gemma2_2b_jumprelu_16k"):
         runs_5b_b[arm] = {
             s: json.loads(
-                (PKG_ROOT / "outputs" / "phase5b_tier2_and_horizon" / "runs" / f"{arm}_seed{s}.json").read_text(
+                (PKG_ROOT / "outputs" / "paper2" / "phase5b_tier2_and_horizon" / "runs" / f"{arm}_seed{s}.json").read_text(
                     encoding="utf-8"
                 )
             )
@@ -787,11 +787,11 @@ def run_lc04(out_dir: Path) -> None:
     print("[lc04/lg16] Phase 5B Exp B ISTA & unified Xfam done", flush=True)
 
     # Load pre-fix saved summaries for direct side-by-side comparison
-    pre_3b = json.loads((PKG_ROOT / "outputs" / "phase3b_deepity_cure" / "runs" / "phase5_audits.json").read_text(encoding="utf-8"))
-    pre_5b_ista = json.loads((PKG_ROOT / "outputs" / "phase5b_tier2_and_horizon" / "runs" / "ista_audits.json").read_text(encoding="utf-8"))
-    pre_5b_sum = json.loads((PKG_ROOT / "outputs" / "phase5b_tier2_and_horizon" / "summary.json").read_text(encoding="utf-8"))
-    pre_6_xfam = json.loads((PKG_ROOT / "outputs" / "phase6_track2b_dsl" / "cross_family_audit.json").read_text(encoding="utf-8"))
-    pre_6_sum = json.loads((PKG_ROOT / "outputs" / "phase6_track2b_dsl" / "summary.json").read_text(encoding="utf-8"))
+    pre_3b = json.loads((PKG_ROOT / "outputs" / "paper2" / "phase3b_deepity_cure" / "runs" / "phase5_audits.json").read_text(encoding="utf-8"))
+    pre_5b_ista = json.loads((PKG_ROOT / "outputs" / "paper2" / "phase5b_tier2_and_horizon" / "runs" / "ista_audits.json").read_text(encoding="utf-8"))
+    pre_5b_sum = json.loads((PKG_ROOT / "outputs" / "paper2" / "phase5b_tier2_and_horizon" / "summary.json").read_text(encoding="utf-8"))
+    pre_6_xfam = json.loads((PKG_ROOT / "outputs" / "paper2" / "phase6_track2b_dsl" / "cross_family_audit.json").read_text(encoding="utf-8"))
+    pre_6_sum = json.loads((PKG_ROOT / "outputs" / "paper2" / "phase6_track2b_dsl" / "summary.json").read_text(encoding="utf-8"))
 
     payload = {
         "part": "lc04_lc05_lg16_clean_audits",
@@ -967,7 +967,7 @@ def run_p3b2_gemma3(out_dir: Path) -> None:
     for arm in P3B2_TARGET_ARMS:
         arms_agg[arm] = _agg_arm_scalar_metrics([r["suite_b2"]["arms"][arm]["summary"] for r in seed_runs])
 
-    pre_sum = json.loads((PKG_ROOT / "outputs" / "p3_suite_b_gemma3_1b" / "summary.json").read_text(encoding="utf-8"))
+    pre_sum = json.loads((PKG_ROOT / "outputs" / "paper3" / "p3_suite_b_gemma3_1b" / "summary.json").read_text(encoding="utf-8"))
     payload = {
         "part": "p3b2_gemma3_1b",
         "timestamp_utc": stamp(),
@@ -1124,7 +1124,7 @@ def run_p3b2_gemma2(out_dir: Path) -> None:
     for arm in P3B2_TARGET_ARMS:
         arms_agg[arm] = _agg_arm_scalar_metrics([r["suite_b2"]["arms"][arm]["summary"] for r in seed_runs])
 
-    pre_sum = json.loads((PKG_ROOT / "outputs" / "p3_suite_b_gemma2_2b" / "summary.json").read_text(encoding="utf-8"))
+    pre_sum = json.loads((PKG_ROOT / "outputs" / "paper3" / "p3_suite_b_gemma2_2b" / "summary.json").read_text(encoding="utf-8"))
     pre_b2_arms = pre_sum["aggregate"]["suite_b2"]["arms"]
     payload = {
         "part": "p3b2_gemma2_2b",
@@ -1199,10 +1199,10 @@ def run_report(part_dir: Path) -> None:
     p3_g2 = json.loads((part_dir / "p3b2_gemma2_2b.json").read_text(encoding="utf-8"))
 
     # Pre-fix Paper 2 Track 1 summary for exact Before-vs-After
-    pre_p1 = json.loads((PKG_ROOT / "outputs" / "phase1_track1" / "summary.json").read_text(encoding="utf-8"))
+    pre_p1 = json.loads((PKG_ROOT / "outputs" / "paper2" / "phase1_track1" / "summary.json").read_text(encoding="utf-8"))
     # Paper 4 disjoint-split LG-04 Suite C1 cross-reference
-    p4_g3 = json.loads((PKG_ROOT / "outputs" / "p4_gemma3_1b" / "summary.json").read_text(encoding="utf-8"))
-    p4_g2 = json.loads((PKG_ROOT / "outputs" / "p4_gemma2_2b" / "summary.json").read_text(encoding="utf-8"))
+    p4_g3 = json.loads((PKG_ROOT / "outputs" / "paper4" / "p4_gemma3_1b" / "summary.json").read_text(encoding="utf-8"))
+    p4_g2 = json.loads((PKG_ROOT / "outputs" / "paper4" / "p4_gemma2_2b" / "summary.json").read_text(encoding="utf-8"))
 
     def _f(v: float | None, nd: int = 4) -> str:
         if v is None or (isinstance(v, float) and not math.isfinite(v)):
@@ -1637,7 +1637,7 @@ def run_report(part_dir: Path) -> None:
         "",
         "### B.3 Verbatim vs. Disjoint Split Cross-Reference (Paper 4 Suite C1, 5 Seeds, Post-`LG-04` + Post-`LG-01`)",
         "",
-        "For full apples-to-apples transparency across all Paper 3 anchor arms on the clean disjoint `LG-04` splits (`outputs/p4_gemma3_1b/summary.json`, `outputs/p4_gemma2_2b/summary.json`):",
+        "For full apples-to-apples transparency across all Paper 3 anchor arms on the clean disjoint `LG-04` splits (`outputs/paper4/p4_gemma3_1b/summary.json`, `outputs/paper4/p4_gemma2_2b/summary.json`):",
         "",
         "| Model / Suite C1 Arm | Cur Top-1 | Final Top-1 (T1..T6) | BWT Top-1 | Forget KL | T6 Wiki KL | Max PPL Ratio | Integrity-32 |",
         "|---|---:|---:|---:|---:|---:|---:|---:|",

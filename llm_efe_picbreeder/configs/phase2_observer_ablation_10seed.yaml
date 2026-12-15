@@ -13,7 +13,7 @@ experiment:
     - online_whitened_rff
     - whitened_asal_knn
     - llm_as_judge
-  output_dir: llm_efe_picbreeder/outputs/phase2_observer_10seed
+  output_dir: llm_efe_picbreeder/outputs/paper2/phase2_observer_10seed
   num_threads: 6
   num_interop_threads: 1
   cpu_bf16: true
@@ -28,7 +28,7 @@ teacher:
   l0: medium
   apply_b_dec_to_input: false
   center_input_mean: false
-  artifact_pt: llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
+  artifact_pt: llm_efe_picbreeder/outputs/shared/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
   tau: 15.0
   top_q: 0.20
   max_length: 96

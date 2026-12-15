@@ -25,10 +25,10 @@ Gates verified live per model:
     while ``Sparse-DAG UFR`` preserves exact ``0.0`` untouched-channel drift.
 
 Outputs (strictly repo-relative POSIX paths, zero personal/machine path leaks):
-  - ``llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma3_1b_artifacts.pt``
-  - ``llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma2_2b_artifacts.pt``
-  - ``llm_efe_picbreeder/outputs/p3_phase0_sanity/summary.json``
-  - ``llm_efe_picbreeder/outputs/p3_phase0_sanity/PHASE0_SANITY_REPORT.md``
+  - ``llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/gemma3_1b_artifacts.pt``
+  - ``llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/gemma2_2b_artifacts.pt``
+  - ``llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/summary.json``
+  - ``llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/PHASE0_SANITY_REPORT.md``
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ from llm_efe_picbreeder.teacher.pure_sae import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
-OUT_DIR = PKG_ROOT / "outputs" / "p3_phase0_sanity"
+OUT_DIR = PKG_ROOT / "outputs" / "paper3" / "p3_phase0_sanity"
 
 PARITY_PROMPTS: tuple[str, ...] = (
     "Supermassive black hole accretion disks radiate hard X-ray spectra through viscous plasma",

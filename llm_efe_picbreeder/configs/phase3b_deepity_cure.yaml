@@ -7,7 +7,7 @@
 experiment:
   name: phase3b_deepity_cure
   seeds: [42, 137, 256, 512, 1024]
-  output_dir: llm_efe_picbreeder/outputs/phase3b_deepity_cure
+  output_dir: llm_efe_picbreeder/outputs/paper2/phase3b_deepity_cure
   num_threads: 6
   num_interop_threads: 1
   cpu_bf16: true
@@ -22,7 +22,7 @@ teacher:
   apply_b_dec_to_input: false
   center_input_mean: false
   local_files_only: true
-  whitening_and_concepts_pt: llm_efe_picbreeder/outputs/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
+  whitening_and_concepts_pt: llm_efe_picbreeder/outputs/shared/phase0_sanity_gemma3_1b/whitening_and_concepts.pt
   tau: 15.0
   top_q: 0.20
   max_length: 128

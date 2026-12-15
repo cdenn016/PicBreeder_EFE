@@ -8,8 +8,8 @@ against the existing Default [0, 1] HSV ViT-B/16 run at Gen 300.
 
 Pipeline:
 1. Run 300 generations of BranchingEvolutionRunner with the Picbreeder-exact [-1, 1] basis
-   into outputs/phase12_picbreeder_basis/ (with torch.set_num_threads(4) and checkpointing).
-2. Compare directly against outputs/phase10_branching_vitb16_1000/ at Gen 300 (gen_0299.pt +
+   into outputs/paper1/phase12_picbreeder_basis/ (with torch.set_num_threads(4) and checkpointing).
+2. Compare directly against outputs/paper1/phase10_branching_vitb16_1000/ at Gen 300 (gen_0299.pt +
    metrics.jsonl[0:300]) on positive niches, EoT margins, DINOv2 & CLIP eRank, archive mean
    bilateral symmetry energy L_sym,out, HSV hue-wrap / rainbow banding rate, late revisit rate,
    and complexity.
@@ -20,9 +20,9 @@ Pipeline:
 4. Audit Before & After genomes with Kumar-exact LayerizedCPPN UFR metrics and quantitative
    HSV hue-wrap / rainbow corona banding diagnostics across top-4 sensitive weight sweeps.
 5. Render publication visuals:
-   - outputs/phase12_picbreeder_basis/picbreeder_basis_showcase_512.png (Top-12 512x512 elites)
-   - outputs/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png (Before -> After + 2x2 weight sweep)
-   - outputs/phase12_picbreeder_basis/summary.json
+   - outputs/paper1/phase12_picbreeder_basis/picbreeder_basis_showcase_512.png (Top-12 512x512 elites)
+   - outputs/paper1/phase12_picbreeder_basis/picbreeder_basis_exapted_512.png (Before -> After + 2x2 weight sweep)
+   - outputs/paper1/phase12_picbreeder_basis/summary.json
 """
 
 from __future__ import annotations
@@ -888,12 +888,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=REPO_ROOT / "outputs" / "phase12_picbreeder_basis",
+        default=REPO_ROOT / "outputs" / "paper1" / "phase12_picbreeder_basis",
     )
     parser.add_argument(
         "--baseline-dir",
         type=Path,
-        default=REPO_ROOT / "outputs" / "phase10_branching_vitb16_1000",
+        default=REPO_ROOT / "outputs" / "paper1" / "phase10_branching_vitb16_1000",
     )
     parser.add_argument(
         "--exapt-concepts",
@@ -1322,7 +1322,7 @@ def main() -> None:
         device=device,
     )
     for ref_name in ("eye", "apple", "butterfly", "mushroom"):
-        ref_pt = REPO_ROOT / "outputs" / "phase11_exaptation" / "bursts" / f"{ref_name}.pt"
+        ref_pt = REPO_ROOT / "outputs" / "paper1" / "phase11_exaptation" / "bursts" / f"{ref_name}.pt"
         if ref_pt.exists():
             ref_res: ExaptationBurstResult = torch.load(ref_pt, map_location="cpu", weights_only=False)
             ref_canon = _canonicalize_for_renderer(ref_res.final_snapshot.genome)

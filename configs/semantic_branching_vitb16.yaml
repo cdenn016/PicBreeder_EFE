@@ -50,7 +50,7 @@ branching:
   showcase_max_items: 16
 
 diagnostics:
-  output_dir: outputs/phase10_branching_vitb16_1000
+  output_dir: outputs/paper1/phase10_branching_vitb16_1000
   exp_name: semantic_branching_vitb16
   grid_interval: 50
   checkpoint_interval: 50

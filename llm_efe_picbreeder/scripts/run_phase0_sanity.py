@@ -8,8 +8,8 @@ Executes all 4 mandatory Go/No-Go gates from ``00_MASTER_RESEARCH_PLAN.md`` §5.
             Overhead + PureTorchSAE Column-Slice Latency & apply_b_dec Guard
 
 Outputs (strictly repo-relative POSIX paths, zero personal/machine path leaks):
-  - ``llm_efe_picbreeder/outputs/phase0_sanity/summary.json``
-  - ``llm_efe_picbreeder/outputs/phase0_sanity/PHASE0_SANITY_REPORT.md``
+  - ``llm_efe_picbreeder/outputs/shared/phase0_sanity/summary.json``
+  - ``llm_efe_picbreeder/outputs/shared/phase0_sanity/PHASE0_SANITY_REPORT.md``
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
-OUT_DIR = PKG_ROOT / "outputs" / "phase0_sanity"
+OUT_DIR = PKG_ROOT / "outputs" / "shared" / "phase0_sanity"
 
 
 def to_repo_rel_posix(path: Path) -> str:
@@ -1256,7 +1256,7 @@ def main() -> None:
         "--out-dir",
         type=str,
         default=None,
-        help="Optional output directory (defaults to outputs/phase0_sanity or outputs/phase0_sanity_gemma3_1b).",
+        help="Optional output directory (defaults to outputs/shared/phase0_sanity or outputs/shared/phase0_sanity_gemma3_1b).",
     )
     parser.add_argument(
         "--save-artifacts",
@@ -1275,7 +1275,7 @@ def main() -> None:
         if not out_dir.is_absolute():
             out_dir = (REPO_ROOT / out_dir).resolve()
     elif args.tier == "gemma3_1b":
-        out_dir = PKG_ROOT / "outputs" / "phase0_sanity_gemma3_1b"
+        out_dir = PKG_ROOT / "outputs" / "shared" / "phase0_sanity_gemma3_1b"
     else:
         out_dir = OUT_DIR
     out_dir.mkdir(parents=True, exist_ok=True)

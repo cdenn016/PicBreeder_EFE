@@ -9,9 +9,9 @@ __pycache__/
 
 # Per-run raw dumps, caches, checkpoints, and PyTorch tensor artifacts
 runs/
-outputs/*/runs/
-outputs/*/cache/
-outputs/*/checkpoints/
+outputs/*/*/runs/
+outputs/*/*/cache/
+outputs/*/*/checkpoints/
 outputs/**/checkpoints/
 *.pt
 *.pth
@@ -19,12 +19,12 @@ outputs/**/checkpoints/
 *.safetensors
 
 # Keep curated summaries, reports, audits, and publication figures trackable
-!outputs/*/summary.json
-!outputs/*/summary.csv
-!outputs/*/blind_gen_audit.json
-!outputs/*/*.md
-!outputs/*/figures/
-!outputs/*/figures/*.png
-!outputs/*/c1_blind_audit.json
-!outputs/*/c2_blind_audit.json
-!outputs/*/P4_*_REPORT.md
+!outputs/*/*/summary.json
+!outputs/*/*/summary.csv
+!outputs/*/*/blind_gen_audit.json
+!outputs/*/*/*.md
+!outputs/*/*/figures/
+!outputs/*/*/figures/*.png
+!outputs/*/*/c1_blind_audit.json
+!outputs/*/*/c2_blind_audit.json
+!outputs/*/*/P4_*_REPORT.md

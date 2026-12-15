@@ -7,7 +7,7 @@
 experiment:
   name: p3_phase0_sanity
   seed: 42
-  output_dir: llm_efe_picbreeder/outputs/p3_phase0_sanity
+  output_dir: llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity
   num_threads: 6
   num_interop_threads: 1
   cpu_bf16: true
@@ -26,7 +26,7 @@ models:
     sae_l0: medium
     apply_b_dec_to_input: false
     center_input_mean: false
-    artifacts_file: llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma3_1b_artifacts.pt
+    artifacts_file: llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/gemma3_1b_artifacts.pt
 
   gemma2_2b:
     model_id: google/gemma-2-2b
@@ -39,7 +39,7 @@ models:
     apply_b_dec_to_input: true
     center_input_mean: false
     final_logit_softcapping: 30.0
-    artifacts_file: llm_efe_picbreeder/outputs/p3_phase0_sanity/gemma2_2b_artifacts.pt
+    artifacts_file: llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/gemma2_2b_artifacts.pt
 
 whitening:
   n_ref_texts: 256

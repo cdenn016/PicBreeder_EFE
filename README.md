@@ -113,30 +113,32 @@ Its exact orchestrator commands are listed in the manifest, section "Supplementa
 
 ### 5.1 Paper 1 steps and their outputs
 
+Results are grouped by paper: Paper 1 writes under `outputs/paper1/`, and Papers 2 to 4 under `llm_efe_picbreeder/outputs/paper2/`, `paper3/` and `paper4/`, with the Phase 0 artifacts that several papers read under `llm_efe_picbreeder/outputs/shared/`. [`outputs/INDEX.md`](outputs/INDEX.md) maps every manuscript item of the four papers to its step, its folder under each seed preset and the campaigns in which it completed.
+
 The table lists the orchestrator step for each Paper 1 item, the folder it writes in the registered (five-seed) run and in the `dev5_plus_fresh5` ten-seed run, the summary file, and the archived pre-re-run report where one exists. The step definitions in `default_steps()` of `scripts/run_all_reruns.py` are authoritative.
 
 | Item | Step | Script | Registered output | Ten-seed output | Summary | Archived report |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Hero run (input of later steps) | `p1_hero_run` | `render_gallery.py --run-hero` | `outputs/hero_run` | | `hero_summary.json` | |
-| Two-seed legacy ablation (input) | `p1_ablations_legacy` | `run_ablations.py` | `outputs/ablations` | | `summary.json` | |
-| Table 1, five-regime ablation | `p1_ablations` | `run_ablations.py` | `outputs/ablations_5seed` | `outputs/ablations_10seed` | `summary.json`, `summary.csv` | [ABLATION_REPORT](docs/archive/reports_pre_rerun/ABLATION_REPORT.md) |
-| Table 5, orthogonal Phase 10 ablation | `p1_phase10_ablation` | `run_phase10_ablation.py` | `outputs/phase10_ablation_5seed` | `outputs/phase10_ablation_10seed` | `summary.json`, `summary.csv` | [PHASE10_ABLATION_REPORT](docs/archive/reports_pre_rerun/PHASE10_ABLATION_REPORT.md) |
-| Table 6, scaling to 500 generations | `p1_branching_500` | `run_branching_efe.py` | `outputs/phase10_branching_500` | | `summary.json` | [PHASE10_SCALEUP_REPORT](docs/archive/reports_pre_rerun/PHASE10_SCALEUP_REPORT.md) |
-| Table 6, 1,000 generations (ViT-B/16) | `p1_branching_1000` | `run_branching_efe.py` | `outputs/phase10_branching_vitb16_1000` | | `summary.json` | [PHASE10_VITB16_1000_REPORT](docs/archive/reports_pre_rerun/PHASE10_VITB16_1000_REPORT.md) |
-| Table 6, 2,000 generations (ViT-B/16) | `p1_branching_2000` | `run_branching_efe.py` | `outputs/phase10_branching_vitb16_2000` | | `summary.json` | [PHASE10_VITB16_2000_REPORT](docs/archive/reports_pre_rerun/PHASE10_VITB16_2000_REPORT.md) |
-| Table 7, cascading vs. flat | `p1_cascading` | `run_cascading_exaptation.py` | `outputs/phase12_cascading_5seed` | `outputs/phase12_cascading_10seed` | `summary.json`, `summary.csv` | [PHASE12C_CASCADING_REPORT](docs/archive/reports_pre_rerun/PHASE12C_CASCADING_REPORT.md) |
-| Table A4, UFR forgetting | `p1_ufr_forgetting` | `run_ufr_forgetting.py` | `outputs/ufr_forgetting` | `outputs/ufr_forgetting_10seed` | `summary.json` | [UFR_FORGETTING_REPORT](docs/archive/reports_pre_rerun/UFR_FORGETTING_REPORT.md) |
-| Table A5, semantic emergence | `p1_semantic_emergence` | `run_semantic_emergence.py` | `outputs/semantic_emergence_5seed` | `outputs/semantic_emergence_10seed` | `summary.json`, `summary.csv` | [SEMANTIC_EMERGENCE_REPORT](docs/archive/reports_pre_rerun/SEMANTIC_EMERGENCE_REPORT.md) |
-| Table A7, exaptation bursts | `p1_exaptation_bursts` | `run_exaptation_bursts.py` | `outputs/phase11_exaptation` | | `summary.json` | [PHASE11_EXAPTATION_REPORT](docs/archive/reports_pre_rerun/PHASE11_EXAPTATION_REPORT.md) |
-| Picbreeder-basis branching | `p1_picbreeder_basis` | `run_picbreeder_basis_branching.py` | `outputs/phase12_picbreeder_basis` | | `summary.json` | [PHASE12B_PICBREEDER_BASIS_REPORT](docs/archive/reports_pre_rerun/PHASE12B_PICBREEDER_BASIS_REPORT.md) |
-| Table 2, Kumar alignment | `p1_kumar` | `run_kumar_alignment.py` | `outputs/kumar_alignment` | `outputs/kumar_alignment_10seed` | `summary.json` | [KUMAR_ALIGNMENT_REPORT](docs/archive/reports_pre_rerun/KUMAR_ALIGNMENT_REPORT.md) |
-| Table 3, object UFR | `p1_object_ufr` | `run_object_ufr_showdown.py` | `outputs/phase12_object_ufr` | | `summary.json` | [PHASE12A_OBJECT_UFR_REPORT](docs/archive/reports_pre_rerun/PHASE12A_OBJECT_UFR_REPORT.md) |
-| Table A3, weight space | `p1_weight_space` | `run_weight_space_experiment.py` | `outputs/weight_space` | `outputs/weight_space_10seed` | `summary.json` | [WEIGHT_SPACE_REPORT](docs/archive/reports_pre_rerun/WEIGHT_SPACE_REPORT.md) |
-| Lens and jitter ablation | `p1_phase5` | `run_phase5_experiments.py` | `outputs/phase5` | `outputs/phase5_10seed` | `summary.json` (`summary_multiseed.json` with a seed preset) | [PHASE5_REPORT](docs/archive/reports_pre_rerun/PHASE5_REPORT.md) |
-| Table A1, observer sanity checks | `p1_sanity_checks` | `run_sanity_checks.py` | `outputs/sanity_checks` | | `sanity_report.json` | |
-| RFF-BLR vs. exact-GP posterior variance | `p1_rff_vs_exact_gp` | `run_r2_verify_p1.py --stage block3` | `outputs/rff_vs_exact_gp` | `outputs/rff_vs_exact_gp_10seed` | `summary.json` | |
-| Stage 2 control: selector-ablated UFR | `p1c_selector_ablated_ufr` | `run_selector_ablated_ufr.py` | `outputs/selector_ablated_ufr` | | `summary.json` | |
-| Stage 2 control: budget-matched exaptation | `p1c_exaptation_budget_matched` | `run_exaptation_bursts.py --budget-matched-controls` | `outputs/phase11_exaptation/budget_matched` | | | |
+| Hero run (input of later steps) | `p1_hero_run` | `render_gallery.py --run-hero` | `outputs/paper1/hero_run` | | `hero_summary.json` | |
+| Two-seed legacy ablation (input) | `p1_ablations_legacy` | `run_ablations.py` | `outputs/paper1/ablations` | | `summary.json` | |
+| Table 1, five-regime ablation | `p1_ablations` | `run_ablations.py` | `outputs/paper1/ablations_5seed` | `outputs/paper1/ablations_10seed` | `summary.json`, `summary.csv` | [ABLATION_REPORT](docs/archive/reports_pre_rerun/ABLATION_REPORT.md) |
+| Table 5, orthogonal Phase 10 ablation | `p1_phase10_ablation` | `run_phase10_ablation.py` | `outputs/paper1/phase10_ablation_5seed` | `outputs/paper1/phase10_ablation_10seed` | `summary.json`, `summary.csv` | [PHASE10_ABLATION_REPORT](docs/archive/reports_pre_rerun/PHASE10_ABLATION_REPORT.md) |
+| Table 6, scaling to 500 generations | `p1_branching_500` | `run_branching_efe.py` | `outputs/paper1/phase10_branching_500` | | `summary.json` | [PHASE10_SCALEUP_REPORT](docs/archive/reports_pre_rerun/PHASE10_SCALEUP_REPORT.md) |
+| Table 6, 1,000 generations (ViT-B/16) | `p1_branching_1000` | `run_branching_efe.py` | `outputs/paper1/phase10_branching_vitb16_1000` | | `summary.json` | [PHASE10_VITB16_1000_REPORT](docs/archive/reports_pre_rerun/PHASE10_VITB16_1000_REPORT.md) |
+| Table 6, 2,000 generations (ViT-B/16) | `p1_branching_2000` | `run_branching_efe.py` | `outputs/paper1/phase10_branching_vitb16_2000` | | `summary.json` | [PHASE10_VITB16_2000_REPORT](docs/archive/reports_pre_rerun/PHASE10_VITB16_2000_REPORT.md) |
+| Table 7, cascading vs. flat | `p1_cascading` | `run_cascading_exaptation.py` | `outputs/paper1/phase12_cascading_5seed` | `outputs/paper1/phase12_cascading_10seed` | `summary.json`, `summary.csv` | [PHASE12C_CASCADING_REPORT](docs/archive/reports_pre_rerun/PHASE12C_CASCADING_REPORT.md) |
+| Table A4, UFR forgetting | `p1_ufr_forgetting` | `run_ufr_forgetting.py` | `outputs/paper1/ufr_forgetting` | `outputs/paper1/ufr_forgetting_10seed` | `summary.json` | [UFR_FORGETTING_REPORT](docs/archive/reports_pre_rerun/UFR_FORGETTING_REPORT.md) |
+| Table A5, semantic emergence | `p1_semantic_emergence` | `run_semantic_emergence.py` | `outputs/paper1/semantic_emergence_5seed` | `outputs/paper1/semantic_emergence_10seed` | `summary.json`, `summary.csv` | [SEMANTIC_EMERGENCE_REPORT](docs/archive/reports_pre_rerun/SEMANTIC_EMERGENCE_REPORT.md) |
+| Table A7, exaptation bursts | `p1_exaptation_bursts` | `run_exaptation_bursts.py` | `outputs/paper1/phase11_exaptation` | | `summary.json` | [PHASE11_EXAPTATION_REPORT](docs/archive/reports_pre_rerun/PHASE11_EXAPTATION_REPORT.md) |
+| Picbreeder-basis branching | `p1_picbreeder_basis` | `run_picbreeder_basis_branching.py` | `outputs/paper1/phase12_picbreeder_basis` | | `summary.json` | [PHASE12B_PICBREEDER_BASIS_REPORT](docs/archive/reports_pre_rerun/PHASE12B_PICBREEDER_BASIS_REPORT.md) |
+| Table 2, Kumar alignment | `p1_kumar` | `run_kumar_alignment.py` | `outputs/paper1/kumar_alignment` | `outputs/paper1/kumar_alignment_10seed` | `summary.json` | [KUMAR_ALIGNMENT_REPORT](docs/archive/reports_pre_rerun/KUMAR_ALIGNMENT_REPORT.md) |
+| Table 3, object UFR | `p1_object_ufr` | `run_object_ufr_showdown.py` | `outputs/paper1/phase12_object_ufr` | | `summary.json` | [PHASE12A_OBJECT_UFR_REPORT](docs/archive/reports_pre_rerun/PHASE12A_OBJECT_UFR_REPORT.md) |
+| Table A3, weight space | `p1_weight_space` | `run_weight_space_experiment.py` | `outputs/paper1/weight_space` | `outputs/paper1/weight_space_10seed` | `summary.json` | [WEIGHT_SPACE_REPORT](docs/archive/reports_pre_rerun/WEIGHT_SPACE_REPORT.md) |
+| Lens and jitter ablation | `p1_phase5` | `run_phase5_experiments.py` | `outputs/paper1/phase5` | `outputs/paper1/phase5_10seed` | `summary.json` (`summary_multiseed.json` with a seed preset) | [PHASE5_REPORT](docs/archive/reports_pre_rerun/PHASE5_REPORT.md) |
+| Table A1, observer sanity checks | `p1_sanity_checks` | `run_sanity_checks.py` | `outputs/paper1/sanity_checks` | | `sanity_report.json` | |
+| RFF-BLR vs. exact-GP posterior variance | `p1_rff_vs_exact_gp` | `run_r2_verify_p1.py --stage block3` | `outputs/paper1/rff_vs_exact_gp` | `outputs/paper1/rff_vs_exact_gp_10seed` | `summary.json` | |
+| Stage 2 control: selector-ablated UFR | `p1c_selector_ablated_ufr` | `run_selector_ablated_ufr.py` | `outputs/paper1/selector_ablated_ufr` | | `summary.json` | |
+| Stage 2 control: budget-matched exaptation | `p1c_exaptation_budget_matched` | `run_exaptation_bursts.py --budget-matched-controls` | `outputs/paper1/phase11_exaptation/budget_matched` | | | |
 
 The two `p1c_*` steps run only with `--with-controls` or when named in `--only`. With `--with-controls`, `p1_ablations` adds the `full_exact_gp` and `baseline_b_asal_knn_jitter` regimes and `p1_cascading` adds the `flat_matched_injection` arm.
 
@@ -149,7 +151,7 @@ The commands below are the registered Paper 1 invocations (the orchestrator pass
 Checks `RffBlrObserver` and `RndEnsembleObserver` on `facebook/dinov2-small` embeddings against the white-noise and blank trap and the decay and repulsion invariants of [`ARCHITECTURE.md`](ARCHITECTURE.md) section 6.1. The script exits 1 when a check fails; the report is written either way (default folder `runs/sanity_checks`).
 
 ```bash
-python scripts/run_sanity_checks.py --device auto --render-size 112 --seed 0 --save-dir outputs/sanity_checks
+python scripts/run_sanity_checks.py --device auto --render-size 112 --seed 0 --save-dir outputs/paper1/sanity_checks
 ```
 
 ### A single evolutionary run
@@ -174,7 +176,7 @@ python scripts/run_evolution.py --config configs/ensemble_rnd_dinov2.yaml --seed
 Regimes `baseline_a_pixel_surprisal`, `baseline_b_asal_knn`, `baseline_c_no_replay`, `full_ensemble_replay` and `full_rff_blr`; `--regimes` adds `full_exact_gp` and `baseline_b_asal_knn_jitter`, and `--seed-preset` replaces `--seeds`.
 
 ```bash
-python scripts/run_ablations.py --seeds 42 137 256 512 1024 --pop-size 48 --num-parents 12 --generations 200 --num-threads 3 --output-dir outputs/ablations_5seed
+python scripts/run_ablations.py --seeds 42 137 256 512 1024 --pop-size 48 --num-parents 12 --generations 200 --num-threads 3 --output-dir outputs/paper1/ablations_5seed
 ```
 
 ### Lens and jitter ablation
@@ -189,15 +191,15 @@ python scripts/run_phase5_experiments.py --seed 42 --pop-size 48 --num-parents 1
 
 ```bash
 # 200-generation HSV full_rff_blr hero run and 512x512 gallery (stepping stones, phylogeny tree, timelapse GIF)
-python scripts/render_gallery.py --run-hero --run-dir outputs/hero_run
+python scripts/render_gallery.py --run-hero --run-dir outputs/paper1/hero_run
 
 # Re-render the gallery from an existing run directory
-python scripts/render_gallery.py --run-dir outputs/hero_run --render-size 512
+python scripts/render_gallery.py --run-dir outputs/paper1/hero_run --render-size 512
 ```
 
 ### Weight-space, UFR forgetting and Kumar alignment
 
-All three read the hero run (`outputs/hero_run`) for seed 42. `run_ufr_forgetting.py` evolves the heroes of its other seeds (default 42, 137, 256) under `<output-dir>/runs`, and `run_kumar_alignment.py` reads them from there (`--ufr-runs-dir`). Without a seed option `run_weight_space_experiment.py` probes the single hero and the seed-42 genomes of the legacy ablation in `outputs/ablations`; with `--seeds` or `--seed-preset` it probes one hero per seed from `--ufr-runs-dir` and the Table 1 winners from `--ablation-runs-dir`. `run_kumar_alignment.py` and `run_object_ufr_showdown.py` also train wide ReLU twins (2 and 4 times the layerized hidden widths; `--no-wide-control` turns them off, `--wide-factors` sets them).
+All three read the hero run (`outputs/paper1/hero_run`) for seed 42. `run_ufr_forgetting.py` evolves the heroes of its other seeds (default 42, 137, 256) under `<output-dir>/runs`, and `run_kumar_alignment.py` reads them from there (`--ufr-runs-dir`). Without a seed option `run_weight_space_experiment.py` probes the single hero and the seed-42 genomes of the legacy ablation in `outputs/paper1/ablations`; with `--seeds` or `--seed-preset` it probes one hero per seed from `--ufr-runs-dir` and the Table 1 winners from `--ablation-runs-dir`. `run_kumar_alignment.py` and `run_object_ufr_showdown.py` also train wide ReLU twins (2 and 4 times the layerized hidden widths; `--no-wide-control` turns them off, `--wide-factors` sets them).
 
 ```bash
 python scripts/run_weight_space_experiment.py
@@ -209,17 +211,17 @@ python scripts/run_kumar_alignment.py --workers 6
 
 ```bash
 # Goal-free semantic emergence vs. fixed-goal search
-python scripts/run_semantic_emergence.py --seeds 42 137 256 512 1024 --pop-size 48 --num-parents 12 --generations 100 --render-size 112 --jitter-views 1 --num-threads 3 --output-dir outputs/semantic_emergence_5seed
+python scripts/run_semantic_emergence.py --seeds 42 137 256 512 1024 --pop-size 48 --num-parents 12 --generations 100 --render-size 112 --jitter-views 1 --num-threads 3 --output-dir outputs/paper1/semantic_emergence_5seed
 
 # EoT-hardened semantic EFE with the multi-niche branching archive (ViT-B/32)
-python scripts/run_branching_efe.py --generations 500 --render-size 112 --pop-size 48 --num-parents 12 --seed 42 --output-dir outputs/phase10_branching_500
+python scripts/run_branching_efe.py --generations 500 --render-size 112 --pop-size 48 --num-parents 12 --seed 42 --output-dir outputs/paper1/phase10_branching_500
 
 # ViT-B/16 CLIP backbone, 1,000 and 2,000 generations
-python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.yaml --generations 1000 --output-dir outputs/phase10_branching_vitb16_1000
-python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.yaml --generations 2000 --output-dir outputs/phase10_branching_vitb16_2000
+python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.yaml --generations 1000 --output-dir outputs/paper1/phase10_branching_vitb16_1000
+python scripts/run_branching_efe.py --config configs/semantic_branching_vitb16.yaml --generations 2000 --output-dir outputs/paper1/phase10_branching_vitb16_2000
 
 # Orthogonal ablation: no BALD vs. no EoT vs. full EoT-EFE (held-out views on by default, --heldout-views)
-python scripts/run_phase10_ablation.py --seeds 42 137 256 512 1024 --generations 200 --num-threads 3 --output-dir outputs/phase10_ablation_5seed --force-reval
+python scripts/run_phase10_ablation.py --seeds 42 137 256 512 1024 --generations 200 --num-threads 3 --output-dir outputs/paper1/phase10_ablation_5seed --force-reval
 ```
 
 The branching observer is `EoTSemanticEfeObserver` (`src/efe_picbreeder/observer/semantic_efe.py`). It adds to the DINOv2 BALD term a CLIP pragmatic prior averaged over transformations (EoT) and penalized by its variance, over 64 concrete object concepts contrasted with 10 abstract and symmetry controls:
@@ -243,7 +245,7 @@ python scripts/run_object_ufr_showdown.py
 python scripts/run_picbreeder_basis_branching.py --no-resume
 
 # Cascading exaptation vs. flat branching, five seeds
-python scripts/run_cascading_exaptation.py --seeds 42 137 256 512 1024 --num-threads 3 --archive-rank-by u_detail_eot --archive-dedup-cos 0.995 --output-dir outputs/phase12_cascading_5seed
+python scripts/run_cascading_exaptation.py --seeds 42 137 256 512 1024 --num-threads 3 --archive-rank-by u_detail_eot --archive-dedup-cos 0.995 --output-dir outputs/paper1/phase12_cascading_5seed
 ```
 
 Stage 2 controls on these scripts: `run_cascading_exaptation.py --flat-matched-injection` and `--heldout-critic-model NAME`, `run_exaptation_bursts.py --budget-matched-controls`, `run_ablations.py --rank-fidelity-interval k`, and `scripts/run_selector_ablated_ufr.py`.
@@ -258,7 +260,7 @@ python scripts/run_overnight_cpu.py --seeds 42 137 256 512 1024 --generations 50
 
 ### Interactive weight-space and hybrid explorer
 
-A local web application (Python standard library `ThreadingHTTPServer` with a single-page front end) with three views: a weight-space articulator that loads a saved checkpoint (default `outputs/hero_run/checkpoints/gen_0199.pt`) and renders live sweeps of the most sensitive enabled weights; a hybrid human and EFE Picbreeder grid that scores $\tilde{I}_t(o_i;\theta) + \lambda_{\text{prag}} \cdot \tilde{u}_C(o_i)$ with $\tilde{u}_C$ from human clicks; and a gallery viewer.
+A local web application (Python standard library `ThreadingHTTPServer` with a single-page front end) with three views: a weight-space articulator that loads a saved checkpoint (default `outputs/paper1/hero_run/checkpoints/gen_0199.pt`) and renders live sweeps of the most sensitive enabled weights; a hybrid human and EFE Picbreeder grid that scores $\tilde{I}_t(o_i;\theta) + \lambda_{\text{prag}} \cdot \tilde{u}_C(o_i)$ with $\tilde{u}_C$ from human clicks; and a gallery viewer.
 
 ```bash
 python scripts/launch_explorer.py --host 127.0.0.1 --port 8765

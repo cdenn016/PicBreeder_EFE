@@ -1132,7 +1132,7 @@ def test_p4_c1_c3_zero_stale_p3_json_and_fresh_cumulative_olora(tmp_path: Path) 
     )
     assert res_c3_without["p3_low_rho_anchors"] == {}
 
-    # 4. --dry-run passes with ZERO outputs/p3_suite_b_*/runs/seed_*.json files present!
+    # 4. --dry-run passes with ZERO outputs/paper3/p3_suite_b_*/runs/seed_*.json files present!
     fake_phase0 = tmp_path / "phase0.pt"
     fake_phase0.write_bytes(b"ok")
     dry_cfg = {
