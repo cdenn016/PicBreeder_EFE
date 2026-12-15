@@ -1668,6 +1668,16 @@ def save_three_regimes_gallery(
     return gallery_manifest
 
 
+def semantic_gallery_title(seeds: Sequence[int], render_size: int, generations: int) -> str:
+    """Title of the multi-seed three-regime gallery, built from the seeds actually shown."""
+    seed_str = ", ".join(str(s) for s in seeds)
+    return (
+        f"Phase 9 ({len(seeds)} Seeds): Peak-Archive Elites Across All 3 Regimes ({seed_str})\n"
+        f"{generations} Gens, HSV CPPN-NEAT, {render_size}×{render_size} Renders  |  "
+        'R1 & R2 = Peak Objectness Margin per Seed  |  R3 = Peak "Skull" CLIP Cosine per Seed'
+    )
+
+
 def save_multiseed_three_regimes_gallery(
     per_seed_records: dict[int, dict[str, dict[str, Any]]],
     per_seed_genomes: dict[int, dict[str, dict[str, Any]]],
@@ -1675,6 +1685,7 @@ def save_multiseed_three_regimes_gallery(
     device: torch.device,
     save_path: Path,
     render_size: int = 384,
+    generations: int = 100,
 ) -> dict[str, list[dict[str, Any]]]:
     """Create crisp 3×N high-res best-per-seed gallery across all seeds for R1/R2/R3."""
     plt.rcParams.update({"font.family": "DejaVu Sans"})
@@ -1687,11 +1698,8 @@ def save_multiseed_three_regimes_gallery(
         axes = np.asarray(axes).reshape(3, 1)
     fig.patch.set_facecolor("white")
 
-    seed_str = ", ".join(str(s) for s in seeds)
     fig.suptitle(
-        f"Phase 9 (5-Seed Benchmark): Peak-Archive Elites Across All 3 Regimes × {n_cols} Seeds ({seed_str})\n"
-        f"100 Gens, HSV CPPN-NEAT, {render_size}×{render_size} Renders  |  "
-        'R1 & R2 = Peak Objectness Margin per Seed  |  R3 = Peak "Skull" CLIP Cosine per Seed',
+        semantic_gallery_title(seeds, render_size, generations),
         fontsize=12.8,
         fontweight="bold",
         color="#111111",
@@ -1764,7 +1772,7 @@ def save_multiseed_three_regimes_gallery(
     fig.text(
         0.5,
         0.011,
-        "Each column shares an identical Gen-0 HSV CPPN population (pop=48, M=12, 100 gens, jitter_views=1, cpu_bf16=True).  "
+        f"Each column shares an identical Gen-0 HSV CPPN population (pop=48, M=12, {generations} gens, jitter_views=1, cpu_bf16=True).  "
         'Rev = mean late revisit rate (Gens 20–99). Showing each seed\'s highest-"skull" genome in Row 3 tests fixed-goal recognizability without cherry-picking.',
         ha="center",
         fontsize=8.8,
@@ -2667,6 +2675,7 @@ def main() -> None:
             device=device,
             save_path=gallery_path,
             render_size=args.gallery_render_size,
+            generations=args.generations,
         )
         save_multiseed_ufr_vs_goal_figure(
             stats=stats,
@@ -2811,6 +2820,7 @@ def main() -> None:
                 device=device,
                 save_path=gallery_path,
                 render_size=256,
+                generations=args.generations,
             )
             save_multiseed_ufr_vs_goal_figure(stats=stats, save_path=comparison_path)
 
