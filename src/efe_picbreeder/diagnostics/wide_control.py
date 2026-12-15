@@ -39,6 +39,8 @@ WIDE_TWIN_PREFIX = "relu_mlp_w"
 # (output key, report group, field in the report's to_dict(), higher_is_better)
 WIDE_CONTROL_METRICS: tuple[tuple[str, str, str, bool], ...] = (
     ("novel_map_fraction", "maps_pca", "novel_map_fraction", False),
+    # Width-comparable version: dead units of the wide twins are excluded from the denominator.
+    ("novel_map_fraction_active", "maps_pca", "novel_map_fraction_active", False),
     ("forget_held_out_mse", "masked_forgetting", "held_out_mse", False),
     ("forget_dinov2_cosine_drift", "masked_forgetting", "dinov2_cosine_drift", False),
 )

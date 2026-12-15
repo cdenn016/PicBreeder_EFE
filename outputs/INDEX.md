@@ -34,7 +34,7 @@ Campaign state files and logs written before the reorganization (2026-12-15) rec
 | Table A3, weight space | `p1_weight_space` | `outputs/paper1/weight_space` | `outputs/paper1/weight_space_10seed` | main 2026-12-10, supplementary 2026-12-12 |
 | Lens and jitter ablation | `p1_phase5` | `outputs/paper1/phase5` | `outputs/paper1/phase5_10seed` | main 2026-12-10, supplementary 2026-12-12 |
 | Table A1, observer sanity checks | `p1_sanity_checks` | `outputs/paper1/sanity_checks` |  | main 2026-12-11 |
-| RFF-BLR versus exact-GP posterior variance (N = 200 to 2,400) | `p1_rff_vs_exact_gp` | `outputs/paper1/rff_vs_exact_gp` | `outputs/paper1/rff_vs_exact_gp_10seed` | main 2026-12-11, supplementary 2026-12-12 |
+| RFF-BLR versus exact-GP posterior variance (N = 200 to 2,400) | `p1_rff_vs_exact_gp` | `outputs/paper1/rff_vs_exact_gp` | `outputs/paper1/rff_vs_exact_gp_10seed` (same seed-42 archive and queries as the registered run; values identical) | main 2026-12-11, supplementary 2026-12-12 |
 | Stage 2 control: selector-ablated UFR | `p1c_selector_ablated_ufr` |  | `outputs/paper1/selector_ablated_ufr` | selector retry 2026-12-14 |
 | Stage 2 control: budget-matched exaptation controls | `p1c_exaptation_budget_matched` |  | `outputs/paper1/phase11_exaptation/budget_matched` | supplementary 2026-12-15 |
 | Factored-representation ingredient factorial (pre-registration 2026-12-11) | `p1x_factorial_ufr` | *`outputs/paper1/factorial_ufr`* |  |  |

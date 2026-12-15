@@ -553,6 +553,7 @@ def stage_block2(args: argparse.Namespace) -> None:
             payload = torch.load(sgd_local_p, map_location="cpu", weights_only=False)
             sgd_model = oracle.clone_model()
             sgd_model.load_state_dict(payload["state_dict"], strict=True)
+            sgd_model.mark_all_hidden_units_trained()  # audit D1: cached twins carry the oracle masks
             sgd_info = dict(payload["info"])
             print(f"    [layerized_sgd] reused own fresh R2 model -> PSNR={sgd_info['psnr']:.2f} dB", flush=True)
         else:
