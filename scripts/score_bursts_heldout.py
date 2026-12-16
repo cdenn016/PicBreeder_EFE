@@ -28,8 +28,8 @@ from efe_picbreeder.diagnostics.heldout_critic import HeldOutDetailCritic  # noq
 from efe_picbreeder.provenance import build_provenance, write_provenance  # noqa: E402
 from efe_picbreeder.stats import paired_comparison  # noqa: E402
 
-BURST_CRITIC_MODEL = "openai/clip-vit-base-patch32"
-DEFAULT_HELDOUT_MODEL = "openai/clip-vit-base-patch16"
+BURST_CRITIC_MODEL = "openai/clip-vit-base-patch16"  # run_exaptation_bursts.py scores with ViT-B/16
+DEFAULT_HELDOUT_MODEL = "openai/clip-vit-base-patch32"
 
 
 def load_result(path: Path) -> Any:
@@ -48,7 +48,7 @@ def parse_run_name(stem: str) -> tuple[str, str, int]:
 def main(argv: Sequence[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--runs-dir", type=str, default="outputs/paper1/phase11_exaptation/budget_matched/runs")
-    p.add_argument("--output-dir", type=str, default="outputs/paper1/phase11_exaptation_heldout")
+    p.add_argument("--output-dir", type=str, default="outputs/paper1/phase11_exaptation_heldout_b32")
     p.add_argument("--heldout-critic-model", type=str, default=DEFAULT_HELDOUT_MODEL)
     p.add_argument("--heldout-critic-views", type=int, default=4)
     p.add_argument("--heldout-critic-view-seed", type=int, default=8819)
