@@ -109,3 +109,42 @@ def test_selection_prefers_latest_generation_on_size_ties() -> None:
     pool = [(g, 100.0 - i, i) for i, g in enumerate(pop)]
     picked, rep = mod.select_genomes("F-EFE", pool, 3, 6, last_gen_start=25)
     assert rep["primary"]["generations"] == [29, 28, 27]
+
+
+def _load_analysis():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "analyze_selection_growth_factorial.py"
+    spec = importlib.util.spec_from_file_location("analyze_sgf", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_analysis_fp32_bar_matches_selector_table() -> None:
+    from efe_picbreeder.diagnostics.selector_ufr import LAYERIZE_FP32_SENSITIVITY_MAX
+
+    mod = _load_analysis()
+    assert mod.LAYERIZE_FP32_SENSITIVITY_MAX == LAYERIZE_FP32_SENSITIVITY_MAX
+
+
+def test_analysis_splits_r_matched_by_source_cell() -> None:
+    mod = _load_analysis()
+    rec = {
+        "matched_to": [{"cell": "G-EFE", "genome_id": 1}, {"cell": "G-DRIFT", "genome_id": 2}, {"cell": "G-EFE", "genome_id": 3}],
+        "audits": [{"genome_id": 0}, {"genome_id": 1}, {"genome_id": 2}],
+    }
+    out = mod.split_r_matched(rec)
+    assert [a["genome_id"] for a in out["R-MATCHED[G-EFE]"]] == [0, 2]
+    assert [a["genome_id"] for a in out["R-MATCHED[G-DRIFT]"]] == [1]
+
+
+def test_analysis_equivalence_interval_rule() -> None:
+    mod = _load_analysis()
+    base = [0.50, 0.52, 0.48, 0.51, 0.49, 0.50, 0.53, 0.47, 0.50, 0.51]
+    near = [b + 0.01 for b in base]
+    far = [b + 0.30 for b in base]
+    assert mod.equivalence(near, base, 0.10)["equivalent"]
+    assert not mod.equivalence(far, base, 0.10)["equivalent"]
