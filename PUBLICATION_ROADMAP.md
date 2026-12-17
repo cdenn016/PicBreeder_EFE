@@ -1,10 +1,10 @@
 # What remains before Papers 1 to 4 are publishable
 
-Status on 2026-12-15. All four manuscripts now report the registered five-seed reruns (Paper 1 uses ten seeds). `docs/project-assessment_2026-12-15.md` sets out the evidence behind this plan, and `docs/audit-verification_2026-12-15.md` records the audit, its fixes and two protocol amendments. Compute estimates come from the campaign state files (8 threads on this CPU unless noted).
+Status on 2026-12-15, updated 2026-12-17 for Paper 1 (see the status section at the end). All four manuscripts now report the registered five-seed reruns (Paper 1 uses ten seeds). `docs/project-assessment_2026-12-15.md` sets out the evidence behind this plan, and `docs/audit-verification_2026-12-15.md` records the audit, its fixes and two protocol amendments. Compute estimates come from the campaign state files (8 threads on this CPU unless noted).
 
 ## Overall decision
 
-The evidence supports three submissions rather than four. Paper 1 is the one positive paper. Papers 3 and 4 share a method and a largely negative outcome, so they are best merged into one negative-results paper. Paper 2 has to shrink to what survives, or wait until its blind audits are repeated. The thesis that novelty-driven search produces unified factored representations (UFRs) that make better adapters is not supported by any rerun, so no paper should be framed around it. Where UFRs appear (Paper 1), present them as a descriptive finding.
+The evidence supports three submissions rather than four. Paper 1 is the one positive paper. Papers 3 and 4 share a method and a largely negative outcome, so they are best merged into one negative-results paper. Paper 2 has to shrink to what survives, or wait until its blind audits are repeated. The thesis that novelty-driven search produces unified factored representations (UFRs) that make better adapters is not supported by any rerun, so no paper should be framed around it. Where UFRs appear (Paper 1), present them as a descriptive finding. Since 2026-12-16 the Paper 1 evidence points further: random sparse NEAT-style graphs that were never evolved show the same signature against gradient-trained twins, at least as strongly, so the signature is not evidence that open-ended search produces factored representations. Papers 2 to 4 should not cite Paper 1 as such evidence.
 
 ## Paper 1: Expected Free Energy Picbreeder
 
@@ -14,24 +14,25 @@ Target: a GECCO or ALIFE full paper, Artificial Life (journal), or an open-ended
 
 | # | Experiment | Why | Cost | Status |
 |---|---|---|---|---|
-| 1.1 | Retrain the selector-UFR dense twins (`run_selector_ablated_ufr.py --no-sparse`, new output folder) | The selector table's twin columns use the old structural-position count (audit D1) and the raw symmetry that includes dead units (D5); its caption carries a caveat | About 20 h | Pending |
-| 1.2 | Held-out critic or a small human rating of the cascading and burst results | Every detail-utility comparison scores the objective the bursts optimize. Recognizability in the figures is the authors' judgment. The held-out critic is implemented but was never run | Critic: hours. Human rating: organize, e.g. 3 to 5 raters, 100 to 200 image pairs | Pending |
-| 1.3 | A redesigned factorial that separates open-ended selection from NEAT's incremental growth | The pre-registered factorial could not run, because no cell fit its targets at 30 dB. Without it, the UFR result cannot be attributed to selection | Design work first. Use a criterion that does not need gradient descent to reproduce the image, e.g. NEAT under novelty vs random vs fixed-goal selection with matched growth, scored on the evolved networks only. Then tens of hours | Pending |
-| 1.4 | More admissible genomes for the twin comparison | Only 4 of 10 heroes have twins at parity, so the exact sign-flip floor is 0.125 | Audit several winners per seed (`--genomes-per-seed`) on existing runs: hours, no new evolution | Pending |
-| 1.5 | Rerun the semantic-emergence step with float64 KoLeo | Four semantic-table entries are float32 values from encodings that were not stored | About 1.4 h for ten seeds | Pending |
+| 1.1 | Retrain the selector-UFR dense twins (`run_selector_ablated_ufr.py --no-sparse`, new output folder) | The selector table's twin columns use the old structural-position count (audit D1) and the raw symmetry that includes dead units (D5); its caption carries a caveat | About 20 h | Done (2026-12-16): `outputs/paper1/selector_ablated_ufr_dense_v2`; Paper 1 Table tab:selector updated (Vault PR #282) |
+| 1.2 | Held-out critic or a small human rating of the cascading and burst results | Every detail-utility comparison scores the objective the bursts optimize. Recognizability in the figures is the authors' judgment. The held-out critic is implemented but was never run | Critic: hours. Human rating: organize, e.g. 3 to 5 raters, 100 to 200 image pairs | Critic done for cascading and isolated bursts (2026-12-15/16; Vault PRs #280, #281). Human rating: pending, author decision |
+| 1.3 | A redesigned factorial that separates open-ended selection from NEAT's incremental growth | The pre-registered factorial could not run, because no cell fit its targets at 30 dB. Without it, the UFR result cannot be attributed to selection | Design work first. Use a criterion that does not need gradient descent to reproduce the image, e.g. NEAT under novelty vs random vs fixed-goal selection with matched growth, scored on the evolved networks only. Then tens of hours | Done (2026-12-16): registered ten-seed run and analysis (PR #43); no hypothesis holds; twins of the random networks added (PR #44); Paper 1 reframed (Vault PRs #283, #290) |
+| 1.4 | More admissible genomes for the twin comparison | Only 4 of 10 heroes have twins at parity, so the exact sign-flip floor is 0.125 | Audit several winners per seed (`--genomes-per-seed`) on existing runs: hours, no new evolution | Superseded for heroes; the analogous power increase for the random-network twins (five per seed) is running |
+| 1.5 | Rerun the semantic-emergence step with float64 KoLeo | Four semantic-table entries are float32 values from encodings that were not stored | About 1.4 h for ten seeds | Done (2026-12-15): float64 values in Paper 1 (Vault PR #280) |
 | 1.6 | Four-pass memory test at the corrected memory speed | Listed as not recorded in the manuscript's limitations | Minutes | Done (2026-12-15): author completed four-pass Memtest86+ clean (zero errors) at default memory speed; recorded in `docs/cpu-nondeterminism_2026-12-09.md` |
 
 ### Hypotheses to test with existing data
 
 - **Fit difficulty and reuse (Done; not supported).** The pre-registered H4 hypothesis that genomes harder for gradient descent to fit reuse features more is not supported on the existing ten-seed twins: the correlation has the opposite sign to the prediction for the novel-map fraction but is not significant at n = 10 (rerun check: rho = +0.445, p = 0.20), and the raw novel-map count gives rho = -0.21 (p = 0.56), the predicted sign but also not significant. The fit gap tracks network size (below), which confounds a fraction-based measure. Primary 10-seed heroes (`layerized_sgd`, n=10): Spearman rho = +0.4451, p_less = 0.9051, p_two = 0.1966 (opposite to the predicted negative sign). With 3 object genomes included (n=13): rho = +0.5124, p_less = 0.9631, p_two = 0.0757. Secondary sparse `sgd_twin` (n=10): rho = +0.3232, p_less = 0.8247. ReLU twins (`relu_mlp`, `w2`, `w4`): rho = +0.177 to +0.512. Exploratory: fit gap tracks smaller `total_hidden_neurons` (rho = -0.9025, p = 0.0008 dense; rho = -0.8842, p = 0.0014 sparse) and higher `pca_active_hidden_sym_energy` (rho = +0.7697, p = 0.0134).
-- **Selector specificity.** RND-selected genomes show the UFR signature more clearly than RFF-BLR genomes. After 1.1, test whether any selector differs from uniform random once growth is controlled, which ties to 1.3.
+- **Selector specificity (Done).** RND-selected genomes show the signature at least as clearly as RFF-BLR genomes; the factorial finds no difference between RFF-BLR selection and drift at matched size (S1 fails), and random sparse DAGs reach the same levels.
 
 ### Manuscript
 
-- **Related work.** Engage Sheppard et al. (2026, "Are UFOs real?") in detail; it bears directly on the UFR claims. Run a fresh literature search on Bayesian novelty selectors and foundation-model novelty search since 2024.
-- **Abstract.** Lead with the memory and spacing results. Present the UFR comparison as an automated-selector replication of Kumar et al. (2025), with its limits: it is not specific to the selector, it brings no forgetting advantage, and it covers only parity genomes.
-- **Length.** Move secondary results (Picbreeder basis, scaling run, isolated bursts) to the appendix, and fit the target venue's page limit.
-- **Selector table.** Replace its caveat once 1.1 is done.
+- **Related work.** Done (Vault PR #279): Sheppard et al. engaged, literature sweep added.
+- **Abstract and framing.** Done (Vault PRs #283, #290): memory and spacing lead; the UFR result is reported as a property of sparse graphs that random networks share. Open author decision: whether the paper should lead with the selector alone and shorten the UFR section further.
+- **Length.** Scaling run and isolated bursts moved to the appendix (Vault PR #283). The paper is 26 pages; choosing a venue and fitting its limit remains.
+- **Selector table.** Done (Vault PR #282).
+- **Memory test.** The four-pass test is recorded as clean (1.6), but Paper 1 still says it has not been recorded (protocol section and limitations). Update both sentences.
 
 ## Papers 3 and 4: merge into one negative-results paper on SAE-span adapter grafting
 
@@ -108,10 +109,16 @@ Cut to one or two of the hypotheses above. Track 3 and the observer ablation (1 
 - **Compute.** Concurrent heavy runs need sign-off.
 - **Vault rule 0.** The vault keeps the manuscripts only. Wiki ingest of these results needs an explicit request.
 
-## Status update (2026-12-15, evening)
+## Status update (2026-12-15, evening; superseded by the next section)
 
 - **1.1 (selector twins):** running on 16 threads into `outputs/paper1/selector_ablated_ufr_dense_v2`, on the same genomes as the published table (`--reuse-evolution-across-commits`; the stored commits are recorded in its summary).
 - **1.2a (held-out critic):** cascading archives scored with CLIP ViT-B/16 and held-out prompts and views (`scripts/score_cascading_heldout.py`). On the run's own top-8 by `u_detail_eot`, cascading does not beat flat branching under the held-out critic (4/10 seeds, p = 0.58, Holm 0.80) or the matched-injection arm (7/10, p = 0.40). The cascading claim in Paper 1 must be restated accordingly. The burst scorer (`scripts/score_bursts_heldout.py`) is written and queued.
 - **1.3 (factorial):** redesigned (`docs/prereg-selection-vs-growth-factorial_2026-12-15.md`), implemented (`scripts/run_selection_growth_factorial.py`) and piloted twice. Pilot 1 found that fixed-topology cells audited generation-0 genomes and that fixed-goal growth stays at about 9 hidden nodes; both are handled by Amendment 2 (latest-generation tie-break, per-genome size-matched random null R-MATCHED). Pilot 2 confirmed the fixes. A registered 10-seed run takes about 3 hours on 4 threads.
 - **Selector-table size confound:** in the stored selector runs, uniform-random drift winners have about 57 hidden nodes against 19 to 27 for EFE, so the table's drift comparison is not size matched. The factorial addresses this; the Paper 1 text should say so.
 - **1.4 (more genomes per seed):** not started; it needs twin training per extra genome (about 25 minutes each on 16 threads) and a code change to the Kumar script.
+
+## Status update (2026-12-17)
+
+- **Paper 1 science.** Every experiment listed above is done except the human rating. The selection-versus-growth factorial (ten seeds) supports no registered hypothesis; random sparse DAGs at the matched size reach the evolved genomes' levels of feature reuse and symmetry, and their gradient-trained twins show the same novel-map gap as the RFF-BLR genomes' twins (three shared parity seeds) and a larger symmetry gap (8/10, p = 0.014). Under held-out critics (CLIP ViT-B/16 for cascading, ViT-B/32 for isolated bursts) cascading's detail gain and direct search's lead over isolated bursts both disappear; the objectness-margin gain of cascading (Holm p = 0.035) is unaffected because it was never scored by the bursts' critic.
+- **Running.** Dense twins for all five random networks per seed (`scripts/run_rconstruct_twins.py --genomes-per-seed 5`, 16 threads, about 8 h) to raise the power of the random-versus-evolved novel-map comparison, which now rests on four and three parity seeds.
+- **Remaining for Paper 1.** Venue and length; the memory-test sentences; the human rating (author decision); a cross-manuscript consistency check against Papers 2 to 4, which may still cite the UFR result as evidence for open-ended search.
