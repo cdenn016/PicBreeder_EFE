@@ -148,3 +148,41 @@ def test_analysis_equivalence_interval_rule() -> None:
     far = [b + 0.30 for b in base]
     assert mod.equivalence(near, base, 0.10)["equivalent"]
     assert not mod.equivalence(far, base, 0.10)["equivalent"]
+
+
+def _load_rconstruct_twins():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "run_rconstruct_twins.py"
+    spec = importlib.util.spec_from_file_location("rconstruct_twins", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_rconstruct_regeneration_is_deterministic() -> None:
+    from efe_picbreeder.config import CPPNConfig
+
+    mod = _load_rconstruct_twins()
+    cfg = CPPNConfig()
+    a = mod.regenerate_r_construct(cfg, 42, 5, 14, 2)
+    b = mod.regenerate_r_construct(cfg, 42, 5, 14, 2)
+    sig = lambda g: (sorted((c.in_id, c.out_id, round(c.weight, 12), c.enabled) for c in g.connections.values()),
+                     sorted((n.id, n.activation_id, round(n.bias, 12)) for n in g.nodes.values()))
+    assert [sig(g) for g in a] == [sig(g) for g in b]
+    assert sig(a[0]) != sig(a[1])
+    assert all(len(g.hidden_ids()) == 5 for g in a)
+
+
+def test_rconstruct_identity_check() -> None:
+    mod = _load_rconstruct_twins()
+    stored = {"num_hidden_nodes": 23, "num_enabled_conns": 74,
+              "evolved": {"num_novel_maps": 15.0, "num_structural_novel": 23.0, "raw_hidden_sym_energy": 1.25}}
+    same = {"num_hidden_nodes": 23, "num_enabled_conns": 74,
+            "evolved": {"num_novel_maps": 15.0, "num_structural_novel": 23.0, "raw_hidden_sym_energy": 1.25 + 1e-9}}
+    other = {"num_hidden_nodes": 23, "num_enabled_conns": 74,
+             "evolved": {"num_novel_maps": 14.0, "num_structural_novel": 23.0, "raw_hidden_sym_energy": 1.25}}
+    assert mod.matches_factorial_audit(same, stored)
+    assert not mod.matches_factorial_audit(other, stored)
