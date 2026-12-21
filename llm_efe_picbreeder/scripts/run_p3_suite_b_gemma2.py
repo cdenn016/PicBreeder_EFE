@@ -216,7 +216,13 @@ B2_GEN_AUDIT_ARMS: tuple[str, ...] = (
 
 
 # Bump when result-affecting logic of this script changes (stored in the run fingerprint, G2).
-SCRIPT_VERSION = "p3_suite_b_gemma2/2026-12-09-unified-v4"  # v4: audit fixes P3-14 (FP32-head val scoring), P3-15 (stratified T0 distill data)
+SCRIPT_VERSION = "p3_suite_b_gemma2/2026-12-09-unified-v5"  # v4: audit fixes P3-14 (FP32-head val scoring), P3-15 (stratified T0 distill data); v5: Suite B1 evaluation in b1_eval_dtype
+
+# Suite B1 evaluation dtype (2026-12-21, P3-11 rounding test). Training stays on the BF16 runner; every
+# reported B1 metric is computed by a separate frozen model in this dtype. BF16 evaluation adds a KL
+# floor of about 4e-4 to any residual edit, the scale of the B1 forgetting KLs, so "float32" is the pure path.
+B1_EVAL_DTYPES: dict[str, torch.dtype] = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+B1_EVAL_PACK_KEYS: tuple[str, ...] = ("b1_compat_test", "b1_incompat_test", "b1_untouched", "off_wiki")
 
 # Decision 11: ONE guard threshold set for both models (``GUARD_THRESHOLDS`` is the shared object from
 # ``p3_suite_b_protocol``), applied identically to every arm. With the FP32 head (default) the guard only
@@ -395,6 +401,7 @@ _FP_ARG_KEYS: tuple[str, ...] = (
     "layerize_atol",
     "use_val_early_stop",
     "eval_fp32_lm_head",
+    "b1_eval_dtype",
     # shared Suite B protocol (decisions 9-12)
     "b1_dormancy_cells",
     "headline_dormancy_cell",
@@ -612,7 +619,8 @@ def _get_fp32_head(runner: CachedTailRunner) -> tuple[torch.Tensor, torch.Tensor
     key = (int(lm.weight.data_ptr()), tuple(lm.weight.shape))
     hit = _FP32_HEAD_CACHE.get(key)
     if hit is None:
-        _FP32_HEAD_CACHE.clear()
+        if len(_FP32_HEAD_CACHE) >= 2:  # room for the BF16 training runner and the B1 evaluation runner
+            _FP32_HEAD_CACHE.clear()
         w = lm.weight.detach().float().contiguous()
         b = lm.bias.detach().float().contiguous() if lm.bias is not None else None
         hit = (w, b)
@@ -2263,6 +2271,8 @@ def run_suite_b1_for_seed(
     eps_ste_coldstart: float = 0.05,
     dormancy_cells: Sequence[str] = P3B.B1_DORMANCY_CELL_NAMES,
     headline_cell: str = P3B.HEADLINE_DORMANCY_CELL_DEFAULT,
+    eval_runner: CachedTailRunner | None = None,
+    eval_packs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the 4-arch x 2-opt x 2-regime live-LLM Suite B1 double-dissociation in every dormancy cell.
 
@@ -2270,25 +2280,32 @@ def run_suite_b1_for_seed(
     full 16-run matrix through the shared training loop. ``dormancy_cells[cell]`` holds each cell's matrix,
     ratios and canonical records; the legacy ``matrix`` / ``ratios`` keys show the headline cell, or the first
     cell (labelled display-only) while the headline is undecided.
+
+    Training uses ``runner`` and the training packs. Every reported metric (T_0 snapshots, edited-model
+    target / untouched / WikiText evaluations, the no-adapter row) uses ``eval_runner`` and ``eval_packs``
+    (keys ``B1_EVAL_PACK_KEYS``), which default to ``runner`` and ``packs``.
     """
     t_b1 = time.perf_counter()
+    ev_runner = runner if eval_runner is None else eval_runner
+    ev_packs = packs if eval_packs is None else eval_packs
     print(
-        f"  [seed={seed}][Suite B1] {len(dormancy_cells)} dormancy cells x 4 archs x 2 opts x 2 regimes ({steps} steps, B={batch_size})...",
+        f"  [seed={seed}][Suite B1] {len(dormancy_cells)} dormancy cells x 4 archs x 2 opts x 2 regimes ({steps} steps, B={batch_size}) "
+        f"| eval dtype={ev_runner.dtype}...",
         flush=True,
     )
 
     # Pre-edit T_0 snapshots per architecture (forgetting KL is KL(p^{(0)} || p^{(T)})!)
-    untouched_pack = packs["b1_untouched"]
-    off_wiki_pack = packs["off_wiki"]
+    untouched_pack = ev_packs["b1_untouched"]
+    off_wiki_pack = ev_packs["off_wiki"]
     regime_packs = {
         "compatible": {
             "train": packs["b1_compat_train"],
-            "test": packs["b1_compat_test"],
+            "test": ev_packs["b1_compat_test"],
             "primary_skills": (0,),
         },
         "incompatible": {
             "train": packs["b1_incompat_train"],
-            "test": packs["b1_incompat_test"],
+            "test": ev_packs["b1_incompat_test"],
             "primary_skills": (0, 1, 2, 3),
         },
     }
@@ -2306,16 +2323,16 @@ def run_suite_b1_for_seed(
             t0_cache[arch] = {**t0_cache["sparse_dag_ufr"], "active_params": ap_count}
             continue
         ev_unt0 = eval_pair_pack_guarded(
-            runner, untouched_pack, mod0, guard, is_bounded_span=True, q_sae_basis=q_sae_basis, chunk_size=56, label=f"b1_t0_{arch}_unt"
+            ev_runner, untouched_pack, mod0, guard, is_bounded_span=True, q_sae_basis=q_sae_basis, chunk_size=56, label=f"b1_t0_{arch}_unt"
         )
         ev_c0 = eval_pair_pack_guarded(
-            runner, regime_packs["compatible"]["test"], mod0, guard, is_bounded_span=True, chunk_size=32, label=f"b1_t0_{arch}_compat"
+            ev_runner, regime_packs["compatible"]["test"], mod0, guard, is_bounded_span=True, chunk_size=32, label=f"b1_t0_{arch}_compat"
         )
         ev_i0 = eval_pair_pack_guarded(
-            runner, regime_packs["incompatible"]["test"], mod0, guard, is_bounded_span=True, chunk_size=32, label=f"b1_t0_{arch}_incompat"
+            ev_runner, regime_packs["incompatible"]["test"], mod0, guard, is_bounded_span=True, chunk_size=32, label=f"b1_t0_{arch}_incompat"
         )
         ev_w0 = eval_off_wikitext_guarded(
-            runner, off_wiki_pack, mod0, guard, is_bounded_span=True, chunk_size=64, label=f"b1_t0_{arch}_wiki"
+            ev_runner, off_wiki_pack, mod0, guard, is_bounded_span=True, chunk_size=64, label=f"b1_t0_{arch}_wiki"
         )
         t0_cache[arch] = {
             "unt_logits": ev_unt0["logits"].detach().clone(),
@@ -2366,10 +2383,10 @@ def run_suite_b1_for_seed(
                     guard.record_skipped_steps(int(tr_info["skipped_steps"]), tr_info["skipped_reasons"])
                     # Evaluate edited model on target test, untouched S2..S8, and off-topic WikiText-2
                     ev_tgt = eval_pair_pack_guarded(
-                        runner, rpack["test"], mod, guard, is_bounded_span=True, q_sae_basis=q_sae_basis, label=f"b1_{cell.name}_{reg}_{opt_k}_{arch}_tgt"
+                        ev_runner, rpack["test"], mod, guard, is_bounded_span=True, q_sae_basis=q_sae_basis, label=f"b1_{cell.name}_{reg}_{opt_k}_{arch}_tgt"
                     )
                     ev_unt = eval_pair_pack_guarded(
-                        runner,
+                        ev_runner,
                         untouched_pack,
                         mod,
                         guard,
@@ -2379,7 +2396,7 @@ def run_suite_b1_for_seed(
                         label=f"b1_{cell.name}_{reg}_{opt_k}_{arch}_unt",
                     )
                     ev_wiki = eval_off_wikitext_guarded(
-                        runner, off_wiki_pack, mod, guard, is_bounded_span=True, chunk_size=64, label=f"b1_{cell.name}_{reg}_{opt_k}_{arch}_wiki"
+                        ev_runner, off_wiki_pack, mod, guard, is_bounded_span=True, chunk_size=64, label=f"b1_{cell.name}_{reg}_{opt_k}_{arch}_wiki"
                     )
 
                     t0_lift = t0_cache[arch]["compat_lift" if reg == "compatible" else "incompat_lift"]
@@ -2451,10 +2468,10 @@ def run_suite_b1_for_seed(
 
     # Stage 2: frozen-base (no-adapter) row through the same evaluation path as the B1 cells.
     nb_mod = FrozenBaseAdapter()
-    nb_unt = eval_pair_pack_guarded(runner, untouched_pack, nb_mod, guard, is_bounded_span=True, chunk_size=56, label="b1_no_adapter_unt")
-    nb_c = eval_pair_pack_guarded(runner, regime_packs["compatible"]["test"], nb_mod, guard, is_bounded_span=True, chunk_size=32, label="b1_no_adapter_compat")
-    nb_i = eval_pair_pack_guarded(runner, regime_packs["incompatible"]["test"], nb_mod, guard, is_bounded_span=True, chunk_size=32, label="b1_no_adapter_incompat")
-    nb_w = eval_off_wikitext_guarded(runner, off_wiki_pack, nb_mod, guard, is_bounded_span=True, chunk_size=64, label="b1_no_adapter_wiki")
+    nb_unt = eval_pair_pack_guarded(ev_runner, untouched_pack, nb_mod, guard, is_bounded_span=True, chunk_size=56, label="b1_no_adapter_unt")
+    nb_c = eval_pair_pack_guarded(ev_runner, regime_packs["compatible"]["test"], nb_mod, guard, is_bounded_span=True, chunk_size=32, label="b1_no_adapter_compat")
+    nb_i = eval_pair_pack_guarded(ev_runner, regime_packs["incompatible"]["test"], nb_mod, guard, is_bounded_span=True, chunk_size=32, label="b1_no_adapter_incompat")
+    nb_w = eval_off_wikitext_guarded(ev_runner, off_wiki_pack, nb_mod, guard, is_bounded_span=True, chunk_size=64, label="b1_no_adapter_wiki")
     b1_no_adapter = {
         "compat_target_top1": float(nb_c["top1_acc"]),
         "compat_target_lift": float(nb_c["mean_logprob_lift"]),
@@ -2487,6 +2504,7 @@ def run_suite_b1_for_seed(
         "matrix": cell_out[view_cell]["matrix"],
         "ratios": cell_out[view_cell]["ratios"],
         "no_adapter": b1_no_adapter,
+        "eval_dtype": str(ev_runner.dtype).replace("torch.", ""),
         "wall_time_s": float(time.perf_counter() - t_b1),
     }
 
@@ -4817,6 +4835,14 @@ def parse_args() -> argparse.Namespace:
         help="G10 (default ON): evaluate final norm + lm_head (+softcap) in FP32 for all guarded eval KL/forget/wiki-KL (and base reference logits).",
     )
     p.add_argument("--no-eval-fp32-lm-head", dest="eval_fp32_lm_head", action="store_false", help="Disable the FP32 eval head (BF16 head; KL values near 1e-4 are then rounding-limited).")
+    p.add_argument(
+        "--b1-eval-dtype",
+        type=str,
+        choices=sorted(B1_EVAL_DTYPES),
+        default=None,
+        help="Suite B1 evaluation model dtype (YAML suite_b1.eval_dtype, default float32; bfloat16 reproduces the registered BF16 evaluation)",
+    )
+    p.add_argument("--output-dir", type=str, default=None, help="Write runs, figures and reports here instead of the registered output directory")
     p.add_argument("--lr-loreft", type=float, default=None)
     p.add_argument("--lr-lora", type=float, default=None)
     p.add_argument("--lambda-dorm", type=float, default=None)
@@ -4868,6 +4894,10 @@ def parse_args() -> argparse.Namespace:
         args.val_early_stop_patience = int(sb2.get("val_early_stop_patience", VAL_EARLY_STOP_PATIENCE))
     if args.eval_fp32_lm_head is None:
         args.eval_fp32_lm_head = bool(sb2.get("eval_fp32_lm_head", True))
+    if args.b1_eval_dtype is None:
+        args.b1_eval_dtype = str(sb1.get("eval_dtype", "float32"))
+    if args.b1_eval_dtype not in B1_EVAL_DTYPES:
+        raise ValueError(f"suite_b1.eval_dtype must be one of {sorted(B1_EVAL_DTYPES)}, got {args.b1_eval_dtype!r}")
     P3B.resolve_protocol_args(args, cfg, leaky_ste_eps=float(args.eps_ste_coldstart), fp32_head=bool(args.eval_fp32_lm_head))
     args.b2_steps = int(args.b2_steps_per_task)
     if args.t0_lora_steps is None:
@@ -4960,7 +4990,10 @@ def _b2_extra_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main() -> None:
+    global OUT_DIR
     args = parse_args()
+    if args.output_dir:
+        OUT_DIR = Path(args.output_dir).resolve()
     stage = "finalize" if args.reaggregate_only else str(args.stage)
     if stage == "aggregate":
         stage = "finalize"  # alias (G2)
@@ -5273,6 +5306,49 @@ def main() -> None:
                     packs_by_ds_seed[ds_seed] = pk
                 return packs_by_ds_seed[ds_seed]
 
+            # Suite B1 evaluation model (v5): a separate frozen copy in args.b1_eval_dtype computes every
+            # reported B1 metric; training keeps the BF16 runner and its packs.
+            b1_eval_runner: CachedTailRunner | None = None
+            b1_eval_packs_by_ds_seed: dict[int, dict[str, dict[str, Any]]] = {}
+            if b1_pending and B1_EVAL_DTYPES[str(args.b1_eval_dtype)] != runner.dtype:
+                t_ev = time.perf_counter()
+                b1_eval_runner = CachedTailRunner.from_pretrained(
+                    "google/gemma-2-2b",
+                    hook_layer=20,
+                    hook_site="resid_post",
+                    deeper_layer=24,
+                    dtype=B1_EVAL_DTYPES[str(args.b1_eval_dtype)],
+                    local_files_only=True,
+                    num_threads=int(args.num_threads),
+                )
+
+            def _b1_eval_packs_for_seed(seed_i: int) -> dict[str, dict[str, Any]] | None:
+                """Evaluation packs cached through ``b1_eval_runner`` (``None`` when B1 evaluates on the training runner)."""
+                if b1_eval_runner is None:
+                    return None
+                ds_seed = resolve_suite_a_dataset_seed(seed_i, follow_run_seed=bool(args.dataset_seed_follows_run_seed))
+                if ds_seed not in b1_eval_packs_by_ds_seed:
+                    if ds_seed == 42:
+                        b2_s = suite_b2
+                    else:
+                        b2_s = build_suite_b2_stream(build_suite_a_dataset(seed=ds_seed, n_whitening_ref=256, use_wikitext=True))
+                    er = b1_eval_runner
+                    b1_eval_packs_by_ds_seed[ds_seed] = {
+                        "b1_compat_test": _build_pair_pack(er, w_hook, suite_b1.compatible_task.test, guard, max_length=44, compute_base_tail=True, label="ev_b1_c_te"),
+                        "b1_incompat_test": _build_pair_pack(er, w_hook, suite_b1.incompatible_task.test, guard, max_length=44, compute_base_tail=True, label="ev_b1_i_te"),
+                        "b1_untouched": _build_pair_pack(er, w_hook, b1_unt_items, guard, max_length=44, compute_base_tail=True, label="ev_b1_unt"),
+                        "off_wiki": _build_off_pack(er, w_hook, b2_s.off_test_texts, guard, max_length=44, last_k=4, compute_base_tail=True, label="ev_off_wiki"),
+                    }
+                return b1_eval_packs_by_ds_seed[ds_seed]
+
+            if b1_eval_runner is not None:
+                _b1_eval_packs_for_seed(int(b1_pending[0]))
+                print(
+                    f"[Model] Loaded {args.b1_eval_dtype} Suite B1 evaluation model and cached its evaluation packs in "
+                    f"{time.perf_counter() - t_ev:.1f}s",
+                    flush=True,
+                )
+
             # --- STAGE B1: Run all pending Suite B1 seeds first ---
             for s in b1_pending:
                 print(f"\n==================== SUITE B1 — SEED {s} ====================", flush=True)
@@ -5304,6 +5380,8 @@ def main() -> None:
                     eps_ste_coldstart=float(args.eps_ste_coldstart),
                     dormancy_cells=tuple(args.b1_dormancy_cells),
                     headline_cell=str(args.headline_dormancy_cell),
+                    eval_runner=b1_eval_runner,
+                    eval_packs=_b1_eval_packs_for_seed(int(s)),
                 )
                 b1_guard_delta = _guard_delta(guard, g_before)
                 b1_path = runs_dir / f"b1_seed_{int(s)}.json"
@@ -5328,6 +5406,12 @@ def main() -> None:
                     flush=True,
                 )
                 gc.collect()
+
+            # Release the B1 evaluation model before B2 (B2 evaluates on the training runner).
+            b1_eval_packs_by_ds_seed.clear()
+            b1_eval_runner = None
+            clear_fp32_head_cache()
+            gc.collect()
 
             # --- STAGE B2: Run all pending Suite B2 seeds ---
             if b2_pending:

@@ -101,6 +101,7 @@ suite_a:
 
 suite_b1:
   headline_dormancy_cell: margin_per_channel__ste_selective
+  eval_dtype: float32  # 2026-12-21: B1 metrics from a float32 model (bf16 floor note)
   steps: 60
   batch_size: 16
   max_length: 32
