@@ -56,6 +56,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 STORED_TWIN: dict[str, str] = {
     "knn_k15_clones_eligible": "baseline_b_asal_knn",
     "rff_blr_clones_eligible": "full_rff_blr",
+    "pixel_surprisal_clones_eligible": "baseline_a_pixel_surprisal",
+    "knn_k15_jitter_clones_eligible": "baseline_b_asal_knn_jitter",
+    "rnd_no_replay_clones_eligible": "baseline_c_no_replay",
+    "rnd_replay_clones_eligible": "full_ensemble_replay",
+    "exact_gp_clones_eligible": "full_exact_gp",
 }
 COMPARED_KEYS: tuple[str, ...] = (
     "dinov2_pairwise_cos_dist",
@@ -64,6 +69,7 @@ COMPARED_KEYS: tuple[str, ...] = (
     "clip_pairwise_cos_dist",
     "clip_koleo_entropy",
     "clip_effective_rank",
+    "final_mean_jitter_var",
 )
 
 
@@ -116,6 +122,11 @@ def main() -> None:
         metrics: dict[str, Any] = {"arm": summary["arm"], "seed": int(summary["seed"]), "population_size": len(population)}
         metrics.update(population_metrics(dinov2.encode(images).cpu(), prefix="dinov2"))
         metrics.update(population_metrics(clip.encode(images).cpu(), prefix="clip"))
+        # Shift sensitivity of the final population, measured as in ``scripts/run_ablations.py``:
+        # jitter_var_i = (1/V) sum_v ||z_i^(v) - zbar_i||^2 over V = 2 views shifted by at most one pixel.
+        jit_var = dinov2.encode_with_jitter(images, num_views=2, max_shift_px=1.0).jitter_var.detach().float().cpu()  # (P,)
+        metrics["final_mean_jitter_var"] = float(jit_var.mean().item())
+        metrics["final_max_jitter_var"] = float(jit_var.max().item())
         (run_dir / "final_population_eval.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
         twin = STORED_TWIN.get(str(summary["arm"]))
@@ -123,7 +134,7 @@ def main() -> None:
         if stored_path is not None and stored_path.exists():
             stored = json.loads(stored_path.read_text(encoding="utf-8"))
             compared += 1
-            for key in COMPARED_KEYS:
+            for key in (k for k in COMPARED_KEYS if k in stored):
                 max_diff[key] = max(max_diff.get(key, 0.0), abs(float(metrics[key]) - float(stored[key])))
         print(
             f"[{i}/{len(run_dirs)}] {run_dir.name}: CLIP erank {metrics['clip_effective_rank']:.2f}, "

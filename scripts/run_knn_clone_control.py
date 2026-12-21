@@ -20,6 +20,14 @@ One further arm applies the same bar to the proposed selector (``rff_blr_clones_
 selectors alike. ``rff_blr_clones_eligible`` is a rerun of the stored ``full_rff_blr`` regime and
 exists only as a reproduction check. Neither is in the default arm list; name them with ``--arms``.
 
+The other five Table 1 selectors have arms of the same two kinds, each built from its Table 1
+config: ``pixel_surprisal``, ``knn_k15_jitter`` (nearest-neighbor novelty with the shift penalty),
+``rnd_no_replay``, ``rnd_replay`` and ``exact_gp``. Their ``clones_eligible`` arms are reruns of the
+stored regimes and serve as reproduction checks. Pixel surprisal selects on a 32-pixel pixel
+encoder, so its winner archive is in pixel space; as in ``scripts/run_ablations.py`` the winners'
+images are also encoded with DINOv2, and those embeddings are saved to
+``uniform_dinov2_archive.pt`` so that the archive metrics of every arm are in one space.
+
 Each run folder holds what :class:`EvolutionRunner` writes (``metrics.jsonl``, ``lineage.json``, the
 final checkpoint with the winner archive) plus ``run_summary.json`` with the number of elitism
 clones selected as winners in each generation. Analysis is in ``scripts/analyze_knn_clone_control.py``.
@@ -55,7 +63,7 @@ import torch
 
 from efe_picbreeder.config import ExperimentConfig, load_config
 from efe_picbreeder.cppn import Genome
-from efe_picbreeder.encoder import DINOv2Encoder
+from efe_picbreeder.encoder import DINOv2Encoder, PixelEncoder
 from efe_picbreeder.engine import EvolutionRunner
 from efe_picbreeder.engine.runner import build_observer
 from efe_picbreeder.observer.clone_bar import ELITISM_CLONE_FLAG, CloneBarredObserver
@@ -95,6 +103,19 @@ EXTRA_ARMS: list[Arm] = [
     Arm(name="rff_blr_clones_barred", base_config=RFF_CONFIG, knn_k=None, clones_barred=True),
     Arm(name="rff_blr_clones_eligible", base_config=RFF_CONFIG, knn_k=None, clones_barred=False),
 ]
+# The remaining Table 1 selectors: label -> (config, stored regime of scripts/run_ablations.py).
+TABLE1_SELECTORS: dict[str, tuple[str, str]] = {
+    "pixel_surprisal": ("configs/baseline_a_pixel_surprisal.yaml", "baseline_a_pixel_surprisal"),
+    "knn_k15_jitter": ("configs/baseline_b_asal_knn_jitter.yaml", "baseline_b_asal_knn_jitter"),
+    "rnd_no_replay": ("configs/baseline_c_no_replay.yaml", "baseline_c_no_replay"),
+    "rnd_replay": ("configs/ensemble_rnd_dinov2.yaml", "full_ensemble_replay"),
+    "exact_gp": ("configs/exact_gp_dinov2.yaml", "full_exact_gp"),
+}
+for _label, (_config, _regime) in TABLE1_SELECTORS.items():
+    for _barred in (True, False):
+        EXTRA_ARMS.append(
+            Arm(name=f"{_label}_clones_{'barred' if _barred else 'eligible'}", base_config=_config, knn_k=None, clones_barred=_barred)
+        )
 ALL_ARMS: dict[str, Arm] = {a.name: a for a in DEFAULT_ARMS + EXTRA_ARMS}
 
 
@@ -136,7 +157,8 @@ def _count_lines(path: Path) -> int:
 def run_one(
     arm: Arm,
     seed: int,
-    encoder: DINOv2Encoder,
+    dinov2: DINOv2Encoder,
+    pixel: PixelEncoder,
     output_dir: Path,
     *,
     pop_size: int,
@@ -151,21 +173,7 @@ def run_one(
     summary_path = run_dir / "run_summary.json"
     metrics_path = run_dir / "metrics.jsonl"
     ckpt_path = run_dir / "checkpoints" / f"gen_{generations - 1:04d}.pt"
-    if (
-        resume
-        and summary_path.exists()
-        and ckpt_path.exists()
-        and metrics_path.exists()
-        and _count_lines(metrics_path) >= generations
-    ):
-        stored = json.loads(summary_path.read_text(encoding="utf-8"))
-        if int(stored.get("generations", -1)) == generations and stored.get("arm") == name:
-            print(f"  reusing completed run {name} seed={seed}", flush=True)
-            return stored
-    for stale in (metrics_path, run_dir / "lineage.json", summary_path):
-        if stale.exists():
-            stale.unlink()
-
+    uniform_path = run_dir / "uniform_dinov2_archive.pt"
     cfg = build_cfg(
         arm,
         seed,
@@ -175,6 +183,24 @@ def run_one(
         render_size=render_size,
         exp_name=name,
     )
+    pixel_space = cfg.encoder.backend == "pixel"
+    encoder = pixel if pixel_space else dinov2
+    if (
+        resume
+        and summary_path.exists()
+        and ckpt_path.exists()
+        and metrics_path.exists()
+        and _count_lines(metrics_path) >= generations
+        and (not pixel_space or uniform_path.exists())
+    ):
+        stored = json.loads(summary_path.read_text(encoding="utf-8"))
+        if int(stored.get("generations", -1)) == generations and stored.get("arm") == name:
+            print(f"  reusing completed run {name} seed={seed}", flush=True)
+            return stored
+    for stale in (metrics_path, run_dir / "lineage.json", summary_path, uniform_path):
+        if stale.exists():
+            stale.unlink()
+
     wrapper: CloneBarredObserver | None = None
     if arm.clones_barred:
         inner = build_observer(cfg, embed_dim=encoder.dim, device=torch.device("cpu"), encoder=encoder)
@@ -186,15 +212,23 @@ def run_one(
 
     clone_winners_per_gen: list[int] = []
     clones_in_population_per_gen: list[int] = []
+    uniform_rows: list[torch.Tensor] = []
+    uniform_gens: list[int] = []
 
-    def _on_gen(gen: int, population: list[Genome], winner_idx: list[int], **_: Any) -> None:
+    def _on_gen(gen: int, population: list[Genome], winner_idx: list[int], images: torch.Tensor | None = None, **_: Any) -> None:
         flags = [bool(getattr(g, ELITISM_CLONE_FLAG, False)) for g in population]
         clones_in_population_per_gen.append(int(sum(flags)))
         clone_winners_per_gen.append(int(sum(flags[i] for i in winner_idx)))
+        if pixel_space:
+            # as scripts/run_ablations.py: the winners' images, one unshifted view, in DINOv2 space
+            uniform_rows.append(dinov2.encode(images[winner_idx]).detach().float().cpu())  # (M, d)
+            uniform_gens.extend([int(gen)] * len(winner_idx))
 
     t0 = time.perf_counter()
     runner.run(verbose=False, on_generation_end=_on_gen)
     wall = time.perf_counter() - t0
+    if pixel_space:
+        torch.save({"archive_embeddings": torch.cat(uniform_rows, dim=0), "archive_gens": uniform_gens}, uniform_path)
 
     summary: dict[str, Any] = {
         "arm": name,
@@ -256,7 +290,8 @@ def main() -> None:
         f"pop={args.pop_size} M={args.num_parents} threads={torch.get_num_threads()} resume={args.resume}",
         flush=True,
     )
-    encoder = DINOv2Encoder(model_name="facebook/dinov2-small", device=torch.device("cpu"), cpu_bf16=True)
+    dinov2 = DINOv2Encoder(model_name="facebook/dinov2-small", device=torch.device("cpu"), cpu_bf16=True)
+    pixel = PixelEncoder(target_size=32, device=torch.device("cpu"))
 
     total = len(arms) * len(args.seeds)
     done = 0
@@ -268,7 +303,8 @@ def main() -> None:
             s = run_one(
                 arm,
                 seed,
-                encoder,
+                dinov2,
+                pixel,
                 output_dir,
                 pop_size=args.pop_size,
                 num_parents=args.num_parents,
