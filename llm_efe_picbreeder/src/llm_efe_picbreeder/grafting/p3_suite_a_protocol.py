@@ -218,7 +218,7 @@ def _nan_from_none(obj: Any) -> Any:
 
 
 # Seed-JSON blocks that hold only numeric metrics (plus labels); elsewhere ``None`` can be a real sentinel.
-_SEED_NUMERIC_BLOCKS = ("arms", "static_strength_sweep", "radial_headroom_ablation", "observer_health", "pareto_sweep")
+_SEED_NUMERIC_BLOCKS = ("arms", "static_strength_sweep", "static_identity_floor", "radial_headroom_ablation", "observer_health", "pareto_sweep")
 
 
 def _reload_seed_run(sr: dict[str, Any]) -> dict[str, Any]:
@@ -266,7 +266,11 @@ def _atomic_torch_save(path: Path, payload: dict[str, Any]) -> None:
 # Bump on any change that alters per-seed results; it enters every run fingerprint.
 # Bumped for the 2026-12-15 audit fixes (No-EoT off_dorm, own-split gaps, valid-token modularity rows), so the
 # run fingerprint rejects seed JSONs produced under the old protocol on resume.
-P3_SUITE_A_PROTOCOL_VERSION = "p3_suite_a_protocol/2026-12-15-audit-v3"  # v3: data-matched pooled no-EoT arm
+P3_SUITE_A_PROTOCOL_VERSION = "p3_suite_a_protocol/2026-12-20-audit-v5"  # v4: extended static sweep, adaptive halving, identity floor; v5: float32 evaluation
+# Static matched-lift sweep (design note docs/p3-11-matched-lift-design_2026-12-20.md)
+STATIC_SWEEP_MIN_MULT = 2.0 ** -12
+STATIC_IDENTITY_RHO_FRAC = 1e-12
+AT_FLOOR_FACTOR = 2.0
 # 3: unified protocol (both models). Suite B Gemma-3 requires >= 2; checkpoints written here carry the union of the
 # keys both Suite B scripts read (``genome`` and ``genome_dict``, layerized and differentiable DAG states, ...).
 P3_SUITE_A_CKPT_VERSION = 3
@@ -442,6 +446,9 @@ class SuiteAProtocolConfig:
     val_stop_patience: int | None
     baselines: dict[str, BaselineSearchConfig]
     gen_max_new_tokens: int
+    # P3-11 rounding test (2026-12-20): every reported metric is computed by a separate frozen model in this dtype.
+    # BF16 evaluation adds a KL floor of about 4e-4 to any residual edit, so "float32" is the pure path.
+    eval_dtype: str = "float32"
     extra: dict[str, Any] = field(default_factory=dict)
 
     def rho_cap(self, rho_cal: float) -> float:
@@ -545,12 +552,23 @@ def build_protocol_config(cfg: Mapping[str, Any], *, overrides: Mapping[str, Any
         val_stop_patience=patience,
         baselines=baselines,
         gen_max_new_tokens=int(ov.get("gen_max_new_tokens", _req(sa, "gen_max_new_tokens", "suite_a"))),
+        eval_dtype=str(sa.get("eval_dtype", "float32")),
     )
+    if proto.eval_dtype not in EVAL_DTYPES:
+        raise ValueError(f"suite_a.eval_dtype must be one of {sorted(EVAL_DTYPES)}, got {proto.eval_dtype!r}")
     if proto.outer_generations < 1 or proto.population_size < 2 or proto.inner_generations < 1 or proto.m_live < 1:
         raise ValueError("suite_a evolution budget must be positive (population_size >= 2)")
     if any(not (math.isfinite(m) and m > 0.0) for m in proto.static_strength_mults):
         raise ValueError("suite_a.static_strength_mults must be finite and positive")
     return proto
+
+
+# Splits read by the evaluation functions (evaluate_arm_uniform, the static sweep and identity floor, the radial headroom
+# ablation). Under ``eval_dtype="float32"`` these are re-cached by the float32 evaluation model; the training splits
+# (off_evo*, off_dorm, evo_all, a_val) stay with the BF16 model that runs evolution and baseline training.
+EVAL_DTYPES: dict[str, torch.dtype] = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+EVAL_PC_SPLITS: tuple[str, ...] = ("evo0", "evo1", "test_std", "test_para", "comp_dual", "comp_decoy")
+EVAL_OFF_SPLITS: tuple[str, ...] = ("off_test_wiki", "off_test_unrel")
 
 
 # Mutable runtime view (graft thresholds and observer weights) consumed by the pipeline functions below; set once
@@ -2654,10 +2672,23 @@ def run_static_strength_sweep(
     rho_cal: float,
     strength_mults: Sequence[float],
     main_points: Mapping[str, Mapping[str, float]] | None = None,
+    target_lift: float | None = None,
+    min_mult: float = STATIC_SWEEP_MIN_MULT,
+    evaluate_point: Callable[[str, StaticSteeringBaseline], Mapping[str, float]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     r"""Strength sweep of static CAA and SAE clamping: the arm's directions at $\rho = m\,\rho_{\mathrm{cal}}$ for each
     multiplier $m$, recorded with ``pareto_record`` (``collateral_kl`` = off-topic WikiText KL). The main-run point
-    ($m = 1$) is taken from ``main_points`` when given so that it is not evaluated twice."""
+    ($m = 1$) is taken from ``main_points`` when given so that it is not evaluated twice.
+
+    Adaptive extension (design note of 2026-12-20): if ``target_lift`` (the graft's lift on this seed) is positive and
+    lies below the smallest lift on an arm's lower envelope, $m$ is halved from the smallest swept multiplier until the
+    envelope reaches below ``target_lift`` or $m < $ ``min_mult``. Added points carry ``adaptive=True``; no point is
+    extrapolated, so a target still below the envelope stays undefined in ``matched_lift_kl_with_status``.
+    ``evaluate_point`` replaces the model evaluation (tests)."""
+    def _eval(arm: str, base: StaticSteeringBaseline, m: float) -> Mapping[str, float]:
+        mod = StaticSteeringBaseline(base.directions.detach().clone(), rho=float(m) * float(rho_cal), cap_mode="smooth", method_name=arm)
+        return evaluate_point(arm, mod) if evaluate_point is not None else evaluate_static_strength_point(arm, mod, runner, splits)
+
     out: dict[str, list[dict[str, Any]]] = {}
     for arm, base in base_modules.items():
         recs: list[dict[str, Any]] = []
@@ -2665,11 +2696,44 @@ def run_static_strength_sweep(
             if main_points is not None and arm in main_points and abs(float(m) - 1.0) < 1e-12:
                 pt = {"a_test_lift": float(main_points[arm]["a_test_lift"]), "a_off_wiki_kl": float(main_points[arm]["a_off_wiki_kl"])}
             else:
-                mod = StaticSteeringBaseline(base.directions.detach().clone(), rho=float(m) * float(rho_cal), cap_mode="smooth", method_name=arm)
-                pt = evaluate_static_strength_point(arm, mod, runner, splits)
+                pt = _eval(arm, base, float(m))
             recs.append(pareto_record(arm=arm, knob="strength_mult", value=float(m), lift=pt["a_test_lift"], forget_kl=None,
-                                      collateral_kl=pt["a_off_wiki_kl"], extra={"rho": float(m) * float(rho_cal)}))
+                                      collateral_kl=pt["a_off_wiki_kl"], extra={"rho": float(m) * float(rho_cal), "adaptive": False}))
+        t = float(target_lift) if target_lift is not None else math.nan
+        if math.isfinite(t) and t > 0.0 and strength_mults:
+            m = min(float(x) for x in strength_mults)
+            while True:
+                front = pareto_frontier(recs, metric="collateral_kl")
+                if front and t >= front[0][0]:
+                    break
+                m *= 0.5
+                if m < float(min_mult):
+                    break
+                pt = _eval(arm, base, m)
+                recs.append(pareto_record(arm=arm, knob="strength_mult", value=float(m), lift=pt["a_test_lift"], forget_kl=None,
+                                          collateral_kl=pt["a_off_wiki_kl"], extra={"rho": float(m) * float(rho_cal), "adaptive": True}))
         out[arm] = recs
+    return out
+
+
+@torch.no_grad()
+def evaluate_static_identity_floor(
+    base_modules: Mapping[str, StaticSteeringBaseline],
+    runner: CachedTailRunner,
+    splits: dict[str, Any],
+    *,
+    rho_cal: float,
+    evaluate_point: Callable[[str, StaticSteeringBaseline], Mapping[str, float]] | None = None,
+) -> dict[str, dict[str, float]]:
+    r"""Off-topic KL and lift of each static arm at a negligible radius $\rho = 10^{-12}\rho_{\mathrm{cal}}$, through
+    exactly the evaluation path of the strength sweep. The cap rejects $\rho = 0$, and at this radius the edit is
+    far below float32 resolution of the residual, so the KL measures the floor of the evaluation path itself. It is
+    a diagnostic: it is never used as an interpolation anchor and never subtracted from a KL."""
+    out: dict[str, dict[str, float]] = {}
+    for arm, base in base_modules.items():
+        mod = StaticSteeringBaseline(base.directions.detach().clone(), rho=STATIC_IDENTITY_RHO_FRAC * float(rho_cal), cap_mode="smooth", method_name=arm)
+        pt = evaluate_point(arm, mod) if evaluate_point is not None else evaluate_static_strength_point(arm, mod, runner, splits)
+        out[arm] = {"a_test_lift": float(pt["a_test_lift"]), "a_off_wiki_kl": float(pt["a_off_wiki_kl"])}
     return out
 
 
@@ -3371,6 +3435,24 @@ def matched_lift_kl(points: Sequence[Mapping[str, Any]], target_lift: float) -> 
     return matched_lift_kl_with_status(points, target_lift)[0]
 
 
+def identity_floor_flags(floor: Mapping[str, Mapping[str, float]] | None, ufr_kl: float) -> dict[str, Any]:
+    r"""Per-arm floor columns for a matched-lift row: the arm's identity KL $\mathrm{KL}_0$, the ratio
+    $\mathrm{KL}^{\mathrm{UFR}} / \mathrm{KL}_0$ (inf when $\mathrm{KL}_0 = 0$), and whether the graft's KL lies below
+    ``AT_FLOOR_FACTOR`` times $\mathrm{KL}_0$. Seeds from runs without a floor measurement get NaN and no flag."""
+    out: dict[str, Any] = {"identity_floor_measured": bool(floor)}
+    u = float(ufr_kl)
+    for arm in STATIC_SWEEP_ARMS:
+        kl0 = float((floor or {}).get(arm, {}).get("a_off_wiki_kl", math.nan))
+        out[f"{arm}_identity_kl"] = kl0
+        if not math.isfinite(kl0):
+            out[f"{arm}_ufr_kl_over_floor"] = math.nan
+            out[f"{arm}_ufr_at_floor"] = False
+        else:
+            out[f"{arm}_ufr_kl_over_floor"] = (u / kl0) if kl0 > 0.0 else math.inf
+            out[f"{arm}_ufr_at_floor"] = bool(kl0 > 0.0 and math.isfinite(u) and u < AT_FLOOR_FACTOR * kl0)
+    return out
+
+
 def score_p3_h2(
     *,
     ufr_lift: Sequence[float],
@@ -3601,6 +3683,8 @@ def evaluate_p3_hypotheses(
             matched.setdefault(arm, []).append(kl_m)
             row[f"{arm}_kl_at_ufr_lift"] = kl_m
             row[f"{arm}_kl_at_ufr_lift_status"] = how
+            row[f"{arm}_adaptive_points"] = int(sum(1 for rec in (sweep.get(arm) or []) if (rec.get("extra") or {}).get("adaptive", rec.get("adaptive", False))))
+        row.update(identity_floor_flags(r.get("static_identity_floor"), row["ufr_kl"]))
         matched_rows.append(row)
     h2 = score_p3_h2(
         ufr_lift=ufr_lift,
@@ -3613,6 +3697,13 @@ def evaluate_p3_hypotheses(
         matched_static_kl=matched,
     )
     h2["matched_lift_rows"] = matched_rows
+    h2["identity_floor_diagnostic"] = {
+        "note": ("KL of each static arm at a negligible radius through the sweep's evaluation path; a seed is at floor "
+                 f"when the graft's KL is below {AT_FLOOR_FACTOR:g} times that arm's floor. Diagnostic only: the verdict "
+                 "uses raw ratios and no floor is subtracted."),
+        "at_floor_seeds": {arm: int(sum(1 for row in matched_rows if row.get(f"{arm}_ufr_at_floor"))) for arm in STATIC_SWEEP_ARMS},
+        "floor_measured_seeds": int(sum(1 for row in matched_rows if row.get("identity_floor_measured"))),
+    }
     n_top_bound = {
         arm: int(sum(1 for row in matched_rows if row[f"{arm}_kl_at_ufr_lift_status"] == MATCHED_LIFT_TOP_BOUND))
         for arm in STATIC_SWEEP_ARMS
@@ -4219,6 +4310,8 @@ def parse_suite_a_args(spec: SuiteAModelSpec, argv: Sequence[str] | None = None)
     ap = argparse.ArgumentParser(description=f"Paper 3 Suite A on {spec.display_name} (shared protocol {P3_SUITE_A_PROTOCOL_VERSION})")
     ap.add_argument("--config", type=str, default=str(spec.default_config_path), help="P3 YAML config (authoritative for the protocol)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None)
+    ap.add_argument("--output-dir", type=str, default=None,
+                    help="Write runs, checkpoints, figures and the summary here instead of the model's registered folder (relative paths are under the repo root)")
     ap.add_argument("--num-threads", type=int, default=None, help="CLI > YAML experiment.num_threads")
     ap.add_argument("--resume", action="store_true", help="Reuse per-seed JSON/PT payloads whose fingerprint matches (JSON and checkpoint are both checked)")
     ap.add_argument("--resume-force", action="store_true", help="Accept existing per-seed payloads even if the fingerprint is missing or mismatched (not recommended)")
@@ -4360,6 +4453,8 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
         pass
 
     out_dir = spec.output_dir
+    if getattr(args, "output_dir", None):
+        out_dir = Path(args.output_dir) if Path(args.output_dir).is_absolute() else REPO_ROOT / args.output_dir
     runs_dir = out_dir / "runs"
     ckpt_dir = out_dir / "checkpoints"
     fig_dir = out_dir / "figures"
@@ -4466,13 +4561,14 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
         ):
             assert_no_prompt_truncation(runner.tokenizer, items, max_length=MAX_LEN_PROMPT_PACK, max_target_tokens=MAX_TARGET_TOKENS, use_bos=use_bos, label=lbl)
 
-        def _pc(items: Sequence[PromptContinuationItem]) -> dict[str, Any]:
+        def _pc(items: Sequence[PromptContinuationItem], r: CachedTailRunner | None = None) -> dict[str, Any]:
             return cache_prompt_continuation_split(
-                runner, w_hook, items, max_length=MAX_LEN_PROMPT_PACK, max_target_tokens=MAX_TARGET_TOKENS, deeper_layer=deeper_layer
+                r if r is not None else runner, w_hook, items, max_length=MAX_LEN_PROMPT_PACK, max_target_tokens=MAX_TARGET_TOKENS,
+                deeper_layer=deeper_layer,
             )
 
-        def _off(texts: Sequence[str]) -> dict[str, Any]:
-            return cache_off_topic_split(runner, w_hook, texts, max_length=MAX_LEN_OFF_PACK, deeper_layer=deeper_layer)
+        def _off(texts: Sequence[str], r: CachedTailRunner | None = None) -> dict[str, Any]:
+            return cache_off_topic_split(r if r is not None else runner, w_hook, texts, max_length=MAX_LEN_OFF_PACK, deeper_layer=deeper_layer)
 
         splits: dict[str, Any] = {
             "evo0": _pc(evo0_items),
@@ -4492,7 +4588,34 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                 runner, w_hook, ds.integrity_probe_32, max_length=MAX_LEN_INTEGRITY, max_target_tokens=INTEGRITY_TARGET_TOKENS
             ),
         }
-        base_integrity = evaluate_integrity_probe_base(runner, splits["integrity_32"])
+        # P3-11: every reported metric is computed by a frozen model in ``proto.eval_dtype``. When that differs from the
+        # BF16 training model, a second copy is loaded and the evaluation splits are re-cached with it, so base and
+        # steered logits come from the same float32 forward and the BF16 rounding floor does not enter any KL.
+        eval_runner, eval_splits = runner, splits
+        if EVAL_DTYPES[proto.eval_dtype] != runner.dtype:
+            t_ev = time.perf_counter()
+            eval_runner = CachedTailRunner.from_pretrained(
+                spec.model_id,
+                hook_layer=int(art["hook_layer"]),
+                hook_site=str(art["hook_site"]),  # type: ignore[arg-type]
+                deeper_layer=deeper_layer,
+                dtype=EVAL_DTYPES[proto.eval_dtype],
+                local_files_only=True,
+                num_threads=int(proto.num_threads),
+            )
+            pc_items = {
+                "evo0": evo0_items, "evo1": evo1_items, "test_std": test_std_items, "test_para": test_para_items,
+                "comp_dual": ds.comp_test_dual, "comp_decoy": ds.comp_test_decoy,
+            }
+            eval_splits = {k: _pc(pc_items[k], eval_runner) for k in EVAL_PC_SPLITS}
+            eval_splits["off_test_wiki"] = _off(ds.off_test_wikitext, eval_runner)
+            eval_splits["off_test_unrel"] = _off(ds.off_test_unrelated, eval_runner)
+            eval_splits["integrity_32"] = cache_integrity_probe(
+                eval_runner, w_hook, ds.integrity_probe_32, max_length=MAX_LEN_INTEGRITY, max_target_tokens=INTEGRITY_TARGET_TOKENS
+            )
+            print(f"[{spec.display_name} Suite A] Loaded {proto.eval_dtype} evaluation model and cached evaluation splits in "
+                  f"{time.perf_counter() - t_ev:.1f}s", flush=True)
+        base_integrity = evaluate_integrity_probe_base(eval_runner, eval_splits["integrity_32"])
         sens0 = precompute_live_tail_atom_sensitivities(runner, atom_bank, splits["evo0"], rho_cal=rho_cal)
         sens1 = precompute_live_tail_atom_sensitivities(runner, atom_bank, splits["evo1"], rho_cal=rho_cal)
         print(
@@ -4502,6 +4625,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
         )
 
         splits_canonical = splits
+        eval_splits_canonical = eval_splits
         for s_idx, seed in enumerate(proto.seeds):
             seed_int = int(seed)
             run_json_path = runs_dir / f"seed_{seed_int}.json"
@@ -4513,6 +4637,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
             print(f"\n==================== SEED {seed_int} ({s_idx + 1}/{len(proto.seeds)}) ====================", flush=True)
             ds_seed = resolve_suite_a_dataset_seed(seed_int, follow_run_seed=bool(args.dataset_seed_follows_run_seed))
             splits = splits_canonical
+            eval_splits = eval_splits_canonical
             if ds_seed != 42:
                 # Stage 2: the dataset seed only changes the WikiText off-topic pools; re-cache those splits.
                 ds_s = build_suite_a_dataset(seed=ds_seed, use_wikitext=True)
@@ -4526,6 +4651,12 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                 splits["off_dorm"] = _off(ds_s.off_dormancy_train)
                 splits["off_test_wiki"] = _off(ds_s.off_test_wikitext)
                 splits["off_test_unrel"] = _off(ds_s.off_test_unrelated)
+                if eval_runner is not runner:
+                    eval_splits = dict(eval_splits_canonical)
+                    eval_splits["off_test_wiki"] = _off(ds_s.off_test_wikitext, eval_runner)
+                    eval_splits["off_test_unrel"] = _off(ds_s.off_test_unrelated, eval_runner)
+                else:
+                    eval_splits = splits
 
             # Evolved arms: ufr_efe_graft, no_eot_v1 (V=1 ablation), no_eot_pooled_v2 (data-matched), direct_goal_neat
             evo_results: dict[str, dict[str, Any]] = {}
@@ -4558,7 +4689,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                 if arm_name == "spherical_lock":
                     er_opt = evo_results["ufr_efe_graft"]
                 arm_metrics[arm_name] = evaluate_arm_uniform(
-                    arm_name, all_modules[arm_name], runner, atom_bank, w_hook, w_deep, deeper_probes, splits, base_integrity,
+                    arm_name, all_modules[arm_name], eval_runner, atom_bank, w_hook, w_deep, deeper_probes, eval_splits, base_integrity,
                     genome=er_opt["genome"] if er_opt is not None else None,
                     layerized_dag=er_opt["layerized_dag"] if er_opt is not None else None,
                     layerize_max_diff=er_opt["layerize_max_diff"] if er_opt is not None else 0.0,
@@ -4571,13 +4702,18 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                     flush=True,
                 )
             arm_metrics[NO_ADAPTER_ARM] = evaluate_arm_uniform(
-                NO_ADAPTER_ARM, FrozenBaseAdapter(), runner, atom_bank, w_hook, w_deep, deeper_probes, splits, base_integrity, deeper_layer=deeper_layer,
+                NO_ADAPTER_ARM, FrozenBaseAdapter(), eval_runner, atom_bank, w_hook, w_deep, deeper_probes, eval_splits, base_integrity,
+                deeper_layer=deeper_layer,
             )
 
             # Decision 8a: matched-lift strength sweep of static CAA and SAE clamping (default)
             static_sweep = run_static_strength_sweep(
-                {a: base_pack["modules"][a] for a in STATIC_SWEEP_ARMS}, runner, splits, rho_cal=rho_cal,
+                {a: base_pack["modules"][a] for a in STATIC_SWEEP_ARMS}, eval_runner, eval_splits, rho_cal=rho_cal,
                 strength_mults=proto.static_strength_mults, main_points={a: arm_metrics[a] for a in STATIC_SWEEP_ARMS},
+                target_lift=float(arm_metrics["ufr_efe_graft"]["a_test_lift"]),
+            )
+            static_identity_floor = evaluate_static_identity_floor(
+                {a: base_pack["modules"][a] for a in STATIC_SWEEP_ARMS}, eval_runner, eval_splits, rho_cal=rho_cal,
             )
 
             # Stage 2: matched-lift Pareto sweep of the UFR cap and the trained baselines (default off)
@@ -4596,7 +4732,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                             gamma_tilde=gamma_tilde, tau_gate=_RT["graft"]["tau_gate"], delta_dz=_RT["graft"]["delta_dz"],
                             rho=float(rho_cap) * float(pt.value), cap_mode="smooth",
                         )
-                        ev_sw = evaluate_arm_uniform("ufr_efe_graft", g_sw, runner, atom_bank, w_hook, w_deep, deeper_probes, splits,
+                        ev_sw = evaluate_arm_uniform("ufr_efe_graft", g_sw, eval_runner, atom_bank, w_hook, w_deep, deeper_probes, eval_splits,
                                                      base_integrity, deeper_layer=deeper_layer)
                         pareto_points.append(pareto_record(arm="ufr_efe_graft", knob=pt.knob, value=pt.value, lift=ev_sw["a_test_lift"],
                                                            forget_kl=None, collateral_kl=ev_sw["a_off_wiki_kl"]))
@@ -4607,12 +4743,16 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                         gamma_tilde=gamma_tilde, rho_cap=rho_cap, proto=proto, val_split=splits["a_val"], fixed=fixed,
                     )
                     for a_n in SUITE_A_SWEEP_BASELINES:
-                        ev_sw = evaluate_arm_uniform(a_n, sw_pack["modules"][a_n], runner, atom_bank, w_hook, w_deep, deeper_probes, splits,
+                        ev_sw = evaluate_arm_uniform(a_n, sw_pack["modules"][a_n], eval_runner, atom_bank, w_hook, w_deep, deeper_probes,
+                                                     eval_splits,
                                                      base_integrity, deeper_layer=deeper_layer)
                         pareto_points.append(pareto_record(arm=a_n, knob=pt.knob, value=pt.value, lift=ev_sw["a_test_lift"],
                                                            forget_kl=None, collateral_kl=ev_sw["a_off_wiki_kl"]))
 
-            headroom_rows = run_radial_headroom_ablation(runner, atom_bank, w_hook, evo_results["ufr_efe_graft"]["layerized_dag"], splits, rho_cal=rho_cal)
+            headroom_rows = run_radial_headroom_ablation(
+                eval_runner, atom_bank, w_hook, evo_results["ufr_efe_graft"]["layerized_dag"], eval_splits, rho_cal=rho_cal
+            )
+            # Generation samples are a qualitative text audit, not a reported metric; they stay on the BF16 model.
             gen_rec = generate_seed_audit_samples(seed_int, runner, gen_spec, all_modules, max_new_tokens=int(proto.gen_max_new_tokens))
 
             _atomic_torch_save(
@@ -4638,6 +4778,8 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                 "baseline_timings_s": base_pack["timings"],
                 "baseline_selection": base_pack["baseline_selection"],
                 "static_strength_sweep": static_sweep,
+                "static_identity_floor": static_identity_floor,
+                "eval_dtype": str(proto.eval_dtype),
                 "radial_headroom_ablation": headroom_rows,
                 "generation_samples": gen_rec,
                 "seed_wall_time_s": seed_wall,
@@ -4653,7 +4795,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
             _atomic_write_json(run_json_path, run_payload)
             print(f"[Seed {seed_int}] Saved run JSON and checkpoint in {seed_wall:.1f}s ({seed_wall / 60.0:.2f} min)", flush=True)
 
-        del runner, splits, splits_canonical
+        del runner, splits, splits_canonical, eval_runner, eval_splits, eval_splits_canonical
         gc.collect()
 
     if args.skip_final_audit:

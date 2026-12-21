@@ -81,6 +81,7 @@ def test_yaml_suite_a_blocks_are_identical_and_have_no_dead_keys() -> None:
     read_keys = {
         "population_size", "outer_generations", "inner_generations", "m_live", "live_parents", "rho_cap_scale", "rho_cap_min",
         "rho_cap_max", "static_strength_mults", "val_criterion", "val_stop_every", "val_stop_patience", "baselines", "gen_max_new_tokens",
+        "eval_dtype",
     }
     assert set(ref[0]) == read_keys  # old dead keys (num_generations, pop_size, baseline_train_steps, ...) are gone
     assert set(ref[1]) == set(P._REQUIRED_OBSERVER_KEYS)
@@ -472,3 +473,126 @@ def test_stage2_argument_set_is_unchanged_in_both_wrappers() -> None:
         return [(a.dest, a.default) for a in ap._actions if a.dest != "help"]
 
     assert _dests("run_p3_suite_a_gemma2") == _dests("run_p3_suite_a_gemma3")
+
+
+def _static_mod(rho: float = 0.1) -> Any:
+    import torch
+    from llm_efe_picbreeder.grafting.baselines_graft import StaticSteeringBaseline
+
+    return StaticSteeringBaseline(torch.eye(4)[:2].clone(), rho=rho, cap_mode="smooth", method_name="static_caa")
+
+
+def test_static_sweep_halving_reaches_target_and_records_points() -> None:
+    """Lift = 0.1 m, KL = m^2: a target of 0.004 needs m <= 0.04, i.e. two halvings below the grid minimum 0.125."""
+    calls: list[float] = []
+
+    def ev(arm: str, mod: Any) -> dict[str, float]:
+        m = float(mod.cap.rho) / 0.2
+        calls.append(m)
+        return {"a_test_lift": 0.1 * m, "a_off_wiki_kl": m * m}
+
+    out = P.run_static_strength_sweep({"static_caa": _static_mod()}, None, {}, rho_cal=0.2, strength_mults=(0.125, 0.5, 1.0),
+                                      target_lift=0.004, evaluate_point=ev)
+    recs = out["static_caa"]
+    adaptive = sorted(r["value"] for r in recs if r["adaptive"])
+    assert adaptive == pytest.approx([0.03125, 0.0625])
+    kl, how = P.matched_lift_kl_with_status(recs, 0.004)
+    assert how == P.MATCHED_LIFT_INTERPOLATED and math.isfinite(kl)
+
+
+def test_static_sweep_halving_stops_at_min_mult_and_stays_undefined() -> None:
+    def ev(arm: str, mod: Any) -> dict[str, float]:
+        m = float(mod.cap.rho) / 0.2
+        return {"a_test_lift": 0.01 + 0.1 * m, "a_off_wiki_kl": m * m}  # lift never falls below 0.01
+
+    out = P.run_static_strength_sweep({"static_caa": _static_mod()}, None, {}, rho_cal=0.2, strength_mults=(0.125, 1.0),
+                                      target_lift=0.005, min_mult=0.02, evaluate_point=ev)
+    recs = out["static_caa"]
+    assert min(r["value"] for r in recs) >= 0.02
+    assert sum(1 for r in recs if r["adaptive"]) == 2  # 0.0625, 0.03125; 0.015625 < min_mult is not evaluated
+    assert P.matched_lift_kl_with_status(recs, 0.005)[1] == P.MATCHED_LIFT_BELOW_SWEEP
+
+
+def test_static_sweep_without_target_adds_no_points() -> None:
+    def ev(arm: str, mod: Any) -> dict[str, float]:
+        m = float(mod.cap.rho) / 0.2
+        return {"a_test_lift": 0.1 * m, "a_off_wiki_kl": m * m}
+
+    for tgt in (None, 0.0, -0.1, float("nan")):
+        recs = P.run_static_strength_sweep({"static_caa": _static_mod()}, None, {}, rho_cal=0.2, strength_mults=(0.5, 1.0),
+                                           target_lift=tgt, evaluate_point=ev)["static_caa"]
+        assert not any(r["adaptive"] for r in recs) and len(recs) == 2
+
+
+def test_identity_floor_uses_negligible_radius_and_is_not_in_the_sweep() -> None:
+    seen: list[float] = []
+
+    def ev(arm: str, mod: Any) -> dict[str, float]:
+        seen.append(float(mod.cap.rho))
+        return {"a_test_lift": 0.0, "a_off_wiki_kl": 5e-4}
+
+    floor = P.evaluate_static_identity_floor({"static_caa": _static_mod()}, None, {}, rho_cal=0.2, evaluate_point=ev)
+    assert seen == [pytest.approx(P.STATIC_IDENTITY_RHO_FRAC * 0.2)]
+    assert floor == {"static_caa": {"a_test_lift": 0.0, "a_off_wiki_kl": 5e-4}}
+
+
+def test_identity_floor_flags() -> None:
+    f = P.identity_floor_flags({"static_caa": {"a_off_wiki_kl": 5e-4}, "static_sae_clamp": {"a_off_wiki_kl": 0.0}}, 8e-4)
+    assert f["identity_floor_measured"] is True
+    assert f["static_caa_ufr_at_floor"] is True and f["static_caa_ufr_kl_over_floor"] == pytest.approx(1.6)
+    assert f["static_sae_clamp_ufr_at_floor"] is False and math.isinf(f["static_sae_clamp_ufr_kl_over_floor"])
+    g = P.identity_floor_flags(None, 8e-4)
+    assert g["identity_floor_measured"] is False and math.isnan(g["static_caa_identity_kl"]) and g["static_caa_ufr_at_floor"] is False
+
+
+def test_eval_dtype_defaults_to_float32_is_validated_and_fingerprinted() -> None:
+    cfg = yaml.safe_load((CFG_DIR / "p3_gemma3_1b_full.yaml").read_text(encoding="utf-8"))
+    assert cfg["suite_a"]["eval_dtype"] == "float32"
+    assert P.build_protocol_config(cfg).eval_dtype == "float32"
+    no_key = yaml.safe_load((CFG_DIR / "p3_gemma3_1b_full.yaml").read_text(encoding="utf-8"))
+    no_key["suite_a"].pop("eval_dtype")
+    assert P.build_protocol_config(no_key).eval_dtype == "float32"  # pure path is the default
+    bf = yaml.safe_load((CFG_DIR / "p3_gemma3_1b_full.yaml").read_text(encoding="utf-8"))
+    bf["suite_a"]["eval_dtype"] = "bfloat16"
+    proto_bf = P.build_protocol_config(bf)
+    assert proto_bf.fingerprint_dict()["eval_dtype"] == "bfloat16"
+    assert proto_bf.fingerprint_dict() != P.build_protocol_config(cfg).fingerprint_dict()
+    bad = yaml.safe_load((CFG_DIR / "p3_gemma3_1b_full.yaml").read_text(encoding="utf-8"))
+    bad["suite_a"]["eval_dtype"] = "float16"
+    with pytest.raises(ValueError, match="eval_dtype"):
+        P.build_protocol_config(bad)
+
+
+def _fn_source(name: str) -> str:
+    import inspect
+
+    return inspect.getsource(getattr(P, name))
+
+
+def test_eval_splits_cover_every_split_the_evaluation_functions_read() -> None:
+    import re
+
+    eval_keys = set(P.EVAL_PC_SPLITS) | set(P.EVAL_OFF_SPLITS) | {"integrity_32"}
+    for fn in ("evaluate_arm_uniform", "evaluate_static_strength_point", "run_radial_headroom_ablation"):
+        read = set(re.findall(r'splits\["([a-z_0-9]+)"\]', _fn_source(fn)))
+        assert read and read <= eval_keys, (fn, read - eval_keys)
+    assert {"test_std", "test_para"} <= eval_keys  # read through a loop variable by evaluate_static_strength_point
+
+
+def test_run_suite_a_routes_every_reported_metric_through_the_eval_model() -> None:
+    import re
+
+    src = _fn_source("run_suite_a")
+    calls = []
+    for m in re.finditer(r"\b(evaluate_arm_uniform|run_static_strength_sweep|evaluate_static_identity_floor|run_radial_headroom_ablation)\(", src):
+        depth, i = 1, m.end()
+        while depth:  # balanced-parenthesis argument list
+            depth += {"(": 1, ")": -1}.get(src[i], 0)
+            i += 1
+        calls.append((m.group(1), src[m.end(): i - 1]))
+    assert len(calls) >= 7
+    for name, args in calls:
+        assert "eval_runner" in args and "eval_splits" in args and not re.search(r"(?<!eval_)\brunner\b", args), (name, args)
+    assert "evaluate_integrity_probe_base(eval_runner, eval_splits" in src
+    assert '"eval_dtype": str(proto.eval_dtype)' in src
+
