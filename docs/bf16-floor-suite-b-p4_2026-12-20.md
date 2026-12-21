@@ -94,3 +94,21 @@ The WikiText KLs behave as Suite A predicted. In compatible Adam, Sparse-DAG fal
 On this seed, the bf16 floor therefore does not explain the P3-H4 verdict. That holds at least on the Dense UFR+X ratio near 1.0 (registered 5-seed mean 1.96, threshold 2) and on the random sparse ratio below 1. Only seed 42 was run, and the registered seed 42 already sits far below the 5-seed mean of the Dense UFR+X ratio. The registered ratios of the other seeds are expected to shift by a similar few percent, but that is an extrapolation.
 
 Two further observations bear on reproducibility. First, training was deterministic across the two runs for most arms: the CE drops of Sparse-DAG, Dense UFR+X and Dense MLP 1216 are identical in all eight optimizer and regime cells. The random sparse control's CE drop differs in every cell (for example 0.0060 against 0.0009 in compatible Adam). The difference is not nondeterminism. The registered seed was run on 2026-12-11, before audit fix P3-15 (2026-12-15) replaced the control's T_0 distillation sample, which had been the first 1024 training tokens and 512 off-topic tokens, with a stratified sample of 192 tokens per skill and 512 off-topic tokens (2048 in all). The two runs therefore distilled the control on different data (distillation R2 0.7407 registered, 0.7376 pilot). The rest of the distillation is reproducible: every wiring and initialization is seeded, and retraining the router on the seed-42 layer shapes gives bitwise-identical weights at 6 and 8 threads (the registered run used 6, the pilot 8), although not at 1 thread. It follows that the pilot's random sparse ratio (0.561 to 0.584) mixes the float32 evaluation with the P3-15 change, whereas the other three architectures isolate the evaluation dtype. Second, the target-lift gains differ by up to 9e-4 between bf16 and float32 evaluation, so the float32 values replace the bf16 ones in the lift columns as well.
+
+## Five-seed B1 rerun under the current code (Gemma-2, 2026-12-21)
+
+Seeds 137, 256, 512 and 1024 were rerun through B1 with float32 evaluation and the P3-15 distillation sample (224 min at 8 threads), and seed 42 is taken from the pilot. All values below are from the headline dormancy cell, margin_per_channel__ste_selective, which is also the cell of the registered P3-H4 numbers, and the kill rules are those of the runner (a win bar of 4 of 5 seeds).
+
+| Quantity | Registered (2026-12-11) | Rerun |
+|---|---|---|
+| Dense UFR+X / Sparse-DAG, mean ratio | 1.961 | 2.071 |
+| Seeds with Dense UFR+X / Sparse-DAG at least 2 | 2 | 3 |
+| Dense MLP 1216 / Sparse-DAG, mean ratio | 3.389 | 3.649 |
+| Random sparse / Sparse-DAG, mean ratio | 0.627 | 0.585 |
+| Seeds where Sparse-DAG beats random sparse | 0 | 1 |
+| Adam / SGD on Dense UFR+X, mean ratio | 2.094 | 2.221 |
+| Incompatible / compatible on Sparse-DAG, mean ratio | 1.009 | 1.010 |
+
+The verdict is unchanged. Three kill criteria fire in both versions: Dense UFR+X exceeds Sparse-DAG by a factor of 2 on fewer than 4 seeds, Sparse-DAG beats the random sparse control on fewer than 4 seeds, and the incompatible regime raises Sparse-DAG forgetting by much less than a factor of 2. P3-H4 therefore remains NO-GO (REFUTED). The Adam/SGD kill does not fire in either version.
+
+Per seed, the ratios of the three trained architectures move by a few percent, as the pilot predicted. The random sparse control moves more, since P3-15 changed its distillation data; the largest change is seed 1024, where its forgetting KL falls from 2.89e-4 to 8.5e-5 and its ratio to Sparse-DAG from 0.378 to 0.123, at an unchanged distillation R2 (0.45). Seed 137 is the one seed on which Sparse-DAG now beats the control, by a ratio of 1.030. The matched-edge random control thus still forgets less than Sparse-DAG on 4 of 5 seeds and on the mean, so the low forgetting of Sparse-DAG is not attributable to its UFR structure beyond what matched sparsity provides.
