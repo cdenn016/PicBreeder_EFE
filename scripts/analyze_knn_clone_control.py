@@ -19,6 +19,10 @@ each winner. For each run:
                      ViT-B/32 and DINOv2-S/14, read from ``eval_summary.json`` for the stored
                      runs and from ``final_population_eval.json`` for the new ones
                      (``scripts/eval_knn_clone_control_final_population.py``).
+``final_pop_shift_sens``
+                     mean over the final population of the shift variance
+                     $\frac{1}{V}\sum_v \lVert z^{(v)} - \bar z \rVert^2$ under DINOv2-S/14 with $V = 2$ views
+                     shifted by at most one pixel (``final_mean_jitter_var`` in the same two files).
 
 Comparisons are paired over the ten seeds with the exact two-sided sign-flip test and a paired-t
 interval (``efe_picbreeder.stats``). The primary family was fixed before the runs finished: the
@@ -47,6 +51,7 @@ import torch
 import torch.nn.functional as F
 
 from efe_picbreeder.diagnostics import effective_rank, koleo_entropy
+from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
 from efe_picbreeder.provenance import build_provenance, write_provenance
 from efe_picbreeder.stats import holm_adjust, paired_comparison, sample_sd
 
@@ -60,14 +65,33 @@ NEW_ARMS: list[str] = [
     "knn_k3_clones_barred",
     "knn_k1_clones_barred",
     "rff_blr_clones_barred",
+    # the remaining Table 1 selectors (scripts/run_knn_clone_control.py, TABLE1_SELECTORS)
+    "exact_gp_clones_barred",
+    "knn_k15_jitter_clones_barred",
+    "rnd_replay_clones_barred",
+    "rnd_no_replay_clones_barred",
+    "pixel_surprisal_clones_barred",
+    "pixel_surprisal_clones_eligible",
 ]
+# Seed-42 reruns of stored regimes with clones eligible: reproduction checks only.
+BRIDGE_ARMS: dict[str, str] = {
+    "knn_k15_jitter_clones_eligible": "knn_k15_jitter_stored",
+    "rnd_no_replay_clones_eligible": "rnd_no_replay_stored",
+    "rnd_replay_clones_eligible": "rnd_replay_stored",
+    "exact_gp_clones_eligible": "exact_gp_stored",
+}
 # label -> regime folder of the stored Table 1 runs
 STORED_ARMS: dict[str, str] = {
     "rff_blr_stored": "full_rff_blr",
     "exact_gp_stored": "full_exact_gp",
     "rnd_replay_stored": "full_ensemble_replay",
     "knn_k15_stored": "baseline_b_asal_knn",
+    "knn_k15_jitter_stored": "baseline_b_asal_knn_jitter",
+    "rnd_no_replay_stored": "baseline_c_no_replay",
 }
+# The stored pixel-surprisal archive is in pixel space; its clones-eligible arm is rerun instead, with
+# the winners re-encoded in DINOv2 space, and compared with the stored summary of that re-encoding.
+PIXEL_STORED_REGIME = "baseline_a_pixel_surprisal"
 METRICS: list[tuple[str, bool]] = [  # (name, higher_is_better)
     ("koleo_raw", True),
     ("koleo_distinct", True),
@@ -77,6 +101,7 @@ METRICS: list[tuple[str, bool]] = [  # (name, higher_is_better)
     ("repeat_winners", False),
     ("final_pop_clip_erank", True),
     ("final_pop_dinov2_erank", True),
+    ("final_pop_shift_sens", False),
 ]
 PRIMARY: list[tuple[str, str, str]] = [  # (arm a, arm b, metric)
     ("rff_blr_stored", "knn_k15_clones_barred", "koleo_raw"),
@@ -105,6 +130,32 @@ DESCRIPTIVE_PAIRS: list[tuple[str, str]] = [
     ("knn_k1_clones_eligible", "knn_k15_clones_eligible"),
     ("knn_k1_clones_barred", "knn_k15_clones_barred"),
 ]
+# Clone-free Table 1: the selector against each of the other selectors, all with clones barred.
+# Holm-adjusted over its ten tests; fixed before the five new barred arms were run.
+TABLE1_FAMILY: list[tuple[str, str, str]] = [
+    ("rff_blr_clones_barred", other, metric)
+    for metric in ("koleo_raw", "late_revisits")
+    for other in ("exact_gp_clones_barred", "knn_k15_jitter_clones_barred", "rnd_replay_clones_barred",
+                  "rnd_no_replay_clones_barred", "pixel_surprisal_clones_barred")
+]
+TABLE1_PAIRS: list[tuple[str, str]] = [
+    ("exact_gp_clones_barred", "exact_gp_stored"),
+    ("knn_k15_jitter_clones_barred", "knn_k15_jitter_stored"),
+    ("rnd_replay_clones_barred", "rnd_replay_stored"),
+    ("rnd_no_replay_clones_barred", "rnd_no_replay_stored"),
+    ("pixel_surprisal_clones_barred", "pixel_surprisal_clones_eligible"),
+    ("rff_blr_clones_barred", "exact_gp_clones_barred"),
+    ("rff_blr_clones_barred", "knn_k15_jitter_clones_barred"),
+    ("rff_blr_clones_barred", "rnd_replay_clones_barred"),
+    ("rff_blr_clones_barred", "rnd_no_replay_clones_barred"),
+    ("rff_blr_clones_barred", "pixel_surprisal_clones_barred"),
+    ("knn_k15_clones_barred", "exact_gp_clones_barred"),
+    ("knn_k15_clones_barred", "knn_k15_jitter_clones_barred"),
+    ("knn_k15_clones_barred", "rnd_replay_clones_barred"),
+    ("knn_k15_clones_barred", "rnd_no_replay_clones_barred"),
+    ("knn_k15_clones_barred", "pixel_surprisal_clones_barred"),
+]
+
 ZERO_SQ: float = 64.0 * float(torch.finfo(torch.float64).eps)  # the zero threshold of metrics._koleo_from_unit
 
 
@@ -179,6 +230,11 @@ def archive_metrics(
 
 
 def _load_archive(run_dir: Path, generations: int) -> tuple[torch.Tensor, list[int]]:
+    """The winner archive in DINOv2 space: the re-encoded one for a pixel-space run, else the checkpoint's."""
+    uniform = run_dir / "uniform_dinov2_archive.pt"
+    if uniform.exists():
+        blob = torch.load(uniform, map_location="cpu", weights_only=True)
+        return blob["archive_embeddings"], [int(g) for g in blob["archive_gens"]]
     ckpt = torch.load(run_dir / "checkpoints" / f"gen_{generations - 1:04d}.pt", map_location="cpu", weights_only=True)
     return ckpt["archive_embeddings"], [int(g) for g in ckpt["archive_gens"]]
 
@@ -222,6 +278,8 @@ def main() -> None:
                 ev = json.loads(eval_path.read_text(encoding="utf-8"))
                 m["final_pop_clip_erank"] = float(ev["clip_effective_rank"])
                 m["final_pop_dinov2_erank"] = float(ev["dinov2_effective_rank"])
+                if "final_mean_jitter_var" in ev:
+                    m["final_pop_shift_sens"] = float(ev["final_mean_jitter_var"])
                 break
         per_run.setdefault(label, {})[seed] = m
 
@@ -231,6 +289,7 @@ def main() -> None:
     for arm in NEW_ARMS:
         for seed in seeds:
             _add(arm, control_dir / "runs" / f"{arm}_seed{seed}", seed)
+    missing = [m for m in missing if not m.startswith(tuple(BRIDGE_ARMS))]
 
     complete = [a for a, runs in per_run.items() if all(s in runs for s in seeds)]
 
@@ -246,6 +305,55 @@ def main() -> None:
     if (rff_bridge / "checkpoints" / f"gen_{args.generations - 1:04d}.pt").exists() and ("rff_blr_stored", 42) in archives:
         emb, _ = _load_archive(rff_bridge, args.generations)
         bridge["rff_blr_eligible_seed42_bitwise_equal_to_stored"] = bool(torch.equal(emb, archives[("rff_blr_stored", 42)]))
+    for arm, stored_label in BRIDGE_ARMS.items():
+        run_dir = control_dir / "runs" / f"{arm}_seed42"
+        if (run_dir / "checkpoints" / f"gen_{args.generations - 1:04d}.pt").exists() and (stored_label, 42) in archives:
+            emb, bridge_gens = _load_archive(run_dir, args.generations)
+            ref = archives[(stored_label, 42)]
+            same_shape = tuple(emb.shape) == tuple(ref.shape)
+            bridge[f"{arm}_seed42"] = {
+                "bitwise_equal_to_stored": bool(same_shape and torch.equal(emb, ref)),
+                "max_abs_diff": float((emb.double() - ref.double()).abs().max()) if same_shape else math.nan,
+                "koleo_raw_rerun": float(archive_metrics(emb, bridge_gens)["koleo_raw"]),
+                "koleo_raw_stored": float(per_run[stored_label][42]["koleo_raw"]),
+            }
+    pixel_checks: list[dict[str, float]] = []
+    for seed in seeds:
+        rerun = control_dir / "runs" / f"pixel_surprisal_clones_eligible_seed{seed}"
+        stored = stored_dir / "runs" / f"{PIXEL_STORED_REGIME}_seed{seed}"
+        ck_name = f"gen_{args.generations - 1:04d}.pt"
+        if not ((rerun / "checkpoints" / ck_name).exists() and (stored / "checkpoints" / ck_name).exists()):
+            continue
+        a = torch.load(rerun / "checkpoints" / ck_name, map_location="cpu", weights_only=True)["archive_embeddings"]
+        b = torch.load(stored / "checkpoints" / ck_name, map_location="cpu", weights_only=True)["archive_embeddings"]
+        row = {"seed": float(seed), "pixel_archive_bitwise_equal": float(tuple(a.shape) == tuple(b.shape) and torch.equal(a, b))}
+        uni = stored / "uniform_dinov2_archive.json"
+        if uni.exists() and (rerun / "uniform_dinov2_archive.pt").exists():
+            # the stored summary came from IncrementalArchiveStats fed generation by generation (float32
+            # normalized rows); the same object is fed the rerun's re-encoded winners
+            ref = json.loads(uni.read_text(encoding="utf-8"))
+            emb_u, gens_u = _load_archive(rerun, args.generations)
+            gens_t = torch.tensor(gens_u)
+            stats = IncrementalArchiveStats(dim=int(emb_u.shape[1]), initial_capacity=256)
+            for g in sorted(set(gens_u)):
+                stats.append(emb_u[gens_t == g], gen=int(g))
+            row["abs_diff_dinov2_effective_rank"] = abs(float(stats.effective_rank()) - float(ref["uniform_archive_dinov2_effective_rank"]))
+            row["abs_diff_dinov2_pairwise_cos_dist"] = abs(
+                float(stats.mean_pairwise_cosine_distance()) - float(ref["uniform_archive_dinov2_pairwise_cos_dist"])
+            )
+            # The stored spacing summaries were written on 2026-12-11, before the spacing function was
+            # changed (commits 9bf6316 and c0096b1), so this difference is expected to be nonzero on an
+            # archive with exact copies even when the embeddings are identical.
+            row["abs_diff_dinov2_koleo"] = abs(float(stats.koleo_entropy()) - float(ref["uniform_archive_dinov2_koleo_entropy"]))
+        pixel_checks.append(row)
+    if pixel_checks:
+        bridge["pixel_surprisal_eligible_vs_stored"] = {
+            "seeds_checked": len(pixel_checks),
+            "pixel_archives_bitwise_equal": int(sum(r["pixel_archive_bitwise_equal"] for r in pixel_checks)),
+            "max_abs_diff_dinov2_effective_rank": max((r.get("abs_diff_dinov2_effective_rank", 0.0) for r in pixel_checks), default=math.nan),
+            "max_abs_diff_dinov2_pairwise_cos_dist": max((r.get("abs_diff_dinov2_pairwise_cos_dist", 0.0) for r in pixel_checks), default=math.nan),
+            "max_abs_diff_dinov2_koleo_vs_stored_summary_of_earlier_function": max((r.get("abs_diff_dinov2_koleo", 0.0) for r in pixel_checks), default=math.nan),
+        }
     koleo_check = max(
         abs(m["koleo_raw"] - m["koleo_repo"]) for runs in per_run.values() for m in runs.values()
     )
@@ -289,6 +397,22 @@ def main() -> None:
         for k, v in primary.items():
             v["p_holm"] = adj[k]
 
+    table1: dict[str, Any] = {}
+    for a, b, metric in TABLE1_FAMILY:
+        res = _compare(a, b, metric, higher[metric])
+        if res is not None:
+            table1[f"{a} - {b} | {metric}"] = res
+    if table1:
+        adj = holm_adjust({k: float(v["p_two_sided"]) for k, v in table1.items()})
+        for k, v in table1.items():
+            v["p_holm"] = adj[k]
+    table1_descriptive: dict[str, Any] = {}
+    for a, b in TABLE1_PAIRS:
+        for metric, hib in METRICS:
+            res = _compare(a, b, metric, hib)
+            if res is not None:
+                table1_descriptive[f"{a} - {b} | {metric}"] = res
+
     descriptive: dict[str, Any] = {}
     for a, b in DESCRIPTIVE_PAIRS:
         for metric, hib in METRICS:
@@ -305,6 +429,8 @@ def main() -> None:
         "aggregates": aggregates,
         "primary_family": primary,
         "descriptive_comparisons": descriptive,
+        "table1_clone_free_family": table1,
+        "table1_descriptive_comparisons": table1_descriptive,
         "per_run": {arm: {str(s): m for s, m in runs.items()} for arm, runs in per_run.items()},
     }
     out_path = control_dir / "analysis.json"
@@ -321,7 +447,7 @@ def main() -> None:
     print(f"complete arms: {len(complete)}; missing runs: {len(missing)}")
     print(f"reproduction checks: {json.dumps(bridge)}")
     cols = ["koleo_raw", "copies", "koleo_distinct", "median_nn", "effective_rank", "repeat_winners", "clone_winners",
-            "final_pop_clip_erank", "final_pop_dinov2_erank"]
+            "final_pop_clip_erank", "final_pop_dinov2_erank", "final_pop_shift_sens"]
     print("\n| arm | " + " | ".join(cols) + " | late revisits (total / 22800) | of which exact copies |")
     print("|" + " --- |" * (len(cols) + 3))
     for arm in list(STORED_ARMS) + NEW_ARMS:
@@ -348,6 +474,20 @@ def main() -> None:
             f"  {k}: {v['mean_a']:.4f} vs {v['mean_b']:.4f}, diff {v['mean_diff']:+.4f} "
             f"[{v['ci_low']:+.4f}, {v['ci_high']:+.4f}]{extra}, a better {v['a_wins']}/{v['n']}, "
             f"ties {v['ties']}, p={v['p_two_sided']:.4f}"
+        )
+    print(f"\nClone-free Table 1 family (Holm over {len(table1)}):")
+    for k, v in table1.items():
+        extra = f", ratio {v['distance_ratio_exp_mean_diff']:.3f}x" if "distance_ratio_exp_mean_diff" in v else ""
+        print(
+            f"  {k}: {v['mean_a']:.4f} vs {v['mean_b']:.4f}, diff {v['mean_diff']:+.4f} [{v['ci_low']:+.4f}, {v['ci_high']:+.4f}]{extra}, "
+            f"a better on {v['a_wins']}/{v['n']}, p={v['p_two_sided']:.4f}, Holm p={v['p_holm']:.4f}"
+        )
+    print("\nClone-free Table 1, descriptive comparisons (unadjusted):")
+    for k, v in table1_descriptive.items():
+        extra = f", ratio {v['distance_ratio_exp_mean_diff']:.3f}x" if "distance_ratio_exp_mean_diff" in v else ""
+        print(
+            f"  {k}: {v['mean_a']:.4f} vs {v['mean_b']:.4f}, diff {v['mean_diff']:+.4f} [{v['ci_low']:+.4f}, {v['ci_high']:+.4f}]{extra}, "
+            f"a better {v['a_wins']}/{v['n']}, ties {v['ties']}, p={v['p_two_sided']:.4f}"
         )
     print(f"\nwrote {out_path}")
 
