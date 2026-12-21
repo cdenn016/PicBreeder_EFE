@@ -76,7 +76,8 @@ suite_a:
   rho_cap_min: 0.038
   rho_cap_max: 0.15
   # Static CAA / SAE clamping strengths (x rho_cal) swept for the matched-lift P3-H2 comparison (decision 8a).
-  static_strength_mults: [0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0]
+  static_strength_mults: [0.00390625, 0.0078125, 0.015625, 0.03125, 0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0]  # extended 2026-12-20 (P3-11 design note)
+  eval_dtype: float32  # 2026-12-20: reported metrics from a float32 model (P3-11 rounding test)
   # Baseline selection on the Suite A val split (decisions 5 and 6): ValidationEarlyStopper cadence and patience,
   # and the selection score (gated_lift = P3-H1 statistic on val; lift = raw val lift).
   val_criterion: gated_lift
