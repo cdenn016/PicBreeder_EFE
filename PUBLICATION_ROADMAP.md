@@ -1,12 +1,20 @@
-# What remains before Papers 1 to 4 are publishable
+# What remains before the three Picbreeder papers are publishable
 
-Status on 2026-12-15, updated 2026-12-17 for Paper 1 (see the status section at the end). All four manuscripts now report the registered five-seed reruns (Paper 1 uses ten seeds). `docs/project-assessment_2026-12-15.md` sets out the evidence behind this plan, and `docs/audit-verification_2026-12-15.md` records the audit, its fixes and two protocol amendments. Compute estimates come from the campaign state files (8 threads on this CPU unless noted).
+Status on 2026-12-22. The peer review of 2026-12-21 (`docs/peer-review_2026-12-21.md`) and the corrections that followed changed what each paper claims, and this file was brought into line with the corrected texts. The sections dated 2026-12-15 and 2026-12-17 at the end are kept as a record. The experiments to run next, with designs, costs and decision rules, are in `docs/hypotheses_2026-12-21.md`; where a table below lists a pending experiment, that document supersedes it.
 
 ## Overall decision
 
-The evidence supports three submissions rather than four. Paper 1 is the one positive paper. Papers 3 and 4 share a method and a largely negative outcome, so they are best merged into one negative-results paper. Paper 2 has to shrink to what survives, or wait until its blind audits are repeated. The thesis that novelty-driven search produces unified factored representations (UFRs) that make better adapters is not supported by any rerun, so no paper should be framed around it. Where UFRs appear (Paper 1), present them as a descriptive finding. Since 2026-12-16 the Paper 1 evidence points further: random sparse NEAT-style graphs that were never evolved show the same signature against gradient-trained twins, at least as strongly, so the signature is not evidence that open-ended search produces factored representations. Papers 2 to 4 should not cite Paper 1 as such evidence.
+There are three papers. Papers 3 and 4 were merged into one draft (`manuscripts/sae_span_grafting`), and the two originals carry a notice that they are superseded and should not be cited.
 
-## Paper 1: Expected Free Energy Picbreeder
+| Paper | Title | What it shows now |
+|---|---|---|
+| 1 | Picbreeder Without People: Open-Ended Visual Evolution with a Closed-Form Novelty Selector | The selector beats neural ensembles and pixel surprisal and has no advantage over nearest-neighbor novelty. Gains in objectness and refinement exist only on the search's own encoder. The proxies for factored representations do not separate the three released Picbreeder networks from rewirings of their own parts, in a test with little power, and rewirings beat their trained twins in the published forgetting test too. The comparison therefore says nothing about selection in either direction |
+| 2 | LLM Latent-Space Picbreeder: Open-Ended Search Against the Concept Features of a Frozen Language Model | Four of five registered hypotheses are refuted. H4 is refuted on two teachers by its own clauses and on all three by the plan's table of milestones, which the paper scores since 2026-12-22. The difference in distinct internal maps holds on every teacher and is shared by random sparse graphs in Paper 1 |
+| 3 | What Sparse-Autoencoder Span Confinement Buys in Continual Editing of Frozen Language Models | Eight of ten registered hypotheses are refuted. Most protection of earlier skills comes from routing and separate storage. One comparison favors confinement: after equal numbers of training steps a span of 64 atoms changes untouched skills about five times less than an unconfined edit behind the same router. The unconfined edit was trained to a much lower loss in those steps, so the comparison at equal gain decides what the result is worth |
+
+No result of any paper shows that novelty-driven search produces networks that are better organized or that forget less, and no paper should be framed around that thesis.
+
+## Paper 1: Picbreeder Without People
 
 Target: a GECCO or ALIFE full paper, Artificial Life (journal), or an open-endedness workshop at NeurIPS or ICLR.
 
@@ -17,7 +25,7 @@ Target: a GECCO or ALIFE full paper, Artificial Life (journal), or an open-ended
 | 1.1 | Retrain the selector-UFR dense twins (`run_selector_ablated_ufr.py --no-sparse`, new output folder) | The selector table's twin columns use the old structural-position count (audit D1) and the raw symmetry that includes dead units (D5); its caption carries a caveat | About 20 h | Done (2026-12-16): `outputs/paper1/selector_ablated_ufr_dense_v2`; Paper 1 Table tab:selector updated (Vault PR #282) |
 | 1.2 | Held-out critic or a small human rating of the cascading and burst results | Every detail-utility comparison scores the objective the bursts optimize. Recognizability in the figures is the authors' judgment. The held-out critic is implemented but was never run | Critic: hours. Human rating: organize, e.g. 3 to 5 raters, 100 to 200 image pairs | Critic done for cascading and isolated bursts (2026-12-15/16; Vault PRs #280, #281). Human rating: pending, author decision |
 | 1.3 | A redesigned factorial that separates open-ended selection from NEAT's incremental growth | The pre-registered factorial could not run, because no cell fit its targets at 30 dB. Without it, the UFR result cannot be attributed to selection | Design work first. Use a criterion that does not need gradient descent to reproduce the image, e.g. NEAT under novelty vs random vs fixed-goal selection with matched growth, scored on the evolved networks only. Then tens of hours | Done (2026-12-16): registered ten-seed run and analysis (PR #43); no hypothesis holds; twins of the random networks added (PR #44); Paper 1 reframed (Vault PRs #283, #290) |
-| 1.4 | More admissible genomes for the twin comparison | Only 4 of 10 heroes have twins at parity, so the exact sign-flip floor is 0.125 | Audit several winners per seed (`--genomes-per-seed`) on existing runs: hours, no new evolution | Superseded for heroes; the analogous power increase for the random-network twins (five per seed) is running |
+| 1.4 | More admissible genomes for the twin comparison | Only 4 of 10 heroes have twins at parity, so the exact sign-flip floor is 0.125 | Audit several winners per seed (`--genomes-per-seed`) on existing runs: hours, no new evolution | Superseded for heroes, all ten of which are reported without a fit limit since 2026-12-21; the analogous power increase for the random-network twins (five per seed) is running |
 | 1.5 | Rerun the semantic-emergence step with float64 KoLeo | Four semantic-table entries are float32 values from encodings that were not stored | About 1.4 h for ten seeds | Done (2026-12-15): float64 values in Paper 1 (Vault PR #280) |
 | 1.6 | Four-pass memory test at the corrected memory speed | Listed as not recorded in the manuscript's limitations | Minutes | Done (2026-12-15): author completed four-pass Memtest86+ clean (zero errors) at default memory speed; recorded in `docs/cpu-nondeterminism_2026-12-09.md` |
 
@@ -29,18 +37,20 @@ Target: a GECCO or ALIFE full paper, Artificial Life (journal), or an open-ended
 ### Manuscript
 
 - **Related work.** Done (Vault PR #279): Sheppard et al. engaged, literature sweep added.
-- **Abstract and framing.** Done (Vault PRs #283, #290): memory and spacing lead; the UFR result is reported as a property of sparse graphs that random networks share. Open author decision: whether the paper should lead with the selector alone and shorten the UFR section further.
-- **Length.** Scaling run and isolated bursts moved to the appendix (Vault PR #283). The paper is 26 pages; choosing a venue and fitting its limit remains.
+- **Abstract and framing.** Rewritten on 2026-12-21: the selector is described as nearest-neighbor novelty with a shift penalty in a Bayesian parametrization, and the network section as a result about proxies.
+- **Length.** The paper is 39 pages with appendices; choosing a venue and fitting its limit remains.
 - **Selector table.** Done (Vault PR #282).
-- **Memory test.** The four-pass test is recorded as clean (1.6), but Paper 1 still says it has not been recorded (protocol section and limitations). Update both sentences.
+- **Memory test.** Done (2026-12-21): the protocol section reports the four-pass test as clean.
+- **Controls of 20 and 21 December.** Done (2026-12-21): the comparison of selectors is reported with NEAT's elite copies barred, and the shift-penalty, feature-saturation, offspring-model, positive-control and cyclic-forgetting runs are in the paper. The spacing ratios of 12 and 10, the revisit contrast of 80.5% and the "collapse" without the score are listed as withdrawn.
+- **Not repeated with the copies barred.** The score ablation, the three search regimes and the cascading runs. The paper says so.
 
 ## Papers 3 and 4: merge into one negative-results paper on SAE-span adapter grafting
 
 Target: a negative-results or failure-modes workshop ("I Can't Believe It's Not Better", workshops on mechanistic interpretability and model editing), or TMLR as a careful negative result.
 
-### Proposed thesis
+### Thesis of the merged draft
 
-Confining residual edits to an SAE span keeps off-topic collateral low mainly by limiting plasticity. On the registered reruns, soft prompts, LoReFT and dense MLPs reach far higher lift. Every registered UFR hypothesis is refuted (P3-H1 to H5, and P4-H1 and H3; P4-H4 is partial). The one robust positive finding is that free-residual writes put most edit energy into SAE dark matter and cause repetition loops, which a target-window token decay largely cures.
+An edit confined to eight fixed SAE atoms is selective mainly because it is small. Among edits that learn, most of the protection of earlier skills comes from routing and from storage that is separate for each task. A span of 64 atoms lowers the change on untouched skills further, about fivefold on every seed of both models after equal numbers of steps and without a loss of accuracy. The unconfined edit reached a training loss 22 and 8 times lower in those steps, nine tenths of the change comes from two of the six tasks, the seeds share prompts, atoms and router keys, and neither a comparison at equal gain nor a random subspace of that size was run. Edits without a span overfit and repeat themselves, and token decay removes the repetition by switching the edit off, which is known from steering vectors and is no finding of this paper.
 
 ### Experiments
 
@@ -60,14 +70,11 @@ Confining residual edits to an SAE span keeps off-topic collateral low mainly by
 
 ### Hypotheses for the merged paper
 
-1. At matched lift, an SAE-span graft has lower collateral KL than unconstrained adapters.
-2. Free-residual dark-matter energy predicts repetition loops, and token decay removes them without lowering lift.
-3. With growth and data matched, block-structured sharing does not beat random sparsity. The rerun supports this null: UFR beat random sparsity on only 2/5 seeds under momentum-SGD on Gemma-3. Report it as a result.
+See `docs/hypotheses_2026-12-21.md`. The earlier list is settled: 1) at matched lift the span graft has 1.3 to 6.0 times lower off-topic KL than static steering, below the registered factor of ten; 2) off-span energy does not explain repetition, and decay lowers the effect of the edit together with the repetition; 3) under momentum SGD on Gemma-3-1B the block mask beats the random mask in accuracy on 4/5 seeds and in KL on 3/5, unresolved.
 
 ### Manuscript
 
-- **Structure.** Merge the shared theory (SAE-span graft law, KL bounds, dormancy and plasticity margin), and cut the theory that only motivated the refuted claims. Then one results section per question above, and one table of registered hypotheses and outcomes.
-- **Statistics and limitations.** Keep the paired-t and sign-flip conventions, and keep the limitations paragraphs on the later corrections until 3.1 and 3.2 replace those values.
+Done (2026-12-21): the merged draft has one theory section, one protocol section with every departure from the registered plans, and one table of registered hypotheses and outcomes. The comparison with the baselines that the plan had named is in the text; against them one more refutation clause of P4-H1 is met on Gemma-3-1B.
 
 ## Paper 2: LLM latent Picbreeder
 
@@ -91,20 +98,18 @@ Target: decide after 2.1. If the Deepity claims survive, a focused paper. If not
 - **2.5 (Track 1 reporting rule and seed count):** Decided. Re-verified with PR #36's L3 directional fix (`score_h4_gates`): 10-seed Gemma-3-1B stays `NO-GO` (`R4_fixed_goal_matches` fires: novel ratio 1.263, Fixed-Goal PCA symmetry 0.2830 vs. EFE 0.3152, p_one = 0.671), Gemma-2-2B stays `PARTIAL`, and 5-seed is `PARTIAL` under registered rules. Report the registered 10-seed gates as primary.
 - **2.6 (Pre-flight table):** Done; no rerun is needed. Both Dec 10 registered-rerun summaries already exist (`llm_efe_picbreeder/outputs/shared/phase0_sanity/` and `llm_efe_picbreeder/outputs/shared/phase0_sanity_gemma3_1b/`). Gates 1 to 3 and all Gate 4 numerical parity checks pass; only the `< 0.6 ms` sliced-SAE latency check misses at 1.11 to 1.77 ms at JEDEC memory speed. Update Table A1 directly from those files.
 
-### Hypotheses that survive and could anchor a narrower paper
+### What survives
 
-1. Matryoshka dictionaries support search-based steering better than JumpReLU dictionaries: more valid niches, less redundancy. This is the cleanest positive and should be replicated on a second model pair.
-2. Evolved concepts transfer across model families more than the Mad-Libs control does. The test is the margin over the control under the held-out null.
-3. The executable DSL companion (Track 2B, conditional go) as a self-contained result.
+Not the three hypotheses that this section listed until 2026-12-21. With the Matryoshka dictionary the search does fill more niches (58.8 against 37.8 of 128, 5/5 seeds), but the 24 starting sentences already fill 11 against 7, the ratio does not grow, and the dictionaries differ in more than nesting. The evolved concepts transfer to two other models, and so do the templates, over which no advantage is found on shared concepts. Track 2B fails its own registered rule. What holds on every teacher is a difference in the number of distinct internal maps, which random sparse graphs share in Paper 1. The candidates for a finding of its own are in `docs/hypotheses_2026-12-21.md`.
 
 ### Manuscript
 
-Cut to one or two of the hypotheses above. Track 3 and the observer ablation (1 of 5 gates) belong in a limitations or appendix section. Remove the remaining claims that rest on the Deepity audits until 2.1 is done.
+Done (2026-12-21): every registered refutation clause is scored in one table, the departures from the plan are listed in one section, and the claims that rested on blind ratings are gone.
 
 ## Program-level tasks
 
 - **One commit for every reported table.** Run all reruns at one code commit; the orchestrator now records the commit of each step.
-- **Order.** Paper 1's 1.1 and 1.2 first, then the merged Papers 3 and 4 reruns (3.1 and 3.2, about 33 h in total on this CPU), then Paper 2 after 2.1 (2.2 is diagnosed and needs no Phase 3B rerun).
+- **Order.** As ranked in `docs/hypotheses_2026-12-21.md`.
 - **Seed counts.** Five seeds give an exact sign-flip floor of 0.0625, so nothing is significant at 0.05 with a single test. Where a claim needs significance, use ten seeds; Paper 3 and 4 ten-seed runs need ten-seed Paper 3 Suite A checkpoints first.
 - **Compute.** Concurrent heavy runs need sign-off.
 - **Vault rule 0.** The vault keeps the manuscripts only. Wiki ingest of these results needs an explicit request.
@@ -122,3 +127,17 @@ Cut to one or two of the hypotheses above. Track 3 and the observer ablation (1 
 - **Paper 1 science.** Every experiment listed above is done except the human rating. The selection-versus-growth factorial (ten seeds) supports no registered hypothesis; random sparse DAGs at the matched size reach the evolved genomes' levels of feature reuse and symmetry, and their gradient-trained twins show the same novel-map gap as the RFF-BLR genomes' twins (three shared parity seeds) and a larger symmetry gap (8/10, p = 0.014). Under held-out critics (CLIP ViT-B/16 for cascading, ViT-B/32 for isolated bursts) cascading's detail gain and direct search's lead over isolated bursts both disappear; the objectness-margin gain of cascading (Holm p = 0.035) is unaffected because it was never scored by the bursts' critic.
 - **Running.** Dense twins for all five random networks per seed (`scripts/run_rconstruct_twins.py --genomes-per-seed 5`, 16 threads, about 8 h) to raise the power of the random-versus-evolved novel-map comparison, which now rests on four and three parity seeds.
 - **Remaining for Paper 1.** Venue and length; the memory-test sentences; the human rating (author decision); a cross-manuscript consistency check against Papers 2 to 4, which may still cite the UFR result as evidence for open-ended search.
+
+## Status update (2026-12-21)
+
+- **Review and corrections.** The three papers were corrected section by section against the stored results: about 1,620 numbers were checked in Paper 2, 4,100 in the merged draft and 970 in Paper 1, and 144 remaining errors that the checks found were fixed. No experiment was rerun for the corrections. The vault has the corrected `main.tex`, `references.bib`, `main.pdf` and figures; nothing is committed.
+- **Code.** The changed defaults are recorded in the addendum of 2026-12-21 in `docs/stage2-decisions_2026-12-09.md`.
+- **Remaining for all three.** The experiments of `docs/hypotheses_2026-12-21.md` (author decision), a venue for each paper, and the length that it allows.
+
+## Status update (2026-12-22)
+
+- **Texts.** A check of the papers against each other and against the plan led to further corrections, all of them installed. The main ones: Paper 1 now reports nine rewired networks under the published forgetting test, which had been run and not mentioned; Paper 2 scores the milestone condition for H4 and describes its reruns correctly; the merged draft states that its 64-atom result was obtained after equal steps and not at equal gain, that the change on untouched skills follows the fit over all arms, and that the tasks and not the seeds are the units of that comparison (a factor of 4.3, 95% interval 1.5 to 12.5, over five tasks). Nine older figures of Paper 1 were redrawn. The numbers added on this day are recomputed by `scripts/recompute_text_numbers_2026_12_22.py`.
+- **Code.** The routed LoReFT-style arm and the random-subspace arm of the merged draft, which no run had used, were wrong and are fixed (`docs/stage2-decisions_2026-12-09.md`).
+- **Backup.** None of the stored results behind the three papers is under version control (32 GB for Paper 1, 80 MB for the others). They should be backed up before new runs start.
+- **Experiments.** The plan is final: ten experiments, about 21 hours of machine time, in `docs/hypotheses_2026-12-21.md`, with one protocol each in `docs/hypotheses_2026-12-21_protocols.md`. The first three (about 7.5 hours) each bear on one open sentence of one paper. None has been run. The scripts for experiments 1, 3 and 4 are `scripts/score_names_forced_choice.py`, `llm_efe_picbreeder/scripts/run_p4_equal_gain.py` with `analyze_p4_equal_gain.py`, and `llm_efe_picbreeder/scripts/run_track1_random_graphs.py`.
+- **For the author to confirm.** Whether the go/no-go row of Phase 1 in the plan of Paper 2 ("NO-GO: paper's central weight-space claim refuted") was meant as a condition for refutation. The paper reads it that way.
