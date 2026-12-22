@@ -233,7 +233,14 @@ def test_load_niche_stepping_stone_from_phase10_checkpoint() -> None:
     )
     if not ckpt_path.exists():
         pytest.skip("Phase 10D gen_1999.pt checkpoint not present")
-    genome, meta = load_niche_stepping_stone(ckpt_path, "dragonfly", rank=0)
-    assert meta["concept_label"] == "dragonfly"
+    from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+    # Which concepts the archive holds depends on the run on disk, so the name is taken from it.
+    niches = safe_load_checkpoint(ckpt_path)["archive"]["niches"]
+    concept = sorted(c for c, bucket in niches.items() if bucket)[0]
+    genome, meta = load_niche_stepping_stone(ckpt_path, concept, rank=0)
+    assert meta["concept_label"] == concept
+    with pytest.raises(KeyError, match="not found in archive"):
+        load_niche_stepping_stone(ckpt_path, "no such concept", rank=0)
     assert len(genome.nodes) >= 7
     assert len(genome.enabled_connections()) >= 1
