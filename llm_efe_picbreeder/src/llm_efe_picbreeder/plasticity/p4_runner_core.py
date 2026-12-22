@@ -461,6 +461,8 @@ P4_CONTROL_DEFAULTS: dict[str, Any] = {
     # (1) Random-subspace graft arms ``dyn_randsub_m{m}`` and the norm-matched free-residual arm.
     "random_subspace_m": [],
     "random_subspace_seed": 20261209,
+    # A new subspace for every training seed, so that the seeds of the arm also sample subspaces.
+    "random_subspace_redraw_per_seed": True,
     "norm_matched_free_residual": False,
     "norm_matched_rank": 4,
     "norm_matched_reference_m": 256,
@@ -491,6 +493,12 @@ P4_ALL_CONTROLS_ON: dict[str, Any] = {
     "c3_lr_sweep": {"adam": [0.005, 0.015, 0.045], "sgd": [0.027, 0.080, 0.240]},
     "dark_matter_empirical_null": True,
 }
+
+
+def random_subspace_draw_seed(ctl: dict[str, Any], *, training_seed: int, task_index: int) -> int:
+    """Seed of the random write basis of one task slot; see ``random_subspace_redraw_per_seed``."""
+    seed = int(ctl["random_subspace_seed"]) + 7919 * (int(task_index) + 1)
+    return seed + (104_729 * int(training_seed) if bool(ctl["random_subspace_redraw_per_seed"]) else 0)
 
 
 def p4_controls(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -958,7 +966,13 @@ def evaluate_integrity_probe_base(integrity_pack: dict[str, Any]) -> dict[str, f
 
 
 class TriggerGatedRadiusOnlyK8(nn.Module):
-    """Wraps Paper 3 fixed K=8 SAESpanResidualGraft at rho=1.0 with dormant router."""
+    r"""Paper 3's fixed K=8 graft with a larger radius, behind the trigger router.
+
+    The cap $\rho$ only bounds the edit; its size is set by the gain $\tilde\gamma$. The registered Suite C1 run
+    raised the cap alone and left the gain at its calibrated value, so the edit did not grow and the arm did
+    not test the radius (review of 2026-12-21, P34-T-2). The gain now follows the cap in Paper 3's ratio,
+    $\tilde\gamma = \rho / 1.5$, as in ``run_p4_plasticity_diag.py``. ``scale_gain=False`` gives the registered arm.
+    """
 
     def __init__(
         self,
@@ -966,12 +980,15 @@ class TriggerGatedRadiusOnlyK8(nn.Module):
         router: BaseTriggerGate,
         *,
         rho_cap: float = 1.0,
+        scale_gain: bool = True,
     ) -> None:
         super().__init__()
         self.base_graft = base_graft
         self.router = router
         self.base_graft.cap.rho = float(rho_cap)
         self.base_graft.cap.cap_mode = "smooth"
+        if scale_gain:
+            self.base_graft.gamma_tilde.fill_(float(rho_cap) / 1.5)
 
     def num_active_parameters(self) -> int:
         return int(self.base_graft.num_trainable_parameters())
@@ -2735,9 +2752,8 @@ def run_suite_c1_seed(
         graft_rs = DynamicModularSAEGraft(
             rtr_rs, bg_by_layer[hook_layer].mu_off, layer_idx=hook_layer, read_rank=read_rank, rho_cap=rho_cap
         )
-        # Fixed control seed per task slot: the subspace draw is identical across training seeds.
         rs_bases = [
-            random_orthonormal_atom_basis(m_rand, d_model_c1, seed=int(ctl["random_subspace_seed"]) + 7919 * (t_i + 1))
+            random_orthonormal_atom_basis(m_rand, d_model_c1, seed=random_subspace_draw_seed(ctl, training_seed=seed, task_index=t_i))
             for t_i in range(6)
         ]
 
@@ -2770,6 +2786,7 @@ def run_suite_c1_seed(
         )
         arms[arm_rs]["source"] = "stage2_control_random_subspace"
         arms[arm_rs]["summary"]["random_subspace_seed"] = int(ctl["random_subspace_seed"])
+        arms[arm_rs]["summary"]["random_subspace_redraw_per_seed"] = bool(ctl["random_subspace_redraw_per_seed"])
         dark_matter_audits[arm_rs] = arms[arm_rs]["extras"]["dark_matter"]
         control_gen_specs.append((arm_rs, graft_rs))
 

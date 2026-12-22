@@ -44,6 +44,7 @@ from llm_efe_picbreeder.grafting.sae_span_graft import (
     SmoothDeadzoneCap,
 )
 from llm_efe_picbreeder.grafting.tail_runner import CachedTailRunner
+from llm_efe_picbreeder.substrates.track1_circuit.concept_routing_dag import TRACK1_ACTIVATION_FNS
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
 
@@ -824,9 +825,13 @@ class DenseMLPResidualAdapter(SAESpanResidualGraft):
 
 
 class _MaskedLinear(nn.Module):
-    """Linear layer with a fixed static binary sparsity mask ``M`` (exact zero off-mask)."""
+    """Linear layer with a fixed static binary sparsity mask ``M`` (exact zero off-mask).
 
-    def __init__(self, in_features: int, out_features: int, mask: torch.Tensor) -> None:
+    ``carrier_weight`` optionally adds fixed, untrained weights for units that only pass a value on; those
+    units have an empty mask row and no bias.
+    """
+
+    def __init__(self, in_features: int, out_features: int, mask: torch.Tensor, *, carrier_weight: torch.Tensor | None = None) -> None:
         super().__init__()
         if tuple(mask.shape) != (out_features, in_features):
             raise ValueError(f"Mask shape {tuple(mask.shape)} != ({out_features}, {in_features}).")
@@ -835,13 +840,20 @@ class _MaskedLinear(nn.Module):
         self.weight = nn.Parameter(torch.empty((out_features, in_features), dtype=torch.float32))
         self.bias = nn.Parameter(torch.zeros((out_features,), dtype=torch.float32))
         self.register_buffer("mask", mask.detach().float().clone())
+        fixed = torch.zeros_like(self.mask) if carrier_weight is None else carrier_weight.detach().float().clone()
+        self.register_buffer("carrier_weight", fixed)  # (out, in)
+        self.register_buffer("bias_mask", (fixed.abs().sum(dim=1) == 0.0).float())  # (out,): zero for carriers
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.linear(x, self.weight * self.mask, self.bias)
+        return F.linear(x, self.weight * self.mask + self.carrier_weight, self.bias * self.bias_mask)
 
     @property
     def num_active_weights(self) -> int:
         return int((self.mask > 0.5).sum().item())
+
+    @property
+    def num_active_biases(self) -> int:
+        return int((self.bias_mask > 0.5).sum().item())
 
 
 class _RandomSparseRouter(nn.Module):
@@ -910,15 +922,72 @@ class _RandomSparseRouter(nn.Module):
         total = 0
         for layer in self.layers:
             assert isinstance(layer, _MaskedLinear)
-            total += layer.num_active_weights + int(layer.bias.numel())
+            total += layer.num_active_weights + layer.num_active_biases
         return total
 
 
-class RandomSparseMaskControl(SAESpanResidualGraft):
-    """Exact sparsity-matched Random Sparse-Mask Control (defeats 'sparsity alone' confound!).
+class _RewiredGraphRouter(nn.Module):
+    r"""The reference graph with the source of every evolved edge redrawn at random.
 
-    Matches layer widths & active edge counts to a reference ``LayerizedDAG`` (or
-    explicit counts) while sharing IDENTICAL ``phi_deadzone + tilde_Pi + D + L_dorm``.
+    An evolved unit keeps its layer, activation and number of incoming edges; each edge draws a new source
+    among the units of the previous layer. Units that only carry a value to the next layer keep their one
+    fixed weight and are not trained. The trainable parameters are thus as many as in the evolved graph:
+    its evolved edges plus one bias per evolved unit.
+    """
+
+    def __init__(self, reference: LayerizedDAG, *, seed: int = 42, output_init_scale: float = 0.05) -> None:
+        super().__init__()
+        self.layer_widths = [int(w) for w in reference.layer_widths]
+        self.num_layers = len(self.layer_widths) - 1
+        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+        layers = nn.ModuleList()
+        for idx in range(self.num_layers):
+            support = reference.support_masks[idx].detach().cpu().bool()  # (w_out, w_in)
+            evolved = reference.is_novel_mask[idx].detach().cpu().bool()  # (w_out,)
+            w_out, w_in = int(support.shape[0]), int(support.shape[1])
+            mask = torch.zeros((w_out, w_in), dtype=torch.float32)
+            carrier = torch.zeros((w_out, w_in), dtype=torch.float32)
+            std = torch.ones((w_out, 1), dtype=torch.float32)
+            for row in range(w_out):
+                fan_in = int(support[row].sum().item())
+                if bool(evolved[row]):
+                    mask[row, torch.randperm(w_in, generator=gen)[:fan_in]] = 1.0
+                    std[row] = 1.0 / math.sqrt(max(1, fan_in))
+                else:
+                    carrier[row, support[row]] = 1.0
+            layer = _MaskedLinear(w_in, w_out, mask, carrier_weight=carrier)
+            scale = float(output_init_scale) if idx == self.num_layers - 1 else 1.0
+            with torch.no_grad():
+                layer.weight.copy_(torch.randn((w_out, w_in), generator=gen, dtype=torch.float32) * std * scale * mask)
+            layers.append(layer)
+            self.register_buffer(f"act_ids_{idx}", reference.layer_act_ids[idx].detach().cpu().long().clone())
+        self.layers = layers
+
+    def _activate(self, idx: int, pre: torch.Tensor) -> torch.Tensor:
+        ids = getattr(self, f"act_ids_{idx}")
+        groups = [(int(a), (ids == a).nonzero(as_tuple=True)[0]) for a in torch.unique(ids).tolist()]
+        parts = [TRACK1_ACTIVATION_FNS[a](pre.index_select(1, cols)) for a, cols in groups]
+        order = torch.argsort(torch.cat([cols for _, cols in groups]))
+        return torch.cat(parts, dim=1).index_select(1, order)
+
+    def forward(self, coords: torch.Tensor) -> torch.Tensor:
+        h = coords.float()
+        for idx, layer in enumerate(self.layers):
+            h = self._activate(idx, layer(h))
+        return h
+
+    def num_active_parameters(self) -> int:
+        return sum(layer.num_active_weights + layer.num_active_biases for layer in self.layers)
+
+
+class RandomSparseMaskControl(SAESpanResidualGraft):
+    """Random sparse control for the evolved graft, sharing its deadzone, projection, atoms and dormancy loss.
+
+    ``match="trainable"`` (default, needs ``reference_layerized``) redraws the sources of the evolved edges and
+    keeps everything else, so the control has as many trainable parameters as the evolved graph.
+    ``match="edges"`` is the arm of the registered runs: a tanh network with as many nonzero entries per layer as
+    the layered graph, in which the graph's identity carriers count as edges, so that it has about twice the
+    trainable parameters of the graph it controls for (review of 2026-12-21, P3-E-10).
     """
 
     def __init__(
@@ -936,20 +1005,30 @@ class RandomSparseMaskControl(SAESpanResidualGraft):
         cap_mode: CapMode = "smooth",
         leaky_ste_eps: float = 0.0,
         seed: int = 42,
+        match: Literal["trainable", "edges"] = "trainable",
     ) -> None:
-        if reference_layerized is not None:
+        if match not in ("trainable", "edges"):
+            raise ValueError(f"match must be 'trainable' or 'edges', got {match!r}.")
+        router: _RewiredGraphRouter | _RandomSparseRouter
+        if reference_layerized is not None and match == "trainable":
+            router = _RewiredGraphRouter(reference_layerized, seed=seed)
+            widths = list(router.layer_widths)
+            edges = [layer.num_active_weights for layer in router.layers]
+        elif reference_layerized is not None:
             widths = list(reference_layerized.layer_widths)
             edges = [int(m.sum().item()) for m in reference_layerized.support_masks]
+            router = _RandomSparseRouter(widths, edges, seed=seed)
         elif layer_widths is not None and active_edges_per_layer is not None:
             widths = [int(w) for w in layer_widths]
             edges = [int(e) for e in active_edges_per_layer]
+            router = _RandomSparseRouter(widths, edges, seed=seed)
         else:
             r = int(whitening.d_out)
             k = int(atom_basis.shape[0])
             widths = [r, 24, 16, k]
             edges = [96, 128, 48]
+            router = _RandomSparseRouter(widths, edges, seed=seed)
 
-        router = _RandomSparseRouter(widths, edges, seed=seed)
         super().__init__(
             router=router,
             atom_basis=atom_basis,
@@ -963,9 +1042,10 @@ class RandomSparseMaskControl(SAESpanResidualGraft):
         )
         self.layer_widths = list(widths)
         self.active_edges_per_layer = list(edges)
+        self.match = match
 
     def num_active_parameters(self) -> int:
-        assert isinstance(self.router, _RandomSparseRouter)
+        assert isinstance(self.router, (_RandomSparseRouter, _RewiredGraphRouter))
         return self.router.num_active_parameters()
 
 

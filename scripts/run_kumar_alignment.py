@@ -18,12 +18,11 @@ Seeds: ``--seeds`` / ``--seed-preset`` (``efe_picbreeder.seeds``); default ``[42
 uses ``outputs/paper1/hero_run``; every other seed uses the run that ``scripts/run_ufr_forgetting.py`` writes,
 ``outputs/paper1/ufr_forgetting/runs/full_rff_blr_hsv_seed{seed}``.
 
-Twin parity (stage 2 rule shared with Paper 2, thresholds in
-``efe_picbreeder.diagnostics.twin_parity``): each seed's hero has K = 2 required twins (the layerized
-SGD twin and the ReLU MLP). If either has R^2 < 0.99 or PSNR < 38 dB on the hero image, the seed is
-excluded from the novel-map and forgetting aggregates of every condition (so the conditions stay
-paired); symmetry and column-sweep aggregates use every seed. ``summary.json`` reports the excluded
-count and every twin's R^2 and PSNR under ``twin_parity``.
+Twin fit (``efe_picbreeder.diagnostics.twin_parity``): every seed's hero enters every aggregate, whatever
+the fit of its two twins (the layerized SGD twin and the ReLU MLP), and ``summary.json`` reports each
+twin's R^2 and PSNR under ``twin_parity``. Setting ``TWIN_R2_LIMIT`` to a number excludes seeds with a
+twin below it from the novel-map and forgetting aggregates of every condition, so that the conditions
+stay paired.
 
 Fit gap and wide SGD control (stage 2 addendum of 2026-12-10, helpers in
 ``efe_picbreeder.diagnostics.wide_control``): ``summary.json`` carries a ``fit_gap`` block with, per
@@ -33,8 +32,8 @@ ReLU MLPs with the layerized network's depth and ``--wide-factors`` (default 2 a
 hidden-layer widths (input and output widths unchanged) are trained with the ReLU-twin schedule above
 (``relu_mlp_w2``, ``relu_mlp_w4``). They are not in ``PARITY_REQUIRED_TWINS`` and do not change the
 pre-specified comparison. The ``wide_control`` block compares the EFE hero with each wide twin on
-novel-map fraction, held-out forgetting MSE and DINOv2 drift over the seeds whose wide twin of that
-width is at parity (exact sign-flip p, paired t interval). The control is not parameter-matched.
+novel-map fraction, held-out forgetting MSE and DINOv2 drift over every seed, or over the seeds whose
+wide twin reaches ``TWIN_R2_LIMIT`` when that is set (exact sign-flip p, paired t interval). The control is not parameter-matched.
 
 Outputs in ``outputs/paper1/kumar_alignment/``:
   - ``summary.json``
@@ -112,9 +111,12 @@ DEFAULT_SEEDS: list[int] = [42, 137, 256]
 UFR_RUNS_DIR: Path = ROOT / "outputs" / "paper1" / "ufr_forgetting" / "runs"
 # Seeds of the current run; ``main`` replaces the contents from ``--seeds`` / ``--seed-preset``.
 SEEDS: list[int] = list(DEFAULT_SEEDS)
-# Twins that must all reach parity for a seed's novel-map and forgetting values to be used.
+# Every genome is reported, whatever the fit of its twins (decision of 2026-12-21). A number here
+# excludes genomes with a required twin below that R^2 from the filtered aggregates.
+TWIN_R2_LIMIT: float | None = None
+# Twins that must all reach ``TWIN_R2_LIMIT``, when it is set, for a seed's filtered values to be used.
 PARITY_REQUIRED_TWINS: tuple[str, ...] = ("layerized_sgd", "relu_mlp")
-# Aggregate keys restricted to parity seeds (novel maps and forgetting, as in Paper 2).
+# Aggregate keys that ``TWIN_R2_LIMIT`` restricts (novel maps and forgetting).
 PARITY_FILTERED_KEYS: frozenset[str] = frozenset(
     {
         "num_novel_maps",
@@ -903,7 +905,7 @@ def save_metrics_3seed_figure(
             if list(SEEDS) == DEFAULT_SEEDS
             else f"One marker per seed ({len(SEEDS)} seeds)   |   Error bars = mean ± std over the seeds in each panel"
         )
-        + "   |   Novel-map and forgetting panels: twin-parity seeds only",
+        + ("" if len(par_seeds) == len(SEEDS) else f"   |   Novel-map and forgetting panels: twin R^2 at least {TWIN_R2_LIMIT}"),
         ha="center",
         fontsize=8.9,
         color="#444444",
@@ -1086,6 +1088,7 @@ def main(argv: list[str] | None = None) -> None:
         twin_parity = genome_parity_record(
             {"layerized_sgd": sgd_info, "relu_mlp": relu_info},
             required_twins=list(PARITY_REQUIRED_TWINS),
+            r2_min=TWIN_R2_LIMIT,
         )
         print(
             f"  [Parity] SGD R^2={sgd_info['r2']:.4f} PSNR={sgd_info['psnr']:.2f} | "
@@ -1235,11 +1238,12 @@ def main(argv: list[str] | None = None) -> None:
                 for s in SEEDS
             },
             factors=wide_factors,
+            r2_min=TWIN_R2_LIMIT,
         )
 
-    # Stage 3: Aggregate statistics. Novel-map and forgetting keys use parity seeds only.
+    # Stage 3: Aggregate statistics. ``TWIN_R2_LIMIT`` restricts the novel-map and forgetting keys.
     parity_seeds = [s for s in SEEDS if per_seed_results[s]["twin_parity"]["genome_ok"]]
-    parity_summary = summarize_parity([per_seed_results[s]["twin_parity"] for s in SEEDS])
+    parity_summary = summarize_parity([per_seed_results[s]["twin_parity"] for s in SEEDS], r2_min=TWIN_R2_LIMIT)
     parity_summary["required_twins"] = list(PARITY_REQUIRED_TWINS)
     parity_summary["filtered_keys"] = sorted(PARITY_FILTERED_KEYS)
     parity_summary["included_seeds"] = parity_seeds
@@ -1323,7 +1327,7 @@ def main(argv: list[str] | None = None) -> None:
         "seeds": list(SEEDS),
         "device": str(device),
         "encoder": "facebook/dinov2-small (cls)",
-        "twin_parity": {"criterion": parity_criterion(), **parity_summary},
+        "twin_parity": {"criterion": parity_criterion(r2_min=TWIN_R2_LIMIT), **parity_summary},
         "protocol": {
             "render_size": RENDER_SIZE,
             "train_steps": TRAIN_STEPS,

@@ -18,8 +18,8 @@ twin spread is the sample standard deviation $s_{\mathrm{twin}}(g)$ over the $K$
 value averages over that seed's genomes; tests use seeds as the unit, because genomes within one
 seed share an evolutionary run and are not independent.
 
-Twin parity (the stage 2 rule shared with Paper 2, :mod:`efe_picbreeder.diagnostics.twin_parity`): a
-twin reaches parity when $R^2 \ge 0.99$ and PSNR $\ge 38$ dB on the evolved image. For the metrics in
+Twin fit (:mod:`efe_picbreeder.diagnostics.twin_parity`): a twin clears the fit floor when
+$R^2 \ge 0.95$ on the evolved image (called parity below; :data:`R2_MIN`). For the metrics in
 :data:`PARITY_FILTERED_METRICS` (novel maps and forgetting) a genome is excluded from every seed-level
 value and every comparison if any of its $K$ required twins misses parity: the dense twins for the
 dense metrics and the sparse twins for the sparse forgetting metrics. Hidden symmetry and column
@@ -71,11 +71,11 @@ REFERENCE_ARM = "efe_rff_blr"
 # weight sensitivity of the reference render (layerize.float32_render_sensitivity).
 LAYERIZE_ROUNDOFF_FACTOR = 4.0
 # Largest float32 one-ulp render sensitivity (max |pixel change| on the unit intensity range) at which
-# a genome's render counts as determined. It is the RMSE at the parity PSNR bar,
-# 10^{-PSNR_MIN/20} ~ 0.0126: above it, float32 roundoff alone moves pixels by more than the
-# reconstruction error that twin parity tolerates, so no metric of that genome is interpretable and the
-# genome is excluded from every metric (not only the parity-filtered ones).
-LAYERIZE_FP32_SENSITIVITY_MAX = 10.0 ** (-PSNR_MIN / 20.0)
+# a genome's render counts as determined: 10^{-38/20} ~ 0.0126, about three gray levels of 255. Above it,
+# float32 roundoff alone visibly moves pixels, so no metric of that genome is interpretable and the genome
+# is excluded from every metric (not only the parity-filtered ones). The value was first derived from the
+# former 38 dB twin rule and is kept, so that the same genome is excluded as before.
+LAYERIZE_FP32_SENSITIVITY_MAX = 10.0 ** (-38.0 / 20.0)
 
 
 def render_is_fp32_determined(audit: Mapping[str, Any], *, cap: float = LAYERIZE_FP32_SENSITIVITY_MAX) -> bool:
@@ -504,8 +504,8 @@ def audit_parity(
     twins: Sequence[Mapping[str, Any]],
     *,
     include_sparse: bool = True,
-    r2_min: float = R2_MIN,
-    psnr_min: float = PSNR_MIN,
+    r2_min: float | None = R2_MIN,
+    psnr_min: float | None = PSNR_MIN,
 ) -> dict[str, Any]:
     """Per-family parity records (``"dense"``, ``"sparse"``) of one genome from its twin records.
 
@@ -533,7 +533,7 @@ def audit_parity(
     return out
 
 
-def _genome_included(record: Mapping[str, Any], metric: str, r2_min: float, psnr_min: float) -> bool:
+def _genome_included(record: Mapping[str, Any], metric: str, r2_min: float | None, psnr_min: float | None) -> bool:
     """Whether ``record``'s genome enters ``metric``.
 
     A genome whose render is not float32-determined (:func:`render_is_fp32_determined`) enters no
@@ -555,8 +555,8 @@ def _seed_level(
     metric: str,
     field: str,
     *,
-    r2_min: float = R2_MIN,
-    psnr_min: float = PSNR_MIN,
+    r2_min: float | None = R2_MIN,
+    psnr_min: float | None = PSNR_MIN,
 ) -> list[float] | None:
     """Average ``twin_spread[metric][field]`` over a seed's included genomes.
 
@@ -582,16 +582,16 @@ def _seed_level(
 def selector_parity_block(
     records_by_arm: Mapping[str, Sequence[Mapping[str, Any]]],
     *,
-    r2_min: float = R2_MIN,
-    psnr_min: float = PSNR_MIN,
+    r2_min: float | None = R2_MIN,
+    psnr_min: float | None = PSNR_MIN,
 ) -> dict[str, Any]:
     """Excluded counts per arm and twin family, and the per-genome, per-twin $R^2$/PSNR table."""
     out: dict[str, Any] = {
-        "r2_min": float(r2_min),
-        "psnr_min_db": float(psnr_min),
+        "r2_min": None if r2_min is None else float(r2_min),
+        "psnr_min_db": None if psnr_min is None else float(psnr_min),
         "filtered_metrics": sorted(PARITY_FILTERED_METRICS),
         "rule": "a genome is excluded from the filtered metrics of a twin family (dense or sparse) if any "
-        "of its K twins of that family has R^2 < r2_min or PSNR < psnr_min_db",
+        "of its K twins of that family has R^2 < r2_min or PSNR < psnr_min_db (null: no limit)",
         "per_arm": {},
         "genomes": [],
     }
@@ -622,8 +622,8 @@ def aggregate_selector_ufr(
     seeds: Sequence[int],
     *,
     reference_arm: str = REFERENCE_ARM,
-    r2_min: float = R2_MIN,
-    psnr_min: float = PSNR_MIN,
+    r2_min: float | None = R2_MIN,
+    psnr_min: float | None = PSNR_MIN,
 ) -> dict[str, Any]:
     r"""Seed-level statistics per arm and between the reference arm and each other arm.
 
@@ -634,7 +634,7 @@ def aggregate_selector_ufr(
     effect, with Holm adjustment across the non-reference arms for each metric.
 
     For :data:`PARITY_FILTERED_METRICS` a genome enters only if all $K$ twins of the metric's family
-    meet parity ($R^2 \ge$ ``r2_min`` and PSNR $\ge$ ``psnr_min``); a seed left with no genome is
+    meet parity ($R^2 \ge$ ``r2_min`` and PSNR $\ge$ ``psnr_min``, ``None`` for no limit); a seed left with no genome is
     dropped from that metric's paired tests (``seeds_dropped``). Exclusion counts are in ``parity``.
     A genome whose render is not float32-determined is excluded from every metric; those genomes are
     listed in ``fp32_ill_conditioned``.
@@ -713,7 +713,7 @@ def aggregate_selector_ufr(
         "fp32_ill_conditioned": {
             "sensitivity_max": float(LAYERIZE_FP32_SENSITIVITY_MAX),
             "rule": "a genome whose float32 one-ulp render sensitivity exceeds sensitivity_max "
-            "(the RMSE at the parity PSNR bar) is excluded from every metric",
+            "is excluded from every metric",
             "genomes": [
                 {
                     "arm": arm,

@@ -1,7 +1,8 @@
 """Paired small-sample statistics shared by every experiment script.
 
 The experiments compare arms on a handful of matched seeds. This module gives one implementation
-of the exact sign-flip test, a paired t interval, a Holm correction, and lift over an unedited
+of the exact sign-flip test, a paired t interval, an exact two-sample permutation test with a Welch
+interval, a Holm correction, and lift over an unedited
 baseline. Non-finite inputs raise: a NaN metric must never be turned into a p-value.
 
 No percentile bootstrap is provided. On five paired differences its nominal 95% interval excludes
@@ -157,6 +158,74 @@ def paired_comparison(
         "min_attainable_p_two_sided": test["min_attainable_p_two_sided"],
         "ci_method": "paired_t",
         "ci_confidence": float(confidence),
+        "ci_low": lo,
+        "ci_high": hi,
+    }
+
+
+MAX_EXACT_SPLITS = 1_000_000
+
+
+def two_sample_permutation_pvalue(
+    a: Sequence[float] | np.ndarray, b: Sequence[float] | np.ndarray, *, rel_tol: float = 1e-12
+) -> float:
+    r"""Exact two-sided permutation p-value for a difference of means of two independent samples.
+
+    With $T = \bar a - \bar b$, all $\binom{n_a + n_b}{n_a}$ splits $\pi$ of the pooled values into groups
+    of the observed sizes are enumerated and $p = \#\{\pi : |T_\pi| \ge |T_{\text{obs}}|\} / \binom{n_a + n_b}{n_a}$.
+    As in :func:`sign_flip_pvalues`, ties count as extreme within ``rel_tol`` times the scale of the
+    statistic, here $\sum_i |a_i| / n_a + \sum_j |b_j| / n_b$.
+
+    Raises:
+        ValueError: on empty or non-finite input, or more than ``MAX_EXACT_SPLITS`` splits.
+    """
+    xa, xb = _as_finite_1d(a, "a"), _as_finite_1d(b, "b")
+    n_a, n_b = int(xa.size), int(xb.size)
+    if math.comb(n_a + n_b, n_a) > MAX_EXACT_SPLITS:
+        raise ValueError(f"exact enumeration supports at most {MAX_EXACT_SPLITS} splits; got C({n_a + n_b}, {n_a})")
+    pooled = np.concatenate([xa, xb])
+    splits = np.array(list(itertools.combinations(range(n_a + n_b), n_a)), dtype=np.int64)  # (num_splits, n_a)
+    in_a = pooled[splits].sum(axis=1)  # (num_splits,)
+    t_perm = np.abs(in_a / n_a - (pooled.sum() - in_a) / n_b)
+    tol = rel_tol * float(np.abs(xa).mean() + np.abs(xb).mean())
+    return float(np.count_nonzero(t_perm >= abs(float(xa.mean() - xb.mean())) - tol) / t_perm.size)
+
+
+def welch_interval(
+    a: Sequence[float] | np.ndarray, b: Sequence[float] | np.ndarray, *, confidence: float = 0.95
+) -> tuple[float, float]:
+    r"""Welch t interval for a difference of means, $\bar a - \bar b \pm t_{\nu,\,1-\alpha/2} \sqrt{v_a + v_b}$.
+
+    Here $v = s^2/n$ and $\nu = (v_a + v_b)^2 / (v_a^2/(n_a - 1) + v_b^2/(n_b - 1))$ (Welch 1947); the variances
+    are not pooled. Returns ``(nan, nan)`` if a sample has fewer than two values.
+    """
+    xa, xb = _as_finite_1d(a, "a"), _as_finite_1d(b, "b")
+    if min(xa.size, xb.size) < 2:
+        return (math.nan, math.nan)
+    diff = float(xa.mean() - xb.mean())
+    v_a, v_b = float(xa.var(ddof=1)) / xa.size, float(xb.var(ddof=1)) / xb.size
+    if v_a + v_b == 0.0:
+        return (diff, diff)
+    df = (v_a + v_b) ** 2 / (v_a**2 / (xa.size - 1) + v_b**2 / (xb.size - 1))
+    half = float(_sps.t.ppf(0.5 + confidence / 2.0, df=df)) * math.sqrt(v_a + v_b)
+    return (diff - half, diff + half)
+
+
+def two_sample_comparison(a: Sequence[float] | np.ndarray, b: Sequence[float] | np.ndarray) -> dict[str, Any]:
+    """Mean of ``a`` minus mean of ``b`` for independent samples: exact permutation p and Welch 95% interval."""
+    xa, xb = _as_finite_1d(a, "a"), _as_finite_1d(b, "b")
+    lo, hi = welch_interval(xa, xb)
+    return {
+        "n_a": int(xa.size),
+        "n_b": int(xb.size),
+        "mean_a": float(xa.mean()),
+        "mean_b": float(xb.mean()),
+        "sd_a": sample_sd(xa),
+        "sd_b": sample_sd(xb),
+        "mean_diff": float(xa.mean() - xb.mean()),
+        "p_two_sided": two_sample_permutation_pvalue(xa, xb),
+        "num_splits": math.comb(int(xa.size + xb.size), int(xa.size)),
+        "ci_method": "welch_t",
         "ci_low": lo,
         "ci_high": hi,
     }

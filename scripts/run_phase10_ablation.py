@@ -298,8 +298,12 @@ def _parse_dual_backbone_models(model_name: str) -> tuple[str, str]:
 def _compute_run_config_fingerprint(
     cfg: ExperimentConfig,
     regime: AblationRegime,
+    bar_elite_copies: bool = False,
 ) -> str:
-    """Canonical SHA-256 fingerprint of effective evolution/regime hyperparameters."""
+    """Canonical SHA-256 fingerprint of effective evolution/regime hyperparameters.
+
+    ``bar_elite_copies`` enters only when it is set, so the fingerprints of stored runs do not change.
+    """
     cfg_dict = dataclasses.asdict(cfg)
     # Exclude non-algorithmic runtime/path fields so moving output dirs or switching device doesn't invalidate.
     cfg_dict.pop("diagnostics", None)
@@ -316,7 +320,22 @@ def _compute_run_config_fingerprint(
             "gamma_amb": float(regime.gamma_amb),
         },
     }
+    if bar_elite_copies:
+        payload["bar_elite_copies"] = True
     return json_sha256(payload, compact=True)
+
+
+def check_output_dir(output_dir: Path, bar_elite_copies: bool) -> None:
+    """Refuse to mix runs with and without the elite-copy bar in one folder, since stale runs are overwritten."""
+    summary_path = output_dir / "summary.json"
+    if not summary_path.exists():
+        return
+    stored = json.loads(summary_path.read_text(encoding="utf-8")).get("protocol", {}).get("bar_elite_copies", False)
+    if bool(stored) != bool(bar_elite_copies):
+        raise SystemExit(
+            f"{output_dir} holds runs with bar_elite_copies={bool(stored)}; choose another --output-dir for "
+            f"bar_elite_copies={bool(bar_elite_copies)}."
+        )
 
 
 def _is_run_complete(
@@ -1295,6 +1314,7 @@ def aggregate_results(
     showcase_path: Path,
     base_cfg: ExperimentConfig | None = None,
     heldout_offsets: Sequence[tuple[float, float]] | None = None,
+    bar_elite_copies: bool = False,
 ) -> dict[str, Any]:
     """Aggregate per-run metrics into N-seed stats, paired tests, JSON & CSV (repo-relative paths)."""
     sample_metrics = next(iter(eval_results.values()))["metrics"]
@@ -1524,6 +1544,7 @@ def aggregate_results(
                 [[float(dx), float(dy)] for dx, dy in heldout_offsets] if heldout_offsets else None
             ),
             "metric_scope_notes": METRIC_SCOPE_NOTES,
+            "bar_elite_copies": bool(bar_elite_copies),
         },
         "artifacts": {
             "output_dir": _to_repo_rel_posix(output_dir),
@@ -1960,6 +1981,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--heldout-max-shift-px", type=float, default=1.0)
     parser.add_argument(
+        "--bar-elite-copies",
+        action="store_true",
+        help="Bar NEAT's unmutated elite copies from selection in every arm. Needs an --output-dir of its own.",
+    )
+    parser.add_argument(
         "--num-threads",
         "--threads",
         dest="num_threads",
@@ -1992,6 +2018,7 @@ def main() -> None:
     if not output_dir.is_absolute():
         output_dir = REPO_ROOT / output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
+    check_output_dir(output_dir, args.bar_elite_copies)
     from efe_picbreeder.seeds import resolve_seeds
 
     seeds = resolve_seeds(_parse_seeds_list(args.seeds), args.seed_preset, DEFAULT_SEEDS)
@@ -2072,7 +2099,7 @@ def main() -> None:
             cfg.observer.lambda_prag = regime.lambda_prag
             cfg.observer.use_eot = regime.use_eot
             cfg.observer.gamma_amb = regime.gamma_amb
-            run_fp = _compute_run_config_fingerprint(cfg, regime)
+            run_fp = _compute_run_config_fingerprint(cfg, regime, bar_elite_copies=args.bar_elite_copies)
 
             if not args.eval_only:
                 if args.resume and _is_run_complete(run_dir, effective_generations, expected_fingerprint=run_fp):
@@ -2142,6 +2169,7 @@ def main() -> None:
                         observer=observer,
                         resume=effective_resume,
                         config_fingerprint=run_fp,
+                        bar_elite_copies=args.bar_elite_copies,
                     )
                     runner.run(
                         verbose=True,
@@ -2183,6 +2211,7 @@ def main() -> None:
         showcase_path=showcase_path,
         base_cfg=base_cfg,
         heldout_offsets=heldout_offsets,
+        bar_elite_copies=args.bar_elite_copies,
     )
 
     # Generate publication-grade figures

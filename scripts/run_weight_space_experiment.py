@@ -7,16 +7,11 @@ Probes evolved final-generation winner genomes from:
   4. Baseline A: Pixel Surprisal (RGB, Gen 99)
   5. Randomly-initialized matched-topology CPPN (HSV, matched to Hero)
 
-Twin parity (stage 2 rule shared with Paper 2, thresholds in
-``efe_picbreeder.diagnostics.twin_parity``): each SGD twin is the single required twin (K = 1) of its
-evolved genome. A twin with R^2 < 0.99 or PSNR < 38 dB on the evolved image (both from the same
-reconstruction) is kept in ``summary.json`` with ``excluded_from_comparison: true`` and is left out
-of ``weight_space_metrics.png``, so no EFE-versus-twin weight-sweep comparison rests on it. The
-filmstrip is still drawn and its title carries the parity verdict. ``summary.json`` reports the
-excluded count and every twin's R^2 and PSNR under ``twin_parity``. The twins are trained toward a
-40 dB restart target (``target_psnr=40.0``, up to three restarts), the twin target the stage 2
-decisions of 2026-12-09 fixed; an earlier version of this docstring still named the historical 30 dB
-target, which the code no longer used. Parity is judged afterwards.
+Twin fit (``efe_picbreeder.diagnostics.twin_parity``): every SGD twin is compared with its evolved genome,
+whatever its fit, and ``summary.json`` reports every twin's R^2 and PSNR under ``twin_parity``. Setting
+``TWIN_R2_LIMIT`` to a number marks twins below it ``excluded_from_comparison: true`` and leaves them out
+of ``weight_space_metrics.png`` and of the pooled twin comparisons. The twins are trained toward a 40 dB
+restart target (``target_psnr=40.0``, up to three restarts).
 
 Fit gap (stage 2 addendum of 2026-12-10, ``efe_picbreeder.diagnostics.wide_control.fit_gap_block``):
 ``summary.json`` carries a ``fit_gap`` block with, per evolved genome (``efe_hero_hsv``,
@@ -49,7 +44,7 @@ It writes ``<output-dir>/per_seed/seed{seed}.json`` as each seed finishes and ``
 with the per-seed entries, a ``fit_gap`` block over every evolved genome of every seed, the twin
 parity counts, and an ``aggregate`` block (:func:`aggregate_multiseed`): per-condition means and sample
 SDs, and paired comparisons (exact sign-flip p-values and paired t intervals from
-``efe_picbreeder.stats``) of each EFE genome against its twin over the seeds whose twin meets parity,
+``efe_picbreeder.stats``) of each EFE genome against its twin over the seeds whose twin is not excluded,
 and of both EFE genomes against each baseline over all seeds. No figures are drawn in this mode and no
 correction across comparisons is applied.
 """
@@ -256,6 +251,9 @@ CONDITION_KEYS: tuple[str, ...] = (
     "baseline_a_pixel_surprisal",
     "random_matched_cppn",
 )
+# Every genome is reported, whatever the fit of its twins (decision of 2026-12-21). A number here
+# excludes genomes with a required twin below that R^2 from the filtered aggregates.
+TWIN_R2_LIMIT: float | None = None
 # Report metrics compared across seeds and whether higher is better.
 AGGREGATE_METRICS: dict[str, bool] = {
     "mean_path_straightness": True,
@@ -375,7 +373,7 @@ def aggregate_multiseed(per_seed: Mapping[int, Mapping[str, Mapping[str, Any]]])
     twin conditions, ``"excluded_from_comparison"``. Returns per-condition mean and sample SD of every
     :data:`AGGREGATE_METRICS` entry and, per :data:`AGGREGATE_COMPARISONS` entry, the paired comparison
     $d_s = a_s - b_s$ over the usable seeds (``efe_picbreeder.stats.paired_comparison``: exact sign-flip
-    p-values and a paired t interval). Twin comparisons use only the seeds whose twin meets parity;
+    p-values and a paired t interval). Twin comparisons use only the seeds whose twin is not excluded;
     baseline comparisons use every seed. Seeds with a non-finite value of a metric are dropped from
     that metric's comparison and listed.
     """
@@ -661,7 +659,7 @@ def save_metrics_comparison_figure(
     ]
 
     def _shown(key: str) -> bool:
-        # Twins that miss parity are not compared (stage 2 twin-parity rule).
+        # Twins below ``TWIN_R2_LIMIT``, when it is set, are not compared.
         return key in results and not bool(results[key].get("excluded_from_comparison", False))
 
     labels = [lbl for key, lbl, _ in order if _shown(key)]
@@ -743,9 +741,9 @@ def _twin_entry(
         target_psnr=MULTISEED_TWIN_TARGET_PSNR, max_restarts=TWIN_MAX_RESTARTS,
     )
     report = _probe(twin, renderer, encoder, deltas)
-    parity = genome_parity_record({"sgd_twin": info})
+    parity = genome_parity_record({"sgd_twin": info}, r2_min=TWIN_R2_LIMIT)
     print(f"    twin: R^2={info['r2']:.4f}, PSNR={info['psnr']:.2f} dB, restarts={info['restarts_used']} "
-          f"({time.perf_counter() - t0:.1f}s) -> {'parity' if parity['genome_ok'] else 'EXCLUDED (misses parity)'}")
+          f"({time.perf_counter() - t0:.1f}s) -> {'included' if parity['genome_ok'] else 'EXCLUDED from comparison'}")
     twin_info = {k: info[k] for k in ("psnr", "r2", "mse", "restarts_used") if k in info}
     return {
         "meta": {**meta, "source": "sgd_twin", "sgd_psnr": info["psnr"], "sgd_r2": info["r2"], "sgd_mse": info["mse"],
@@ -819,7 +817,7 @@ def main_multiseed(plan: MultiSeedPlan, device: torch.device) -> None:
 
     twin_keys = ("sgd_twin_hero_hsv", "sgd_twin_ablation_rgb")
     parity_records = [per_seed[s][k]["twin_parity"] for s in sorted(per_seed) for k in twin_keys]
-    parity_summary = summarize_parity(parity_records)
+    parity_summary = summarize_parity(parity_records, r2_min=TWIN_R2_LIMIT)
     parity_summary["excluded"] = [f"seed{s}/{k}" for s in sorted(per_seed) for k in twin_keys
                                   if per_seed[s][k]["excluded_from_comparison"]]
     wall_s = time.perf_counter() - t_start
@@ -839,7 +837,7 @@ def main_multiseed(plan: MultiSeedPlan, device: torch.device) -> None:
             "max_restarts": TWIN_MAX_RESTARTS, "init_seed": "the hero seed",
             "note": "40 dB is the twin target fixed by the stage 2 decisions of 2026-12-09",
         },
-        "twin_parity": {"criterion": parity_criterion(), **parity_summary},
+        "twin_parity": {"criterion": parity_criterion(r2_min=TWIN_R2_LIMIT), **parity_summary},
         "fit_gap": multiseed_fit_gap(per_seed),
         "aggregate": aggregate_multiseed(per_seed),
         "encoder": "facebook/dinov2-small (cls)",
@@ -902,7 +900,7 @@ def main(argv: list[str] | None = None) -> None:
     hero_sgd_report = analyze_genome_weight_space(
         hero_sgd_genome, hero_renderer, encoder, deltas=deltas, top_k=8, render_size=112
     )
-    hero_parity = genome_parity_record({"sgd_twin": hero_sgd_info})
+    hero_parity = genome_parity_record({"sgd_twin": hero_sgd_info}, r2_min=TWIN_R2_LIMIT)
     print(
         f"  Hero SGD Twin parity: R^2={hero_sgd_info['r2']:.4f}, PSNR={hero_sgd_info['psnr']:.2f} dB -> "
         f"{'included' if hero_parity['genome_ok'] else 'EXCLUDED from comparison'}"
@@ -947,7 +945,7 @@ def main(argv: list[str] | None = None) -> None:
     abl_sgd_report = analyze_genome_weight_space(
         abl_sgd_genome, abl_renderer, encoder, deltas=deltas, top_k=8, render_size=112
     )
-    abl_parity = genome_parity_record({"sgd_twin": abl_sgd_info})
+    abl_parity = genome_parity_record({"sgd_twin": abl_sgd_info}, r2_min=TWIN_R2_LIMIT)
     print(
         f"  Ablation SGD Twin parity: R^2={abl_sgd_info['r2']:.4f}, PSNR={abl_sgd_info['psnr']:.2f} dB -> "
         f"{'included' if abl_parity['genome_ok'] else 'EXCLUDED from comparison'}"
@@ -1029,7 +1027,7 @@ def main(argv: list[str] | None = None) -> None:
         sgd_psnr=hero_sgd_info["psnr"],
         sgd_parity_note=(
             f", R^2 = {hero_sgd_info['r2']:.4f}"
-            + ("" if hero_parity["genome_ok"] else "; misses twin parity, excluded from the comparison")
+            + ("" if hero_parity["genome_ok"] else f"; R^2 below {TWIN_R2_LIMIT}, excluded from the comparison")
         ),
         save_path=out_dir / "efe_vs_sgd_weight_sweep.png",
     )
@@ -1052,13 +1050,13 @@ def main(argv: list[str] | None = None) -> None:
 
     wall_s = time.perf_counter() - t_start
     twin_keys = ("sgd_twin_hero_hsv", "sgd_twin_ablation_rgb")
-    parity_summary = summarize_parity([results[k]["twin_parity"] for k in twin_keys])
+    parity_summary = summarize_parity([results[k]["twin_parity"] for k in twin_keys], r2_min=TWIN_R2_LIMIT)
     parity_summary["per_twin_condition"] = {k: results[k]["twin_parity"] for k in twin_keys}
     parity_summary["excluded_conditions"] = [k for k in twin_keys if results[k]["excluded_from_comparison"]]
     print(f"[Parity] excluded {parity_summary['num_excluded']}/{parity_summary['num_genomes']} twin comparisons {parity_summary['excluded_conditions']}")
     summary = {
         "experiment": "phase6_weight_space_disentanglement",
-        "twin_parity": {"criterion": parity_criterion(), **parity_summary},
+        "twin_parity": {"criterion": parity_criterion(r2_min=TWIN_R2_LIMIT), **parity_summary},
         "fit_gap": fit_gap_block(
             {
                 "efe_hero_hsv": {"sgd_twin": hero_sgd_info},

@@ -1591,6 +1591,9 @@ def run_continual_edit_audit(
         m: {k: summarize_seeds(by_method_vals[m][k]) for k in metric_keys}
         for m in method_names
     }
+    # The library's entries are separate texts, so its drift on untouched entries is zero by construction and
+    # is not compared with methods that edit shared weights.
+    drift_testable = not any(rep["track2_concept_dag"].get("drift_zero_by_construction", False) for rep in per_seed_reports.values())
     paired_vs_track2: dict[str, Any] = {}
     for ctrl in ("continual_lora_sft", "gcg_discrete_swap", "direct_objective_evolution"):
         paired_vs_track2[ctrl] = {
@@ -1609,11 +1612,13 @@ def run_continual_edit_audit(
                 ("selectivity_ratio", True),
                 ("mean_prev_edited_forgetting", False),
             )
+            if drift_testable or m_key == "mean_delta_target"
         }
 
     return {
         "summary_5seed": summary_5seed,
         "paired_vs_track2": paired_vs_track2,
+        "unrelated_drift_testable": drift_testable,
         "per_seed": per_seed_reports,
     }
 
@@ -2564,7 +2569,12 @@ def evaluate_verdicts(
         if r.get("mean_target_zscore", 0.0) > 0.0 and r.get("p_value_one_sided_gt0", 1.0) < 0.05 and r.get("mean_auroc", 0.5) > 0.60:
             cf_pass += 1
     ista_v = phase5_audits.get("ista", {}).get("llm_mut_cascading_efe", {}).get("peak_token_5seed", {}).get("verified_concept_rate", {}).get("mean", 0.0)
-    if (
+    if not phase5_audits.get("continual_edit", {}).get("unrelated_drift_testable", True):
+        h5_v = (
+            f"NOT TESTED (the drift of separate texts is zero by construction), CROSS-FAMILY {cf_pass}/{len(cf_models)}, "
+            f"ISTA={ista_v*100:.1f}%"
+        )
+    elif (
         lora_n > 0
         and lora_unrel_wins >= required_wins(lora_n)
         and gcg_n > 0

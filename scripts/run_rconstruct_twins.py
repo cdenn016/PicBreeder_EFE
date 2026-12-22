@@ -7,7 +7,7 @@ a secondary check, because the Paper 1 claim compares evolved networks with grad
 not with absolute levels. This script regenerates the R-CONSTRUCT networks exactly (same RNG streams
 as ``run_selection_growth_factorial.py``), verifies them against the stored factorial audits, and
 audits them with dense twins under the selector-table protocol (three twins, 6,000 Adam steps at
-$3\times10^{-3}$, up to three restarts toward 40 dB, the same parity rule).
+$3\times10^{-3}$, up to three restarts toward 40 dB, the same fit floor).
 
 Statistics reuse :func:`aggregate_selector_ufr` with two arms: the RFF-BLR genomes of the retrained
 selector table (reference) and the R-CONSTRUCT networks, so that both the evolved-versus-twin effect

@@ -2282,7 +2282,7 @@ def test_diag_blind_audit_fingerprint_tracks_generations():
 # ---------------------------------------------------------------------------
 
 
-def test_diag_uses_shared_lib_and_is_marked_superseded():
+def test_diag_uses_shared_lib_and_labels_a_run_by_its_leak_audit():
     diag = _load_p4_script("run_p4_plasticity_diag")
     from llm_efe_picbreeder.plasticity import dark_matter_audit as dma
 
@@ -2291,8 +2291,11 @@ def test_diag_uses_shared_lib_and_is_marked_superseded():
     src = (_SCRIPTS / "run_p4_plasticity_diag.py").read_text(encoding="utf-8")
     assert "class SafeTailEvaluator" not in src
     assert "torch.linalg.qr" not in src.split("def compute_orth_leak_against_basis")[0].split("def compute_dark_matter_audit")[-1]
-    assert "Pre-Audit Verbatim-Split Diagnostic" in diag.__doc__
     assert diag.SUPERSEDED_TITLE == "Pre-Audit Verbatim-Split Diagnostic (Superseded)"
+    # The label follows the zero-leakage audit of the run. ``main`` is not called here: it runs the
+    # whole seed-42 diagnostic (about 50 minutes) and overwrites its stored outputs.
+    assert diag.diagnostic_status(True)[0] == diag.CLEAN_TITLE
+    assert diag.diagnostic_status(False)[0] == diag.SUPERSEDED_TITLE
     assert "\u2014" not in src
 
 
@@ -2300,14 +2303,6 @@ def test_diag_pair_hash_distinguishes_continuations():
     diag = _load_p4_script("run_p4_plasticity_diag")
     assert diag._pair_hash("The capital of France is", " Paris") == diag._pair_hash("the capital  of france is", "paris ")
     assert diag._pair_hash("The capital of France is", " Paris") != diag._pair_hash("The capital of France is", " Lyon")
-
-
-def test_diag_refuses_pre_fix_p3_reference_without_flag(monkeypatch):
-    diag = _load_p4_script("run_p4_plasticity_diag")
-    monkeypatch.setattr(sys, "argv", ["run_p4_plasticity_diag.py"])
-    with pytest.raises(SystemExit) as ei:
-        diag.main()
-    assert "Superseded" in str(ei.value)
 
 
 # ---------------------------------------------------------------------------

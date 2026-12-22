@@ -1526,12 +1526,54 @@ class HybridSAEKeyGate(BaseTriggerGate):
         )
 
 
+# ---------------------------------------------------------------------------
+# Fixed Gate: One Task Slot Held Open (equal-gain comparison, docs/hypotheses_2026-12-21_protocols.md no. 3)
+# ---------------------------------------------------------------------------
+
+
+class HeldOpenSlotGate(BaseTriggerGate):
+    r"""Gate $g_k(h) = 1$ for one task slot $k$ on every token and $0$ for every other slot.
+
+    It takes the router out of a comparison of write spaces: put into a trained graft, the edit of task $k$ acts
+    on every token at full gate. The graft's own forward still applies the radial cap and the content mask, so
+    BOS and padding stay unedited.
+    """
+
+    router_family: str = "held_open_slot"
+
+    def __init__(self, d_model: int, task_slot: int, num_tasks: int) -> None:
+        super().__init__(d_model)
+        if not (0 <= int(task_slot) < int(num_tasks)):
+            raise ValueError(f"task_slot={task_slot} must lie in [0, {int(num_tasks) - 1}].")
+        self.task_slot = int(task_slot)
+        self._num_tasks = int(num_tasks)
+
+    @property
+    def num_tasks(self) -> int:
+        return self._num_tasks
+
+    @torch.no_grad()
+    def route(self, h_at_hook: torch.Tensor, *, top1_only: bool = True) -> RoutingOutput:
+        lead, dev = h_at_hook.shape[:-1], h_at_hook.device
+        gates = torch.zeros((*lead, self._num_tasks), dtype=torch.float32, device=dev)  # (..., N)
+        gates[..., self.task_slot] = 1.0
+        return RoutingOutput(
+            gate_weights=gates,
+            active_mask=torch.ones(lead, dtype=torch.bool, device=dev),
+            best_task_idx=torch.full(lead, self.task_slot, dtype=torch.long, device=dev),
+            best_task_gate=torch.ones((*lead, 1), dtype=torch.float32, device=dev),
+            raw_scores=gates,
+            excess_z=gates,
+        )
+
+
 __all__ = [
     "AutoregressiveDecayContext",
     "BaseTriggerGate",
     "DecayMode",
     "GraceCosineBallGate",
     "GraceThresholdMode",
+    "HeldOpenSlotGate",
     "HybridSAEKeyGate",
     "LayerBackgroundStats",
     "RoutingOutput",

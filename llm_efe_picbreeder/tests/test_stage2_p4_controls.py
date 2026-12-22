@@ -24,6 +24,7 @@ import yaml
 from transformers import Gemma3ForCausalLM, Gemma3TextConfig
 
 from llm_efe_picbreeder.grafting.tail_runner import CachedTailRunner
+from llm_efe_picbreeder.plasticity import baselines_p4
 from llm_efe_picbreeder.plasticity import p4_runner_core as core
 from llm_efe_picbreeder.plasticity.baselines_p4 import RoutedPerTaskLoReFTGraft, RoutedPerTaskTailLoRA
 from llm_efe_picbreeder.plasticity.dark_matter_audit import (
@@ -94,14 +95,14 @@ def _tiny_sae(d_model: int, d_sae: int, seed: int = 13) -> PureTorchSAE:
     )
 
 
-def _lda_router(seed: int = 3) -> tuple[ShrinkageLDAGate, Any, list[torch.Tensor]]:
+def _lda_router(seed: int = 3, scale: float = 1.0) -> tuple[ShrinkageLDAGate, Any, list[torch.Tensor]]:
     """Fitted LDA router on synthetic residuals with two well-separated task clusters."""
     gen = torch.Generator().manual_seed(seed)
-    off = torch.randn(1, 40, D, generator=gen)
+    off = scale * torch.randn(1, 40, D, generator=gen)
     bg = fit_layer_background_stats(1, off, torch.ones(1, 40, dtype=torch.bool))
     centers = [torch.zeros(D), torch.zeros(D)]
     centers[0][0], centers[1][1] = 6.0, 6.0
-    task_h = [c + 0.1 * torch.randn(12, D, generator=gen) for c in centers]
+    task_h = [scale * (c + 0.1 * torch.randn(12, D, generator=gen)) for c in centers]
     rtr = ShrinkageLDAGate(bg)
     return rtr, bg, task_h
 
@@ -194,6 +195,38 @@ def test_routed_loreft_is_dormant_off_trigger_and_freezes_prior_tasks() -> None:
     assert torch.equal(dh[0][~active], torch.zeros_like(dh[0][~active]))  # bitwise dormant
     hn = torch.linalg.vector_norm(h, dim=-1)
     assert bool((torch.linalg.vector_norm(dh, dim=-1) <= hn * 1.0 + 1e-5).all())  # same radial cap as SAE graft
+
+
+@pytest.mark.parametrize("scale", [1.0, 5_000.0])
+def test_routed_loreft_edit_is_measured_against_the_residual_norm(scale: float) -> None:
+    r"""An edit of 2% of $\|h\|$ passes the cap at 2%, whatever the size of the residual, in training and in use."""
+    rtr, bg, task_h = _lda_router(scale=scale)
+    g = RoutedPerTaskLoReFTGraft(rtr, layer_idx=1, rank=2, rho_cap=1.0)
+    rtr.register_task(task_h[0], bg)
+    mod = g.add_task_module(seed=0)
+    h = task_h[0][:4].unsqueeze(0)
+    raw = lambda: baselines_p4._loreft_delta(mod, h.float())  # noqa: E731
+    with torch.no_grad():
+        mod.W.add_(torch.randn(mod.W.shape, generator=torch.Generator().manual_seed(3)))
+        hn = torch.linalg.vector_norm(h, dim=-1, keepdim=True)
+        size = float((torch.linalg.vector_norm(raw(), dim=-1, keepdim=True) / hn).max())
+        mod.W.copy_(mod.get_orthonormal_R() + (mod.W - mod.get_orthonormal_R()) * (0.02 / size))  # largest edit 2% of the norm
+        relative = torch.linalg.vector_norm(raw(), dim=-1) / hn.squeeze(-1)
+        trained = torch.linalg.vector_norm(g.forward_active_task_train(h, None, 0, min_train_gate=1.0) - h, dim=-1) / hn.squeeze(-1)
+        used = torch.linalg.vector_norm(g.forward_delta(h), dim=-1) / hn.squeeze(-1)
+    assert float(relative.max()) == pytest.approx(0.02, rel=1e-3)
+    assert torch.allclose(trained, relative, rtol=0.02, atol=1e-5)
+    assert float(used.max()) <= 0.021
+
+
+def test_random_subspace_is_a_new_draw_for_every_task_and_training_seed() -> None:
+    ctl = core.p4_controls({})
+    draw = lambda c, s, t: random_orthonormal_atom_basis(3, D, seed=core.random_subspace_draw_seed(c, training_seed=s, task_index=t))  # noqa: E731
+    assert torch.equal(draw(ctl, 42, 0), draw(ctl, 42, 0))
+    assert not torch.allclose(draw(ctl, 42, 0), draw(ctl, 137, 0))
+    assert not torch.allclose(draw(ctl, 42, 0), draw(ctl, 42, 1))
+    fixed = core.p4_controls({"controls": {"random_subspace_redraw_per_seed": False}})
+    assert torch.equal(draw(fixed, 42, 0), draw(fixed, 137, 0))
 
 
 def test_routed_tail_lora_gates_per_token_trains_active_task_and_restores_weights() -> None:

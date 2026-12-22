@@ -64,6 +64,8 @@ from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
 from efe_picbreeder.encoder import BaseEncoder, EncodedBatch, MultiBackboneEncoder
 from efe_picbreeder.engine.exaptation import MultiConceptDetailScorer
 from efe_picbreeder.engine.runner import make_trivial_stimuli
+from efe_picbreeder.observer.base import ObserverScores
+from efe_picbreeder.observer.clone_bar import ELITISM_CLONE_FLAG
 from efe_picbreeder.observer.semantic_efe import (
     ABSTRACT_CONTROL_LABELS_10,
     ABSTRACT_CONTROL_PROMPTS_10,
@@ -71,6 +73,7 @@ from efe_picbreeder.observer.semantic_efe import (
     CONCRETE_CONCEPT_PROMPTS_64,
     EoTSemanticBatchDetails,
     EoTSemanticEfeObserver,
+    zscore_1d,
 )
 
 
@@ -746,9 +749,12 @@ class BranchingEvolutionRunner:
         archive_dedup_cos_threshold: float | None = None,
         resume: bool = False,
         config_fingerprint: str | None = None,
+        bar_elite_copies: bool = False,
     ) -> None:
         self.cfg = cfg
         self.config_fingerprint: str | None = config_fingerprint
+        self.bar_elite_copies = bool(bar_elite_copies)
+        self.elite_copies_barred_total: int = 0
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.lambda_prag = float(cfg.observer.lambda_prag if lambda_prag is None else lambda_prag)
@@ -954,7 +960,46 @@ class BranchingEvolutionRunner:
             return self._encode_with_encoder(dino_sub, images)
         return self._encode_images(images)
 
+    def _bar_copies(self, details: EoTSemanticBatchDetails) -> EoTSemanticBatchDetails:
+        r"""Take NEAT's unmutated elite copies out of the candidate set before parents are drawn.
+
+        With $K$ the candidates that are not copies, the composite score is standardized again over $K$,
+
+        $$ s_i = \lambda_{\mathrm{epi}} z_K(I_i) + \lambda_{\mathrm{prag}} z_K(u_i) \quad (i \in K), \qquad
+        s_i = -\infty \quad (i \notin K), $$
+
+        so that a copy can neither be drawn by :func:`boltzmann_select` nor shift the scale of the others.
+        :class:`~efe_picbreeder.observer.clone_bar.CloneBarredObserver` does the same for ``EvolutionRunner``;
+        this runner does not call ``observer.score`` and cannot use the wrapper.
+        """
+        is_copy = [bool(getattr(g, ELITISM_CLONE_FLAG, False)) for g in self.population]
+        if not any(is_copy):
+            return details
+        keep = torch.tensor([i for i, c in enumerate(is_copy) if not c], dtype=torch.long)  # (|K|,)
+        if keep.numel() == 0:
+            raise ValueError("every candidate is an elite copy; nothing is left to score.")
+        self.elite_copies_barred_total += int(sum(is_copy))
+        kept = torch.zeros(keep.numel(), dtype=torch.float32)
+        if self.lambda_epi != 0.0:
+            kept = kept + self.lambda_epi * zscore_1d(details.raw_bald[keep]).to(kept)
+        if self.lambda_prag != 0.0:
+            kept = kept + self.lambda_prag * zscore_1d(details.u_eot[keep]).to(kept)
+        old = details.scores
+        score = torch.full_like(old.score, float("-inf"))  # (B,)
+        score[keep.to(score.device)] = kept.to(score)
+        details.scores = ObserverScores(score=score, epistemic=old.epistemic, aleatoric=old.aleatoric)
+        return details
+
     def _encode_and_score_population(
+        self, images: torch.Tensor
+    ) -> tuple[EncodedBatch | None, EoTSemanticBatchDetails, float, float, bool]:
+        """Encode and score the population, without its elite copies if ``bar_elite_copies`` is set."""
+        encoded, details, encode_ms, score_ms, deferred_dino = self._encode_and_score_all(images)
+        if self.bar_elite_copies:
+            details = self._bar_copies(details)
+        return encoded, details, encode_ms, score_ms, deferred_dino
+
+    def _encode_and_score_all(
         self, images: torch.Tensor
     ) -> tuple[EncodedBatch | None, EoTSemanticBatchDetails, float, float, bool]:
         """Encode population images and score with ``EoTSemanticEfeObserver``.
@@ -1428,7 +1473,7 @@ class BranchingEvolutionRunner:
                 "observer_ms": observer_ms,
                 "bald_mean": float(details.raw_bald.mean().item()),
                 "bald_max": float(details.raw_bald.max().item()),
-                "score_mean": float(score_t.mean().item()),
+                "score_mean": float(score_t[torch.isfinite(score_t)].mean().item()),
                 "score_max": float(score_t.max().item()),
                 "epistemic_mean": float(epi_t.mean().item()),
                 "aleatoric_mean": float(alea_t.mean().item()),
@@ -1574,6 +1619,8 @@ class BranchingEvolutionRunner:
             "use_eot": self.use_eot,
             "tau": self.tau,
             "gamma_amb": self.gamma_amb,
+            "bar_elite_copies": self.bar_elite_copies,
+            "elite_copies_barred_total": self.elite_copies_barred_total,
             "config_fingerprint": self.config_fingerprint,
             "num_concrete_concepts": len(self.observer.concept_labels),
             "num_abstract_controls": len(self.observer.abstract_labels),

@@ -56,8 +56,8 @@ from efe_picbreeder.cppn.neat import Speciator, reproduce_population
 from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.cppn.selection import boltzmann_select
 from efe_picbreeder.diagnostics.twin_parity import (
-    PSNR_MIN,
-    R2_MIN,
+    REGISTERED_PSNR_MIN,
+    REGISTERED_R2_MIN,
     compute_image_psnr,
     compute_image_r2,
     twin_meets_parity,
@@ -1187,12 +1187,12 @@ def select_best_rep(results: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
 
 
 def passes_fit_filter(psnr: float | None, r2: float | None, bar_db: float | None = None) -> bool:
-    """Fit filter. ``bar_db=None``: the twin parity rule (R^2 at least 0.99, PSNR at least 38 dB).
+    """Fit filter. ``bar_db=None``: the rule this design registered (R^2 at least 0.99, PSNR at least 38 dB).
 
     With ``bar_db`` (Amendment 1, the pilot's bar $B$): PSNR at least ``bar_db``; R^2 is reported, not filtered.
     """
     if bar_db is None:
-        return twin_meets_parity(r2, psnr)
+        return twin_meets_parity(r2, psnr, r2_min=REGISTERED_R2_MIN, psnr_min=REGISTERED_PSNR_MIN)
     try:
         v = float(psnr)  # type: ignore[arg-type]
     except (TypeError, ValueError):
