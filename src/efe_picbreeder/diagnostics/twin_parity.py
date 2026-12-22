@@ -1,22 +1,31 @@
-r"""Twin parity exclusion for Paper 1 (``efe_picbreeder``), matching Paper 2's stage 2 rule.
+r"""Twin fit in Paper 1 (``efe_picbreeder``): what is recorded, and when a poor fit excludes a genome.
 
-An SGD twin is a freshly initialized network trained to reproduce an evolved CPPN's image. A UFR or
-forgetting comparison between the evolved network and its twin is only meaningful when the twin
-actually reproduces the image, so a twin reaches *parity* when both
+An SGD twin is a freshly initialized network trained to reproduce an evolved CPPN's image. Its fit is
 
-$$R^2 = 1 - \frac{\sum_p (y_p - \hat y_p)^2}{\sum_p (y_p - \bar y)^2} \ge R2\_MIN
-\quad\text{and}\quad
-\mathrm{PSNR} = 10 \log_{10} \frac{1}{\mathrm{MSE}(\hat y, y)} \ge PSNR\_MIN,$$
+$$R^2 = 1 - \frac{\sum_p (y_p - \hat y_p)^2}{\sum_p (y_p - \bar y)^2},
+\qquad
+\mathrm{PSNR} = 10 \log_{10} \frac{1}{\mathrm{MSE}(\hat y, y)},$$
 
 with $y$ the evolved image and $\hat y$ the twin's reconstruction on the same pixel grid (values in
-$[0, 1]$). The thresholds :data:`R2_MIN` and :data:`PSNR_MIN` are the single source for every Paper 1
-script; Paper 2 uses the same numbers (``llm_efe_picbreeder.diagnostics.stage2_controls``).
+$[0, 1]$). Every summary carries both for every twin.
 
-A genome (Paper 2: a port) with $K$ twins is excluded from the novel-map and forgetting comparisons
-when *any* required twin misses parity; one under-fit twin is enough, because the twin mean and the
-twin spread both use every twin. Excluded genomes are counted and reported, never silently dropped,
-and every summary carries the per-twin $R^2$ and PSNR. Non-finite or missing $R^2$/PSNR fails parity
-(a cached record written before $R^2$ was logged is therefore excluded, not passed).
+The rule since 2026-12-21 (``docs/stage2-decisions_2026-12-09.md``, addendum of that date):
+
+* The ten hero genomes and the three objects are reported whatever the fit of their twins. Their
+  scripts pass ``r2_min=None``, which admits every genome.
+* The selector and random-network comparisons, some of whose twins fail outright, use a floor of
+  $R^2 \ge$ :data:`R2_MIN` and no PSNR condition (:data:`PSNR_MIN` is ``None``). The floor removes
+  failed fits. It does not show that a twin draws the same picture, because $R^2$ is dominated by
+  smooth background. ``scripts/analyze_twin_fit.py`` repeats the comparisons over a range of limits.
+
+The earlier rule ($R^2 \ge 0.99$ and PSNR $\ge 38$ dB) had no stated basis, and because training stops
+near 42 dB it excluded low-variance images that no twin could have passed. It is kept as
+:data:`REGISTERED_R2_MIN` and :data:`REGISTERED_PSNR_MIN` for the experiments registered under it, and
+Paper 2 still uses those numbers (``llm_efe_picbreeder.diagnostics.stage2_controls``).
+
+A genome with $K$ twins is excluded when *any* required twin misses the limit; one under-fit twin is
+enough, because the twin mean and the twin spread both use every twin. Excluded genomes are counted and
+reported, never silently dropped. A missing or non-finite value fails any limit set on it.
 
 Nothing here loads a model; the functions take tensors, arrays, floats and dicts.
 """
@@ -31,17 +40,20 @@ import torch
 
 from efe_picbreeder.stats import paired_comparison
 
-R2_MIN: float = 0.99
-PSNR_MIN: float = 38.0
+R2_MIN: float = 0.95
+PSNR_MIN: float | None = None
+REGISTERED_R2_MIN: float = 0.99
+REGISTERED_PSNR_MIN: float = 38.0
 
 
-def parity_criterion(*, r2_min: float = R2_MIN, psnr_min: float = PSNR_MIN) -> dict[str, Any]:
-    """The exclusion rule as a JSON-ready dict, for summaries."""
+def parity_criterion(*, r2_min: float | None = R2_MIN, psnr_min: float | None = PSNR_MIN) -> dict[str, Any]:
+    """The exclusion rule as a JSON-ready dict, for summaries. ``None`` means no limit on that measure."""
+    limits = [t for t, v in (("R^2 < r2_min", r2_min), ("PSNR < psnr_min_db", psnr_min)) if v is not None]
     return {
-        "r2_min": float(r2_min),
-        "psnr_min_db": float(psnr_min),
+        "r2_min": None if r2_min is None else float(r2_min),
+        "psnr_min_db": None if psnr_min is None else float(psnr_min),
         "rule": "genome excluded from novel-map and forgetting comparisons if any required twin has "
-        "R^2 < r2_min or PSNR < psnr_min_db (both conditions required for parity; non-finite fails)",
+        f"{' or '.join(limits)} (non-finite fails)" if limits else "no genome is excluded for the fit of its twins",
     }
 
 
@@ -70,17 +82,22 @@ def compute_image_psnr(pred: torch.Tensor | np.ndarray, target: torch.Tensor | n
     return float(10.0 * math.log10(1.0 / max(mse, eps)))
 
 
-def twin_meets_parity(r2: float | None, psnr: float | None, *, r2_min: float = R2_MIN, psnr_min: float = PSNR_MIN) -> bool:
-    r"""True when $R^2 \ge$ ``r2_min`` and PSNR $\ge$ ``psnr_min``. Missing or non-finite values fail."""
-    if r2 is None or psnr is None:
-        return False
-    r2_f, psnr_f = float(r2), float(psnr)
-    if not (math.isfinite(r2_f) and math.isfinite(psnr_f)):
-        return False
-    return bool(r2_f >= float(r2_min) and psnr_f >= float(psnr_min))
+def twin_meets_parity(
+    r2: float | None, psnr: float | None, *, r2_min: float | None = R2_MIN, psnr_min: float | None = PSNR_MIN
+) -> bool:
+    r"""True when $R^2 \ge$ ``r2_min`` and PSNR $\ge$ ``psnr_min``.
+
+    A limit of ``None`` is not applied; a missing or non-finite value fails a limit that is set.
+    """
+    return all(
+        limit is None or (value is not None and math.isfinite(float(value)) and float(value) >= float(limit))
+        for value, limit in ((r2, r2_min), (psnr, psnr_min))
+    )
 
 
-def twin_parity_entry(r2: float | None, psnr: float | None, *, r2_min: float = R2_MIN, psnr_min: float = PSNR_MIN) -> dict[str, Any]:
+def twin_parity_entry(
+    r2: float | None, psnr: float | None, *, r2_min: float | None = R2_MIN, psnr_min: float | None = PSNR_MIN
+) -> dict[str, Any]:
     """``{"r2", "psnr", "meets_parity"}`` for one twin (missing values become NaN)."""
     r2_f = float(r2) if r2 is not None else math.nan
     psnr_f = float(psnr) if psnr is not None else math.nan
@@ -93,8 +110,8 @@ def genome_parity_record(
     required_twins: Sequence[str] | None = None,
     r2_key: str = "r2",
     psnr_key: str = "psnr",
-    r2_min: float = R2_MIN,
-    psnr_min: float = PSNR_MIN,
+    r2_min: float | None = R2_MIN,
+    psnr_min: float | None = PSNR_MIN,
 ) -> dict[str, Any]:
     """Parity record of one genome with $K$ twins.
 
@@ -120,7 +137,9 @@ def genome_parity_record(
     }
 
 
-def summarize_parity(records: Sequence[Mapping[str, Any]], *, r2_min: float = R2_MIN, psnr_min: float = PSNR_MIN) -> dict[str, Any]:
+def summarize_parity(
+    records: Sequence[Mapping[str, Any]], *, r2_min: float | None = R2_MIN, psnr_min: float | None = PSNR_MIN
+) -> dict[str, Any]:
     """Counts of included and excluded genomes and per-twin $R^2$/PSNR statistics.
 
     ``records`` are :func:`genome_parity_record` outputs (extra keys such as seed or arm are kept in

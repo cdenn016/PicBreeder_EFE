@@ -13,10 +13,9 @@ masked forgetting) on each genome and on ``--num-twins`` independently seeded SG
 Statistics use seeds as the unit and go through :mod:`efe_picbreeder.stats`; every cached artifact
 carries a provenance record from :mod:`efe_picbreeder.provenance`.
 
-Twin parity (stage 2 rule shared with Paper 2): a genome is excluded from the novel-map and forgetting
-comparisons if any of its K dense twins (sparse twins, for sparse forgetting) misses parity, that is
-has R^2 < 0.99 or PSNR < 38 dB on the evolved image (thresholds in
-:mod:`efe_picbreeder.diagnostics.twin_parity`). ``summary.json`` reports the excluded counts per arm
+Twin fit: a genome is excluded from the novel-map and forgetting comparisons if any of its K dense twins
+(sparse twins, for sparse forgetting) misses the fit floor, that is has R^2 < 0.95 on the evolved image
+(``R2_MIN`` in :mod:`efe_picbreeder.diagnostics.twin_parity`). ``summary.json`` reports the excluded counts per arm
 and twin family and the R^2 and PSNR of every twin under ``statistics.parity``. The
 ``--*twin-target-psnr`` flags only steer twin training restarts.
 

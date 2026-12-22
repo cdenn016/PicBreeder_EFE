@@ -719,11 +719,21 @@ def _loreft_delta(mod: LoReFTAdapter, h_f: torch.Tensor) -> torch.Tensor:
     return torch.matmul(proj_diff, r_mat)  # (..., d)
 
 
+def _relative_loreft_delta(mod: LoReFTAdapter, h_f: torch.Tensor, h_norm: torch.Tensor) -> torch.Tensor:
+    r"""LoReFT edit divided by $\|h\|$, the dimensionless form that ``SmoothDeadzoneCap.apply_radial_cap`` takes.
+
+    The cap multiplies its argument by $\|h\|$. With the raw edit, any change larger than the cap radius
+    in residual units (norms run into the hundreds or thousands) would come out at the full radius.
+    """
+    return _loreft_delta(mod, h_f) / h_norm.clamp_min(1e-6)
+
+
 class RoutedPerTaskLoReFTGraft(nn.Module):
     r"""Per-task LoReFT modules at the hook layer, frozen after their task and gated by a trigger router.
 
     For a token routed to task $k$ with gate $g_k$, the edit is $\tilde\Pi_R(g_k R_k^\top(W_k h + b_k - R_k h))$
-    with the same smooth radial cap $\tilde\Pi_R$ (radius ``rho_cap * ||h||``) as ``DynamicModularSAEGraft``;
+    with the same smooth radial cap $\tilde\Pi_R$ (radius ``rho_cap * ||h||``) as ``DynamicModularSAEGraft``, so
+    that an edit much smaller than the radius passes unchanged;
     dormant tokens are bitwise unedited. Training uses the same gate rule and loss as the SAE-span arm
     (``train_modular_single_task``), so this arm differs from it only in write space.
     """
@@ -781,7 +791,7 @@ class RoutedPerTaskLoReFTGraft(nn.Module):
         gate = _router_train_gate(self.router, h_at_hook, int(task_slot), min_train_gate=min_train_gate)  # (B, S, 1)
         h_f = h_at_hook.float()
         hn = torch.linalg.vector_norm(h_f.detach(), dim=-1, keepdim=True)  # (B, S, 1)
-        dh = self.cap.apply_radial_cap(gate * _loreft_delta(mod, h_f), hn)  # (B, S, d)
+        dh = self.cap.apply_radial_cap(gate * _relative_loreft_delta(mod, h_f, hn), hn)  # (B, S, d)
         if content_mask is not None:
             dh = dh * content_mask.to(device=orig_dev, dtype=torch.float32).unsqueeze(-1)
         return h_at_hook + dh.to(device=orig_dev, dtype=orig_dtype)
@@ -809,7 +819,7 @@ class RoutedPerTaskLoReFTGraft(nn.Module):
             if not bool(sel.any().item()):
                 continue
             g = (gate * sel.float()).unsqueeze(-1)  # (B, S, 1)
-            dh = dh + self.cap.apply_radial_cap(g * _loreft_delta(mod, h_f), hn) * sel.float().unsqueeze(-1)  # type: ignore[arg-type]
+            dh = dh + self.cap.apply_radial_cap(g * _relative_loreft_delta(mod, h_f, hn), hn) * sel.float().unsqueeze(-1)  # type: ignore[arg-type]
         if self._ar_decay_ctx is not None:
             dh = self._ar_decay_ctx.step_and_scale(dh, advance=False)
         elif self.token_decay is not None:

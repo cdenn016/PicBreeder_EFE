@@ -1,4 +1,4 @@
-"""Twin-parity exclusion in Paper 1 (stage 2 cross-paper rule): tiny synthetic images, no models."""
+"""Twin fit in Paper 1: the R^2 floor, the no-limit mode and the registered rule. Tiny images, no models."""
 
 from __future__ import annotations
 
@@ -24,10 +24,13 @@ from efe_picbreeder.diagnostics.selector_ufr import (
 from efe_picbreeder.diagnostics.twin_parity import (
     PSNR_MIN,
     R2_MIN,
+    REGISTERED_PSNR_MIN,
+    REGISTERED_R2_MIN,
     compute_image_psnr,
     compute_image_r2,
     genome_parity_record,
     paired_comparison_finite,
+    parity_criterion,
     summarize_parity,
     twin_meets_parity,
 )
@@ -57,10 +60,11 @@ def _image(seed: int = 0, size: int = 8) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-def test_thresholds_are_the_cross_paper_values() -> None:
-    assert R2_MIN == 0.99 and PSNR_MIN == 38.0
+def test_default_is_an_r2_floor_and_the_registered_rule_is_kept_by_name() -> None:
+    assert R2_MIN == 0.95 and PSNR_MIN is None
+    assert REGISTERED_R2_MIN == 0.99 and REGISTERED_PSNR_MIN == 38.0
     p2 = pytest.importorskip("llm_efe_picbreeder.diagnostics.stage2_controls")
-    assert p2.PARITY_R2_MIN == R2_MIN and p2.PARITY_PSNR_MIN_DB == PSNR_MIN
+    assert p2.PARITY_R2_MIN == REGISTERED_R2_MIN and p2.PARITY_PSNR_MIN_DB == REGISTERED_PSNR_MIN
 
 
 def test_r2_and_psnr_on_synthetic_images() -> None:
@@ -84,18 +88,35 @@ def test_r2_and_psnr_on_synthetic_images() -> None:
         compute_image_r2(torch.zeros(4), torch.zeros(5))
 
 
-def test_twin_meets_parity_needs_both_conditions() -> None:
-    assert twin_meets_parity(0.99, 38.0)
-    assert not twin_meets_parity(0.9899, 50.0)  # R^2 fails
-    assert not twin_meets_parity(0.999, 37.99)  # PSNR fails
+def test_floor_uses_r2_alone() -> None:
+    assert twin_meets_parity(0.95, 20.0) and twin_meets_parity(0.95, None)  # PSNR plays no part
+    assert not twin_meets_parity(0.9499, 50.0)
     assert not twin_meets_parity(float("nan"), 50.0)
-    assert not twin_meets_parity(0.999, float("inf"))
     assert not twin_meets_parity(None, 50.0)  # legacy record without R^2
-    # A high-PSNR twin can miss R^2 on a low-contrast image, which PSNR alone would pass.
+    # A high-PSNR twin of a low-contrast image can still be a failed fit.
     y = 0.5 + 0.004 * (_image(3) - 0.5)
     pred = y + 0.002 * torch.sign(_image(4) - 0.5)
     r2, psnr = compute_image_r2(pred, y), compute_image_psnr(pred, y)
     assert psnr > 50.0 and r2 < R2_MIN and not twin_meets_parity(r2, psnr)
+
+
+def test_registered_rule_needs_both_conditions() -> None:
+    rule = {"r2_min": REGISTERED_R2_MIN, "psnr_min": REGISTERED_PSNR_MIN}
+    assert twin_meets_parity(0.99, 38.0, **rule)
+    assert not twin_meets_parity(0.9899, 50.0, **rule)  # R^2 fails
+    assert not twin_meets_parity(0.999, 37.99, **rule)  # PSNR fails
+    assert not twin_meets_parity(0.999, float("inf"), **rule)
+    assert not twin_meets_parity(0.999, None, **rule)
+
+
+def test_no_limit_admits_every_genome_and_says_so() -> None:
+    assert twin_meets_parity(-3.0, 5.0, r2_min=None) and twin_meets_parity(None, None, r2_min=None)
+    rec = genome_parity_record({"sgd": {"r2": 0.2, "psnr": 12.0}}, r2_min=None)
+    assert rec["genome_ok"] and rec["twins"]["sgd"]["r2"] == 0.2  # the fit is still recorded
+    s = summarize_parity([rec], r2_min=None)
+    assert s["num_excluded"] == 0 and s["criterion"] == parity_criterion(r2_min=None)
+    assert s["criterion"]["r2_min"] is None and s["criterion"]["rule"].startswith("no genome is excluded")
+    assert json.loads(json.dumps(s))["criterion"]["psnr_min_db"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -105,10 +126,10 @@ def test_twin_meets_parity_needs_both_conditions() -> None:
 
 def test_genome_with_k_twins_is_excluded_if_any_required_twin_misses() -> None:
     good = {"r2": 0.995, "psnr": 41.0}
-    bad = {"r2": 0.995, "psnr": 36.0}
+    bad = {"r2": 0.94, "psnr": 45.0}
     rec = genome_parity_record({"t0": good, "t1": good, "t2": bad})
     assert not rec["genome_ok"] and rec["failed_twins"] == ["t2"]
-    assert rec["twins"]["t2"] == {"r2": 0.995, "psnr": 36.0, "meets_parity": False}
+    assert rec["twins"]["t2"] == {"r2": 0.94, "psnr": 45.0, "meets_parity": False}
     # Only the required twins count.
     assert genome_parity_record({"sgd": good, "extra": bad}, required_twins=["sgd"])["genome_ok"]
     assert genome_parity_record({"t0": good, "t1": good})["genome_ok"]
@@ -121,15 +142,15 @@ def test_genome_with_k_twins_is_excluded_if_any_required_twin_misses() -> None:
 def test_summarize_parity_counts_and_per_twin_values() -> None:
     recs = [
         genome_parity_record({"sgd": {"r2": 0.999, "psnr": 45.0}, "relu": {"r2": 0.995, "psnr": 40.0}}),
-        genome_parity_record({"sgd": {"r2": 0.98, "psnr": 45.0}, "relu": {"r2": 0.995, "psnr": 39.0}}),
-        genome_parity_record({"sgd": {"r2": 0.999, "psnr": 42.0}, "relu": {"r2": 0.999, "psnr": 30.0}}),
+        genome_parity_record({"sgd": {"r2": 0.93, "psnr": 45.0}, "relu": {"r2": 0.995, "psnr": 39.0}}),
+        genome_parity_record({"sgd": {"r2": 0.999, "psnr": 42.0}, "relu": {"r2": 0.90, "psnr": 30.0}}),
     ]
     s = summarize_parity(recs)
     assert (s["num_genomes"], s["num_included"], s["num_excluded"]) == (3, 1, 2)
     assert s["per_twin"]["sgd"]["n_missing_parity"] == 1 and s["per_twin"]["relu"]["n_missing_parity"] == 1
-    assert s["per_twin"]["sgd"]["r2_min"] == pytest.approx(0.98)
+    assert s["per_twin"]["sgd"]["r2_min"] == pytest.approx(0.93)
     assert s["per_twin"]["relu"]["psnr_min"] == pytest.approx(30.0)
-    assert s["criterion"]["r2_min"] == 0.99 and s["criterion"]["psnr_min_db"] == 38.0
+    assert s["criterion"]["r2_min"] == R2_MIN and s["criterion"]["psnr_min_db"] is None
 
 
 def test_paired_comparison_finite_drops_nan_seeds() -> None:
@@ -164,7 +185,7 @@ OK3 = [(0.999, 44.0)] * 3
 
 
 def test_audit_parity_families_and_legacy_records() -> None:
-    par = audit_parity(_twins([(0.999, 44.0), (0.999, 37.0)], sparse=[(0.999, 39.0), (0.999, 39.0)]))
+    par = audit_parity(_twins([(0.999, 44.0), (0.94, 44.0)], sparse=[(0.96, 30.0), (0.999, 39.0)]))
     assert not par["dense"]["genome_ok"] and par["dense"]["failed_twins"] == ["dense_1"]
     assert par["sparse"]["genome_ok"]
     assert audit_parity(_twins(OK3), include_sparse=False)["sparse"] is None
@@ -175,7 +196,7 @@ def test_audit_parity_families_and_legacy_records() -> None:
 
 def test_selector_aggregate_excludes_genomes_from_filtered_metrics_only() -> None:
     seeds = [1, 2, 3]
-    bad_dense = _twins([(0.999, 44.0), (0.95, 44.0), (0.999, 44.0)], sparse=OK3)  # one of K=3 dense twins misses
+    bad_dense = _twins([(0.999, 44.0), (0.94, 44.0), (0.999, 44.0)], sparse=OK3)  # one of K=3 dense twins misses
     recs = {
         "efe_rff_blr": [
             _record(1, 1.0, _twins(OK3, sparse=OK3)),
@@ -208,14 +229,14 @@ def test_selector_aggregate_excludes_genomes_from_filtered_metrics_only() -> Non
     assert between["seeds_dropped"] == [3] and between["n"] == 2
 
     par = agg["parity"]
-    assert par["r2_min"] == 0.99 and par["psnr_min_db"] == 38.0
+    assert par["r2_min"] == R2_MIN and par["psnr_min_db"] is None
     assert set(par["filtered_metrics"]) == set(PARITY_FILTERED_METRICS)
     dense_sum = par["per_arm"]["efe_rff_blr"]["dense"]
     assert dense_sum["num_genomes"] == 4 and dense_sum["num_excluded"] == 2
     assert par["per_arm"]["uniform_random"]["dense"]["num_excluded"] == 0
     assert len(par["genomes"]) == 7
     g = par["genomes"][1]["parity"]["dense"]["twins"]["dense_1"]
-    assert g == {"r2": 0.95, "psnr": 44.0, "meets_parity": False}
+    assert g == {"r2": 0.94, "psnr": 44.0, "meets_parity": False}
 
 
 def test_selector_aggregate_with_every_genome_excluded_has_no_filtered_entries() -> None:
@@ -230,8 +251,8 @@ def test_selector_aggregate_with_every_genome_excluded_has_no_filtered_entries()
     assert agg["parity"]["per_arm"]["efe_rff_blr"]["dense"]["num_excluded"] == 2
 
 
-def test_fp32_sensitivity_cap_is_parity_rmse_and_predicate_edges() -> None:
-    assert LAYERIZE_FP32_SENSITIVITY_MAX == pytest.approx(10.0 ** (-PSNR_MIN / 20.0))
+def test_fp32_sensitivity_cap_is_unchanged_and_predicate_edges() -> None:
+    assert LAYERIZE_FP32_SENSITIVITY_MAX == pytest.approx(10.0 ** (-38.0 / 20.0))  # independent of the fit rule
     assert 0.012 < LAYERIZE_FP32_SENSITIVITY_MAX < 0.013
     assert render_is_fp32_determined({})  # gap below 1e-4: sensitivity never measured
     assert render_is_fp32_determined({"layerize_fp32_sensitivity": None})
@@ -315,3 +336,11 @@ def test_kumar_hero_location_for_non_table_seeds() -> None:
     assert set(mod.PARITY_REQUIRED_TWINS) == {"layerized_sgd", "relu_mlp"}
     assert {"num_novel_maps", "forget_held_out_mse"} <= mod.PARITY_FILTERED_KEYS
     assert not any("sym" in k or k.startswith("col_") for k in mod.PARITY_FILTERED_KEYS)
+
+
+@pytest.mark.parametrize(
+    "script",
+    ["run_kumar_alignment.py", "run_object_ufr_showdown.py", "run_ufr_forgetting.py", "run_weight_space_experiment.py"],
+)
+def test_hero_and_object_scripts_exclude_no_genome_by_default(script: str) -> None:
+    assert _load_script(script).TWIN_R2_LIMIT is None

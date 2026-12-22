@@ -4,8 +4,8 @@ Two reporting blocks shared by the dense-twin scripts (``run_kumar_alignment.py`
 ``run_object_ufr_showdown.py``) and, for the fit gap only, the sparse-twin scripts
 (``run_ufr_forgetting.py``, ``run_weight_space_experiment.py``).
 
-**Fit gap.** The parity rule of :mod:`efe_picbreeder.diagnostics.twin_parity` (R^2 at least
-``R2_MIN`` and PSNR at least ``PSNR_MIN``) selects the evolved images that gradient descent can fit.
+**Fit gap.** "At parity" means that a twin clears the fit limits passed in, by default the floor of
+:mod:`efe_picbreeder.diagnostics.twin_parity` (R^2 at least ``R2_MIN``); ``None`` sets no limit.
 :func:`fit_gap_block` reports, for every evolved genome entering a twin comparison and every twin
 family, the best R^2 and PSNR the family reached under the script's fixed schedule, the parity flag,
 and how many genomes have a twin at parity. Nothing here changes which genomes enter the
@@ -13,7 +13,7 @@ pre-specified comparisons.
 
 **Wide SGD control.** An added control, not a replacement: ReLU MLPs with the layerized network's
 depth and ``factor`` times its hidden-layer widths (:func:`wide_relu_widths`), trained with the
-script's existing ReLU-twin schedule and held to the same parity rule. Because widths differ, novel
+script's existing ReLU-twin schedule and held to the same fit limit. Because widths differ, novel
 maps are compared as a fraction of hidden units, and forgetting by held-out MSE and DINOv2 drift.
 Each width has its own parity filter: every genome whose wide twin of that width is at parity enters
 that width's comparison, whatever its matched-width twins did. The wide twins are never added to a
@@ -47,8 +47,8 @@ WIDE_CONTROL_METRICS: tuple[tuple[str, str, str, bool], ...] = (
 WIDE_CONTROL_NOTE = (
     "Added control, not parameter-matched: ReLU MLPs with the layerized network's depth and factor "
     "times its hidden-layer widths (input and output widths unchanged), trained with the existing "
-    "ReLU-twin schedule and held to the twin-parity rule. Each width is compared on the genomes whose "
-    "wide twin of that width is at parity; novel maps as a fraction of hidden units, forgetting by "
+    "ReLU-twin schedule. Each width is compared on the genomes whose wide twin of that width clears the "
+    "fit limit given under criterion; novel maps as a fraction of hidden units, forgetting by "
     "held-out MSE and DINOv2 cosine drift. diff = EFE - wide twin."
 )
 
@@ -98,8 +98,8 @@ def fit_gap_entry(
     *,
     psnr_key: str = "psnr",
     r2_key: str = "r2",
-    r2_min: float = R2_MIN,
-    psnr_min: float = PSNR_MIN,
+    r2_min: float | None = R2_MIN,
+    psnr_min: float | None = PSNR_MIN,
 ) -> dict[str, Any]:
     """``{"best_psnr", "best_r2", "meets_parity"}`` of one twin family on one genome.
 
@@ -117,8 +117,8 @@ def fit_gap_block(
     *,
     required_families: Sequence[str] | None = None,
     twin_kind: str = "",
-    r2_min: float = R2_MIN,
-    psnr_min: float = PSNR_MIN,
+    r2_min: float | None = R2_MIN,
+    psnr_min: float | None = PSNR_MIN,
 ) -> dict[str, Any]:
     """Fit-gap report over genomes and twin families.
 
@@ -207,8 +207,8 @@ def wide_control_block(
     factors: Sequence[int],
     efe_key: str = "layerized_efe",
     confidence: float = 0.95,
-    r2_min: float = R2_MIN,
-    psnr_min: float = PSNR_MIN,
+    r2_min: float | None = R2_MIN,
+    psnr_min: float | None = PSNR_MIN,
 ) -> dict[str, Any]:
     r"""Per-genome entries and per-width paired comparisons of the wide SGD control.
 

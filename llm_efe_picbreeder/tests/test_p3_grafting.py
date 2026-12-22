@@ -828,13 +828,15 @@ def test_all_six_baseline_families_forward_backward_and_step() -> None:
     F.cross_entropy(l_d.reshape(-1, l_d.shape[-1]), cache.input_ids[:, -3:].reshape(-1)).backward()
     opt_d.step()
 
-    # 6. RandomSparseMaskControl (exact matched active edges + zero off-mask after step!)
+    # 6. RandomSparseMaskControl: the registered edge-matched arm, then the parameter-matched default
     g_mod = _make_disjoint_modular_genome(16, 8)
-    lay_ref, _, _, _ = port_graft_genome_to_layerized(g_mod, F.normalize(torch.randn(16, 16), dim=-1))
-    rsparse = RandomSparseMaskControl(basis, w_hook, reference_layerized=lay_ref, leaky_ste_eps=0.05)
-    assert rsparse.num_active_parameters() == sum(int(m.sum().item()) for m in lay_ref.support_masks) + sum(
+    lay_ref, diff_ref, _, _ = port_graft_genome_to_layerized(g_mod, F.normalize(torch.randn(16, 16), dim=-1))
+    registered = RandomSparseMaskControl(basis, w_hook, reference_layerized=lay_ref, leaky_ste_eps=0.05, match="edges")
+    assert registered.num_active_parameters() == sum(int(m.sum().item()) for m in lay_ref.support_masks) + sum(
         int(lyr.bias.numel()) for lyr in lay_ref.layers
     )
+    rsparse = RandomSparseMaskControl(basis, w_hook, reference_layerized=lay_ref, leaky_ste_eps=0.05)
+    assert rsparse.num_active_parameters() == sum(int(p.numel()) for p in diff_ref.parameters() if p.requires_grad)
     opt_r = torch.optim.Adam(rsparse.parameters(), lr=1e-2)
     opt_r.zero_grad()
     h_r = rsparse(cache.hidden_at_hook, cache.content_mask)

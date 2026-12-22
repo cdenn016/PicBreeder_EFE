@@ -85,7 +85,7 @@ def plot_fig_c1_frontier(g3: dict[str, Any], g2: dict[str, Any], out_path: Path)
     # Panel A: Atom budget curve
     ax = axes[0]
     budget_keys = ["l1_radius_only_k8_rho100", "dyn_sae_m16", "dyn_sae_m64", "dyn_sae_m256"]
-    budget_labels = ["K=8\nradius", "m=16", "m=64", "m=256"]
+    budget_labels = ["8 fixed,\nlarger cap", "m=16", "m=64", "m=256"]
     xs = np.arange(len(budget_keys), dtype=float)
     g3_m, g3_s = zip(*(_stat_pair(a3[k], "final_avg_top1_t1_t6", 100.0) for k in budget_keys))
     g2_m, g2_s = zip(*(_stat_pair(a2[k], "final_avg_top1_t1_t6", 100.0) for k in budget_keys))
@@ -108,15 +108,15 @@ def plot_fig_c1_frontier(g3: dict[str, Any], g2: dict[str, Any], out_path: Path)
     # Panel B: Retention-forgetting Pareto frontier
     ax = axes[1]
     pareto_specs = [
-        ("p3_ufr_adam", "p3_ufr_adam", "Paper 3 UFR (K=8)", "#7F7F7F"),
-        ("dyn_sae_m16", "dyn_sae_m16", "SAE span m=16", "#9ECAE1"),
-        ("dyn_sae_m64", "dyn_sae_m64", "SAE span m=64", "#3182BD"),
-        ("dyn_sae_m256", "dyn_sae_m256", "SAE span m=256", "#08306B"),
-        ("kv_free_r1_l17", "kv_free_r1_l20", "Free residual r=1", "#FDAE6B"),
-        ("kv_free_r4_l17", "kv_free_r4_l20", "Free residual r=4", "#E6550D"),
-        ("grace_codebook", "grace_codebook", "GRACE", "#31A354"),
-        ("wise_dual_memory", "wise_dual_memory", "WISE", "#A1D99B"),
-        ("p3_loreft_r4", "p3_loreft_r4", "LoReFT r=4", "#756BB1"),
+        ("p3_ufr_adam", "p3_ufr_adam", "fixed span, 8 atoms", "#7F7F7F"),
+        ("dyn_sae_m16", "dyn_sae_m16", "recruited span, m=16", "#9ECAE1"),
+        ("dyn_sae_m64", "dyn_sae_m64", "recruited span, m=64", "#3182BD"),
+        ("dyn_sae_m256", "dyn_sae_m256", "recruited span, m=256", "#08306B"),
+        ("kv_free_r1_l17", "kv_free_r1_l20", "unconfined, rank 1", "#FDAE6B"),
+        ("kv_free_r4_l17", "kv_free_r4_l20", "unconfined, rank 4", "#E6550D"),
+        ("grace_codebook", "grace_codebook", "GRACE-style", "#31A354"),
+        ("wise_dual_memory", "wise_dual_memory", "WISE-style", "#A1D99B"),
+        ("p3_loreft_r4", "p3_loreft_r4", "LoReFT-style", "#756BB1"),
         ("p3_continual_olora_qv", "p3_continual_olora_qv", "O-LoRA", "#DE2D26"),
         ("p3_continual_lora_qv", "p3_continual_lora_qv", "LoRA", "#8C510A"),
     ]
@@ -135,21 +135,21 @@ def plot_fig_c1_frontier(g3: dict[str, Any], g2: dict[str, Any], out_path: Path)
     xmax = 10 ** (math.ceil(math.log10(max(all_x))) + 0.05)
     ax.set_xlim(xmin, max(xmax, 6.0))
     ax.set_ylim(14.5, 45.5)
-    ax.set_xlabel("Forgetting KL on earlier tasks (nats, log)")
+    ax.set_xlabel("Output change on T0 to T5 (KL, nats, log)")
     ax.set_ylabel("Final top-1 accuracy (%)")
-    ax.set_title("(B) Retention frontier", loc="left", pad=8)
+    ax.set_title("(B) Retained accuracy and output change", loc="left", pad=8)
 
     # Panel C: Held-out test log-prob lift
     ax = axes[2]
     lift_specs = [
-        ("dyn_sae_m16", "dyn_sae_m16", "SAE m=16"),
-        ("dyn_sae_m64", "dyn_sae_m64", "SAE m=64"),
-        ("dyn_sae_m256", "dyn_sae_m256", "SAE m=256"),
-        ("kv_free_r1_l17", "kv_free_r1_l20", "Free r=1"),
-        ("kv_free_r4_l17", "kv_free_r4_l20", "Free r=4"),
-        ("grace_codebook", "grace_codebook", "GRACE"),
-        ("wise_dual_memory", "wise_dual_memory", "WISE"),
-        ("p3_loreft_r4", "p3_loreft_r4", "LoReFT"),
+        ("dyn_sae_m16", "dyn_sae_m16", "span m=16"),
+        ("dyn_sae_m64", "dyn_sae_m64", "span m=64"),
+        ("dyn_sae_m256", "dyn_sae_m256", "span m=256"),
+        ("kv_free_r1_l17", "kv_free_r1_l20", "unconf. r=1"),
+        ("kv_free_r4_l17", "kv_free_r4_l20", "unconf. r=4"),
+        ("grace_codebook", "grace_codebook", "GRACE-st."),
+        ("wise_dual_memory", "wise_dual_memory", "WISE-st."),
+        ("p3_loreft_r4", "p3_loreft_r4", "LoReFT-st."),
         ("p3_continual_olora_qv", "p3_continual_olora_qv", "O-LoRA"),
         ("p3_continual_lora_qv", "p3_continual_lora_qv", "LoRA"),
     ]
@@ -220,26 +220,26 @@ def plot_fig_c1_darkmatter(g3: dict[str, Any], g2: dict[str, Any], out_path: Pat
 
     l_null3, = ax.plot(xs, null3, ":", color=G3_COLOR, lw=1.1, label=r"isotropic $\sqrt{m/d}$, $d=1152$")
     l_null2, = ax.plot(xs, null2, ":", color=G2_COLOR, lw=1.1, label=r"isotropic $\sqrt{m/d}$, $d=2304$")
-    l_f3 = ax.errorbar(xs, free3_m, yerr=free3_s, fmt="-o", color=G3_COLOR, lw=1.6, ms=5.5, capsize=2.5, label="Free r=4, Gemma-3-1B (16k JumpReLU)")
-    l_f2 = ax.errorbar(xs, free2_m, yerr=free2_s, fmt="-s", color=G2_COLOR, mfc="white", mew=1.4, lw=1.5, ms=5.5, capsize=2.5, label="Free r=4, Gemma-2-2B (32k Matryoshka)")
-    l_g38 = ax.errorbar(xs, gs38_m, yerr=gs38_s, fmt="--^", color="#E69597", mfc="white", mew=1.3, lw=1.3, ms=5.3, capsize=2.2, label="Free r=4, Gemma-2-2B (16k, L0=38)")
-    l_g71 = ax.errorbar(xs, gs71_m, yerr=gs71_s, fmt=":v", color="#8B1E24", mfc="white", mew=1.3, lw=1.3, ms=5.3, capsize=2.2, label="Free r=4, Gemma-2-2B (16k, L0=71)")
-    l_s3 = ax.errorbar(xs, sae3_m, yerr=sae3_s, fmt="-D", color="#0F3557", lw=1.7, ms=5.5, capsize=2.5, label="SAE span m=256, Gemma-3-1B")
-    l_s2 = ax.errorbar(xs, sae2_m, yerr=sae2_s, fmt="--D", color="#7A1C1C", mfc="white", mew=1.4, lw=1.6, ms=5.5, capsize=2.5, label="SAE span m=256, Gemma-2-2B")
+    l_f3 = ax.errorbar(xs, free3_m, yerr=free3_s, fmt="-o", color=G3_COLOR, lw=1.6, ms=5.5, capsize=2.5, label="unconfined r=4, Gemma-3-1B (16k JumpReLU)")
+    l_f2 = ax.errorbar(xs, free2_m, yerr=free2_s, fmt="-s", color=G2_COLOR, mfc="white", mew=1.4, lw=1.5, ms=5.5, capsize=2.5, label="unconfined r=4, Gemma-2-2B (32k Matryoshka)")
+    l_g38 = ax.errorbar(xs, gs38_m, yerr=gs38_s, fmt="--^", color="#E69597", mfc="white", mew=1.3, lw=1.3, ms=5.3, capsize=2.2, label="unconfined r=4, Gemma-2-2B (16k, L0=38)")
+    l_g71 = ax.errorbar(xs, gs71_m, yerr=gs71_s, fmt=":v", color="#8B1E24", mfc="white", mew=1.3, lw=1.3, ms=5.3, capsize=2.2, label="unconfined r=4, Gemma-2-2B (16k, L0=71)")
+    l_s3 = ax.errorbar(xs, sae3_m, yerr=sae3_s, fmt="-D", color="#0F3557", lw=1.7, ms=5.5, capsize=2.5, label="recruited span m=256, Gemma-3-1B")
+    l_s2 = ax.errorbar(xs, sae2_m, yerr=sae2_s, fmt="--D", color="#7A1C1C", mfc="white", mew=1.4, lw=1.6, ms=5.5, capsize=2.5, label="recruited span m=256, Gemma-2-2B")
 
     ax.set_xticks(xs)
     ax.set_xticklabels([str(m) for m in ms])
-    ax.set_xlabel("Task-atom budget m")
+    ax.set_xlabel("Number of recruited atoms m")
     ax.set_ylabel(r"Edit alignment $\cos\psi_m$")
     ax.set_ylim(0.0, 1.06)
-    ax.set_title("(A) Span alignment", loc="left", pad=8)
+    ax.set_title("(A) Share of the edit in the span", loc="left", pad=8)
 
     # Panel B & C: 48-token repetition and blind fluency pass
     arm_specs = [
-        ("dyn_sae_m256", "dyn_sae_m256", "SAE span\nconst."),
-        ("dyn_sae_m256_decay", "dyn_sae_m256_decay", "SAE span\ndecay"),
-        ("kv_free_r4_l17", "kv_free_r4_l20", "Free r=4\nconst."),
-        ("kv_free_r4_decay", "kv_free_r4_decay", "Free r=4\ndecay"),
+        ("dyn_sae_m256", "dyn_sae_m256", "span"),
+        ("dyn_sae_m256_decay", "dyn_sae_m256_decay", "span,\ndecay"),
+        ("kv_free_r4_l17", "kv_free_r4_l20", "unconfined"),
+        ("kv_free_r4_decay", "kv_free_r4_decay", "unconfined,\ndecay"),
     ]
     bx = np.arange(len(arm_specs), dtype=float)
     w = 0.36
@@ -271,12 +271,12 @@ def plot_fig_c1_darkmatter(g3: dict[str, Any], g2: dict[str, Any], out_path: Pat
     ax_c.bar(bx + w / 2, pass_g2, width=w, color="white", edgecolor=G2_COLOR, linewidth=1.3)
     ax_c.axhline(base_pass_g3, color=G3_COLOR, ls="--", lw=1.1)
     ax_c.axhline(base_pass_g2, color=G2_COLOR, ls="--", lw=1.1)
-    ax_c.text(0.03, 0.96, "dashed: ungrafted base", transform=ax_c.transAxes, va="top", fontsize=8.5)
+    ax_c.text(0.03, 0.96, "dashed: unedited model", transform=ax_c.transAxes, va="top", fontsize=8.5)
     ax_c.set_xticks(bx)
     ax_c.set_xticklabels([lbl for _, _, lbl in arm_specs])
-    ax_c.set_ylabel("Blind fluency pass rate (%)")
+    ax_c.set_ylabel("Completions that pass (%)")
     ax_c.set_ylim(0.0, 94.0)
-    ax_c.set_title("(C) Blind fluency", loc="left", pad=8)
+    ax_c.set_title("(C) Fluency check", loc="left", pad=8)
 
     handles_a = [l_null3, l_null2, l_f3, l_f2, l_g38, l_g71, l_s3, l_s2]
     labels_a = [h.get_label() for h in handles_a]
@@ -298,16 +298,16 @@ def plot_fig_c2_stress(g3: dict[str, Any], g2: dict[str, Any], out_path: Path) -
     # Panel A: Twelve-task retention horizontal bars
     ax = axes[0, 0]
     c2_bar_specs = [
-        ("dyn_sae_m256_hybrid", "SAE m=256, hybrid key"),
+        ("dyn_sae_m256_hybrid", "span m=256, hybrid key"),
         ("pure_lda_key", "same values, LDA key"),
-        ("pure_sae_soft_key", "same values, SAE-soft key"),
-        ("grace_tight_key", "same values, GRACE tight key"),
-        ("grace_loose_key", "same values, GRACE loose key"),
-        ("kv_free_r4_hybrid", "Free r=4, hybrid key"),
-        ("grace_codebook", "GRACE codebook (tight)"),
-        ("grace_codebook_loose", "GRACE codebook (loose)"),
-        ("wise_dual_memory", "WISE"),
-        ("loreft_r4", "LoReFT r=4"),
+        ("pure_sae_soft_key", "same values, SAE key"),
+        ("grace_tight_key", "same values, tight ball key"),
+        ("grace_loose_key", "same values, loose ball key"),
+        ("kv_free_r4_hybrid", "unconfined r=4, hybrid key"),
+        ("grace_codebook", "GRACE-style memory, tight"),
+        ("grace_codebook_loose", "GRACE-style memory, loose"),
+        ("wise_dual_memory", "WISE-style memory"),
+        ("loreft_r4", "LoReFT-style, rank 4"),
         ("continual_olora_qv", "O-LoRA"),
         ("continual_lora_qv", "LoRA"),
     ]
@@ -329,14 +329,14 @@ def plot_fig_c2_stress(g3: dict[str, Any], g2: dict[str, Any], out_path: Path) -
     # Panel B: Paraphrase transfer versus near-miss KL
     ax = axes[0, 1]
     scatter_specs = [
-        ("dyn_sae_m256_hybrid", "SAE m=256, hybrid", "#08306B"),
+        ("dyn_sae_m256_hybrid", "span m=256, hybrid", "#08306B"),
         ("pure_lda_key", "LDA key", "#6BAED6"),
-        ("pure_sae_soft_key", "SAE-soft key", "#9E6BBF"),
-        ("grace_loose_key", "GRACE loose key", "#74C476"),
-        ("grace_codebook_loose", "GRACE codebook (loose)", "#238B45"),
-        ("kv_free_r4_hybrid", "Free r=4, hybrid", "#E6550D"),
-        ("wise_dual_memory", "WISE", "#A1D99B"),
-        ("loreft_r4", "LoReFT r=4", "#756BB1"),
+        ("pure_sae_soft_key", "SAE key", "#9E6BBF"),
+        ("grace_loose_key", "loose ball key", "#74C476"),
+        ("grace_codebook_loose", "GRACE-style, loose", "#238B45"),
+        ("kv_free_r4_hybrid", "unconfined, hybrid", "#E6550D"),
+        ("wise_dual_memory", "WISE-style", "#A1D99B"),
+        ("loreft_r4", "LoReFT-style", "#756BB1"),
         ("continual_olora_qv", "O-LoRA", "#DE2D26"),
         ("continual_lora_qv", "LoRA", "#8C510A"),
     ]
@@ -351,13 +351,13 @@ def plot_fig_c2_stress(g3: dict[str, Any], g2: dict[str, Any], out_path: Path) -
             ax.scatter([x2], [y2], s=58, marker="s", facecolors="white", edgecolors=col, linewidths=1.6, zorder=4)
 
     ax.axvline(0.025, color="black", ls="--", lw=1.0)
-    ax.text(0.027, 13.7, "pre-registered\nnear-miss KL target", fontsize=8.0, va="bottom")
+    ax.text(0.027, 13.7, "registered\nnear-miss KL target", fontsize=8.0, va="bottom")
     ax.set_xscale("log")
     ax.set_xlim(0.020, 2.7)
     ax.set_ylim(13.0, 29.0)
-    ax.set_xlabel("Near-miss KL on 96 dormant probes (nats, log)")
+    ax.set_xlabel("KL on 96 near-miss prompts (nats, log)")
     ax.set_ylabel("Unseen-paraphrase top-1 (%)")
-    ax.set_title("(B) Paraphrase transfer versus locality", loc="left", pad=8)
+    ax.set_title("(B) Paraphrases and near-misses", loc="left", pad=8)
     leg_b = [
         mlines.Line2D([], [], color="none", marker="o", ms=6, mfc=col, mec=col, label=lbl)
         for _, lbl, col in scatter_specs
@@ -368,11 +368,11 @@ def plot_fig_c2_stress(g3: dict[str, Any], g2: dict[str, Any], out_path: Path) -
     r3 = g3["suite_c2"]["n16_scaling_probe"]["routers"]
     r2 = g2["suite_c2"]["n16_scaling_probe"]["routers"]
     router_specs = [
-        ("hybrid_t0", "Hybrid + T0", "#08306B"),
-        ("pure_sae_soft", "SAE-soft", "#9E6BBF"),
-        ("pure_lda_t0", "LDA + T0", "#6BAED6"),
-        ("grace_tight", "GRACE tight", "#74C476"),
-        ("grace_loose", "GRACE loose", "#238B45"),
+        ("hybrid_t0", "hybrid key", "#08306B"),
+        ("pure_sae_soft", "SAE key", "#9E6BBF"),
+        ("pure_lda_t0", "LDA key", "#6BAED6"),
+        ("grace_tight", "tight ball key", "#74C476"),
+        ("grace_loose", "loose ball key", "#238B45"),
     ]
     ns = [6, 12, 16]
     n_keys = ["N6", "N12", "N16"]
@@ -391,13 +391,13 @@ def plot_fig_c2_stress(g3: dict[str, Any], g2: dict[str, Any], out_path: Path) -
         ax_d.plot(ns, fp2, "--s", color=col, mfc="white", mew=1.3, lw=1.4, ms=5.0)
 
     ax_c.set_xticks(ns)
-    ax_c.set_xlabel("Number of registered task keys N")
+    ax_c.set_xlabel("Number of stored task keys N")
     ax_c.set_ylabel("Paraphrase route recall")
     ax_c.set_ylim(0.35, 0.80)
     ax_c.set_title("(C) Router recall as N grows", loc="left", pad=8)
 
     ax_d.set_xticks(ns)
-    ax_d.set_xlabel("Number of registered task keys N")
+    ax_d.set_xlabel("Number of stored task keys N")
     ax_d.set_ylabel("Near-miss false-trigger rate")
     ax_d.set_ylim(0.0, 0.30)
     ax_d.set_title("(D) Near-miss false triggers", loc="left", pad=8)
@@ -421,8 +421,8 @@ def plot_fig_c3_sharedbank(g3: dict[str, Any], g2: dict[str, Any], out_path: Pat
     a2 = g2["suite_c3"]["arms"]
 
     specs = [
-        ("shared_ufr_adam", "UFR\nAdam"),
-        ("shared_ufr_momsgd", "UFR\nSGD-m"),
+        ("shared_ufr_adam", "Block\nAdam"),
+        ("shared_ufr_momsgd", "Block\nSGD-m"),
         ("shared_randsparse_adam", "Rand.\nAdam"),
         ("shared_randsparse_momsgd", "Rand.\nSGD-m"),
         ("shared_dense_adam", "Dense\nAdam"),
@@ -464,8 +464,8 @@ def plot_fig_c3_sharedbank(g3: dict[str, Any], g2: dict[str, Any], out_path: Pat
     ax.set_yticklabels(["0.3", "0.5", "1", "2", "5"])
     ax.set_xticks(xs)
     ax.set_xticklabels([lbl for _, lbl in specs])
-    ax.set_ylabel("Forgetting KL (nats, log)")
-    ax.set_title("(B) Forgetting KL", loc="left", pad=8)
+    ax.set_ylabel("Output change, T0 to T5 (KL, nats, log)")
+    ax.set_title("(B) Output change on earlier skills", loc="left", pad=8)
 
     # Panel C: Backward transfer
     ax = axes[2]
@@ -595,9 +595,9 @@ def plot_fig_cross_model(
     ax.set_yscale("log")
     ax.set_xlim(1e-5, 12.0)
     ax.set_ylim(1e-5, 12.0)
-    ax.set_xlabel("Gemma-3-1B: Forgetting KL (nats)")
-    ax.set_ylabel("Gemma-2-2B: Forgetting KL (nats)")
-    ax.set_title("(B) Forgetting KL per arm (log)", loc="left", pad=8)
+    ax.set_xlabel("Gemma-3-1B: output change (KL, nats)")
+    ax.set_ylabel("Gemma-2-2B: output change (KL, nats)")
+    ax.set_title("(B) Output change per arm (log)", loc="left", pad=8)
 
     acc_rho, acc_p = spearmanr([r["acc_g3"] for r in rows], [r["acc_g2"] for r in rows])
     fkl_rho, fkl_p = spearmanr([r["fkl_g3"] for r in rows], [r["fkl_g2"] for r in rows])

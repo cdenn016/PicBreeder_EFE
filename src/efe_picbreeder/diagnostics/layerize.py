@@ -742,6 +742,16 @@ def _restore_parameters_on_device(
             dst.copy_(src)
 
 
+EARLY_STOP_R2: float = 0.995
+
+
+def early_stop_mse_threshold(target: torch.Tensor, early_stop_psnr: float, early_stop_mse: float, early_stop_r2: float = EARLY_STOP_R2) -> float:
+    r"""Pixel error at which twin training may stop: $\min\big((1-R^2_{\text{stop}})\,\mathrm{Var}(y),\ \max(\epsilon, 10^{-P/10})\big)$."""
+    absolute = max(float(early_stop_mse), 10.0 ** (-float(early_stop_psnr) / 10.0))
+    relative = (1.0 - float(early_stop_r2)) * float(target.double().var(unbiased=False).item())
+    return min(relative, absolute) if relative > 0.0 else absolute
+
+
 def _train_dense_cppn_fullbatch(
     make_fresh_model: Any,
     target_img: torch.Tensor,
@@ -756,11 +766,17 @@ def _train_dense_cppn_fullbatch(
     grad_clip_norm: float,
     eta_min_ratio: float = 0.02,
     polish_steps: int = 0,
+    early_stop_r2: float = EARLY_STOP_R2,
 ) -> tuple[nn.Module, dict[str, Any]]:
-    """Shared full-batch Adam + cosine decay trainer with early stopping, restarts, and optional warm polish.
+    r"""Shared full-batch Adam + cosine decay trainer with early stopping, restarts, and optional warm polish.
+
+    Training stops early only when the pixel error meets both bars: the absolute one,
+    $\max(\text{early\_stop\_mse}, 10^{-\text{early\_stop\_psnr}/10})$, and the relative one,
+    $(1-\text{early\_stop\_r2})\,\mathrm{Var}(\text{target})$. The absolute bar alone stops too soon on a picture of
+    low variance: 42 dB is $R^2 = 0.99$ at a variance of 0.0063 and less below it.
 
     The info dict reports ``psnr`` and pixel ``r2`` of the returned model, both computed from the same
-    reconstruction, for the twin-parity rule in :mod:`efe_picbreeder.diagnostics.twin_parity`.
+    reconstruction, for the twin-fit record in :mod:`efe_picbreeder.diagnostics.twin_parity`.
     """
     best_psnr = -float("inf")
     best_r2 = -float("inf")
@@ -769,7 +785,7 @@ def _train_dense_cppn_fullbatch(
     best_history: list[float] = []
     best_steps_run = 0
     restarts_used = 0
-    mse_stop_thresh = max(early_stop_mse, 10.0 ** (-early_stop_psnr / 10.0))
+    mse_stop_thresh = early_stop_mse_threshold(target_img, early_stop_psnr, early_stop_mse, early_stop_r2)
 
     def _run_opt_phase(
         model: nn.Module,
@@ -881,13 +897,14 @@ def train_layerized_sgd_twin(
     max_restarts: int = 3,
     grad_clip_norm: float = 5.0,
     polish_steps: int = 0,
+    early_stop_r2: float = EARLY_STOP_R2,
 ) -> tuple[LayerizedCPPN, dict[str, Any]]:
     """Train a LeCun-initialized dense ``LayerizedCPPN`` SGD twin (Kumar App. C).
 
     Clones the exact ``LayerizedCPPN`` dense MLP architecture of ``genome``,
     re-initializes every dense weight matrix ``W_l`` with LeCun normal
     (``sigma = 1 / sqrt(fan_in)``) and zero biases, and trains full-batch pixel
-    MSE with Adam + cosine decay until early-stop PSNR/MSE or ``steps``.
+    MSE with Adam + cosine decay until the early-stop bars on PSNR or MSE and on $R^2$ are met, or ``steps``.
     """
     size = renderer.cfg.render_size if render_size is None else render_size
     template = LayerizedCPPN(genome, renderer)
@@ -912,6 +929,7 @@ def train_layerized_sgd_twin(
         max_restarts=max_restarts,
         grad_clip_norm=grad_clip_norm,
         polish_steps=polish_steps,
+        early_stop_r2=early_stop_r2,
     )
     assert isinstance(model, LayerizedCPPN)
     info["layer_widths"] = list(model.layer_widths)
@@ -935,6 +953,7 @@ def train_relu_sgd_twin(
     hidden_bias_init: float = 0.01,
     grad_clip_norm: float = 5.0,
     polish_steps: int = 0,
+    early_stop_r2: float = EARLY_STOP_R2,
 ) -> tuple[ReLUCPPN, dict[str, Any]]:
     """Train a matched-depth, matched-width ReLU-only dense MLP control (Kumar App. E).
 
@@ -980,6 +999,7 @@ def train_relu_sgd_twin(
         max_restarts=max_restarts,
         grad_clip_norm=grad_clip_norm,
         polish_steps=polish_steps,
+        early_stop_r2=early_stop_r2,
     )
     assert isinstance(model, ReLUCPPN)
     info["layer_widths"] = list(model.layer_widths)

@@ -1105,13 +1105,12 @@ def test_continual_edit_retention_benchmark_all_4_arms_synthetic() -> None:
         score_texts_fn=lambda txts: _score_teacher_texts(teacher, txts),
     )
     assert res_dag.method_name == "track2_concept_dag"
-    # LC-01 fix: off-diagonal cross-concept drift on the edited artifact is genuinely measured
-    # (NOT tautological 0.0!), while untouched library niches remain isolated (0.0).
-    assert res_dag.mean_delta_unrel > 0.0
+    # The entries are separate texts: their drift is zero by construction and is flagged as such. The change of
+    # the edited text's own scores on other concepts is reported beside it, not merged into it.
+    assert res_dag.mean_delta_unrel == pytest.approx(0.0, abs=1e-7)
+    assert res_dag.drift_zero_by_construction
     assert res_dag.steps[0].extra["library_other_niche_drift_mean"] == pytest.approx(0.0, abs=1e-7)
-    assert res_dag.steps[0].extra["artifact_offdiag_unrel_mean"] == pytest.approx(
-        res_dag.steps[0].delta_unrel_mean, abs=1e-7
-    )
+    assert res_dag.steps[0].extra["artifact_offdiag_unrel_mean"] > 0.0
 
     # Arm 2: Continual Rank-4 LoRA-SFT on frozen GPT-2 Conv1D layers
     probe_map = {k: v.tag for k, v in archive_dags.items()}

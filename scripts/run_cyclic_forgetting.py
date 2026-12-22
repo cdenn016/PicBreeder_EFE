@@ -80,7 +80,13 @@ from efe_picbreeder.cppn.picbreeder_import import (  # noqa: E402
 from efe_picbreeder.diagnostics import cyclic_forgetting as cf  # noqa: E402
 from efe_picbreeder.diagnostics.attribute_sweeps import ATTRIBUTE_PAIRS, PROMPT_TEMPLATE  # noqa: E402
 from efe_picbreeder.diagnostics.selection_growth_factorial import random_sparse_dag  # noqa: E402
-from efe_picbreeder.diagnostics.twin_parity import compute_image_psnr, compute_image_r2, twin_meets_parity  # noqa: E402
+from efe_picbreeder.diagnostics.twin_parity import (  # noqa: E402
+    REGISTERED_PSNR_MIN,
+    REGISTERED_R2_MIN,
+    compute_image_psnr,
+    compute_image_r2,
+    twin_meets_parity,
+)
 from efe_picbreeder.diagnostics.weight_space import get_sorted_enabled_connections, sweep_single_weight  # noqa: E402
 from efe_picbreeder.provenance import build_provenance, write_provenance  # noqa: E402
 
@@ -328,7 +334,9 @@ def forget_unit(payload: dict[str, Any]) -> dict[str, Any]:
             pred = model(render_size=size)
         twin_info["r2"] = float(compute_image_r2(pred, frames[0:1]))
         twin_info["psnr"] = float(compute_image_psnr(pred, frames[0:1]))
-        twin_info["parity"] = bool(twin_meets_parity(twin_info["r2"], twin_info["psnr"]))
+        # The registered analysis uses the rule it was registered with, not the later fit floor.
+        twin_info["parity"] = bool(twin_meets_parity(twin_info["r2"], twin_info["psnr"],
+                                                     r2_min=REGISTERED_R2_MIN, psnr_min=REGISTERED_PSNR_MIN))
         twin_info["train_wall_s"] = float(time.perf_counter() - t0)
     t1 = time.perf_counter()
     report = cf.run_cyclic_finetuning(

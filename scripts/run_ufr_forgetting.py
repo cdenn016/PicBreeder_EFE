@@ -14,13 +14,11 @@ Runs all 4 diagnostics per seed on both EFE Hero and SGD Twin:
 
 Seeds: ``--seeds`` / ``--seed-preset`` (``efe_picbreeder.seeds``); default ``[42, 137, 256]``.
 
-Twin parity (stage 2 rule shared with Paper 2, thresholds in
-``efe_picbreeder.diagnostics.twin_parity``): each seed's hero has K = 1 required twin, the
-exact-topology SGD twin. If its R^2 < 0.99 or PSNR < 38 dB on the hero image (both computed from the
-same reconstruction), the seed is excluded from the Probe 3 forgetting aggregates and forgetting
-panels of both conditions; sweep and symmetry aggregates use every seed. The twin is still trained
-toward the historical 30 dB restart target; parity is judged afterwards. ``summary.json`` reports the
-excluded count and the twin R^2 and PSNR per seed under ``twin_parity``.
+Twin fit (``efe_picbreeder.diagnostics.twin_parity``): every seed enters every aggregate, whatever the fit
+of its exact-topology SGD twin, and ``summary.json`` reports that twin's R^2 and PSNR per seed under
+``twin_parity``. Setting ``TWIN_R2_LIMIT`` to a number excludes seeds with a twin below it from the
+Probe 3 forgetting aggregates and panels of both conditions. The twin is trained toward the historical
+30 dB restart target.
 
 Fit gap (stage 2 addendum of 2026-12-10, ``efe_picbreeder.diagnostics.wide_control.fit_gap_block``):
 ``summary.json`` carries a ``fit_gap`` block with, per seed, the best R^2 and PSNR the exact-topology
@@ -79,7 +77,10 @@ from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds
 DEFAULT_SEEDS: list[int] = [42, 137, 256]
 # Seeds of the current run; ``main`` replaces the contents from ``--seeds`` / ``--seed-preset``.
 SEEDS: list[int] = list(DEFAULT_SEEDS)
-# Probe 3 aggregate keys restricted to twin-parity seeds.
+# Every genome is reported, whatever the fit of its twins (decision of 2026-12-21). A number here
+# excludes genomes with a required twin below that R^2 from the filtered aggregates.
+TWIN_R2_LIMIT: float | None = None
+# Probe 3 aggregate keys that ``TWIN_R2_LIMIT`` restricts.
 PARITY_FILTERED_KEYS: frozenset[str] = frozenset(
     {
         "probe3_held_out_mse",
@@ -611,7 +612,7 @@ def save_publication_figure(
         efe_f = per_seed[sd]["efe_hero"]["probe3_forgetting"]
         sgd_f = per_seed[sd]["sgd_twin"]["probe3_forgetting"]
         psnr = per_seed[sd]["sgd_twin_psnr"]
-        parity_tag = "" if sd in par_seeds else " [twin misses parity]"
+        parity_tag = "" if sd in par_seeds else f" [twin R^2 below {TWIN_R2_LIMIT}]"
 
         tiles = [
             (0, 0, v["base"], f"Seed {sd} Base (PSNR={psnr:.1f} dB){parity_tag}", "#333333"),
@@ -641,7 +642,7 @@ def save_publication_figure(
             if list(SEEDS) == DEFAULT_SEEDS
             else f"One marker per seed ({len(SEEDS)} seeds)   |   Error bars = mean ± std over the seeds in each panel"
         )
-        + "   |   Forgetting panels: twin-parity seeds only",
+        + ("" if len(par_seeds) == len(SEEDS) else f"   |   Forgetting panels: twin R^2 at least {TWIN_R2_LIMIT}"),
         ha="center",
         fontsize=8.4,
         color="#444444",
@@ -700,7 +701,7 @@ def main(argv: list[str] | None = None) -> None:
             f"  [Seed {seed}] SGD Twin ready: PSNR={sgd_info['psnr']:.2f} dB, "
             f"MSE={sgd_info['mse']:.6f}, restarts={sgd_info['restarts_used']} ({time.perf_counter() - t_sgd:.1f}s)"
         )
-        twin_parity = genome_parity_record({"sgd_twin": sgd_info})
+        twin_parity = genome_parity_record({"sgd_twin": sgd_info}, r2_min=TWIN_R2_LIMIT)
         print(
             f"  [Seed {seed}] Twin parity: R^2={sgd_info['r2']:.4f}, PSNR={sgd_info['psnr']:.2f} dB -> "
             f"{'included' if twin_parity['genome_ok'] else 'EXCLUDED from forgetting aggregates'}"
@@ -740,9 +741,9 @@ def main(argv: list[str] | None = None) -> None:
                 "sgd_after": tensor_to_uint8(sgd_after[0]),
             }
 
-    # Aggregate statistics; Probe 3 forgetting keys use twin-parity seeds only.
+    # Aggregate statistics; ``TWIN_R2_LIMIT`` restricts the Probe 3 forgetting keys.
     parity_seeds = [s for s in SEEDS if per_seed_results[s]["twin_parity"]["genome_ok"]]
-    parity_summary = summarize_parity([per_seed_results[s]["twin_parity"] for s in SEEDS])
+    parity_summary = summarize_parity([per_seed_results[s]["twin_parity"] for s in SEEDS], r2_min=TWIN_R2_LIMIT)
     parity_summary["required_twins"] = ["sgd_twin"]
     parity_summary["filtered_keys"] = sorted(PARITY_FILTERED_KEYS)
     parity_summary["included_seeds"] = parity_seeds
@@ -791,7 +792,7 @@ def main(argv: list[str] | None = None) -> None:
         "experiment": "phase7a_ufr_and_catastrophic_forgetting",
         "seeds": list(SEEDS),
         "device": str(device),
-        "twin_parity": {"criterion": parity_criterion(), **parity_summary},
+        "twin_parity": {"criterion": parity_criterion(r2_min=TWIN_R2_LIMIT), **parity_summary},
         "fit_gap": fit_gap_block(
             {str(s): {"sgd_twin": {"psnr": per_seed_results[s]["sgd_twin_psnr"], "r2": per_seed_results[s]["sgd_twin_r2"]}} for s in SEEDS},
             required_families=["sgd_twin"],

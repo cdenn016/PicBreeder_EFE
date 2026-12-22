@@ -15,13 +15,11 @@ Models compared per object (3 x 3 = 9 dense models + 3 sparse-DAG EFE controls):
   3. ReLU-Only Dense-MLP SGD Control (matched depth & widths, Kaiming normal init,
      full-batch Adam MSE targeting >= 40 dB PSNR; Kumar App. E).
 
-Twin parity (stage 2 rule shared with Paper 2, thresholds in
-``efe_picbreeder.diagnostics.twin_parity``): each object has K = 2 required twins (the layerized SGD
-twin and the ReLU MLP). If either has R^2 < 0.99 or PSNR < 38 dB at 112 px (R^2 and PSNR from the same
-reconstruction), the object is excluded from the novel-map and forgetting aggregates of every
-condition, including the sparse-DAG EFE forgetting aggregate that is read against the dense ones;
-symmetry and column-sweep aggregates use every object. ``summary.json`` reports the excluded count
-and each twin's R^2 and PSNR under ``twin_parity``.
+Twin fit (``efe_picbreeder.diagnostics.twin_parity``): every object enters every aggregate, whatever the
+fit of its two twins (the layerized SGD twin and the ReLU MLP), and ``summary.json`` reports each twin's
+R^2 and PSNR at 112 px under ``twin_parity``. Setting ``TWIN_R2_LIMIT`` to a number excludes objects with
+a twin below it from the novel-map and forgetting aggregates of every condition, including the
+sparse-DAG EFE forgetting aggregate that is read against the dense ones.
 
 Fit gap and wide SGD control (stage 2 addendum of 2026-12-10, helpers in
 ``efe_picbreeder.diagnostics.wide_control``): ``summary.json`` carries a ``fit_gap`` block with, per
@@ -32,8 +30,8 @@ schedule, the parity flag, and the counts of objects with a twin at parity. Unle
 the ReLU-twin schedule above, including its extra polish and lower-lr retry (``relu_mlp_w2``,
 ``relu_mlp_w4``). They are not in ``PARITY_REQUIRED_TWINS`` and do not change the pre-specified
 comparison. The ``wide_control`` block compares the layerized EFE object with each wide twin on
-novel-map fraction, held-out dense forgetting MSE and DINOv2 drift over the objects whose wide twin of
-that width is at parity (exact sign-flip p, paired t interval). The control is not parameter-matched.
+novel-map fraction, held-out dense forgetting MSE and DINOv2 drift over every object, or over the objects
+whose wide twin reaches ``TWIN_R2_LIMIT`` when that is set (exact sign-flip p, paired t interval). The control is not parameter-matched.
 
 Outputs in ``outputs/paper1/phase12_object_ufr/``:
   - ``models/{obj}_{layerized_sgd,relu_mlp}.pt`` (and ``models/{obj}_relu_mlp_w{k}.pt`` for the wide control)
@@ -73,6 +71,7 @@ from efe_picbreeder.diagnostics.layerize import (
     LayerMapsAndPCAReport,
     LayerizedCPPN,
     ReLUCPPN,
+    early_stop_mse_threshold,
     extract_layer_maps_and_pca,
     run_layer_column_sweeps,
     run_layerized_masked_forgetting,
@@ -104,9 +103,12 @@ OBJECTS: tuple[str, ...] = ("eye", "apple", "mushroom")
 OBJECT_SEEDS: dict[str, int] = {"eye": 1201, "apple": 1202, "mushroom": 1203}
 BURSTS_DIR = ROOT / "outputs" / "paper1" / "phase11_exaptation" / "bursts"
 OUT_DIR = ROOT / "outputs" / "paper1" / "phase12_object_ufr"
-# Twins that must all reach parity for an object's novel-map and forgetting values to be used.
+# Every genome is reported, whatever the fit of its twins (decision of 2026-12-21). A number here
+# excludes genomes with a required twin below that R^2 from the filtered aggregates.
+TWIN_R2_LIMIT: float | None = None
+# Twins that must all reach ``TWIN_R2_LIMIT``, when it is set, for an object's filtered values to be used.
 PARITY_REQUIRED_TWINS: tuple[str, ...] = ("layerized_sgd", "relu_mlp")
-# Aggregate keys restricted to parity objects (novel maps and forgetting, as in Paper 2).
+# Aggregate keys that ``TWIN_R2_LIMIT`` restricts (novel maps and forgetting).
 PARITY_FILTERED_KEYS: frozenset[str] = frozenset(
     {
         "num_novel_maps",
@@ -247,7 +249,7 @@ def _polish_model_fullbatch(
     grad_clip_norm: float = 5.0,
 ) -> tuple[float, float, int]:
     """Warm cosine-annealed Adam polish pass keeping the lowest-MSE weights."""
-    mse_stop = max(early_stop_mse, 10.0 ** (-early_stop_psnr / 10.0))
+    mse_stop = early_stop_mse_threshold(target_img, early_stop_psnr, early_stop_mse)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, T_max=max(1, steps), eta_min=lr * 0.01
@@ -1085,6 +1087,7 @@ def main(argv: list[str] | None = None) -> None:
         twin_parity = genome_parity_record(
             {"layerized_sgd": sgd_info, "relu_mlp": relu_info},
             required_twins=list(PARITY_REQUIRED_TWINS),
+            r2_min=TWIN_R2_LIMIT,
         )
         print(
             f"  [Parity] SGD R^2={sgd_info['r2']:.4f} PSNR={sgd_info['psnr']:.2f} | "
@@ -1241,9 +1244,9 @@ def main(argv: list[str] | None = None) -> None:
         per_object_results[obj_name] = obj_entry
         vis_bundles[obj_name] = obj_bundle
 
-    # Stage 3: Aggregate across the objects. Novel-map and forgetting keys use parity objects only.
+    # Stage 3: Aggregate across the objects. ``TWIN_R2_LIMIT`` restricts the novel-map and forgetting keys.
     parity_objects = [o for o in OBJECTS if per_object_results[o]["twin_parity"]["genome_ok"]]
-    parity_summary = summarize_parity([per_object_results[o]["twin_parity"] for o in OBJECTS])
+    parity_summary = summarize_parity([per_object_results[o]["twin_parity"] for o in OBJECTS], r2_min=TWIN_R2_LIMIT)
     parity_summary["required_twins"] = list(PARITY_REQUIRED_TWINS)
     parity_summary["filtered_keys"] = sorted(PARITY_FILTERED_KEYS) + ["sparse_dag_efe_forgetting.*"]
     parity_summary["included_objects"] = parity_objects
@@ -1277,6 +1280,7 @@ def main(argv: list[str] | None = None) -> None:
                 for o in OBJECTS
             },
             factors=wide_factors,
+            r2_min=TWIN_R2_LIMIT,
         )
 
     def _agg_cond(ck: str) -> dict[str, dict[str, float]]:
@@ -1350,7 +1354,7 @@ def main(argv: list[str] | None = None) -> None:
         "reference": "Kumar, Clune, Lehman & Stanley (2025, arXiv:2505.11581v2) Appendices B, C, E, F + Lehman & Stanley (2026)",
         "objects": list(OBJECTS),
         "device": str(device),
-        "twin_parity": {"criterion": parity_criterion(), **parity_summary},
+        "twin_parity": {"criterion": parity_criterion(r2_min=TWIN_R2_LIMIT), **parity_summary},
         "encoder": "facebook/dinov2-small (cls)",
         "protocol": {
             "render_size": RENDER_SIZE,

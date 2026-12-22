@@ -494,8 +494,9 @@ class ContinualMethodSummary:
     mean_prev_edited_forgetting: float
     mean_held_out_nll_after: float
     mean_held_out_nll_drift: float
-    selectivity_ratio: float  # mean_delta_target / (mean_delta_unrel + 1e-4)
+    selectivity_ratio: float  # mean_delta_target / (mean_delta_unrel + 1e-4); NaN if the drift cannot be nonzero
     total_wall_time_s: float
+    drift_zero_by_construction: bool = False  # separate texts: the drift comparison is not a test
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -509,6 +510,7 @@ class ContinualMethodSummary:
             "mean_held_out_nll_drift": float(self.mean_held_out_nll_drift),
             "selectivity_ratio": float(self.selectivity_ratio),
             "total_wall_time_s": float(self.total_wall_time_s),
+            "drift_zero_by_construction": bool(self.drift_zero_by_construction),
             "steps": [s.to_dict() for s in self.steps],
         }
 
@@ -546,7 +548,9 @@ def _aggregate_method_summary(
     mean_prev = sum(s.prev_edited_forgetting_mean for s in steps) / n
     mean_nll = sum(s.held_out_nll_after for s in steps) / n
     mean_nll_drift = sum(s.held_out_nll_drift for s in steps) / n
-    sel_ratio = mean_tgt / (abs(mean_unrel) + 1e-4)
+    by_construction = all(bool(s.extra.get("drift_zero_by_construction", False)) for s in steps)
+    # A ratio over a drift that cannot be nonzero measures nothing.
+    sel_ratio = float("nan") if by_construction else mean_tgt / (abs(mean_unrel) + 1e-4)
     wall = sum(s.wall_time_s for s in steps)
     return ContinualMethodSummary(
         method_name=method_name,
@@ -559,6 +563,7 @@ def _aggregate_method_summary(
         mean_held_out_nll_drift=float(mean_nll_drift),
         selectivity_ratio=float(sel_ratio),
         total_wall_time_s=float(wall),
+        drift_zero_by_construction=by_construction,
     )
 
 
@@ -825,35 +830,12 @@ class ContinualEditRetentionBenchmark:
                 diag_before, diag_after, c_t, prev_edited, probed_indices=ordered_keys
             )
 
-            # Combine edited-artifact off-diagonal cross-concept drift with any cross-niche
-            # library drift (elementwise max per unrelated concept) so isolated-copy trickery
-            # can NEVER report tautological 0.0 drift.
-            m_dim = int(edited_before.numel())
-            art_diff_abs = (edited_after - edited_before).abs()
-            lib_diff_abs = (diag_after - diag_before).abs()
-            combined_diff = torch.maximum(art_diff_abs, lib_diff_abs)
-            unrel_mask = torch.ones((m_dim,), dtype=torch.bool)
-            if 0 <= c_t < m_dim:
-                unrel_mask[c_t] = False
-            if bool(unrel_mask.any().item()):
-                d_unrel_m = float(combined_diff[unrel_mask].mean().item())
-                d_unrel_x = float(combined_diff[unrel_mask].max().item())
-            else:
-                d_unrel_m = 0.0
-                d_unrel_x = 0.0
-
-            prev_ids = [idx for idx in prev_edited if idx != c_t and 0 <= idx < m_dim]
-            if prev_ids:
-                drops = [
-                    max(
-                        float((edited_before[idx] - edited_after[idx]).clamp_min(0.0).item()),
-                        float((diag_before[idx] - diag_after[idx]).clamp_min(0.0).item()),
-                    )
-                    for idx in prev_ids
-                ]
-                prev_f = float(sum(drops) / len(drops))
-            else:
-                prev_f = 0.0
+            # The entries of this library are separate texts, so editing one cannot move another: the drift of
+            # the untouched entries on their own concepts is zero by construction, and a comparison of it with
+            # a method that edits shared weights cannot fail. How far the edited text's own scores move on the
+            # other concepts is a different quantity. It is reported beside the drift (``artifact_offdiag_*``)
+            # and is not merged into it.
+            d_unrel_m, d_unrel_x, prev_f = lib_unrel_m, lib_unrel_x, lib_prev_f
 
             prev_edited.add(c_t)
             steps.append(
@@ -871,6 +853,7 @@ class ContinualEditRetentionBenchmark:
                     wall_time_s=float(time.perf_counter() - t0),
                     extra={
                         "substrate_mode": "modular_library_offdiag_and_shared",
+                        "drift_zero_by_construction": True,
                         "artifact_offdiag_unrel_mean": art_unrel_m,
                         "artifact_offdiag_unrel_max": art_unrel_x,
                         "library_other_niche_drift_mean": lib_unrel_m,

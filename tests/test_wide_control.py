@@ -132,9 +132,9 @@ def _cond(frac: float, mse: float, drift: float, *, psnr: float | None = None, r
     return out
 
 
-GOOD = {"psnr": PSNR_MIN + 2.0, "r2": R2_MIN + 0.005}
-BAD_PSNR = {"psnr": PSNR_MIN - 0.5, "r2": 0.999}
-BAD_R2 = {"psnr": 45.0, "r2": R2_MIN - 0.01}
+GOOD = {"psnr": 40.0, "r2": R2_MIN + 0.005}
+BAD_FIT = {"psnr": 24.0, "r2": R2_MIN - 0.10}
+BAD_R2 = {"psnr": 45.0, "r2": R2_MIN - 0.01}  # a high PSNR does not rescue a low R^2
 
 
 def _synthetic_genomes() -> dict[str, dict[str, Any]]:
@@ -142,7 +142,7 @@ def _synthetic_genomes() -> dict[str, dict[str, Any]]:
         "42": {
             "layerized_efe": _cond(0.2, 0.01, 0.05),
             "relu_mlp_w2": _cond(0.5, 0.03, 0.10, **GOOD),
-            "relu_mlp_w4": _cond(0.6, 0.04, 0.20, **BAD_PSNR),
+            "relu_mlp_w4": _cond(0.6, 0.04, 0.20, **BAD_FIT),
         },
         "137": {
             "layerized_efe": _cond(0.3, 0.02, 0.07),
@@ -185,6 +185,14 @@ def test_wide_control_aggregate_uses_only_genomes_whose_wide_twin_is_at_parity()
     json.dumps(block)
 
 
+def test_wide_control_without_a_limit_uses_every_genome() -> None:
+    block = wide_control_block(_synthetic_genomes(), factors=[2, 4], r2_min=None)
+    for name in ("relu_mlp_w2", "relu_mlp_w4"):
+        agg = block["aggregate"][name]
+        assert agg["n_at_parity"] == agg["n_genomes"] == 3 and agg["excluded_genomes"] == []
+    assert block["criterion"]["r2_min"] is None and block["per_genome"]["256"]["relu_mlp_w2"]["r2"] == BAD_R2["r2"]
+
+
 def test_wide_control_with_no_parity_genome_and_nonfinite_metric() -> None:
     genomes = _synthetic_genomes()
     for g in genomes.values():
@@ -209,8 +217,8 @@ def test_wide_control_with_no_parity_genome_and_nonfinite_metric() -> None:
 def test_fit_gap_counts_and_best_values() -> None:
     per_genome = {
         "42": {"layerized_sgd": GOOD, "relu_mlp": GOOD, "relu_mlp_w2": GOOD},
-        "137": {"layerized_sgd": {"psnr": 27.3, "r2": 0.95}, "relu_mlp": BAD_PSNR, "relu_mlp_w2": GOOD},
-        "256": {"layerized_sgd": BAD_R2, "relu_mlp": {"psnr": None}, "relu_mlp_w2": BAD_PSNR},
+        "137": {"layerized_sgd": {"psnr": 27.3, "r2": 0.92}, "relu_mlp": BAD_FIT, "relu_mlp_w2": GOOD},
+        "256": {"layerized_sgd": BAD_R2, "relu_mlp": {"psnr": None}, "relu_mlp_w2": BAD_FIT},
         "1024": {"layerized_sgd": GOOD, "relu_mlp": BAD_R2},  # no wide record
     }
     fg = fit_gap_block(per_genome, required_families=["layerized_sgd", "relu_mlp"], twin_kind="dense")
@@ -227,7 +235,7 @@ def test_fit_gap_counts_and_best_values() -> None:
     assert pf["relu_mlp_w2"]["n"] == 3 and pf["relu_mlp_w2"]["n_at_parity"] == 2
     assert pf["layerized_sgd"]["best_psnr_max"] == pytest.approx(45.0)
     g137 = fg["per_genome"]["137"]
-    assert g137["layerized_sgd"] == {"best_psnr": 27.3, "best_r2": 0.95, "meets_parity": False}
+    assert g137["layerized_sgd"] == {"best_psnr": 27.3, "best_r2": 0.92, "meets_parity": False}
     assert g137["any_twin_at_parity"] is True and g137["required_twins_at_parity"] is False
     assert math.isnan(fg["per_genome"]["256"]["relu_mlp"]["best_r2"])
     assert fg["per_genome"]["256"]["relu_mlp"]["meets_parity"] is False

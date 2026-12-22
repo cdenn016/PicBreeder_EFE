@@ -652,14 +652,14 @@ def train_sgd_twin(
         lr: Initial Adam learning rate (default 0.02, cosine annealed to ``0.05 * lr``).
         render_size: Optional training resolution (defaults to ``renderer.cfg.render_size``).
         seed: Base random seed for fresh parameter initialization.
-        target_psnr: Early-stop restart threshold in dB (default 40.0 dB, above the 38 dB parity bar).
+        target_psnr: Early-stop restart threshold in dB (default 40.0 dB).
         max_restarts: Maximum independent random restarts if ``target_psnr`` is not met.
         weight_init_std: Initial weight std for fresh randomization.
         bias_init_std: Initial bias std for fresh randomization.
 
     Returns:
         ``(twin_genome, info_dict)`` where ``info_dict`` reports verified ``psnr``, ``r2``
-        (pixel $R^2$ on the same reconstruction, for the twin-parity rule in
+        (pixel $R^2$ on the same reconstruction, for the twin-fit record in
         :mod:`efe_picbreeder.diagnostics.twin_parity`), ``mse``, ``steps``, ``restarts_used``,
         and ``loss_history``.
     """
