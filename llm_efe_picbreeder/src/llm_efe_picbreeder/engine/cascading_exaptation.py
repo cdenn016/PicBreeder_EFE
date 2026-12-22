@@ -57,7 +57,11 @@ from llm_efe_picbreeder.engine.branching_archive import (
     get_genome_id,
     get_parent_ids,
 )
-from llm_efe_picbreeder.observer.rff_blr_batch import WhitenedBatchRffBlrObserver
+from llm_efe_picbreeder.observer.rff_blr_batch import (
+    BatchSelectionResult,
+    WhitenedBatchRffBlrObserver,
+    compute_raw_finite_mask,
+)
 from llm_efe_picbreeder.teacher.concept_curator import CuratedConceptBank, concept_consistent_margin
 from llm_efe_picbreeder.teacher.discrete_eot import (
     MultiWrapperDiscreteEoT,
@@ -94,6 +98,13 @@ class Track2CascadingConfig:
     # Picbreeder under-explored niche branching
     branch_interval: int = 5
     branch_inject_count: int = 3
+
+    # Controls of the selection null (protocol 6 of docs/hypotheses_2026-12-21_protocols.md); off everywhere else.
+    # random_parent_scores: the two elite copies are chosen by random numbers and not by the utility.
+    # uniform_niche_parents: every parent comes from the archive, a uniform draw of an occupied niche and then of one
+    # of its elites. The observer still draws and learns from the population, without effect on the parents.
+    random_parent_scores: bool = False
+    uniform_niche_parents: bool = False
 
     # Strict EoT view parity (V=2 in both outer and bursts by default)
     outer_eot_views: int = 2
@@ -169,6 +180,8 @@ class Track2CascadingConfig:
             "alpha_nat": float(self.alpha_nat),
             "branch_interval": int(self.branch_interval),
             "branch_inject_count": int(self.branch_inject_count),
+            "random_parent_scores": bool(self.random_parent_scores),
+            "uniform_niche_parents": bool(self.uniform_niche_parents),
             "outer_eot_views": int(self.outer_eot_views),
             "burst_eot_views": int(self.burst_eot_views),
             "enforce_eot_view_parity": bool(self.enforce_eot_view_parity),
@@ -961,6 +974,57 @@ def _observer_update(
     return observer.update(raw_residuals, **kw)
 
 
+class RandomNoveltyObserver(WhitenedBatchRffBlrObserver):
+    r"""The frozen observer with a random number in place of the novelty term of its sequential draw (arm D1 of protocol 6).
+
+    Candidate $i$ gets one number $\rho_i \sim U(0, 1)$ per generation, held over the draws as a novelty score is. Each
+    parent is drawn, as in the parent class, from the candidates that are left by the Gumbel maximum of
+
+    $$ \beta \left( \lambda_{\mathrm{epi}}\, z(\rho)_i + \lambda_{\mathrm{prag}}\, z(u)_i \right), $$
+
+    $z$ standardizing over the candidates that are left and $u$ being the utility. ``score`` and ``update`` are unchanged.
+    """
+
+    def random_numbers(self, n: int, generator: torch.Generator) -> torch.Tensor:
+        return torch.rand(n, generator=generator, dtype=torch.float64)
+
+    @torch.no_grad()
+    def select_batch_parents(
+        self,
+        raw_or_whitened: torch.Tensor,
+        m_parents: int,
+        *,
+        r_nat: torch.Tensor | None = None,
+        alpha_nat: float = 0.0,
+        pragmatic_scores: torch.Tensor,
+        lambda_epi: float = 1.0,
+        lambda_prag: float = 1.0,
+        beta: float = 2.0,
+        stochastic: bool = False,
+        seed: int = 0,
+    ) -> BatchSelectionResult:
+        t0 = time.perf_counter()
+        z_mean, psi, alea = self.compute_psi_and_aleatoric(raw_or_whitened, r_nat=r_nat, alpha_nat=alpha_nat)
+        utility = pragmatic_scores.to(device=self.device, dtype=torch.float64).reshape(-1)  # (B,)
+        available = compute_raw_finite_mask(raw_or_whitened, r_nat=r_nat, device=self.device)
+        available = available & torch.isfinite(psi).all(dim=-1) & torch.isfinite(alea) & torch.isfinite(utility)
+        gen = torch.Generator().manual_seed(int(seed))
+        rho = self.random_numbers(int(utility.shape[0]), gen).to(self.device)  # (B,)
+        selected: list[int] = []
+        for _ in range(min(int(m_parents), int(available.sum().item()))):
+            rem = torch.nonzero(available, as_tuple=False).reshape(-1)
+            score = float(lambda_epi) * zscore_1d(rho[rem]) + float(lambda_prag) * zscore_1d(utility[rem])
+            if stochastic:
+                u = torch.rand(score.shape, generator=gen, dtype=torch.float64).clamp(1e-12, 1.0 - 1e-12).to(self.device)
+                score = float(beta) * score - torch.log(-torch.log(u))
+            selected.append(int(rem[int(torch.argmax(score).item())].item()))
+            available[selected[-1]] = False
+        z = F.normalize(z_mean[selected], p=2, dim=-1, eps=1e-12)  # (M, d')
+        m = len(selected)
+        mean_cos = float(((z @ z.T).sum() - m) / (m * (m - 1))) if m > 1 else 0.0
+        return BatchSelectionResult(selected, [0.0] * m, 0.0, mean_cos, (time.perf_counter() - t0) * 1000.0)
+
+
 class Track2CascadingRunner:
     """Unified Two-Timescale Cascading Exaptation & Flat Branching Runner.
 
@@ -1640,6 +1704,11 @@ class Track2CascadingRunner:
             injected.extend(hybrids)
         return injected
 
+    def _draw_uniform_niche_parents(self, count: int) -> list[ArchiveEntry]:
+        """``count`` independent draws: an occupied niche with equal probability, then one of its elites."""
+        niches = [bucket for bucket in self.archive.niches.values() if bucket]
+        return [self.rng.choice(self.rng.choice(niches)) for _ in range(int(count))]
+
     def run(self) -> Track2RunResult:
         """Execute the complete outer + optional inner-burst evolutionary loop."""
         t_start = time.perf_counter()
@@ -1794,6 +1863,12 @@ class Track2CascadingRunner:
             if gen < self.cfg.outer_gens - 1:
                 parents = [population[idx] for idx in sel_indices]
                 parent_scores = [float(u_eot[idx].item()) for idx in sel_indices]
+                if self.cfg.uniform_niche_parents and self.archive.num_niches > 0:
+                    entries = self._draw_uniform_niche_parents(len(parents))
+                    parents = [clone_genome(e.genome) for e in entries]
+                    parent_scores = [float(e.u_eot_sd) for e in entries]
+                if self.cfg.random_parent_scores:
+                    parent_scores = [self.rng.random() for _ in parents]
 
                 branch_parents: list[Any] = []
                 if (
