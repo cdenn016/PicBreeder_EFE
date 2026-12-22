@@ -118,3 +118,6 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Human Picbreeder genomes: the interim license forbids redistribution
+data/picbreeder_human_archive/

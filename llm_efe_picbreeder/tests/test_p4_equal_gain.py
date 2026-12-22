@@ -477,6 +477,8 @@ def _fake_campaign(root: Path, *, ratio: float, routed_factor: float = 1.0, slow
         paths.append(new)
         out = root / path.stem
         run.write_provenance(out, run.campaign_record(cfg, ARM_NAMES, [42, 137]))
+        if not core._resolve_repo_path(cfg["experiment"]["registered_run"]).exists():
+            pytest.skip("stored run absent")
         reference = ana.stored_routed_kl(cfg)
         for u in run.plan_units(ARM_NAMES, [42, 137], 42):
             head = run.unit_header(cfg, u)

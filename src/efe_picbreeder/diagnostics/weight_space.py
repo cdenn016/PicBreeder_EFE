@@ -10,6 +10,7 @@ topology and activations fitted to the exact same image via pixel MSE.
 from __future__ import annotations
 
 import math
+import random
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -18,7 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from efe_picbreeder.cppn.activations import NUM_ACTIVATIONS, get_activation_fns
-from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeKind
+from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
 from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.diagnostics.twin_parity import compute_image_r2
 from efe_picbreeder.encoder.base import BaseEncoder
@@ -744,3 +745,89 @@ def train_sgd_twin(
         "restarts_used": restarts_used,
         "loss_history": best_history,
     }
+
+
+def neutral_growth_genome(source: Genome, rng: random.Random, genome_id: int = 0) -> Genome:
+    r"""A network grown in random order from the parts of ``source`` by NEAT's two structural mutations.
+
+    The growth starts from the outputs in use, each linked to one input drawn at random. An output that ``source``
+    feeds only through links of weight zero from inputs (hue and saturation of a grayscale network) is not in use and
+    keeps those links. With $N$ hidden nodes, $L$ outputs in use and $E$ links into nodes other than unused outputs,
+    $N$ node mutations and $E - L - N$ link mutations follow in random order. A node mutation splits a link drawn at
+    random, $u \to v$ becoming $u \to n \to v$, which adds one link; a link mutation joins a pair drawn at random from
+    those that keep the graph free of cycles and have no link yet. As in ``cppn/neat.py``, a pair whose link was split
+    counts as linked, and outputs feed nothing. A link mutation that finds no such pair, which happens in very small
+    graphs, waits for the next node. Every hidden node hence lies on a path from an input to an output.
+
+    Hidden activations and biases and all weights are those of ``source``, assigned at random; an output keeps its
+    activation and its bias.
+
+    Raises:
+        ValueError: if ``source`` has too few links for a growth, or if the last links find no room.
+    """
+    inputs, outputs, hidden = source.input_ids(), source.output_ids(), source.hidden_ids()
+    conns = get_sorted_enabled_connections(source)
+    input_set = set(inputs)
+    fixed: list[tuple[int, int, float]] = []
+    live: list[int] = []
+    for o in outputs:
+        into = [c for c in conns if c.out_id == o]
+        if into and all(c.weight == 0.0 and c.in_id in input_set for c in into):
+            fixed.extend((c.in_id, o, 0.0) for c in into)
+        else:
+            live.append(o)
+    unused = set(outputs) - set(live)
+    weights = [float(c.weight) for c in conns if c.out_id not in unused]
+    num_links = len(weights) - len(live) - len(hidden)
+    if num_links < 0:
+        raise ValueError(f"{len(weights)} links are too few to grow {len(hidden)} hidden nodes and {len(live)} outputs")
+
+    links = [(rng.choice(inputs), o) for o in live]
+    taken = set(links)  # pairs that have or had a link
+    grown: list[int] = []
+
+    def _free_pairs() -> list[tuple[int, int]]:
+        successors: dict[int, list[int]] = {}
+        for u, v in links:
+            successors.setdefault(u, []).append(v)
+        pairs = []
+        for v in grown + live:
+            below, stack = {v}, [v]
+            while stack:
+                for nxt in successors.get(stack.pop(), ()):
+                    if nxt not in below:
+                        below.add(nxt)
+                        stack.append(nxt)
+            pairs.extend((u, v) for u in inputs + grown if u not in below and (u, v) not in taken)
+        return pairs
+
+    steps = ["node"] * len(hidden) + ["link"] * num_links
+    rng.shuffle(steps)
+    new_nodes = iter(hidden)
+    waiting = 0
+    for step in steps:
+        if step == "node":
+            u, v = links.pop(rng.randrange(len(links)))
+            n = next(new_nodes)
+            grown.append(n)
+            links += [(u, n), (n, v)]
+            taken |= {(u, n), (n, v)}
+        else:
+            waiting += 1
+        while waiting and (pairs := _free_pairs()):
+            links.append(rng.choice(pairs))
+            taken.add(links[-1])
+            waiting -= 1
+    if waiting:
+        raise ValueError(f"no room for {waiting} of {num_links} links on {len(hidden)} hidden nodes")
+
+    activations = [source.nodes[h].activation_id for h in hidden]
+    biases = [float(source.nodes[h].bias) for h in hidden]
+    for part in (activations, biases, weights):
+        rng.shuffle(part)
+    nodes = {n: source.nodes[n].clone() for n in inputs + outputs}
+    for h, act, bias in zip(hidden, activations, biases):
+        nodes[h] = NodeGene(id=h, kind=NodeKind.HIDDEN, activation_id=act, bias=bias)
+    wired = [(u, v, w) for (u, v), w in zip(links, weights)] + fixed
+    connections = {i: ConnGene(in_id=u, out_id=v, weight=w, enabled=True, innovation_id=i) for i, (u, v, w) in enumerate(wired)}
+    return Genome(genome_id=int(genome_id), nodes=nodes, connections=connections)

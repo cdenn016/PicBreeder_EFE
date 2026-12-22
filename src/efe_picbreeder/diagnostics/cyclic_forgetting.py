@@ -45,6 +45,7 @@ __all__ = [
     "SparseGraphModel",
     "change_box",
     "cycle_schedule",
+    "mask_rectangle",
     "run_cyclic_finetuning",
     "screen_single_weight_sweeps",
     "select_sweep_task",
@@ -230,9 +231,33 @@ def cycle_schedule(num_gradations: int) -> list[int]:
     return list(range(1, num_gradations + 1)) + list(range(num_gradations - 1, -1, -1))
 
 
+def mask_rectangle(mask: torch.Tensor) -> tuple[int, int, int, int]:
+    """Bounds ``(row_lo, row_hi, col_lo, col_hi)``, the upper ones exclusive, of a mask ``(1, 1, H, W)`` that is one rectangle."""
+    rows = torch.nonzero(mask[0, 0].amax(dim=1) > 0).flatten().tolist()
+    cols = torch.nonzero(mask[0, 0].amax(dim=0) > 0).flatten().tolist()
+    if not rows or not bool((mask[0, 0, rows[0] : rows[-1] + 1, cols[0] : cols[-1] + 1] == 1).all()):
+        raise ValueError("the mask is not one filled rectangle")
+    return rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
+
+
+def _grid_pixels(
+    renderer: CPPNRenderer, size: int, box: tuple[int, int, int, int] | None = None
+) -> tuple[torch.Tensor, int, int]:
+    """Network inputs ``(h * w, 4)`` of a picture of ``size`` pixels, or of the rectangle ``box`` of it, with ``h`` and ``w``.
+
+    The rows are taken from the grid of the full picture. Activations and color map act on each pixel
+    alone, so that a model evaluated on them gives the pixels of the full picture inside the rectangle.
+    """
+    grid = renderer._get_grid(size)  # (P, 4), row by row
+    if box is None:
+        return grid, size, size
+    r0, r1, c0, c1 = box
+    return grid.reshape(size, size, -1)[r0:r1, c0:c1].reshape((r1 - r0) * (c1 - c0), -1), r1 - r0, c1 - c0
 
 
 class SparseGraphModel(nn.Module):
@@ -297,10 +322,10 @@ class SparseGraphModel(nn.Module):
         }
         self.to(renderer.device)
 
-    def forward(self, render_size: int | None = None) -> torch.Tensor:
-        """Render to ``(1, 3, H, W)`` in ``[0, 1]``."""
+    def forward(self, render_size: int | None = None, box: tuple[int, int, int, int] | None = None) -> torch.Tensor:
+        """Render to ``(1, 3, H, W)`` in ``[0, 1]``, or only the rectangle ``box`` of that picture."""
         size = self.renderer.cfg.render_size if render_size is None else int(render_size)
-        state = self.renderer._get_grid(size)  # (P, 4)
+        state, height, width = _grid_pixels(self.renderer, size, box)  # (P, 4)
         for li, (offset, n_d, groups) in enumerate(self._plans):
             w_d = state.new_zeros((offset, n_d)).index_put(
                 (getattr(self, f"src_{li}"), getattr(self, f"dst_{li}")),
@@ -311,7 +336,7 @@ class SparseGraphModel(nn.Module):
             outs = [self._act_fns[a](pre[:, s:t]) for a, s, t in groups]
             state = torch.cat([state, *outs], dim=1)  # (P, n_<d + n_d)
         raw = state.index_select(dim=1, index=self.out_cols)  # (P, 3)
-        raw = raw.transpose(0, 1).reshape(1, self.num_outputs, size, size)
+        raw = raw.transpose(0, 1).reshape(1, self.num_outputs, height, width)
         return self.renderer._map_color(raw)
 
     def trainable_masks(self) -> dict[str, torch.Tensor]:
@@ -349,13 +374,13 @@ class GeluCPPN(nn.Module):
         self.act = nn.GELU()
         self.to(renderer.device)
 
-    def forward(self, render_size: int | None = None) -> torch.Tensor:
+    def forward(self, render_size: int | None = None, box: tuple[int, int, int, int] | None = None) -> torch.Tensor:
         size = self.renderer.cfg.render_size if render_size is None else int(render_size)
-        h = self.renderer._get_grid(size)  # (P, 4)
+        h, height, width = _grid_pixels(self.renderer, size, box)  # (P, 4)
         for layer in self.layers[:-1]:
             h = self.act(layer(h))  # (P, width)
         raw = self.layers[-1](h)  # (P, 3)
-        raw = raw.transpose(0, 1).reshape(1, self.num_outputs, size, size)
+        raw = raw.transpose(0, 1).reshape(1, self.num_outputs, height, width)
         return self.renderer._map_color(raw)
 
     def trainable_masks(self) -> dict[str, torch.Tensor]:
@@ -493,6 +518,7 @@ def run_cyclic_finetuning(
     loss_threshold: float = 3e-3,
     embed: Callable[[torch.Tensor], torch.Tensor] | None = None,
     render_size: int | None = None,
+    rectangle_only: bool = False,
 ) -> CyclicForgettingReport:
     r"""Cyclic fine-tuning of ``model`` on the sweep ``frames`` inside ``mask``.
 
@@ -505,6 +531,10 @@ def run_cyclic_finetuning(
         embed: Optional map from ``(B, 3, H, W)`` images to ``(B, d)`` unit vectors. When given, the
             cosine distance between the origin and the output with the origin's pixels pasted into
             the rectangle is recorded after every cycle.
+        rectangle_only: Render only the rectangle in the training loop, whose loss reads no other
+            pixel. Loss and gradient equal those of the full picture up to rounding. The model must
+            accept ``forward(render_size, box)`` and the mask must be one filled rectangle. The
+            evaluation after each cycle always renders the full picture.
 
     The validation loss is the mean squared error against ``frames[0]`` over the pixels outside the
     rectangle, averaged over the three channels.
@@ -526,6 +556,15 @@ def run_cyclic_finetuning(
 
     def _train_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         return (((pred - target) ** 2) * mask).sum() / n_in
+
+    if rectangle_only:
+        box = mask_rectangle(mask)
+        part = frames[:, :, box[0] : box[1], box[2] : box[3]].contiguous()  # (G + 1, 3, h, w)
+
+    def _step_loss(j: int) -> torch.Tensor:
+        if rectangle_only:
+            return ((model(render_size=size, box=box) - part[j : j + 1]) ** 2).sum() / n_in
+        return _train_loss(model(render_size=size), frames[j : j + 1])
 
     @torch.no_grad()
     def _evaluate() -> tuple[float, float, float]:
@@ -552,13 +591,12 @@ def run_cyclic_finetuning(
 
     for _ in range(int(cycles)):
         for j in schedule:
-            target = frames[j : j + 1]
             used = 0
             loss_val = float("nan")
             hit = False
             while True:
                 opt.zero_grad(set_to_none=True)
-                loss = _train_loss(model(render_size=size), target)
+                loss = _step_loss(j)
                 loss_val = float(loss.item())
                 if loss_val < loss_threshold:
                     hit = True
