@@ -1,0 +1,76 @@
+# Experiment 3 of docs/hypotheses_2026-12-21_protocols.md: recruited span against unconfined edit at equal gain.
+# The blocks model, routing, suite_c1, suite_c2 and controls repeat configs/p4_gemma3_1b.yaml and the control
+# defaults of p4_runner_core.py; run_p4_equal_gain.py --dry-run lists any value that differs.
+
+experiment:
+  name: p4_equal_gain_gemma3_1b
+  seeds: [42, 137]
+  arms: [span64, free_r4, free_r4_slow, routed_lora_r4, routed_loreft_r4]
+  output_root: llm_efe_picbreeder/outputs/paper4/p4_equal_gain/gemma3_1b
+  registered_run: llm_efe_picbreeder/outputs/paper4/p4_gemma3_1b
+  registered_config: llm_efe_picbreeder/configs/p4_gemma3_1b.yaml
+  num_threads: 6
+  num_interop_threads: 1
+  cpu_bf16: true
+  local_files_only: true
+  use_wikitext: true
+
+model:
+  model_id: google/gemma-3-1b-pt
+  hook_layer: 17
+  hook_site: resid_post
+  deeper_layer: 22
+  final_logit_softcapping: null
+  primary_sae:
+    sae_loader: gemma_scope2
+    repo_id: google/gemma-scope-2-1b-pt
+    layers: [13, 17, 22]
+    width: "16k"
+    l0: medium
+    site: resid_post
+    apply_b_dec_to_input: false
+    center_input_mean: false
+
+routing:
+  shrinkage: 1.0
+  sae_weight: 0.35
+  key_atoms_per_task: 64
+  lambda_bg: 2.0
+  std_margin: 0.60
+  pos_blend: 0.25
+  beta_soft: 2.0
+  t0_anchor_gamma: 0.85
+  use_union_bound: false
+  alpha_fp: 0.01
+
+suite_c1:
+  batch_size: 12
+  steps_per_task: 35
+  max_length: 32
+  rho_cap: 1.0
+  read_rank: 4
+  m_grid: [16, 64, 256]
+  lr_modular: 0.010
+
+suite_c2:
+  batch_size: 12
+  steps_per_task: 28
+  max_length: 40
+  rho_cap: 1.0
+  read_rank: 4
+  kv_rank: 4
+  lr_modular: 0.010
+
+controls:
+  routed_peft_rank: 4
+  routed_lora_alpha: 8.0
+  routed_lr_loreft: 0.002
+  routed_lr_lora: 0.001
+
+equal_gain:
+  registered_split_seed: 42       # this seed keeps the registered case lists, any other seed permutes them
+  span_atoms: 64
+  rank: 4
+  snapshot_steps: [1, 2, 3, 5, 8, 12, 18]   # the last step of the suite is always added
+  t0_prompts_per_family: 4        # per skill, from the standard and from the paraphrased test prompts
+  kl_float32_below: 0.002         # nats

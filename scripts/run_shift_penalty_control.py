@@ -30,6 +30,9 @@ Standard rendering.
 ``knn_k15_jitter_reference`` nearest-neighbor novelty with the shift penalty as a divisor; it must
                              reproduce ``knn_k15_jitter_clones_barred``.
 
+``uniform_random_barred``    parents drawn uniformly among the candidates that are not elite copies
+                             (Boltzmann selection with $\beta = 0$, since mode ``uniform`` ignores the bar).
+
 The three reference arms exist because the clone-control runs kept no genomes.
 
 Each run stores the genomes of its winners (``winner_genomes.json.gz``) so that an archive can be
@@ -110,6 +113,7 @@ ARMS: dict[str, ShiftArm] = {
         ShiftArm("rff_blr_divisor_only", control.RFF_CONFIG, score_uses_jitter=True, update_uses_jitter=False, route_jitter=True),
         ShiftArm("rff_blr_update_only", control.RFF_CONFIG, score_uses_jitter=False, update_uses_jitter=True, route_jitter=True),
         ShiftArm("rff_blr_reference", control.RFF_CONFIG, route_jitter=True),
+        ShiftArm("uniform_random_barred", "configs/uniform_random_barred_dinov2.yaml"),
     ]
 }
 
@@ -164,6 +168,8 @@ def run_one(
         if int(stored.get("generations", -1)) == generations and stored.get("arm") == arm.name:
             print(f"  reusing completed run {arm.name} seed={seed}", flush=True)
             return stored
+    if summary_path.exists() and not resume:
+        raise SystemExit(f"{run_dir} holds a finished run, which would be deleted; pass --resume to reuse it or choose another --output-dir.")
     for stale in (metrics_path, run_dir / "lineage.json", summary_path, genomes_path):
         if stale.exists():
             stale.unlink()

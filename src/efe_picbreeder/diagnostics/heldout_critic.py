@@ -121,6 +121,20 @@ class HeldOutDetailCritic:
         margins = pos - neg_max  # (B, V)
         return {"heldout_margin": margins.mean(dim=-1), "heldout_margin_min": margins.amin(dim=-1)}
 
+    @torch.no_grad()
+    def score_names(self, images: torch.Tensor, names: Sequence[str]) -> torch.Tensor:
+        r"""Held-out margin of every name for every image, shape ``(B, K)``.
+
+        $m_{ik} = \frac{1}{V} \sum_v \big( \frac{1}{P} \sum_p \langle z_{iv}, t^+_{kp} \rangle - \max_n \langle z_{iv}, t^-_n \rangle \big)$.
+        The term with the negatives does not depend on $k$, so names rank by their positive term alone. Column
+        ``k`` equals ``heldout_margin`` of :meth:`score_images` for the label ``names[k]`` up to rounding.
+        """
+        enc = encode_views_at_offsets(self.image_encoder, images, self.view_offsets)
+        z = F.normalize(enc.view_embeddings.float().cpu(), p=2, dim=-1)  # (B, V, D)
+        neg_max = (z @ self._neg.T).amax(dim=-1)  # (B, V)
+        pos = torch.stack([(z @ self._positive(str(n)).T).mean(dim=-1) for n in names], dim=-1)  # (B, V, K)
+        return (pos - neg_max.unsqueeze(-1)).mean(dim=1)  # (B, K)
+
 
 @torch.no_grad()
 def evaluate_archive_heldout(

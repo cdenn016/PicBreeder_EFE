@@ -332,12 +332,89 @@ def picbreeder_graph_to_genome(
     return genome, info
 
 
+def _reachable(starts: list[int], edges: set[tuple[int, int]]) -> set[int]:
+    """Nodes that a directed path from ``starts`` reaches, ``starts`` included."""
+    successors: dict[int, list[int]] = {}
+    for u, v in edges:
+        successors.setdefault(u, []).append(v)
+    seen, stack = set(starts), list(starts)
+    while stack:
+        for v in successors.get(stack.pop(), ()):
+            if v not in seen:
+                seen.add(v)
+                stack.append(v)
+    return seen
+
+
+def _is_acyclic(edges: set[tuple[int, int]]) -> bool:
+    in_degree = Counter(v for _, v in edges)
+    queue = [u for u in {n for e in edges for n in e} if in_degree[u] == 0]
+    left = set(edges)
+    while queue:
+        u = queue.pop()
+        for e in [e for e in left if e[0] == u]:
+            left.discard(e)
+            in_degree[e[1]] -= 1
+            if in_degree[e[1]] == 0:
+                queue.append(e[1])
+    return not left
+
+
+def _edge_swap_wiring(
+    edges: list[tuple[int, int]],
+    inputs: list[int],
+    outputs: list[int],
+    rng: random.Random,
+    attempts_per_edge: int = 10,
+) -> tuple[set[tuple[int, int]], dict[str, Any]]:
+    r"""Rewire a DAG by degree-preserving double edge swaps.
+
+    A swap replaces $(a, b), (c, d)$ by $(a, d), (c, b)$, so that every in-degree and out-degree is
+    kept. It is accepted if it makes no self-loop, duplicate edge or cycle and if every node that lay
+    on a path from an input to an output still does. ``attempts_per_edge`` times the number of edges
+    pairs are tried. If none is accepted, all pairs are listed: one of the admissible swaps is made at
+    random, or, if there is none, the wiring stays as it is.
+    """
+    def _on_path(wiring: set[tuple[int, int]]) -> set[int]:
+        return _reachable(inputs, wiring) & _reachable(outputs, {(v, u) for u, v in wiring})
+
+    current = set(edges)
+    ordered = sorted(current)
+    required = _on_path(current)
+
+    def _swapped(i: int, j: int) -> set[tuple[int, int]] | None:
+        (a, b), (c, d) = ordered[i], ordered[j]
+        new = {(a, d), (c, b)}
+        if a == c or b == d or a == d or c == b or new & current:
+            return None
+        wiring = (current - {(a, b), (c, d)}) | new
+        return wiring if _is_acyclic(wiring) and required <= _on_path(wiring) else None
+
+    attempts = int(attempts_per_edge) * len(ordered)
+    accepted = 0
+    if len(ordered) >= 2:
+        for _ in range(attempts):
+            wiring = _swapped(*rng.sample(range(len(ordered)), 2))
+            if wiring is not None:
+                current, ordered, accepted = wiring, sorted(wiring), accepted + 1
+    if accepted == 0:
+        n = len(ordered)
+        possible = [w for i in range(n) for j in range(i + 1, n) if (w := _swapped(i, j)) is not None]
+        if possible:
+            current, accepted = rng.choice(possible), 1
+    return current, {"attempted_swaps": attempts, "accepted_swaps": accepted, "swap_possible": accepted > 0}
+
+
 def matched_marginal_random_genome(
     source: Genome,
     cppn_cfg: CPPNConfig,
     rng: random.Random,
     genome_id: int = 0,
     max_tries: int = 1000,
+    *,
+    shuffle_biases: bool = False,
+    swap_fallback: bool = False,
+    info: dict[str, Any] | None = None,
 ) -> Genome:
     r"""Random feedforward DAG that shares every marginal of ``source`` except its wiring.
 
@@ -351,6 +428,13 @@ def matched_marginal_random_genome(
     hidden nodes get a random order, each receives one edge from an input or an earlier hidden node
     and sends one to a live output or a later hidden node, each live output without an incoming edge
     receives one, and the remaining edges are drawn uniformly from the unused order-respecting pairs.
+
+    With ``shuffle_biases`` the biases of the hidden nodes are reassigned at random among them and an
+    output keeps its own bias. With ``swap_fallback`` a source whose connections are too few to cover
+    every hidden node is rewired by :func:`_edge_swap_wiring` instead of raising. ``info``, if given, is
+    filled with ``from_fallback``, ``wiring_kept`` (the free edges are those of the source) and the swap
+    counts, which are ``None`` without the fallback. With all three at their defaults the function
+    returns the same genomes from the same random state as before they existed.
     """
     inputs, outputs, hidden = source.input_ids(), source.output_ids(), source.hidden_ids()
     conns = source.enabled_connections()
@@ -363,12 +447,14 @@ def matched_marginal_random_genome(
             fixed.extend((c.in_id, o, 0.0) for c in into)
         else:
             live_outputs.append(o)
-    free_weights = [float(c.weight) for c in conns if not (c.out_id in outputs and c.out_id not in live_outputs)]
-    num_free = len(free_weights)
+    free_conns = [c for c in conns if not (c.out_id in outputs and c.out_id not in live_outputs)]
+    free_weights = [float(c.weight) for c in free_conns]
+    num_free = len(free_conns)
     if not hidden or not live_outputs:
         raise ValueError("the source genome needs at least one hidden node and one live output")
 
     edges: set[tuple[int, int]] = set()
+    swaps: dict[str, Any] | None = None
     for _ in range(int(max_tries)):
         order = list(hidden)
         rng.shuffle(order)
@@ -395,18 +481,27 @@ def matched_marginal_random_genome(
         edges.update(candidates[: num_free - len(edges)])
         break
     else:
-        raise ValueError(f"path coverage needs more than {num_free} connections after {max_tries} tries")
+        if not swap_fallback:
+            raise ValueError(f"path coverage needs more than {num_free} connections after {max_tries} tries")
+        edges, swaps = _edge_swap_wiring([(c.in_id, c.out_id) for c in free_conns], inputs, live_outputs, rng)
+    if info is not None:
+        info.update({"from_fallback": swaps is not None, "wiring_kept": edges == {(c.in_id, c.out_id) for c in free_conns}})
+        info.update(swaps or {"attempted_swaps": None, "accepted_swaps": None, "swap_possible": None})
 
     activations = [source.nodes[h].activation_id for h in hidden]
     rng.shuffle(activations)
     rng.shuffle(free_weights)
+    biases = [float(source.nodes[h].bias) if shuffle_biases else 0.0 for h in hidden]
+    if shuffle_biases:  # drawn last, so that the wiring and the weights do not depend on this option
+        rng.shuffle(biases)
     nodes: dict[int, NodeGene] = {
         i: NodeGene(id=i, kind=NodeKind.INPUT, activation_id=source.nodes[i].activation_id, bias=0.0) for i in inputs
     }
     for o in outputs:
-        nodes[o] = NodeGene(id=o, kind=NodeKind.OUTPUT, activation_id=source.nodes[o].activation_id, bias=0.0)
-    for h, act in zip(hidden, activations):
-        nodes[h] = NodeGene(id=h, kind=NodeKind.HIDDEN, activation_id=act, bias=0.0)
+        bias = float(source.nodes[o].bias) if shuffle_biases else 0.0
+        nodes[o] = NodeGene(id=o, kind=NodeKind.OUTPUT, activation_id=source.nodes[o].activation_id, bias=bias)
+    for h, act, bias in zip(hidden, activations, biases):
+        nodes[h] = NodeGene(id=h, kind=NodeKind.HIDDEN, activation_id=act, bias=bias)
     wired = [(u, v, w) for (u, v), w in zip(sorted(edges), free_weights)] + fixed
     connections = {
         innov: ConnGene(in_id=u, out_id=v, weight=w, enabled=True, innovation_id=innov)
