@@ -57,7 +57,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from efe_picbreeder.provenance import build_provenance
+from efe_picbreeder.provenance import build_provenance, git_commit
 from efe_picbreeder.stats import paired_t_interval
 
 from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
@@ -87,6 +87,7 @@ from llm_efe_picbreeder.diagnostics.stage2_controls import (
     parse_factorial_arm_name,
 )
 from llm_efe_picbreeder.engine.cascading_exaptation import (
+    RandomNoveltyObserver,
     Track2BatchEval,
     Track2CascadingConfig,
     Track2CascadingRunner,
@@ -289,6 +290,14 @@ def check_zero_leaks(paths: Sequence[Path]) -> dict[str, Any]:
         "hits": hits,
         "passed": len(hits) == 0,
     }
+
+
+def code_version() -> dict[str, str]:
+    """Commit, and a hash of the Python files of both packages and of this script, which also sees uncommitted changes."""
+    h = hashlib.sha256()
+    for path in [*sorted((PKG_ROOT / "src").rglob("*.py")), *sorted((REPO_ROOT / "src").rglob("*.py")), Path(__file__)]:
+        h.update(path.read_bytes().replace(b"\r\n", b"\n"))
+    return {"git_commit": git_commit(REPO_ROOT), "code_sha256": h.hexdigest()}
 
 
 def make_concept_labels(bank: CuratedConceptBank) -> tuple[str, ...]:
@@ -673,6 +682,44 @@ def build_concept_dag_hooks(
         realize_batch=lambda dags: realizer.realize_batch(dags),
         mutate_burst=mutate_burst,
     )
+
+
+class RecordingRunner(Track2CascadingRunner):
+    """Runner without bursts over the language-model mutator that keeps what protocol 6 checks. It changes no draw."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._rows: list[tuple[list[str], list[float], list[float]]] = []
+
+    def _select_parents_with_nll_gate(self, batch_eval: Track2BatchEval, scored: dict[str, Any], observer: Any, **kwargs: Any) -> Any:
+        self._rows.append((list(batch_eval.texts), kwargs["pragmatic_scores"].tolist(), scored["bald"].tolist()))
+        return super()._select_parents_with_nll_gate(batch_eval, scored, observer, **kwargs)
+
+    def selection_record(self) -> dict[str, Any]:
+        """Word counts of the new texts, and utility, novelty and number of children by generation and member.
+
+        New are the starting sentences and every later text that is not an elite copy; the hooks put the elite copies
+        first. The mutator returns the parent's text when two tries fail, and such fallback copies count as new.
+        A child is a member of the next generation, elite copies included, that names the parent.
+        """
+        members: list[list[Any]] = [[] for _ in self._rows]
+        for rec in self.lineage.records.values():  # in the order of the population
+            members[rec.generation].append(rec)
+        text_of = {rec.genome_id: t for recs, (texts, _, _) in zip(members, self._rows) for rec, t in zip(recs, texts)}
+        new = [rec for gen, recs in enumerate(members) for rec in recs[self.cfg.outer_elitism if gen else 0 :]]
+        children = []
+        for recs, following in zip(members, members[1:]):
+            named = [pid for rec in following for pid in set(rec.parent_ids)]
+            children.append([named.count(rec.genome_id) for rec in recs])
+        return {
+            "new_texts": len(new),
+            "fallback_copies": sum(any(text_of[pid] == text_of[rec.genome_id] for pid in rec.parent_ids) for rec in new),
+            "distinct_new_texts": len({text_of[rec.genome_id] for rec in new}),
+            "new_text_words": [count_proposition_words(text_of[rec.genome_id]) for rec in new],
+            "utility": [u for _, u, _ in self._rows[:-1]],
+            "novelty": [n for _, _, n in self._rows[:-1]],
+            "children": children,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1112,6 +1159,22 @@ class UniformPhase3BAuditor:
                     }
                 )
 
+        # Every archived text with its concept, margins, filter value and audit result (protocols 6 and 9)
+        archive_texts = [
+            {
+                "text": eval_texts[i],
+                "concept_idx": int(bc[i].item()),
+                "concept_label": self.concept_labels[int(bc[i].item())],
+                "archive_concept_label": str(e.concept_label),
+                "sae_feature_id": int(self.clean_bank.pos_sae_indices[int(bc[i].item())].item()),
+                **{k: float(aud[k][i].item()) for k in ("u_detail_v2_tight", "u_detail_v5_tight", "margin_v2_tight", "margin_v5_tight", "nll", "r_nat_tight")},
+                "v5_tight_pass": bool(valid_v5_t[i].item()),
+                "num_words": int(count_proposition_words(eval_texts[i])),
+                **eval_meta[i],
+            }
+            for i, e in enumerate(entries if used_archive else [])
+        ]
+
         # Whitened diversity metrics & Lag-10 revisit rate
         z_for_div = z_arch if int(z_arch.shape[0]) >= 3 else late_aud["z_white"]
         div = (
@@ -1230,6 +1293,7 @@ class UniformPhase3BAuditor:
             "seed": int(seed),
             "metrics": metrics,
             "top_elites": top_elites,
+            "archive_texts": archive_texts,
             "burst_records": [b.to_dict() for b in run_res.burst_records],
             "cascade_summary": casc,
             "generation_curve": [
@@ -2645,6 +2709,7 @@ def main() -> None:
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
+    version = code_version()
     exp_cfg = cfg["experiment"]
     num_threads = int(exp_cfg.get("num_threads", 6))
     num_interop = int(exp_cfg.get("num_interop_threads", 1))
@@ -2910,6 +2975,8 @@ def main() -> None:
                         alpha_nat=float(evo["alpha_nat"]),
                         branch_interval=int(evo["branch_interval"]),
                         branch_inject_count=int(evo["branch_inject_count"]),
+                        random_parent_scores=bool(evo.get("random_parent_scores", False)),
+                        uniform_niche_parents=bool(evo.get("uniform_niche_parents", False)),
                         outer_eot_views=run_views,
                         burst_eot_views=run_views,
                         enforce_eot_view_parity=True,
@@ -2942,7 +3009,8 @@ def main() -> None:
                         min_r_nat=float(evo["min_r_nat"]),
                     )
 
-                    observer = WhitenedBatchRffBlrObserver(
+                    observer_cls = RandomNoveltyObserver if evo.get("random_novelty", False) else WhitenedBatchRffBlrObserver
+                    observer = observer_cls(
                         whitening=whitening,
                         num_features=int(evo["rff_dim"]),
                         sigma0_sq=float(evo["sigma0_sq"]),
@@ -2981,7 +3049,8 @@ def main() -> None:
                             texts, nat_cfg=_nat, eot_views=eot_views, target_concept_idx=target_concept_idx
                         )
 
-                    runner = Track2CascadingRunner(run_cfg, hooks, _eval_with_capture, observer)
+                    runner_cls = RecordingRunner if is_llm and not is_casc else Track2CascadingRunner
+                    runner = runner_cls(run_cfg, hooks, _eval_with_capture, observer)
                     run_res = runner.run()
 
                     if is_ref_casc:
@@ -3003,6 +3072,14 @@ def main() -> None:
                     )
                     if is_llm and mutator is not None:
                         rec["mutator_stats_cumulative"] = mutator.stats_dict()
+                    if isinstance(runner, RecordingRunner):
+                        rec["selection_record"] = runner.selection_record()
+                    rec["engine"] = {  # what the engine was given, not what the configuration says
+                        **{k: getattr(run_cfg, k) for k in ("random_parent_scores", "uniform_niche_parents", "lambda_epi", "lambda_prag", "branch_inject_count",
+                                                            "strict_nll_parent_mask", "nll_gate_block_penalty")},
+                        "random_novelty": bool(evo.get("random_novelty", False)),
+                    }
+                    rec["code_version"] = version
 
                     rec["config_fingerprint"] = _p3b_run_fp(arm, s)
                     atomic_write_json(cp, rec)
