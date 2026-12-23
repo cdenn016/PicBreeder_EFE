@@ -101,6 +101,24 @@ def test_configs_hold_the_registered_settings(path: Path) -> None:
     assert st.departures(cfg) == ["suite_c1.lr_modular", "equal_gain.span_atoms", "experiment.cpu_bf16", "experiment.use_wikitext"]
 
 
+@pytest.mark.parametrize(
+    "path, stored",
+    zip(
+        CONFIGS,
+        (
+            "4456b5286a0f7fac88f784f1779bb95619c4a8606b18bb9b8d23f8be5eaeff25",
+            "4f1821f31eff7787d988869d8cac9adb5a0724a0d165795100da953216c4d4a6",
+        ),
+    ),
+)
+def test_the_guard_of_the_stored_units_is_kept_and_another_one_is_a_setting(path: Path, stored: str) -> None:
+    """``stored`` is the fingerprint of the fixed stream of the unconfined edit at split 1024 of the campaign."""
+    cfg, unit = eg.load_config(path), st.Unit(seed=1024, arm=FREE, step=0, kind="fixed")
+    assert st.unit_header(cfg, unit)["fingerprint"] == stored
+    cfg["evaluation"] = {"keep_reproduced_outliers": True}
+    assert st.unit_header(cfg, unit)["fingerprint"] != stored
+
+
 def test_chosen_steps() -> None:
     assert st.chosen_steps([0.1, 0.5, 0.5, 0.4]) == {"fixed": 4, "stopped": 2, "patience": 2}  # the earlier of two equal ones
     # Three steps without a new best end the search for 'patience'; a later and higher value counts for 'stopped' only.

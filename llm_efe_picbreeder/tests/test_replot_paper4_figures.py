@@ -10,6 +10,7 @@ from typing import Any
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+import pytest  # noqa: E402
 import replot_paper4_figures as rp4  # noqa: E402
 
 
@@ -159,3 +160,19 @@ def test_replot_paper4_all_five_figures_and_31_arm_matching(tmp_path: Path) -> N
     assert stats["n_arms"] == 31.0
     assert stats["acc_spearman_rho"] > 0.99
     assert stats["fkl_spearman_rho"] > 0.99
+
+
+def test_arms_with_exchanged_keys_are_hollow_and_named_in_the_legend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    g3, g2 = _make_synthetic_summary("l17", 1152, 0.0), _make_synthetic_summary("l20", 2304, 0.01)
+    rows = rp4.collect_cross_model_arms(g3, g2)
+    assert {r["arm_g3"] for r in rows if r.get("exchanged")} == {
+        "pure_sae_soft_key", "pure_lda_key", "grace_tight_key", "grace_loose_key", "grace_codebook_loose",
+    }  # fmt: skip
+    close, figs = rp4.plt.close, []
+    monkeypatch.setattr(rp4.plt, "close", figs.append)
+    rp4.plot_fig_cross_model(g3, g2, tmp_path / "fig_cross_model.png")
+    for ax in figs[0].axes:
+        hollow = [c for c in ax.collections if c.get_facecolor().tolist() == [[1.0, 1.0, 1.0, 1.0]]]
+        assert [len(c.get_offsets()) for c in hollow] == [5] and sum(len(c.get_offsets()) for c in ax.collections) == 31
+    assert "Twelve-task stress, keys exchanged" in [x.get_text() for x in figs[0].axes[0].get_legend().get_texts()]
+    close(figs[0])

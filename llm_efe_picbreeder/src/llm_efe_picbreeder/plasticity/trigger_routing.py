@@ -449,9 +449,9 @@ class GraceCosineBallGate(BaseTriggerGate):
     """Hard cosine/Euclidean epsilon-ball trigger gate (``GRACE``, Hartvigsen et al., 2023).
 
     Operates strictly on normalized raw residual activations ``phi_res(h) = h / ||h||_2``.
-    Supports BOTH ``tight`` (train-quantile calibrated) and ``loose`` (off-topic-only
-    calibrated) thresholds stored simultaneously so Suite C2 can audit both extremes of
-    Theorem 3 on identical learned values without retraining!
+    Supports BOTH ``tight`` and ``loose`` thresholds stored simultaneously so Suite C2 can audit
+    both extremes of Theorem 3 on identical learned values without retraining! They are set as in
+    ``GRACEAdapter``, except that conflicting keys do not shrink each other's radius.
     """
 
     router_family: str = "grace_cosine_ball"
@@ -547,6 +547,7 @@ class GraceCosineBallGate(BaseTriggerGate):
             "tau_loose": tau_loose,
             "eps_tight": eps_tight,
             "eps_loose": eps_loose,
+            "pos_med": pos_med,
             "pos_mean_cos": float(s_pos.mean().item()),
             "off_max_cos": off_max,
         }
@@ -686,7 +687,7 @@ class ShrinkageLDAGate(BaseTriggerGate):
         *,
         std_margin: float | None = None,
         pos_blend: float | None = None,
-    ) -> tuple[torch.Tensor, float, float, float, float]:
+    ) -> tuple[torch.Tensor, float, float, float, float, float]:
         sm = self.std_margin if std_margin is None else float(std_margin)
         pb = self.pos_blend if pos_blend is None else float(pos_blend)
 
@@ -711,7 +712,7 @@ class ShrinkageLDAGate(BaseTriggerGate):
         pos_med = float(s_pos.median().item())
         tau = max(off_hi, (1.0 - pb) * off_hi + pb * pos_q10)
         scale = max(1e-3, pos_med - tau)
-        return key, float(tau), float(scale), off_mean, off_std
+        return key, float(tau), float(scale), pos_med, off_mean, off_std
 
     @torch.no_grad()
     def register_t0_anchor(
@@ -722,14 +723,14 @@ class ShrinkageLDAGate(BaseTriggerGate):
         std_margin: float | None = None,
         pos_blend: float | None = None,
     ) -> dict[str, float]:
-        key, tau, scale, off_m, off_s = self._fit_single_key(
+        key, tau, scale, pos_med, off_m, off_s = self._fit_single_key(
             h_t0, bg, std_margin=std_margin, pos_blend=pos_blend
         )
         dev = self.t0_keys.device
         self.t0_keys = torch.cat([self.t0_keys, key.view(1, -1).to(dev)], dim=0)
         self.t0_taus = torch.cat([self.t0_taus, torch.tensor([tau], dtype=torch.float32, device=dev)], dim=0)
         self.t0_scales = torch.cat([self.t0_scales, torch.tensor([scale], dtype=torch.float32, device=dev)], dim=0)
-        return {"tau": tau, "scale": scale, "off_mean": off_m, "off_std": off_s}
+        return {"tau": tau, "scale": scale, "pos_med": pos_med, "off_mean": off_m, "off_std": off_s}
 
     @torch.no_grad()
     def register_task(
@@ -740,7 +741,7 @@ class ShrinkageLDAGate(BaseTriggerGate):
         std_margin: float | None = None,
         pos_blend: float | None = None,
     ) -> dict[str, float]:
-        key, tau, scale, off_m, off_s = self._fit_single_key(
+        key, tau, scale, pos_med, off_m, off_s = self._fit_single_key(
             h_pos, bg, std_margin=std_margin, pos_blend=pos_blend
         )
         dev = self.task_keys.device
@@ -753,7 +754,7 @@ class ShrinkageLDAGate(BaseTriggerGate):
         self.task_off_stds = torch.cat(
             [self.task_off_stds, torch.tensor([off_s], dtype=torch.float32, device=dev)], dim=0
         )
-        return {"tau": tau, "scale": scale, "off_mean": off_m, "off_std": off_s}
+        return {"tau": tau, "scale": scale, "pos_med": pos_med, "off_mean": off_m, "off_std": off_s}
 
     def _effective_taus(self, device: torch.device) -> torch.Tensor:
         base = self.task_taus.to(device)
@@ -969,7 +970,7 @@ class SoftSAEDifferentialGate(BaseTriggerGate):
         *,
         std_margin: float | None = None,
         pos_blend: float | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float, float, float, float]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float, float, float, float, float]:
         sm = self.std_margin if std_margin is None else float(std_margin)
         pb = self.pos_blend if pos_blend is None else float(pos_blend)
 
@@ -996,7 +997,7 @@ class SoftSAEDifferentialGate(BaseTriggerGate):
         pos_med = float(s_pos.median().item())
         tau = max(off_hi, (1.0 - pb) * off_hi + pb * pos_q10)
         scale = max(1e-3, pos_med - tau)
-        return top_idx, w_diff, mu_key, float(c0), float(tau), float(scale), off_mean, off_std
+        return top_idx, w_diff, mu_key, float(c0), float(tau), float(scale), pos_med, off_mean, off_std
 
     @torch.no_grad()
     def register_t0_anchor(
@@ -1007,7 +1008,7 @@ class SoftSAEDifferentialGate(BaseTriggerGate):
         std_margin: float | None = None,
         pos_blend: float | None = None,
     ) -> dict[str, float]:
-        top_idx, w_diff, mu_key, c0, tau, scale, off_m, off_s = self._fit_sae_key(
+        top_idx, w_diff, mu_key, c0, tau, scale, pos_med, off_m, off_s = self._fit_sae_key(
             h_t0, bg, std_margin=std_margin, pos_blend=pos_blend
         )
         dev = self.t0_w_diff.device
@@ -1018,7 +1019,7 @@ class SoftSAEDifferentialGate(BaseTriggerGate):
         self.t0_taus = torch.cat([self.t0_taus, torch.tensor([tau], dtype=torch.float32, device=dev)], dim=0)
         self.t0_scales = torch.cat([self.t0_scales, torch.tensor([scale], dtype=torch.float32, device=dev)], dim=0)
         self._rebuild_union_cache()
-        return {"tau": tau, "scale": scale, "c0": c0, "off_mean": off_m, "off_std": off_s}
+        return {"tau": tau, "scale": scale, "pos_med": pos_med, "c0": c0, "off_mean": off_m, "off_std": off_s}
 
     @torch.no_grad()
     def register_task(
@@ -1029,7 +1030,7 @@ class SoftSAEDifferentialGate(BaseTriggerGate):
         std_margin: float | None = None,
         pos_blend: float | None = None,
     ) -> dict[str, float]:
-        top_idx, w_diff, mu_key, c0, tau, scale, off_m, off_s = self._fit_sae_key(
+        top_idx, w_diff, mu_key, c0, tau, scale, pos_med, off_m, off_s = self._fit_sae_key(
             h_pos, bg, std_margin=std_margin, pos_blend=pos_blend
         )
         dev = self.task_w_diff.device
@@ -1046,7 +1047,7 @@ class SoftSAEDifferentialGate(BaseTriggerGate):
             [self.task_off_stds, torch.tensor([off_s], dtype=torch.float32, device=dev)], dim=0
         )
         self._rebuild_union_cache()
-        return {"tau": tau, "scale": scale, "c0": c0, "off_mean": off_m, "off_std": off_s}
+        return {"tau": tau, "scale": scale, "pos_med": pos_med, "c0": c0, "off_mean": off_m, "off_std": off_s}
 
     def _effective_taus(self, device: torch.device) -> torch.Tensor:
         base = self.task_taus.to(device)

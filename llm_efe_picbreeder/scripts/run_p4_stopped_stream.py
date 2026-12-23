@@ -234,6 +234,7 @@ def unit_header(cfg: dict[str, Any], u: Unit) -> dict[str, Any]:
         "precision": bool(cfg["experiment"]["cpu_bf16"]),
         "use_wikitext": bool(cfg["experiment"]["use_wikitext"]),
         **{k: cfg[k] for k in ("model", "routing", "suite_c1", "controls", "equal_gain")},
+        **{k: cfg[k] for k in ("evaluation",) if k in cfg},  # absent from the stored units' settings
     }
     return {"unit": dataclasses.asdict(u), "fingerprint": eg.config_hash(settings)}
 

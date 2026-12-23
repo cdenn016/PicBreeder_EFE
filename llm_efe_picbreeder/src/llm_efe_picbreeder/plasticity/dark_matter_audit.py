@@ -530,6 +530,10 @@ class SafeTailEvaluator:
     Proven across 6,158 Gemma-2-2B calls and 946 Gemma-3-1B calls against transient
     Windows AVX-512 oneDNN BF16 ``lm_head`` glitches while preserving Gemma-2's
     ``final_logit_softcapping=30.0`` identically in FP32 fallback mode!
+
+    An outlier that the second pass reproduces is an effect of the edit and not a wrong result. It is counted under
+    ``reproduced_outliers``, and with ``keep_reproduced_outliers`` the first pass is returned. Without it such a
+    call is replaced by the float32 head and counted as a mismatch, as in the registered runs of December 2026.
     """
 
     def __init__(
@@ -538,6 +542,7 @@ class SafeTailEvaluator:
         *,
         continuation_force_consensus: bool = True,
         continuation_fp32_lm_head: bool = False,
+        keep_reproduced_outliers: bool = True,
         max_logged_events: int = 50,
     ) -> None:
         self.runner = runner
@@ -545,6 +550,7 @@ class SafeTailEvaluator:
         # default; callers may opt in to FP32 ``lm_head`` evaluation (``eval_fp32_lm_head``).
         self.continuation_force_consensus = bool(continuation_force_consensus)
         self.continuation_fp32_lm_head = bool(continuation_fp32_lm_head)
+        self.keep_reproduced_outliers = bool(keep_reproduced_outliers)
         self.max_logged_events = int(max_logged_events)
         self.stats: dict[str, Any] = self._fresh_stats()
 
@@ -560,6 +566,7 @@ class SafeTailEvaluator:
             "mismatch_diff_ge_1e-3": 0,
             "mismatch_diff_ge_1": 0,
             "mismatch_diff_ge_100": 0,
+            "reproduced_outliers": 0,
             "fp32_fallback_verified": 0,
             "fp32_fallback_unverified": 0,
             "events_total": 0,
@@ -592,6 +599,7 @@ class SafeTailEvaluator:
             "mismatch_diff_ge_1e-3": int(s.get("mismatch_diff_ge_1e-3", 0)),
             "mismatch_diff_ge_1": int(s.get("mismatch_diff_ge_1", 0)),
             "mismatch_diff_ge_100": int(s.get("mismatch_diff_ge_100", 0)),
+            "reproduced_outliers": int(s.get("reproduced_outliers", 0)),
             "fp32_fallback_verified": int(s.get("fp32_fallback_verified", 0)),
             "fp32_fallback_unverified": int(s.get("fp32_fallback_unverified", 0)),
             "events_total": int(s.get("events_total", len(s["events"]))),
@@ -760,7 +768,8 @@ class SafeTailEvaluator:
 
         ``eval_fp32_lm_head=True`` (AUDIT F2) makes the primary pass and both consensus passes run
         the final norm + ``lm_head`` in FP32, so continuation metrics do not depend on a single
-        BF16 ``lm_head`` pass. ``force_consensus=True`` re-runs the pass and compares logits.
+        BF16 ``lm_head`` pass. ``force_consensus=True`` re-runs the pass and compares logits, and so
+        does an outlier in the first pass; see the class for one that the second pass reproduces.
         Every detected mismatch increments ``stats['mismatches_caught']`` (AUDIT F12).
         """
         self.stats["total_eval_calls"] += 1
@@ -793,27 +802,24 @@ class SafeTailEvaluator:
         if reason is None and not force_consensus:
             return out
 
-        first_diff = float("nan")
-        if reason is not None:
-            self.stats["triggered"] += 1
         p1 = _once(primary_fp32)
-        if reason is None and force_consensus:
-            out_fin = bool(torch.isfinite(out.logits).all().item())
-            p1_fin_fc = bool(torch.isfinite(p1.logits).all().item())
-            diff_fc = (
-                float((out.logits.float() - p1.logits.float()).abs().max().item())
-                if (out_fin and p1_fin_fc)
-                else float("inf")
-            )
-            first_diff = diff_fc
-            if out_fin and p1_fin_fc and diff_fc <= 1e-3:
+        out_fin = bool(torch.isfinite(out.logits).all().item())
+        p1_fin = bool(torch.isfinite(p1.logits).all().item())
+        first_diff = float((out.logits.float() - p1.logits.float()).abs().max().item()) if (out_fin and p1_fin) else float("inf")
+        reproduced = first_diff <= 1e-3
+        if reason is None and reproduced:
+            return out
+        self.stats["triggered"] += 1
+        if reason is None:
+            reason = f"consensus_mismatch(diff={first_diff:.3e})"
+        elif reproduced:
+            self.stats["reproduced_outliers"] = int(self.stats.get("reproduced_outliers", 0)) + 1
+            if self.keep_reproduced_outliers:
+                self._log_event({"tag": tag, "reason": reason, "resolution": "first_pass_kept", "first_diff": first_diff})
                 return out
-            self.stats["triggered"] += 1
-            reason = f"consensus_mismatch(diff={diff_fc:.3e})"
 
         # A mismatch / anomaly has been detected: count it unconditionally (AUDIT F12).
         p2 = _once(primary_fp32)
-        p1_fin = bool(torch.isfinite(p1.logits).all().item())
         p2_fin = bool(torch.isfinite(p2.logits).all().item())
         diff_12 = (
             float((p1.logits.float() - p2.logits.float()).abs().max().item())
@@ -821,9 +827,7 @@ class SafeTailEvaluator:
             else float("inf")
         )
         r1 = _anomaly(p1.logits)
-        _cands = [d for d in (first_diff, diff_12) if not math.isnan(d)]
-        worst_diff = float("inf") if any(math.isinf(d) for d in _cands) else max(_cands)
-        self._record_mismatch(worst_diff)
+        self._record_mismatch(max(first_diff, diff_12))
         if p1_fin and p2_fin and diff_12 <= 1e-3 and r1 is None:
             self.stats["bf16_consensus_resolved"] += 1
             self._log_event(

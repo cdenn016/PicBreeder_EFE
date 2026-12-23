@@ -7,6 +7,10 @@ whose splits pass it is a clean diagnostic, one that fails it is marked supersed
 anchor rows come from the registered Paper 3 Suite B rerun (seed 42). ``--rerender`` redraws the
 report, CSV and figure of a completed run from its ``summary.json``.
 
+The stored run scored padding after short WikiText-2 passages as next tokens of the perplexity ratio and
+replaced evaluations over the outlier limits by the float32 head even where a second pass reproduced them.
+Without options the script repeats it; ``--corrected`` does neither and writes to a folder of its own.
+
 Disentangles the exact physical cause of Paper 3's 25.5% bounded-span plasticity ceiling
 on ``google/gemma-3-1b-pt`` across the exact Paper 3 Suite B2 6-task sequential continual
 benchmark (T_0 -> T_1 -> ... -> T_6), testing three orthogonal levers head-to-head:
@@ -115,6 +119,7 @@ from llm_efe_picbreeder.plasticity.dark_matter_audit import (
     SafeTailEvaluator,
     compute_dark_matter_audit as _shared_compute_dark_matter_audit,
 )
+from llm_efe_picbreeder.plasticity.p4_runner_core import _off_ppl_ratio
 from llm_efe_picbreeder.teacher.pure_sae import PureTorchSAE, load_gemma_scope2_sae
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
@@ -124,6 +129,7 @@ PHASE0_ARTIFACT_PATH = PKG_ROOT / "outputs" / "paper3" / "p3_phase0_sanity" / "g
 SUITE_A_CKPT_PATH = PKG_ROOT / "outputs" / "paper3" / "p3_suite_a_gemma3_1b" / "checkpoints" / "seed_42.pt"
 P3_SEED42_RUN_PATH = PKG_ROOT / "outputs" / "paper3" / "p3_suite_b_gemma3_1b" / "runs" / "seed_42.json"
 OUT_DIR = PKG_ROOT / "outputs" / "paper4" / "p4_plasticity_diag"
+CORRECTED_OUT_DIR = OUT_DIR.with_name("p4_plasticity_diag_corrected")
 
 SEED = 42
 MULTILAYER_SITES: tuple[int, ...] = (13, 17, 22)
@@ -473,31 +479,6 @@ def cache_integrity_probe(
         "categories": [str(it.category) for it in probe_items],
         "items": list(probe_items),
     }
-
-
-def _off_ppl_ratio(
-    base_logits: torch.Tensor,
-    steer_logits: torch.Tensor,
-    input_ids: torch.Tensor,
-    pos_indices: torch.Tensor,
-    valid_mask: torch.Tensor,
-) -> float:
-    b_lp = F.log_softmax(base_logits.detach().float(), dim=-1)
-    s_lp = F.log_softmax(steer_logits.detach().float(), dim=-1)
-    seq_len = int(input_ids.shape[1])
-    next_pos = (pos_indices + 1).clamp(max=seq_len - 1)
-    has_next = valid_mask & (pos_indices + 1 < seq_len)
-    if not bool(has_next.any().item()):
-        return 1.0
-    tgt = torch.gather(input_ids.to(s_lp.device), dim=1, index=next_pos.to(s_lp.device)).unsqueeze(-1)
-    hm = has_next.to(device=s_lp.device, dtype=torch.float32)
-    b_nll = float(
-        ((-torch.gather(b_lp, dim=-1, index=tgt).squeeze(-1)) * hm).sum().item() / hm.sum().clamp_min(1.0).item()
-    )
-    s_nll = float(
-        ((-torch.gather(s_lp, dim=-1, index=tgt).squeeze(-1)) * hm).sum().item() / hm.sum().clamp_min(1.0).item()
-    )
-    return float(math.exp(max(-20.0, min(20.0, s_nll - b_nll))))
 
 
 @torch.no_grad()
@@ -1442,7 +1423,14 @@ def eval_wiki_off_topic(
         )
 
     kd = compute_kl_divergence(c.base_logits, out.logits, c.valid_last_k_mask)
-    ppl_r = _off_ppl_ratio(c.base_logits, out.logits, c.input_ids, c.valid_last_k_indices, c.valid_last_k_mask)
+    ppl_r = _off_ppl_ratio(
+        c.base_logits,
+        out.logits,
+        c.input_ids,
+        c.valid_last_k_indices,
+        c.valid_last_k_mask,
+        attention_mask=None if off_pack.get("score_padding", False) else c.attention_mask,
+    )
     return {
         "mean_kl": float(kd["mean_kl"]),
         "max_kl": float(kd["max_kl"]),
@@ -2613,7 +2601,7 @@ def audit_zero_leaks(paths: Sequence[Path]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Paper 4 Plasticity Frontier Diagnostic (Gemma-3-1B, Seed 42)")
     ap.add_argument("--num-threads", type=int, default=8)
     ap.add_argument("--steps-per-task", type=int, default=50)
@@ -2629,12 +2617,20 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Redraw the report, CSV and figure from the stored summary.json without running anything.",
     )
-    return ap.parse_args()
+    ap.add_argument(
+        "--corrected",
+        action="store_true",
+        help=(
+            "Leave padding out of the WikiText-2 perplexity ratio, keep outliers that a second pass reproduces, and "
+            f"write to {CORRECTED_OUT_DIR.name}. Without it the run repeats the stored one."
+        ),
+    )
+    return ap.parse_args(argv)
 
 
-def rerender_from_summary() -> None:
+def rerender_from_summary(out_dir: Path) -> None:
     """Relabel and redraw the report, CSV and figure of a completed run from its ``summary.json``."""
-    summary_path = OUT_DIR / "summary.json"
+    summary_path = out_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     passed = bool(summary["zero_leakage"]["zero_leakage_pass"])
     summary["status"], summary["status_note"] = diagnostic_status(passed)
@@ -2649,18 +2645,19 @@ def rerender_from_summary() -> None:
         if isinstance(anchor, dict) and "provenance" in anchor:
             anchor["provenance"] = PRE_FIX_P3_LABEL
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    fig_dir = OUT_DIR / "figures"
+    fig_dir = out_dir / "figures"
     fig_dir.mkdir(parents=True, exist_ok=True)
     make_diagnostic_figure(summary["p3_seed42_anchors"], summary["diagnostic_arms"], fig_dir / "p4_plasticity_frontier.png")
-    write_summary_csv(summary["p3_seed42_anchors"], summary["diagnostic_arms"], OUT_DIR / "summary.csv")
-    write_markdown_report(summary, OUT_DIR / "P4_PLASTICITY_DIAG_REPORT.md")
+    write_summary_csv(summary["p3_seed42_anchors"], summary["diagnostic_arms"], out_dir / "summary.csv")
+    write_markdown_report(summary, out_dir / "P4_PLASTICITY_DIAG_REPORT.md")
 
 
 def main() -> None:
     args = parse_args()
     t_grand = time.perf_counter()
+    out_dir = CORRECTED_OUT_DIR if args.corrected else OUT_DIR
     if args.rerender:
-        rerender_from_summary()
+        rerender_from_summary(out_dir)
         return
 
     torch.set_num_threads(int(args.num_threads))
@@ -2669,8 +2666,8 @@ def main() -> None:
     except RuntimeError:
         pass
 
-    arms_dir = OUT_DIR / "arms"
-    fig_dir = OUT_DIR / "figures"
+    arms_dir = out_dir / "arms"
+    fig_dir = out_dir / "figures"
     arms_dir.mkdir(parents=True, exist_ok=True)
     fig_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2692,6 +2689,7 @@ def main() -> None:
             "multilayer_sites": list(MULTILAYER_SITES),
             "script_sha256": _file_sha256(Path(__file__)),
             "p3_reference_sha256": _file_sha256(P3_SEED42_RUN_PATH),
+            "corrected": bool(args.corrected),
         },
         SEED,
     )
@@ -2717,7 +2715,7 @@ def main() -> None:
         local_files_only=True,
         num_threads=int(args.num_threads),
     )
-    safe_eval = SafeTailEvaluator(runner)
+    safe_eval = SafeTailEvaluator(runner, keep_reproduced_outliers=bool(args.corrected))
     sae_by_layer: dict[int, PureTorchSAE] = {
         l_idx: load_gemma_scope2_sae(layer=l_idx, width="16k", l0="medium", local_files_only=True)
         for l_idx in MULTILAYER_SITES
@@ -2735,6 +2733,7 @@ def main() -> None:
         "off_test_wiki": cache_off_topic_split(runner, w_hook, b1.off_test_texts, max_length=48, last_k=4),
         "integrity_32": cache_integrity_probe(runner, w_hook, b2.integrity_probe_32, max_length=56, max_target_tokens=6),
     }
+    splits["off_test_wiki"]["score_padding"] = not args.corrected
     for t_i, task in enumerate(b2.tasks, start=1):
         splits[f"t{t_i}_train"] = cache_prompt_continuation_split(runner, w_hook, task.train, max_length=32)
         splits[f"t{t_i}_test"] = cache_prompt_continuation_split(runner, w_hook, task.test, max_length=32)
@@ -3371,7 +3370,7 @@ def main() -> None:
         SEED,
         version=DIAG_FINGERPRINT_VERSION + "_blind_audit",
     )
-    blind_audit_path = OUT_DIR / "cross_family_blind_audit.json"
+    blind_audit_path = out_dir / "cross_family_blind_audit.json"
     cross_family: dict[str, Any] | None = None
     if args.resume and blind_audit_path.exists():
         with open(blind_audit_path, "r", encoding="utf-8") as f:
@@ -3503,7 +3502,7 @@ def main() -> None:
     fig_path = fig_dir / "p4_plasticity_frontier.png"
     make_diagnostic_figure(anchors, diag_arms, fig_path)
 
-    csv_path = OUT_DIR / "summary.csv"
+    csv_path = out_dir / "summary.csv"
     write_summary_csv(anchors, diag_arms, csv_path)
 
     total_wall = float(time.perf_counter() - t_grand)
@@ -3518,7 +3517,8 @@ def main() -> None:
         "num_threads": int(args.num_threads),
         "steps_per_task": int(args.steps_per_task),
         "layers_tested": list(MULTILAYER_SITES),
-        "output_dir": _repo_rel_posix(OUT_DIR),
+        "corrected": bool(args.corrected),
+        "output_dir": _repo_rel_posix(out_dir),
         "figure_path": _repo_rel_posix(fig_path),
         "zero_leakage": zl_report,
         "base_integrity": base_integrity,
@@ -3534,8 +3534,8 @@ def main() -> None:
         "total_wall_time_s": total_wall,
     }
 
-    summary_json_path = OUT_DIR / "summary.json"
-    report_md_path = OUT_DIR / "P4_PLASTICITY_DIAG_REPORT.md"
+    summary_json_path = out_dir / "summary.json"
+    report_md_path = out_dir / "P4_PLASTICITY_DIAG_REPORT.md"
     _atomic_write_json(summary_json_path, summary_payload)
     write_markdown_report(summary_payload, report_md_path)
 

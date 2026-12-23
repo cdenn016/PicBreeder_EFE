@@ -413,7 +413,12 @@ class Bench:
     def __init__(self, cfg: dict[str, Any], runner: CachedTailRunner, sae: PureTorchSAE, suite_a: SuiteADataset) -> None:
         self.cfg, self.runner, self.sae, self.suite_a = cfg, runner, sae, suite_a
         self.layer = int(cfg["model"]["hook_layer"])
-        self.safe_eval = SafeTailEvaluator(runner, continuation_force_consensus=True, continuation_fp32_lm_head=False)
+        self.safe_eval = SafeTailEvaluator(
+            runner,
+            continuation_force_consensus=True,
+            continuation_fp32_lm_head=False,
+            keep_reproduced_outliers=core.p4_keep_reproduced_outliers(cfg),
+        )
         self.off_dorm = core.cache_off_topic_split(
             runner, self.safe_eval, suite_a.off_dormancy_train, max_length=32, last_k=4, tag="off_dorm"
         )
@@ -490,7 +495,7 @@ class Bench:
         r32._layers = list(r._layers[: r.num_prefix_layers]) + [copy.deepcopy(blk).float() for blk in r.tail_layers]
         r32._final_norm = copy.deepcopy(r._final_norm).float()
         r32.model = SimpleNamespace(config=r.model.config, lm_head=copy.deepcopy(r.model.lm_head).float())
-        se32 = SafeTailEvaluator(r32)
+        se32 = SafeTailEvaluator(r32, keep_reproduced_outliers=core.p4_keep_reproduced_outliers(self.cfg))
         c = self.t0_snapshot["cache"]
         h32 = c.hidden_at_hook.float()
         cache = dataclasses.replace(c, hidden_at_hook=h32, tail_ctx=r32._build_layer_ctx(h32, c.attention_mask))
@@ -585,6 +590,7 @@ def unit_header(cfg: dict[str, Any], u: Unit) -> dict[str, Any]:
         "precision": bool(cfg["experiment"]["cpu_bf16"]),
         "use_wikitext": bool(cfg["experiment"]["use_wikitext"]),
         **{k: cfg[k] for k in ("model", "routing", "controls", "equal_gain")},
+        **{k: cfg[k] for k in ("evaluation",) if k in cfg},  # absent from the stored units' settings
     }
     return {"unit": dataclasses.asdict(u), "fingerprint": config_hash(settings)}
 
