@@ -856,6 +856,54 @@ class _MaskedLinear(nn.Module):
         return int((self.bias_mask > 0.5).sum().item())
 
 
+def _live_units(support: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+    """Per layer (inputs first), which units have a directed path to an output; ``support[l]`` is (w_out, w_in) bool."""
+    live = [torch.ones((int(support[-1].shape[0]),), dtype=torch.bool)]
+    for mask in reversed(list(support)):
+        live.insert(0, mask[live[0]].any(dim=0))
+    return live
+
+
+def _parameter_counts(support: Sequence[torch.Tensor], trained: Sequence[torch.Tensor]) -> dict[str, int]:
+    """Trainable parameters (incoming edges plus one bias per trained unit), in all and on units an output reads.
+
+    ``support[l]`` (w_out, w_in) holds every edge into layer ``l + 1``, ``trained[l]`` (w_out,) its trained units.
+    Parameters of a unit without a path to an output never receive a gradient, so only the live count is capacity.
+    """
+    live = _live_units(support)[1:]
+    per_unit = [mask.sum(dim=1) + 1 for mask in support]
+    return {
+        "nominal_params": int(sum(int(n[t].sum().item()) for n, t in zip(per_unit, trained))),
+        "live_params": int(sum(int(n[t & lv].sum().item()) for n, t, lv in zip(per_unit, trained, live))),
+    }
+
+
+def _router_parameter_counts(layers: Sequence[_MaskedLinear]) -> dict[str, int]:
+    return _parameter_counts(
+        [(layer.mask > 0.5) | (layer.carrier_weight != 0.0) for layer in layers], [layer.bias_mask > 0.5 for layer in layers]
+    )
+
+
+def _swap_edge_sources(mask: torch.Tensor, rows: torch.Tensor, gen: torch.Generator, *, sweeps: int = 20) -> None:
+    """Randomize ``mask`` (w_out, w_in) in place by double-edge swaps among the edges into ``rows``.
+
+    A swap exchanges the sources of two edges and is refused when it would double an edge, so every unit keeps its
+    number of incoming edges and every source its number of consumers among ``rows``.
+    """
+    edges = [(r, c) for r, c in torch.nonzero(mask > 0.5).tolist() if bool(rows[r])]
+    present = set(edges)
+    for i, j in torch.randint(0, max(1, len(edges)), (int(sweeps) * len(edges), 2), generator=gen).tolist():
+        (r1, c1), (r2, c2) = edges[i], edges[j]
+        if (r1, c2) in present or (r2, c1) in present:
+            continue
+        present.difference_update((edges[i], edges[j]))
+        edges[i], edges[j] = (r1, c2), (r2, c1)
+        present.update((edges[i], edges[j]))
+    mask[rows] = 0.0
+    for r, c in edges:
+        mask[r, c] = 1.0
+
+
 class _RandomSparseRouter(nn.Module):
     """Randomly wired sparse MLP matching layer widths & exact active edge counts."""
 
@@ -925,14 +973,20 @@ class _RandomSparseRouter(nn.Module):
             total += layer.num_active_weights + layer.num_active_biases
         return total
 
+    def parameter_counts(self) -> dict[str, int]:
+        return _router_parameter_counts(self.layers)
+
 
 class _RewiredGraphRouter(nn.Module):
-    r"""The reference graph with the source of every evolved edge redrawn at random.
+    r"""The reference graph with the sources of its evolved edges permuted at random within each layer.
 
-    An evolved unit keeps its layer, activation and number of incoming edges; each edge draws a new source
-    among the units of the previous layer. Units that only carry a value to the next layer keep their one
-    fixed weight and are not trained. The trainable parameters are thus as many as in the evolved graph:
-    its evolved edges plus one bias per evolved unit.
+    An evolved unit keeps its layer, activation and number of incoming edges; units that only carry a value to
+    the next layer keep their one fixed weight and are not trained. The sources are exchanged among the edges
+    into units that reach an output, so every source keeps its number of such consumers. The same units therefore
+    reach an output as in the evolved graph, and the control has as many trainable parameters, nominal and live.
+    Drawing every source independently would keep only the nominal count: units would lose their last consumer.
+    Edges into units that reach no output stay as they are. ``rewired_edge_frac`` is the share of the live evolved
+    edges that the reference does not have; it is small when a layer offers few exchanges.
     """
 
     def __init__(self, reference: LayerizedDAG, *, seed: int = 42, output_init_scale: float = 0.05) -> None:
@@ -941,6 +995,8 @@ class _RewiredGraphRouter(nn.Module):
         self.num_layers = len(self.layer_widths) - 1
         gen = torch.Generator(device="cpu").manual_seed(int(seed))
         layers = nn.ModuleList()
+        live = _live_units([m.detach().cpu().bool() for m in reference.support_masks])[1:]
+        n_live_edges, n_new_edges = 0, 0
         for idx in range(self.num_layers):
             support = reference.support_masks[idx].detach().cpu().bool()  # (w_out, w_in)
             evolved = reference.is_novel_mask[idx].detach().cpu().bool()  # (w_out,)
@@ -951,10 +1007,14 @@ class _RewiredGraphRouter(nn.Module):
             for row in range(w_out):
                 fan_in = int(support[row].sum().item())
                 if bool(evolved[row]):
-                    mask[row, torch.randperm(w_in, generator=gen)[:fan_in]] = 1.0
+                    mask[row, support[row]] = 1.0
                     std[row] = 1.0 / math.sqrt(max(1, fan_in))
                 else:
                     carrier[row, support[row]] = 1.0
+            rows = evolved & live[idx]
+            _swap_edge_sources(mask, rows, gen)
+            n_live_edges += int(mask[rows].sum().item())
+            n_new_edges += int(((mask > 0.5) & ~support)[rows].sum().item())
             layer = _MaskedLinear(w_in, w_out, mask, carrier_weight=carrier)
             scale = float(output_init_scale) if idx == self.num_layers - 1 else 1.0
             with torch.no_grad():
@@ -962,6 +1022,7 @@ class _RewiredGraphRouter(nn.Module):
             layers.append(layer)
             self.register_buffer(f"act_ids_{idx}", reference.layer_act_ids[idx].detach().cpu().long().clone())
         self.layers = layers
+        self.rewired_edge_frac = float(n_new_edges / max(1, n_live_edges))
 
     def _activate(self, idx: int, pre: torch.Tensor) -> torch.Tensor:
         ids = getattr(self, f"act_ids_{idx}")
@@ -979,12 +1040,16 @@ class _RewiredGraphRouter(nn.Module):
     def num_active_parameters(self) -> int:
         return sum(layer.num_active_weights + layer.num_active_biases for layer in self.layers)
 
+    def parameter_counts(self) -> dict[str, int]:
+        return _router_parameter_counts(self.layers)
+
 
 class RandomSparseMaskControl(SAESpanResidualGraft):
     """Random sparse control for the evolved graft, sharing its deadzone, projection, atoms and dormancy loss.
 
-    ``match="trainable"`` (default, needs ``reference_layerized``) redraws the sources of the evolved edges and
-    keeps everything else, so the control has as many trainable parameters as the evolved graph.
+    ``match="trainable"`` (default, needs ``reference_layerized``) permutes the sources of the evolved edges and
+    keeps everything else, so the control has as many trainable parameters as the evolved graph, and as many of
+    them reach an output (``parameter_counts``).
     ``match="edges"`` is the arm of the registered runs: a tanh network with as many nonzero entries per layer as
     the layered graph, in which the graph's identity carriers count as edges, so that it has about twice the
     trainable parameters of the graph it controls for (review of 2026-12-21, P3-E-10).
@@ -1043,10 +1108,29 @@ class RandomSparseMaskControl(SAESpanResidualGraft):
         self.layer_widths = list(widths)
         self.active_edges_per_layer = list(edges)
         self.match = match
+        self.reference_parameter_counts = (
+            None
+            if reference_layerized is None
+            else _parameter_counts(
+                [m.detach().cpu().bool() for m in reference_layerized.support_masks],
+                [m.detach().cpu().bool() for m in reference_layerized.is_novel_mask],
+            )
+        )
 
     def num_active_parameters(self) -> int:
+        """Nominal count: every trained edge and bias, also those of units without a path to an output."""
         assert isinstance(self.router, (_RandomSparseRouter, _RewiredGraphRouter))
         return self.router.num_active_parameters()
+
+    def parameter_counts(self) -> dict[str, Any]:
+        """Nominal and live trainable parameters of the control and, when known, of the evolved graph it controls for."""
+        assert isinstance(self.router, (_RandomSparseRouter, _RewiredGraphRouter))
+        out: dict[str, Any] = {"match": self.match, **self.router.parameter_counts()}
+        if self.reference_parameter_counts is not None:
+            out.update({f"evolved_{k}": v for k, v in self.reference_parameter_counts.items()})
+        if isinstance(self.router, _RewiredGraphRouter):
+            out["rewired_edge_frac"] = self.router.rewired_edge_frac
+        return out
 
 
 # ---------------------------------------------------------------------------

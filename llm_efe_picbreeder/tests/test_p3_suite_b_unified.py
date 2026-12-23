@@ -203,6 +203,32 @@ def test_shared_training_loop_runs_every_cell_on_both_pack_layouts(cell: P.Dorma
     assert math.isfinite(out["probe_ce_drop"]) and graft.cap.leaky_ste_eps == 0.0
 
 
+@pytest.mark.parametrize(("every", "steps_logged"), [(1, [0, 1, 2, 3]), (2, [0, 2, 3])])
+def test_training_loop_logs_curves_without_changing_the_run(every: int, steps_logged: list[int]) -> None:
+    cell = P.parse_dormancy_cell(P.HEADLINE_DORMANCY_CELL_DEFAULT)
+
+    def run(log: bool) -> tuple[dict[str, Any], torch.Tensor]:
+        graft = _toy_graft(scale=0.3)
+        w0 = graft.router.weight.detach().clone()
+        kl = lambda: float((graft.router.weight.detach() - w0).pow(2).sum())  # noqa: E731  (stands in for the KL against T0)
+        out = P.train_sae_span_graft(
+            graft, _Runner(), torch.optim.Adam(graft.parameters(), lr=0.05), _pack(_Cache(seed=2), g2_keys=True),
+            _pack(_Cache(seed=4), g2_keys=True), cell=cell, primary_skills=(0,), steps=3, batch_size=4, seed=0,
+            **({"curve_fn": kl, "curve_every": every} if log else {}),
+        )
+        return out, graft.router.weight.detach().clone()
+
+    (logged, w_logged), (plain, w_plain) = run(True), run(False)
+    assert torch.equal(w_logged, w_plain) and "forget_kl_curve" not in plain
+    assert logged["curve_steps"] == steps_logged and logged["ce_drop_curve"][0] == logged["forget_kl_curve"][0] == 0.0
+    assert logged["ce_drop_curve"][-1] == pytest.approx(logged["probe_ce_drop"]) and logged["probe_ce_drop"] == pytest.approx(plain["probe_ce_drop"])
+    assert all(b > a for a, b in zip(logged["forget_kl_curve"], logged["forget_kl_curve"][1:]))
+
+
+def test_only_the_compatible_adam_runs_need_curves() -> None:
+    assert [(r, o) for r in ("compatible", "incompatible") for o in ("adam", "sgd") if P.h4_needs_curve(r, o)] == [("compatible", "adam")]
+
+
 def test_shared_training_loop_skips_softcap_violations_and_counts_them() -> None:
     graft = _toy_graft(scale=0.01)
     opt = torch.optim.SGD(graft.parameters(), lr=0.01)
@@ -253,6 +279,14 @@ def test_lr_grid_restarts_every_candidate_from_the_same_point_and_keeps_the_best
     assert info["lr_used"] == pytest.approx(0.03) and [c["mult"] for c in info["lr_grid"]["candidates"]] == pytest.approx([1 / 3, 1.0, 3.0])
 
 
+def test_val_selection_score_ranks_zero_above_negative_and_only_a_missing_score_last() -> None:
+    scores = {1 / 3: 0.0, 1.0: -0.02, 3.0: None}  # an adapter that stays at the frozen base scores exactly 0.0
+    p = nn.Parameter(torch.zeros(1))
+    info = P.run_lr_grid([p], 1.0, lambda lr: ({}, P.val_selection_score({"best_val_score": scores[lr]})), mults=tuple(scores))
+    assert info["lr_grid"]["selected_mult"] == pytest.approx(1 / 3)
+    assert P.val_selection_score({}) == -math.inf
+
+
 def test_lr_grid_ties_prefer_the_base_rate() -> None:
     p = nn.Parameter(torch.zeros(1))
     info = P.run_lr_grid([p], 0.01, lambda lr: ({}, 1.0))
@@ -295,13 +329,23 @@ def _h4_cells(sp: float, du: float, dm: float, rs: float, du_sgd: float, sp_inc:
         k("compatible", "sgd", "dense_ufr_x"): du_sgd,
         k("incompatible", "adam", "sparse_dag_ufr"): sp_inc,
     }
-    cells = {key: {"untouched_forgetting_kl": v, "probe_ce_drop": 0.5} for key, v in vals.items()}
+    # every run ends at the same target CE drop, so the matched ratios equal the final ones
+    cells = {
+        key: {"untouched_forgetting_kl": v, "probe_ce_drop": 0.5, "ce_drop_curve": [0.0, 0.25, 0.5], "forget_kl_curve": [0.0, v / 4, v]}
+        for key, v in vals.items()
+    }
     cells[k("compatible", "adam", "dense_ufr_x")]["step1_awakening"] = {"row_j_off_awaken_frac": aw, "all_rows_off_awaken_frac": aw}
     return cells
 
 
 def _h4_seeds(**kw: float) -> list[dict[str, Any]]:
     return [P.h4_seed_inputs(_h4_cells(**kw), port_max_diff=1e-7) for _ in range(5)]
+
+
+def _set_end(seed: dict[str, Any], key: str, *, drop: float, kl: float) -> None:
+    """Let one run end at this target CE drop and forgetting KL, with a curve that leads there."""
+    seed["ce_drop"][key], seed["fkl"][key] = drop, kl
+    seed["curves"][key] = {"ce_drop": [0.0, drop / 2, drop], "forget_kl": [0.0, kl / 4, kl]}
 
 
 GO_KW = dict(sp=0.001, du=0.01, dm=0.008, rs=0.003, du_sgd=0.002, sp_inc=0.005, aw=0.95)
@@ -327,15 +371,84 @@ def test_h4_counts_per_seed_not_ratio_of_means() -> None:
     head = P.B1_DORMANCY_CELL_NAMES[0]
     seeds = _h4_seeds(**GO_KW)
     for s in seeds[:2]:  # two seeds at 1x: the mean ratio is still > 5x but only 3/5 seeds pass
-        s["fkl"][P.b1_cell_key("compatible", "adam", "dense_ufr_x")] = 0.001
+        _set_end(s, P.b1_cell_key("compatible", "adam", "dense_ufr_x"), drop=0.5, kl=0.001)
     for s in seeds[2:]:
-        s["fkl"][P.b1_cell_key("compatible", "adam", "dense_ufr_x")] = 0.05
+        _set_end(s, P.b1_cell_key("compatible", "adam", "dense_ufr_x"), drop=0.5, kl=0.05)
     out = P.score_p3_h4({head: seeds}, headline_cell=head)
     assert out["cells"][head]["counts"]["ratio_vs_dense_ufr_ge_5"] == 3
     assert out["verdict"] == P.VERDICT_NOGO  # 3/5 seeds at >= 2x: kill
     tests = out["cells"][head]["paired_log_ratio_tests"]["dense_ufr_over_sparse_adam"]
     assert tests["n"] == 5 and tests["a_wins"] == 3
-    assert out["cells"][head]["matched_ce_drop"]["dense_ufr_over_sparse_adam"]["possible"] is False
+    matched = out["cells"][head]["matched_ce_drop"]["dense_ufr_over_sparse_adam"]["ratio_at_matched_ce_drop_per_seed"]
+    assert matched == pytest.approx([1.0, 1.0, 50.0, 50.0, 50.0])
+
+
+@pytest.mark.parametrize("sparse_drops", ([0.0] * 5, [-0.01] * 5, [0.5, 0.5, 0.5, 0.0, -0.01]))
+def test_h4_gives_no_verdict_when_the_sparse_graft_learned_nothing(sparse_drops: list[float]) -> None:
+    """An edit that does not move its target forgets little; before protocol v2 these seeds scored GO."""
+    head, key = P.B1_DORMANCY_CELL_NAMES[0], P.b1_cell_key("compatible", "adam", "sparse_dag_ufr")
+    seeds = _h4_seeds(**GO_KW)
+    for s, d in zip(seeds, sparse_drops):
+        s["ce_drop"][key] = d
+    out = P.score_p3_h4({head: seeds}, headline_cell=head)
+    cell = out["cells"][head]
+    assert cell["counts"]["ratio_vs_dense_ufr_ge_5"] == 5  # the ends of training alone look like a clear win
+    assert out["verdict"] == P.VERDICT_NOT_MATCHED and out["verdict_refused"] and "no positive target CE drop" in out["reason"]
+    n_flat = sum(d <= 0.0 for d in sparse_drops)
+    assert cell["unmatched_seeds"] == {a: n_flat for a in P.H4_MATCHED_ARCHS}
+    assert cell["checks"]["sparse_5x_below_dense_ufr_adam"] is None and not cell["all_go"]
+
+
+def test_h4_one_seed_without_a_positive_drop_leaves_the_four_of_five_bar_reachable() -> None:
+    head, key = P.B1_DORMANCY_CELL_NAMES[0], P.b1_cell_key("compatible", "adam", "sparse_dag_ufr")
+    seeds = _h4_seeds(**GO_KW)
+    seeds[0]["ce_drop"][key] = -0.01
+    assert P.score_p3_h4({head: seeds}, headline_cell=head)["verdict"] == P.VERDICT_GO
+    for s in seeds:  # the four matched seeds all miss 2x: the unmatched one cannot rescue the bar
+        s["fkl"][P.b1_cell_key("compatible", "adam", "dense_ufr_x")] = 0.001
+    assert P.score_p3_h4({head: seeds}, headline_cell=head)["kills"]["sparse_fails_2x_vs_dense_ufr_adam"] is True
+
+
+def test_h4_without_curves_is_a_no_go_when_a_kill_rule_that_needs_no_matching_fires() -> None:
+    head = P.B1_DORMANCY_CELL_NAMES[0]
+    seeds = _h4_seeds(**{**GO_KW, "sp_inc": 0.001})
+    for s in seeds:
+        s["curves"] = {}
+    out = P.score_p3_h4({head: seeds}, headline_cell=head)
+    assert out["verdict"] == P.VERDICT_NOGO and out["kills"]["sparse_stays_low_on_incompat"] is True
+    assert out["not_matched"] == list(P.H4_MATCHED_KILLS)
+    lines = P.protocol_report_lines({**out, "random_sparse_control": []}, {"verdict": "GO"}, None)
+    assert any("not matched" in ln for ln in lines) and any("(5 unmatched)" in ln for ln in lines)
+
+
+def test_h4_reads_the_comparator_at_the_sparse_grafts_target_ce_drop() -> None:
+    r"""The dense twin follows $\mathrm{KL} = 0.04 d^2$ in the CE drop $d$ and trains ten times further than the sparse graft."""
+    head = P.B1_DORMANCY_CELL_NAMES[0]
+    seeds = _h4_seeds(**GO_KW)
+    sp, du = (P.b1_cell_key("compatible", "adam", a) for a in ("sparse_dag_ufr", "dense_ufr_x"))
+    drops = [0.0, 0.07, 0.2, 0.35, 0.5]
+    for s in seeds:
+        s["ce_drop"][sp], s["fkl"][sp] = 0.05, 0.0001
+        s["curves"][sp] = {"ce_drop": [0.0, 0.05], "forget_kl": [0.0, 0.0001]}
+        s["ce_drop"][du], s["fkl"][du] = 0.5, 0.01
+        s["curves"][du] = {"ce_drop": drops, "forget_kl": [0.04 * d * d for d in drops]}
+    cell = P.score_p3_h4({head: seeds}, headline_cell=head)["cells"][head]
+    assert cell["per_seed"]["ratio_dense_ufr_over_sparse_adam"] == pytest.approx([100.0] * 5)  # at the end of training
+    m = cell["matched_ce_drop"]["dense_ufr_over_sparse_adam"]
+    assert m["matched_ce_drop_per_seed"] == pytest.approx([0.05] * 5)
+    assert m["ratio_at_matched_ce_drop_per_seed"] == pytest.approx([1.0] * 5)  # same forgetting for the same edit
+    assert cell["kills"]["sparse_fails_2x_vs_dense_ufr_adam"] is True
+
+
+def test_h4_matches_at_the_comparators_drop_when_it_learned_less() -> None:
+    head = P.B1_DORMANCY_CELL_NAMES[0]
+    seeds = _h4_seeds(**GO_KW)
+    sp, dm = (P.b1_cell_key("compatible", "adam", a) for a in ("sparse_dag_ufr", "dense_mlp_1216"))
+    for s in seeds:
+        _set_end(s, dm, drop=0.25, kl=0.008)
+    m = P.score_h4_cell(seeds)["matched_ce_drop"]["dense_mlp_1216_over_sparse_adam"]
+    assert m["matched_ce_drop_per_seed"] == [0.25] * 5
+    assert m["ratio_at_matched_ce_drop_per_seed"] == pytest.approx([0.008 / (0.001 / 4)] * 5)  # sparse curve at 0.25
 
 
 # ---------------------------------------------------------------------------
@@ -450,3 +563,21 @@ def test_h4_from_payloads_and_report_lines() -> None:
     assert old["verdict_refused"]
     lines = P.protocol_report_lines(h4, {"verdict": "GO"}, {"row_triggers": 2, "reasons": {"outlier_kl": 2}})
     assert any(P.HEADLINE_DORMANCY_CELL_DEFAULT in ln for ln in lines) and any("row_triggers=2" in ln for ln in lines)
+
+
+def test_h4_reads_two_equal_runs_as_equal_whichever_ends_with_the_larger_drop() -> None:
+    drops = [0.02 * min(1.0, i / 5) for i in range(1, 61)]  # the target gain stops after five steps, forgetting goes on
+    kls = [1e-3 * i / 60 for i in range(1, 61)]
+    for shift in (-1e-9, 0.0, 1e-9):
+        seed = {"ce_drop": {"a": drops[-1] + shift, "b": drops[-1]}, "fkl": {"a": kls[-1], "b": kls[-1]},
+                "curves": {k: {"ce_drop": drops, "forget_kl": kls} for k in ("a", "b")}}
+        assert P._matched_ce([seed], "a", "b")["ratio_at_matched_ce_drop_per_seed"] == pytest.approx([1.0], rel=1e-3)
+
+
+def test_stored_seed_files_are_not_replaced_without_the_flag(tmp_path: Path) -> None:
+    held, absent = tmp_path / "seed_42.json", tmp_path / "seed_137.json"
+    held.write_text("{}", encoding="utf-8")
+    P.refuse_to_replace([absent], overwrite=False)
+    P.refuse_to_replace([held], overwrite=True)
+    with pytest.raises(SystemExit, match="seed_42.json"):
+        P.refuse_to_replace([held, absent], overwrite=False)
