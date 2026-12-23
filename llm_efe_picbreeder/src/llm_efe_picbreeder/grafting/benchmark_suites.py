@@ -784,7 +784,11 @@ def _load_wikitext_disjoint_pools(
     seed: int = 42,
     use_wikitext: bool = True,
 ) -> tuple[list[str], list[str], str]:
-    """Load strictly disjoint WikiText-2 ``train`` vs ``validation+test`` clean prose pools."""
+    """Load strictly disjoint WikiText-2 ``train`` vs ``validation+test`` clean prose pools.
+
+    Raises ``RuntimeError`` when WikiText-2 cannot be read or has too few usable passages. ``use_wikitext=False``
+    asks for deterministic synthetic passages instead, which need no dataset.
+    """
     if use_wikitext:
         try:
             from datasets import load_dataset
@@ -815,17 +819,21 @@ def _load_wikitext_disjoint_pools(
             seen_all: set[str] = set()
             tr_pool = _extract_split("train", seen_all)
             va_pool = _extract_split("validation", seen_all) + _extract_split("test", seen_all)
-            if len(tr_pool) >= n_train_needed and len(va_pool) >= n_valtest_needed:
-                rng = random.Random(int(seed))
-                return (
-                    rng.sample(tr_pool, n_train_needed),
-                    rng.sample(va_pool, n_valtest_needed),
-                    "Salesforce/wikitext:wikitext-2-raw-v1 (strict train vs val+test)",
-                )
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError("WikiText-2 could not be loaded; pass use_wikitext=False to use synthetic passages instead") from exc
+        if len(tr_pool) < n_train_needed or len(va_pool) < n_valtest_needed:
+            raise RuntimeError(
+                f"WikiText-2 has {len(tr_pool)} train and {len(va_pool)} validation and test passages of the required form, "
+                f"but {n_train_needed} and {n_valtest_needed} are needed"
+            )
+        rng = random.Random(int(seed))
+        return (
+            rng.sample(tr_pool, n_train_needed),
+            rng.sample(va_pool, n_valtest_needed),
+            "Salesforce/wikitext:wikitext-2-raw-v1 (strict train vs val+test)",
+        )
 
-    # Deterministic offline fallback (strictly disjoint train vs val+test vocabularies!)
+    # Deterministic synthetic passages, used only on request (strictly disjoint train vs val+test vocabularies!)
     rng = random.Random(int(seed) + 404)
     tr_topics = ["railroad timetable", "harbor lighthouse", "botanical garden", "choral festival", "stone bridge", "public theater", "clock tower", "regional museum"]
     va_topics = ["coastal ferry", "mountain railway", "village windmill", "symphony hall", "historic bakery", "wooden schooner", "public observatory", "stone aqueduct"]

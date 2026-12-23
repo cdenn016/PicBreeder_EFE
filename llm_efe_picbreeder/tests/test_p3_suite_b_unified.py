@@ -210,18 +210,23 @@ def test_training_loop_logs_curves_without_changing_the_run(every: int, steps_lo
     def run(log: bool) -> tuple[dict[str, Any], torch.Tensor]:
         graft = _toy_graft(scale=0.3)
         w0 = graft.router.weight.detach().clone()
-        kl = lambda: float((graft.router.weight.detach() - w0).pow(2).sum())  # noqa: E731  (stands in for the KL against T0)
+
+        def point() -> tuple[float, float]:
+            """Stand-ins for the KL against T0 and the NLL of the held-out target prompts."""
+            moved = float((graft.router.weight.detach() - w0).pow(2).sum())
+            return moved, 2.0 - moved
+
         out = P.train_sae_span_graft(
             graft, _Runner(), torch.optim.Adam(graft.parameters(), lr=0.05), _pack(_Cache(seed=2), g2_keys=True),
             _pack(_Cache(seed=4), g2_keys=True), cell=cell, primary_skills=(0,), steps=3, batch_size=4, seed=0,
-            **({"curve_fn": kl, "curve_every": every} if log else {}),
+            **({"curve_fn": point, "curve_every": every} if log else {}),
         )
         return out, graft.router.weight.detach().clone()
 
     (logged, w_logged), (plain, w_plain) = run(True), run(False)
     assert torch.equal(w_logged, w_plain) and "forget_kl_curve" not in plain
     assert logged["curve_steps"] == steps_logged and logged["ce_drop_curve"][0] == logged["forget_kl_curve"][0] == 0.0
-    assert logged["ce_drop_curve"][-1] == pytest.approx(logged["probe_ce_drop"]) and logged["probe_ce_drop"] == pytest.approx(plain["probe_ce_drop"])
+    assert logged["ce_drop_curve"] == pytest.approx(logged["forget_kl_curve"]) and logged["probe_ce_drop"] == plain["probe_ce_drop"]
     assert all(b > a for a, b in zip(logged["forget_kl_curve"], logged["forget_kl_curve"][1:]))
 
 
@@ -389,7 +394,7 @@ def test_h4_gives_no_verdict_when_the_sparse_graft_learned_nothing(sparse_drops:
     head, key = P.B1_DORMANCY_CELL_NAMES[0], P.b1_cell_key("compatible", "adam", "sparse_dag_ufr")
     seeds = _h4_seeds(**GO_KW)
     for s, d in zip(seeds, sparse_drops):
-        s["ce_drop"][key] = d
+        _set_end(s, key, drop=d, kl=0.001)
     out = P.score_p3_h4({head: seeds}, headline_cell=head)
     cell = out["cells"][head]
     assert cell["counts"]["ratio_vs_dense_ufr_ge_5"] == 5  # the ends of training alone look like a clear win
@@ -402,10 +407,10 @@ def test_h4_gives_no_verdict_when_the_sparse_graft_learned_nothing(sparse_drops:
 def test_h4_one_seed_without_a_positive_drop_leaves_the_four_of_five_bar_reachable() -> None:
     head, key = P.B1_DORMANCY_CELL_NAMES[0], P.b1_cell_key("compatible", "adam", "sparse_dag_ufr")
     seeds = _h4_seeds(**GO_KW)
-    seeds[0]["ce_drop"][key] = -0.01
+    _set_end(seeds[0], key, drop=-0.01, kl=0.001)
     assert P.score_p3_h4({head: seeds}, headline_cell=head)["verdict"] == P.VERDICT_GO
     for s in seeds:  # the four matched seeds all miss 2x: the unmatched one cannot rescue the bar
-        s["fkl"][P.b1_cell_key("compatible", "adam", "dense_ufr_x")] = 0.001
+        _set_end(s, P.b1_cell_key("compatible", "adam", "dense_ufr_x"), drop=0.5, kl=0.001)
     assert P.score_p3_h4({head: seeds}, headline_cell=head)["kills"]["sparse_fails_2x_vs_dense_ufr_adam"] is True
 
 

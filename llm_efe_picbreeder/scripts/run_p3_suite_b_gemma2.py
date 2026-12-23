@@ -444,10 +444,14 @@ def compute_run_fingerprint(
             comps["stage2_pareto_baselines"] = list(args.pareto_baseline_arms)
     if kind == "b2" and getattr(args, "b2_arms", None):
         comps["b2_arms_rerun"] = list(args.b2_arms)
+    if kind == "b2" and getattr(args, "static_applied_vector", False):  # absent at the registered setting, as in the stored files
+        comps["static_applied_vector"] = True
     blob = json.dumps(comps, sort_keys=True, default=str)
     return {"sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest(), "components": json.loads(blob)}
 
 
+# A task gate of the CAST bank opens above at most this quantile of its scores on off-topic tokens (Gemma-3: 0.95).
+CAST_GATE_OFF_QUANTILE = 0.92
 # Settings that kept arms of a stored B2 run must share with the rerun (see ``suite_b2.keep_arms_from``).
 B2_KEEP_SAME_KEYS: tuple[str, ...] = (
     "wave1_ckpt_sha256", "b2_steps", "batch_size", "off_batch_size", "lr_adam", "lr_sgd", "lr_loreft", "lambda_dorm",
@@ -1333,6 +1337,7 @@ def eval_pair_pack_guarded(
         )
         res: dict[str, Any] = {
             "mean_logprob_lift": float(cm_m["mean_logprob_lift"]),
+            "graft_nll": float(cm_m["graft_nll"]),
             "top1_acc": float(cm_m["top1_acc"]),
             "top5_acc": float(cm_m["top5_acc"]),
             "ppl_ratio": float(cm_m["ppl_ratio"]),
@@ -1406,11 +1411,16 @@ def eval_off_wikitext_guarded(
     is_bounded_span: bool = True,
     is_tail_weight_adapter: bool = False,
     static_num_active: int | None = None,
+    static_skill_override: int | None = None,
     chunk_size: int = 32,
     label: str = "eval_wiki",
     force_consensus: bool = False,
 ) -> dict[str, float]:
-    """Evaluate held-out WikiText-2 collateral KL & PPL ratio with outer consensus retry guard."""
+    """Evaluate held-out WikiText-2 collateral KL & PPL ratio with outer consensus retry guard.
+
+    A static steering bank is scored with its vector ``static_skill_override``, or without one as the mean over its
+    first ``static_num_active`` vectors (all by default).
+    """
     cache: CachedPrefixBatch = off_pack["cache"]
     assert cache.base_logits is not None and cache.valid_last_k_indices is not None and cache.valid_last_k_mask is not None
     u_coords: torch.Tensor = off_pack["u_coords"]
@@ -1507,13 +1517,14 @@ def eval_off_wikitext_guarded(
 
     if isinstance(model_obj, StaticSteeringBaseline):
         n_sk = int(static_num_active) if static_num_active is not None else int(model_obj.num_skills)
+        scored = range(n_sk) if static_skill_override is None else (int(static_skill_override),)
         # Cache each static direction's WikiText-2 eval once on the model object (identical math, 8x faster!)
         dir_cache: dict[int, dict[str, float]] = getattr(model_obj, "_wiki_dir_cache", {})
-        for sk in range(n_sk):
+        for sk in scored:
             if sk not in dir_cache:
                 dir_cache[sk] = _run_once(static_ov=sk, use_consensus=force_consensus)
         setattr(model_obj, "_wiki_dir_cache", dir_cache)
-        sub_res = [dir_cache[sk] for sk in range(n_sk)]
+        sub_res = [dir_cache[sk] for sk in scored]
         return {
             k: float(sum(r[k] for r in sub_res) / len(sub_res))
             for k in ("wikitext_kl", "wikitext_ppl_ratio", "wikitext_abs_dppl_pct", "wikitext_exact_zero_frac")
@@ -1751,7 +1762,7 @@ def train_sae_span_task(
     track_awakening_channel: int | None = None,
     grad_clip_norm: float | None = 2.0,
     stage2_stopper: ValidationEarlyStopper | None = None,
-    curve_fn: Callable[[], float] | None = None,
+    curve_fn: Callable[[], tuple[float, float]] | None = None,
     curve_every: int = P3B.B1_CURVE_EVERY_DEFAULT,
 ) -> dict[str, Any]:
     """Live frozen-tail CE + L_dorm training through the shared loop ``P3B.train_sae_span_graft``.
@@ -2310,7 +2321,8 @@ def run_suite_b1_for_seed(
     (keys ``B1_EVAL_PACK_KEYS``), which default to ``runner`` and ``packs``.
 
     ``curve_every``: the runs P3-H4 matches at equal target CE drop (compatible edit, Adam) log the untouched
-    forgetting KL and the probe CE drop every that many updates; 0 logs none.
+    forgetting KL and the CE drop on the held-out target prompts, both through ``eval_runner``, every that many
+    updates; 0 logs none.
     """
     t_b1 = time.perf_counter()
     ev_runner = runner if eval_runner is None else eval_runner
@@ -2376,13 +2388,14 @@ def run_suite_b1_for_seed(
     coupled_mask = torch.tensor([s in (1, 2, 3) for s in unt_sk_ids], dtype=torch.bool)
     uncoupled_mask = torch.tensor([s in (4, 5, 6, 7) for s in unt_sk_ids], dtype=torch.bool)
 
-    def _untouched_kl_now(mod_now: nn.Module, arch_now: str) -> float:
-        """Untouched-skill forgetting KL of a graft in training, through the evaluation path of the reported value."""
+    def _curve_point(mod_now: nn.Module, arch_now: str, target_pack: dict[str, Any]) -> tuple[float, float]:
+        """Untouched-skill forgetting KL and held-out target NLL of a graft in training, evaluated as the reported values."""
         ev = eval_pair_pack_guarded(
             ev_runner, untouched_pack, mod_now, guard, is_bounded_span=True, ref_prev_logits=t0_cache[arch_now]["unt_logits"],
             chunk_size=56, label=f"b1_curve_{arch_now}_unt",
         )
-        return float(ev["forgetting_kl"])
+        target = eval_pair_pack_guarded(ev_runner, target_pack, mod_now, guard, is_bounded_span=True, label=f"b1_curve_{arch_now}_tgt")
+        return float(ev["forgetting_kl"]), float(target["graft_nll"])
 
     cell_out: dict[str, dict[str, Any]] = {}
     for cell_name in dormancy_cells:
@@ -2415,7 +2428,7 @@ def run_suite_b1_for_seed(
                         seed=seed + (101 if reg == "compatible" else 202),
                         track_awakening_channel=(0 if arch == "dense_ufr_x" else None),
                         grad_clip_norm=2.0,
-                        curve_fn=((lambda _m=mod, _a=arch: _untouched_kl_now(_m, _a)) if log_curve else None),
+                        curve_fn=((lambda _m=mod, _a=arch, _t=rpack["test"]: _curve_point(_m, _a, _t)) if log_curve else None),
                         curve_every=max(1, int(curve_every)),
                     )
                     guard.record_skipped_steps(int(tr_info["skipped_steps"]), tr_info["skipped_reasons"])
@@ -2634,7 +2647,7 @@ def _extend_cast_with_task(
         z_pos = w_hook.transform(tc.hidden_at_hook[tc.content_mask], dtype=torch.float32)
         z_off = w_hook.transform(oc.hidden_at_hook[oc.content_mask], dtype=torch.float32)
         c_vec = F.normalize(z_pos.mean(dim=0) - z_off.mean(dim=0), p=2, dim=0, eps=1e-12)
-        q_off = float(torch.quantile(z_off @ c_vec, 0.92).item())
+        q_off = float(torch.quantile(z_off @ c_vec, CAST_GATE_OFF_QUANTILE).item())
         med_pos = float(torch.median(z_pos @ c_vec).item())
         tau = min(q_off, 0.5 * (float((z_off @ c_vec).mean().item()) + med_pos)) if q_off >= med_pos else q_off
 
@@ -2719,6 +2732,7 @@ def run_suite_b2_for_seed(
     t0_lora_selection: str = P3B.T0_SELECT_VAL,
     lr_lora_t0: float | None = None,
     lora_t0_cache: dict[str, Any] | None = None,
+    static_applied_vector: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Run all 14 (or selected) Suite B2 continual arms across T_0 -> T_1..T_6 + Step-T_6 48-tok generations.
 
@@ -2731,6 +2745,10 @@ def run_suite_b2_for_seed(
     ``t0_lora_steps`` steps (registered). ``lr_lora_t0`` is its base learning rate (default ``lr_lora``).
     ``lora_t0_cache``: filled with that start on the first call and reused on later ones, so the sweep points of a
     seed share the main run's T0.
+
+    ``static_applied_vector``: after T0 ``static_caa`` steers with the vector of the latest task, and with this flag
+    WikiText and Integrity-32 are scored with that vector too; without it WikiText is the mean over all vectors of the
+    bank and Integrity-32 belongs to the vector of the first skill (registered).
     """
     t_b2 = time.perf_counter()
     b2_cell = P3B.require_headline_cell(dormancy_cell, purpose="Suite B2")  # decision 10: B2 runs the headline cell only
@@ -3131,6 +3149,9 @@ def run_suite_b2_for_seed(
                         row_lift.append(float(ev_i["mean_logprob_lift"]))
                         row_kl.append(float(ev_i.get("forgetting_kl", 0.0)))
 
+                    static_side: int | None = None
+                    if static_applied_vector and t_step > 0 and isinstance(model_obj, StaticSteeringBaseline):
+                        static_side = int(model_obj.directions.shape[0]) - 1  # the vector of the latest task
                     ev_wiki = eval_off_wikitext_guarded(
                         runner,
                         packs["off_wiki"],
@@ -3139,6 +3160,7 @@ def run_suite_b2_for_seed(
                         is_bounded_span=is_bounded_span,
                         is_tail_weight_adapter=is_tail_lora,
                         static_num_active=(8 + t_step if arm_name == "static_caa" else None),
+                        static_skill_override=static_side,
                         chunk_size=32,
                         label=f"b2_{arm_name}_s{t_step}_wiki",
                     )
@@ -3149,7 +3171,7 @@ def run_suite_b2_for_seed(
                         guard,
                         is_bounded_span=is_bounded_span,
                         is_tail_weight_adapter=is_tail_lora,
-                        static_skill_override=(0 if arm_name == "static_caa" else None),
+                        static_skill_override=((static_side or 0) if arm_name == "static_caa" else None),
                         label=f"b2_{arm_name}_s{t_step}_int32",
                     )
 
@@ -3304,6 +3326,9 @@ def run_suite_b2_for_seed(
         base_floor_top1_t16 = float(
             sum(float(packs[f"t{i}_test"]["base_metrics"]["base_top1_acc"]) for i in range(1, 7)) / 6.0
         )
+        val_infos = [sl.get("val_early_stop") or {} for sl in step_logs[1:]]
+        if is_tail_lora:
+            val_infos.append(lora_t0["info"].get("val_early_stop") or {})
         summary_s = {
             "arm_name": arm_name,
             "active_params": int(active_params),
@@ -3387,6 +3412,9 @@ def run_suite_b2_for_seed(
                 "sae_span_orth_leak": str(s6["orth_leak_status"]),
                 "intruder_dim": str(s6["intruder_status"]),
                 "val_early_stop_used": bool(use_val_early_stop and (is_loreft or is_tail_lora)),
+                **({"static_side_effects": "applied_vector"} if arm_name == "static_caa" and static_applied_vector else {}),
+                # output head of the validation scores this arm was selected on
+                **({"val_head": "float32" if guard.eval_fp32_lm_head else "bfloat16"} if any(v.get("enabled") for v in val_infos) else {}),
             },
             "steps": step_logs,
             "matrices": {
@@ -3420,12 +3448,15 @@ def run_suite_b2_for_seed(
 
 @torch.no_grad()
 def _score_causal_nll_per_text(
-    model: nn.Module, tokenizer: Any, texts: Sequence[str], *, max_length: int = 96
+    model: nn.Module, tokenizer: Any, texts: Sequence[str], *, max_length: int = 96, prepend_bos: bool = False
 ) -> torch.Tensor:
+    """Mean next-token NLL per text on at most ``max_length`` tokens; ``prepend_bos`` puts the start token first, so that
+    the first token of the text is scored as well."""
     pad_id = int(tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id)
+    start = [int(tokenizer.bos_token_id)] if prepend_bos and tokenizer.bos_token_id is not None else []
     seqs = []
     for t in texts:
-        ids = [int(x) for x in tokenizer.encode(str(t), add_special_tokens=False)][:max_length]
+        ids = start + [int(x) for x in tokenizer.encode(str(t), add_special_tokens=False)][: max_length - len(start)]
         if len(ids) < 2:
             ids = ids + [pad_id] * (2 - len(ids))
         seqs.append(ids)
@@ -3452,8 +3483,13 @@ def run_b2_t6_cross_family_audit(
     suite_a: SuiteADataset,
     *,
     num_threads: int = 6,
+    ppl_bos: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Audit Step-T_6 48-token generations blindly on unseen Pythia-160M & GPT-2."""
+    """Audit Step-T_6 48-token generations blindly on unseen Pythia-160M & GPT-2.
+
+    Every arm is scored here from its stored generations, also an arm taken over from another run. ``ppl_bos`` places a
+    start token before each text for the perplexities, as the Gemma-3 script does (default: none, registered).
+    """
     t0 = time.perf_counter()
     auditor_specs = [
         ("pythia_160m", "EleutherAI/pythia-160m", 8),
@@ -3526,7 +3562,7 @@ def run_b2_t6_cross_family_audit(
         auditor.fit_probes(concept_refs, null_refs)
 
         def _nll_fn(texts: Sequence[str]) -> torch.Tensor:
-            return _score_causal_nll_per_text(ext_model, tok, texts, max_length=96)
+            return _score_causal_nll_per_text(ext_model, tok, texts, max_length=96, prepend_bos=ppl_bos)
 
         base_rec0 = gen_records_by_seed[seeds[0]]["base"]
         base_on_full = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(on_prompts, base_rec0["on_completions"])]
@@ -3617,6 +3653,7 @@ def run_b2_t6_cross_family_audit(
     return (
         {
             "wall_time_s": float(time.perf_counter() - t0),
+            "ppl_start_token": bool(ppl_bos),
             "per_seed": {str(s): per_seed_audit[s] for s in seeds},
             "aggregate": agg_gen,
             "sample_generations_seed0": {
@@ -4141,6 +4178,7 @@ def aggregate_5seed_suite_b(
             "measurement_status": {
                 arm: seed_runs[0]["suite_b2"]["arms"][arm].get("measurement_status", {}) for arm in _present_b2_arms(seed_runs)
             },
+            "val_heads": {arm: P3B.b2_val_heads(seed_runs, arm, step_key="val_early_stop_mean_chosen_step") for arm in _present_b2_arms(seed_runs)},
             "stage2": stage2_b2,
         },
         "verdicts": verdicts,
@@ -4543,6 +4581,20 @@ def _run_constants_text(meta: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def _b2_scoring_note(static_applied_vector: bool, val_heads: dict[str, list[str]]) -> str:
+    """How the Suite B2 rows were scored: gate threshold, side effects of static steering and, per arm, validation data."""
+    static_txt = (
+        "with the one vector that is applied"
+        if static_applied_vector
+        else "not with the vector that is applied: `WikiText-2` is the mean over all vectors of the bank, Integrity-32 belongs to the vector of the first skill"
+    )
+    return (
+        f"`conditional_cast`: a task's gate opens above at most the `{CAST_GATE_OFF_QUANTILE:.0%}` quantile of its scores on off-topic tokens. "
+        f"`static_caa`: after `T_0` the side effects are scored {static_txt}. "
+        + P3B.val_head_sentence(val_heads)
+    ).rstrip()
+
+
 def write_markdown_report(
     report_path: Path,
     agg: dict[str, Any],
@@ -4748,7 +4800,11 @@ def write_markdown_report(
 
     lines += [
         "",
+        _b2_scoring_note(bool(meta.get("static_applied_vector")), agg["suite_b2"].get("val_heads", {})),
+        "",
         "## 4. Step-$T_6$ Unseen 48-Token Cross-Family Generation Audit (`Pythia-160M` & `GPT-2`)",
+        "",
+        f"`ME-PPL` is the perplexity of prompt and completion {'with a' if gen_audit.get('ppl_start_token') else 'without a'} start token before the text, computed for every arm from its stored generations.",
         "",
         "| Step-`T_6` Arm | Pythia `ME-PPL` | Pythia `Z-Lift` | GPT-2 `ME-PPL` | GPT-2 `Z-Lift` | `rep3` | Collapse Rate | Off-Topic Exact Match | Off-Topic Cosine |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -4976,6 +5032,10 @@ def parse_args() -> argparse.Namespace:
         args.eval_fp32_lm_head = bool(sb2.get("eval_fp32_lm_head", True))
     P3B.resolve_protocol_args(args, cfg, leaky_ste_eps=float(args.eps_ste_coldstart), fp32_head=bool(args.eval_fp32_lm_head))
     args.b2_steps = int(args.b2_steps_per_task)
+    args.static_applied_vector = bool(sb2.get("static_applied_vector", False))
+    args.external_ppl_bos = bool(sb2.get("external_ppl_bos", False))
+    if args.static_applied_vector and args.b2_arms and "static_caa" not in args.b2_arms:
+        raise ValueError("suite_b2.static_applied_vector changes the scores of static_caa only; add static_caa to suite_b2.arms, a stored arm keeps its scores")
     if args.t0_lora_steps is None:
         args.t0_lora_steps = int(sb2.get("t0_warmstart_steps", 120))
     if args.batch_size is None:
@@ -5063,6 +5123,7 @@ def _b2_extra_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "lr_grid_mults": tuple(args.b2_lr_grid_mults),
         "lr_grid_arms": tuple(args.b2_lr_grid_arms),
         "t0_lora_selection": str(args.t0_lora_selection),
+        "static_applied_vector": bool(args.static_applied_vector),
     }
 
 
@@ -5684,7 +5745,7 @@ def main() -> None:
     # 4. Run unseen Step-T_6 cross-family audit (Pythia-160M & GPT-2)
     print("\n[Cross-Family Audit] Scoring Step-T_6 48-token generations on unseen Pythia-160M & GPT-2...", flush=True)
     gen_audit, blind_payload = run_b2_t6_cross_family_audit(
-        gen_records_by_seed, gen_spec, suite_a, num_threads=int(args.num_threads)
+        gen_records_by_seed, gen_spec, suite_a, num_threads=int(args.num_threads), ppl_bos=bool(args.external_ppl_bos)
     )
     blind_path = OUT_DIR / "blind_gen_audit.json"
     atomic_write_json(blind_path, blind_payload)
@@ -5735,6 +5796,10 @@ def main() -> None:
         "lora_alpha": float(args.lora_alpha),
         "use_val_early_stop_baselines": bool(args.use_val_early_stop),
         "eval_fp32_lm_head": bool(args.eval_fp32_lm_head),
+        "static_applied_vector": all(  # read from the seed files: how this arm was scored when it ran
+            ((r["suite_b2"]["arms"].get("static_caa") or {}).get("measurement_status") or {}).get("static_side_effects") == "applied_vector"
+            for r in seed_runs
+        ),
         "guard_thresholds_single_set": dict(GUARD_THRESHOLDS),
         "protocol_b": dict(args.protocol_b),
         "script_version": SCRIPT_VERSION,

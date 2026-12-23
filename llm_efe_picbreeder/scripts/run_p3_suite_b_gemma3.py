@@ -149,6 +149,8 @@ DEFAULT_SEEDS: tuple[int, ...] = (42, 137, 256, 512, 1024)
 SCRIPT_VERSION = "p3_suite_b_gemma3/2026-12-09-unified-v5"  # v4: audit fixes P3-2 (FP32-head base references), P3-15 (stratified T0 distill data); v5: Suite B1 evaluation in b1_eval_dtype, LoRA T0 start selected on val, live-parameter-matched random sparse control, B1 curves for the matched-CE-drop score
 # Splits behind the reported B1 metrics; cached through the evaluation model when B1 does not evaluate on the training runner.
 B1_EVAL_SPLIT_KEYS: tuple[str, ...] = ("b1_compat_test", "b1_incompat_test", "b1_untouched", "off_test_wiki")
+# A task gate of the CAST bank opens above at most this quantile of its scores on off-topic tokens (Gemma-2: 0.92).
+CAST_GATE_OFF_QUANTILE = 0.95
 # Settings that kept arms of a stored B2 run must share with the rerun (see ``suite_b2.keep_arms_from``).
 B2_KEEP_SAME_KEYS: tuple[str, ...] = (
     "suite_a_ckpt_fingerprint_sha256", "b2_steps_per_task", "lr_adam", "lr_sgd", "lr_loreft", "lambda_dorm",
@@ -955,7 +957,7 @@ class ContinualCASTBank(nn.Module):
         off_cache: CachedPrefixBatch,
         task_primary_skills: Sequence[int],
         *,
-        off_quantile: float = 0.95,
+        off_quantile: float = CAST_GATE_OFF_QUANTILE,
     ) -> None:
         """Fit a new cosine condition vector on task_cache vs off_cache steering its SAE atom blend."""
         z_pos = self.base_cast._encode_condition_space(task_cache.hidden_at_hook)[task_cache.content_mask]
@@ -1612,7 +1614,7 @@ def train_sae_span_steps(
     edited_channel: int = 0,
     lr_for_awaken: float | None = None,
     stopper: ValidationEarlyStopper | None = None,
-    curve_fn: Callable[[], float] | None = None,
+    curve_fn: Callable[[], tuple[float, float]] | None = None,
     curve_every: int = P3B.B1_CURVE_EVERY_DEFAULT,
 ) -> dict[str, Any]:
     """Live frozen-tail CE + L_dorm training through the shared loop ``P3B.train_sae_span_graft``.
@@ -1870,8 +1872,8 @@ def run_suite_b1_seed(
 
     Training uses ``runner`` and ``splits``. Every reported metric goes through ``safe_eval`` on ``eval_splits`` (keys
     ``B1_EVAL_SPLIT_KEYS``, default ``splits``); the two must be built on the same model. ``curve_every``: the runs
-    P3-H4 matches at equal target CE drop (compatible edit, Adam) log the untouched forgetting KL and the probe CE drop
-    every that many updates; 0 logs none.
+    P3-H4 matches at equal target CE drop (compatible edit, Adam) log the untouched forgetting KL and the CE drop on
+    the held-out target prompts, both through ``safe_eval``, every that many updates; 0 logs none.
     """
     t0 = time.perf_counter()
     ev_splits = splits if eval_splits is None else eval_splits
@@ -2001,15 +2003,16 @@ def run_suite_b1_seed(
             ),
         }
 
-    def _untouched_kl_now(mod_now: nn.Module, arch_now: str) -> float:
-        """Untouched-skill forgetting KL of a graft in training, through the evaluation path of the reported value."""
+    def _curve_point(mod_now: nn.Module, arch_now: str, target_pack: dict[str, Any]) -> tuple[float, float]:
+        """Untouched-skill forgetting KL and held-out target NLL of a graft in training, evaluated as the reported values."""
         ref = pre_cache[arch_now]["untouched_logits"]
         _, lg_now = eval_continuation_split(
             safe_eval, mod_now, ev_splits["b1_untouched"], is_bounded_graft=True, tag=f"b1_s{seed}_curve_{arch_now}_un",
             return_logits=True, ref_prev_logits=ref,
         )
         assert lg_now is not None
-        return float(compute_kl_divergence(ref, lg_now, ev_splits["b1_untouched"]["pv"])["mean_kl"])
+        target, _ = eval_continuation_split(safe_eval, mod_now, target_pack, is_bounded_graft=True, tag=f"b1_s{seed}_curve_{arch_now}_te")
+        return float(compute_kl_divergence(ref, lg_now, ev_splits["b1_untouched"]["pv"])["mean_kl"]), float(target["graft_nll"])
 
     cell_out: dict[str, dict[str, Any]] = {}
     for cell_name in dormancy_cells:
@@ -2048,7 +2051,7 @@ def run_suite_b1_seed(
                         awakening_tracker=aw_track,
                         edited_channel=0,
                         lr_for_awaken=lr,
-                        curve_fn=((lambda _m=mod, _a=arch: _untouched_kl_now(_m, _a)) if log_curve else None),
+                        curve_fn=((lambda _m=mod, _a=arch, _t=te_pack: _curve_point(_m, _a, _t)) if log_curve else None),
                         curve_every=max(1, int(curve_every)),
                     )
                     post_te, _ = eval_continuation_split(
@@ -2249,6 +2252,7 @@ def run_suite_b2_seed(
     t0_lora_selection: str = P3B.T0_SELECT_VAL,
     lr_lora_t0: float | None = None,
     lora_t0_cache: dict[str, Any] | None = None,
+    val_fp32_head: bool = False,
 ) -> dict[str, Any]:
     """Run all 14 Suite B2 arms sequentially across T_0 -> T_1..T_6 + Step-T6 48-tok gens.
 
@@ -2262,6 +2266,9 @@ def run_suite_b2_seed(
     trains all ``t0_lora_steps`` steps (registered). ``lr_lora_t0`` is its base learning rate (default ``lr_lora``).
     ``lora_t0_cache``: filled with that start on the first call and reused on later ones, so the sweep points of a
     seed share the main run's T0.
+
+    ``val_fp32_head``: validation scores go through ``safe_eval`` (the evaluation path of the test scores, by default
+    with a float32 output head), as in the Gemma-2 script; the default scores them with the BF16 head (registered).
 
     G4: ``use_val_early_stop`` (default off) selects, for the unrestricted PEFT baselines (LoReFT r1/r4, LoRA, O-LoRA)
     only, the best-val step per task using ``splits['t{i}_val']`` (the task's own 16-item val split).
@@ -2364,46 +2371,53 @@ def run_suite_b2_seed(
         "per_task_lift": floor_lift,
     }
 
+    # Every reference to the unedited model is computed before an adapter is attached: once LoRA sits in the tail, the
+    # same calls would return the adapted model. The T_0 test and WikiText references are kept by ``safe_eval``.
+    split_base_logits(safe_eval, all_test_packs[0])
+    c_wiki: CachedPrefixBatch = splits["off_test_wiki"]["cache"]
+    safe_eval.base_logits_for(c_wiki, last_k=4, gather_valid_last_k=True, memo_key=(id(c_wiki), "wiki"), memo_owner=c_wiki)
+    val_base: dict[int, torch.Tensor] = {}
+    if val_fp32_head:
+        for i_task in range(0, 7):
+            vp_i = splits.get(f"t{i_task}_val")
+            if vp_i is not None:
+                val_base[i_task] = safe_eval.base_logits_for(vp_i["cache"], position_indices=vp_i["pp"])
+
+    def _val_lift(task_idx: int, mod_ref: nn.Module | None) -> float:
+        """Mean log-prob lift of the current adapter over the frozen base on the ``val`` split of a task (0 is Suite A)."""
+        vp = splits[f"t{task_idx}_val"]
+        vc: CachedPrefixBatch = vp["cache"]
+        h_v = _forward_adapter_hidden(mod_ref, vc, u_coords=vp.get("u"))
+        if val_fp32_head:
+            base = val_base[task_idx]
+            lg = safe_eval.forward_tail_safe(
+                h_v, vc, position_indices=vp["pp"], base_logits=base, target_ids=vp["tgt"], valid_mask=vp["pv"], tag=f"val_t{task_idx}"
+            ).logits
+        else:
+            base = vc.base_logits
+            lg = runner.forward_tail(h_v, vc, position_indices=vp["pp"]).logits
+        return float(compute_continuation_metrics(base, lg.detach().float(), vp["tgt"], vp["pv"])["mean_logprob_lift"])
+
     def _make_val_fn(task_idx: int, mod_ref: nn.Module | None) -> Callable[[], float] | None:
         """G4: held-out val log-prob lift (higher better) of the current adapter on task ``task_idx``'s val split."""
-        vp = splits.get(f"t{task_idx}_val")
-        if (not use_val_early_stop) or vp is None:
+        if (not use_val_early_stop) or splits.get(f"t{task_idx}_val") is None:
             return None
-        vc: CachedPrefixBatch = vp["cache"]
-
-        def _fn() -> float:
-            h_v = _forward_adapter_hidden(mod_ref, vc, u_coords=vp.get("u"))
-            lg = runner.forward_tail(h_v, vc, position_indices=vp["pp"]).logits.detach().float()
-            return float(compute_continuation_metrics(vc.base_logits, lg, vp["tgt"], vp["pv"])["mean_logprob_lift"])
-
-        return _fn
+        return lambda: _val_lift(task_idx, mod_ref)
 
     def _b2_stopper(task_idx: int, mod_ref: nn.Module | None, params: Any, budget: int) -> ValidationEarlyStopper | None:
         """Stage 2: one selector per (arm, task) on the task's own ``val`` split (never test)."""
-        vp = splits.get(f"t{task_idx}_val")
-        if not val_stop or vp is None:
+        if not val_stop or splits.get(f"t{task_idx}_val") is None:
             return None
-        vc: CachedPrefixBatch = vp["cache"]
-
-        def _fn() -> float:
-            h_v = _forward_adapter_hidden(mod_ref, vc, u_coords=vp.get("u"))
-            lg = runner.forward_tail(h_v, vc, position_indices=vp["pp"]).logits.detach().float()
-            return float(compute_continuation_metrics(vc.base_logits, lg, vp["tgt"], vp["pv"])["mean_logprob_lift"])
-
-        return ValidationEarlyStopper(params, _fn, every=int(val_stop["every"]), patience=val_stop.get("patience"), budget=int(budget))
+        return ValidationEarlyStopper(
+            params, lambda: _val_lift(task_idx, mod_ref), every=int(val_stop["every"]), patience=val_stop.get("patience"), budget=int(budget)
+        )
 
     def _grid_stopper(task_idx: int, mod_ref: nn.Module | None, params: Any, budget: int) -> ValidationEarlyStopper:
         """Baseline tuning: the same val-split selector, with the stage 2 cadence when set, else every 5 / patience 3."""
         cfg_vs = val_stop or {"every": 5, "patience": 3}
-        vp = splits[f"t{task_idx}_val"]  # task 0 is Suite A
-        vc: CachedPrefixBatch = vp["cache"]
-
-        def _fn() -> float:
-            h_v = _forward_adapter_hidden(mod_ref, vc, u_coords=vp.get("u"))
-            lg = runner.forward_tail(h_v, vc, position_indices=vp["pp"]).logits.detach().float()
-            return float(compute_continuation_metrics(vc.base_logits, lg, vp["tgt"], vp["pv"])["mean_logprob_lift"])
-
-        return ValidationEarlyStopper(list(params), _fn, every=int(cfg_vs["every"]), patience=cfg_vs.get("patience"), budget=int(budget))
+        return ValidationEarlyStopper(
+            list(params), lambda: _val_lift(task_idx, mod_ref), every=int(cfg_vs["every"]), patience=cfg_vs.get("patience"), budget=int(budget)
+        )
 
     def _train_task(
         arm_name: str,
@@ -2698,7 +2712,6 @@ def run_suite_b2_seed(
                             tr_pack["cache"],
                             splits["off_dorm"]["cache"],
                             task_spec.primary_skills,
-                            off_quantile=0.95,
                         )
                         active_params = mod.num_active_parameters()
                     elif isinstance(mod, ContinualStaticCAA):
@@ -2852,6 +2865,8 @@ def run_suite_b2_seed(
 
         arm_wall = float(time.perf_counter() - t_arm)
         _svd6 = step_logs[6]["intruder_svd"]
+        t0_selected = arm_name in ("continual_lora_qv", "continual_olora_qv") and "val_selection" in lora_t0["stats"]
+        val_head = "float32" if val_fp32_head and safe_eval.fp32_lm_head else "bfloat16"
 
         def _opt_f(v: Any) -> float | None:
             return None if v is None else float(v)
@@ -2869,6 +2884,7 @@ def run_suite_b2_seed(
             "train_skipped_steps": int(arm_skipped_steps),
             "val_selected_step_mean": (float(sum(arm_val_steps) / len(arm_val_steps)) if arm_val_steps else -1.0),
             "val_early_stop_active": float(1.0 if arm_val_steps else 0.0),
+            **({"val_head": val_head} if arm_val_steps or t0_selected else {}),  # output head of the validation scores this arm was selected on
             "t0_top1": float(acc_matrix[0][0]),
             "t0_lift": float(lift_matrix[0][0]),
             "t0_final_top1": float(acc_matrix[6][0]),
@@ -3359,6 +3375,7 @@ def aggregate_and_score_hypotheses(
         # G3: record base-floor / per-nat columns' labels uniformly (all arms carry them)
         b2_agg["arms"][arm]["orth_leak_label"] = str(seed_runs[0]["suite_b2"]["arms"][arm]["summary"].get("orth_leak_label", ""))
         b2_agg["arms"][arm]["intruder_label"] = str(seed_runs[0]["suite_b2"]["arms"][arm]["summary"].get("intruder_label", ""))
+        b2_agg["arms"][arm]["val_heads"] = P3B.b2_val_heads(seed_runs, arm, step_key="val_selected_step_mean")
         traj_steps: list[dict[str, Any]] = []
         for t in range(7):
             traj_steps.append(
@@ -3954,6 +3971,15 @@ def _synthesis_lines(summary: dict[str, Any]) -> list[str]:
 
 
 
+def _b2_scoring_note(val_heads: dict[str, list[str]]) -> str:
+    """How the Suite B2 rows were scored: gate threshold, static steering and, per arm, validation data."""
+    return (
+        f"`conditional_cast`: a task's gate opens above at most the `{CAST_GATE_OFF_QUANTILE:.0%}` quantile of its scores on off-topic tokens. "
+        "`static_caa`: `WikiText-2` and Int-32 are scored with the one vector that is applied at that step. "
+        + P3B.val_head_sentence(val_heads)
+    ).rstrip()
+
+
 def write_markdown_report(
     summary: dict[str, Any],
     gen_records_by_seed: dict[int, dict[str, Any]],
@@ -4058,6 +4084,8 @@ def write_markdown_report(
             f"`{_fmt_opt_agg(ad.get('t6_subspace_orth_leak', {}), 'mean', '.3f')}` |"
         )
 
+    lines.extend(["", _b2_scoring_note({a: list(d.get("val_heads", [])) for a, d in b2["arms"].items()})])
+
     # G3 / G8: matched-lift forgetting, base floor, and design-vs-realized leak, uniformly for every arm
     lines.extend(
         [
@@ -4131,6 +4159,8 @@ def write_markdown_report(
         [
             "",
             "## Table 4 — Step-`T6` 48-Token KV-Cached Generation & Cross-Family (`Pythia-160M` & `GPT-2`) Blind Audit",
+            "",
+            "`ME-PPL` is the perplexity of prompt and completion with a start token before the text.",
             "",
             "| Arm | `Pythia-160M` Z (`Δ Base`) | `Pythia` On/Off `ME-PPL` | `Pythia` Collapse | `GPT-2` Z (`Δ Base`) | `GPT-2` On/Off `ME-PPL` | On `rep3` | Off Exact Match | Blind Fluency Pass |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -4326,6 +4356,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args.leaky_ste_eps = float((cfg.get("graft", {}) or {}).get("leaky_ste_eps_coldstart", _B_DEFAULTS["leaky_ste_eps"]))
     args.b1_lr_adam = float(sb1.get("lr_adam", args.lr_adam))
     args.b1_lr_sgd = float(sb1.get("lr_sgd", args.lr_sgd))
+    args.val_fp32_head = bool(sb2.get("val_fp32_head", False))  # False: BF16 head on validation data (registered)
     P3B.resolve_protocol_args(args, cfg, leaky_ste_eps=float(args.leaky_ste_eps), fp32_head=bool(args.eval_fp32_lm_head))
     configure_runtime_b(cfg)
     _RT_B["allow_legacy_ckpt"] = bool(args.allow_legacy_suite_a_ckpt)
@@ -4439,6 +4470,7 @@ def main() -> None:
             use_val_early_stop=bool(args.use_val_early_stop),
             val_every=int(args.val_every) if args.use_val_early_stop else 0,
             **({"b2_arms_rerun": list(args.b2_arms)} if args.b2_arms else {}),
+            **({"val_fp32_head": True} if args.val_fp32_head else {}),  # absent at the registered setting, as in the stored files
             **_suite_a_meta(seed_i),
         )
         return compute_run_fingerprint(hp, include_commit=not bool(args.resume_allow_commit_mismatch))
@@ -4699,6 +4731,7 @@ def main() -> None:
                     lr_grid_arms=tuple(args.b2_lr_grid_arms),
                     t0_lora_selection=str(args.t0_lora_selection),
                     lora_t0_cache={},  # one T0 start per seed, shared with the sweep points below
+                    val_fp32_head=bool(args.val_fp32_head),
                 )
                 b2_res = run_suite_b2_seed(*b2_args, **b2_kwargs, arms=args.b2_arms)
                 if args.b2_keep_arms_from:

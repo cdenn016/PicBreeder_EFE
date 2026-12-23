@@ -106,7 +106,8 @@ def test_p3_8_joint_point_dominates_only_at_or_above_the_sparse_lift() -> None:
     assert d_low["dominated_seeds"] == [False]
     # no finite sweep point: trained-point fallback, counted
     nan_pt = {**good, "collateral_kl": float("nan")}
-    d_nan = P._matched_dominance(_sp_cols(), {"bwt_top1_incl_t0": [0.0], "wiki_kl_t6": [0.0]}, sp_lifts=[0.5], cmp_points_by_seed=[[nan_pt]])
+    trained = {"cur_lift_t1_t6": [0.5], "bwt_top1_incl_t0": [0.0], "wiki_kl_t6": [0.0]}
+    d_nan = P._matched_dominance(_sp_cols(), trained, sp_lifts=[0.5], cmp_points_by_seed=[[nan_pt]])
     assert d_nan["dominated_seeds"] == [True] and d_nan["n_trained_point_fallback"] == 1
 
 

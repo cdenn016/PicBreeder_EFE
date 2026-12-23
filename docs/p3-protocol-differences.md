@@ -140,3 +140,20 @@ Each item lists the options and what follows from each. The scripts run as they 
 ## Stage 2 controls (wired identically into all four scripts, default off unless noted)
 
 The no-adapter row (`no_adapter`, `grafting/stage2_controls.py:FrozenBaseAdapter`) is always evaluated and appears in every Suite A table, the Suite B2 tables, and as a `no_adapter` record in Suite B1; summaries add `top1_above_base` and `lift_above_base` blocks computed with `efe_picbreeder.stats.lift_over_base`. Flags: `--val-early-stop-all` with `--val-stop-every` (5) and `--val-stop-patience` (3; 0 trains the full budget and keeps the best step); `--pareto-sweep` with `--pareto-rho-mults`, `--pareto-step-mults`, `--pareto-lr-mults` (and `--pareto-baseline-arms` in Suite B); `--dataset-seed-follows-run-seed`. The near-duplicate leakage audit is written into the zero-leakage report under `beyond_hashes` on every run. None of these changes the protocol differences above.
+
+## Settings added on 2026-12-23
+
+These keys choose between the behavior of the stored runs and a corrected one. A config that does not name a key gets the behavior of the stored runs, whose run fingerprints do not change; the rerun configs `p3_gemma2_2b_suite_b_v6.yaml` and `p3_gemma3_1b_suite_b_v5.yaml` name the corrected one.
+
+| Key | Script | Without the key | With the key |
+|---|---|---|---|
+| `suite_b2.val_fp32_head: true` | Gemma-3 Suite B | validation scores of the trained baselines from the BF16 output head | validation scores through the evaluation path of the test scores (float32 final norm and output head), against logits of the unedited model that are computed once per seed before any adapter is attached. The Gemma-2 script validates in this way without a key since version v4 |
+| `suite_b2.static_applied_vector: true` | Gemma-2 Suite B | after T0, WikiText KL and perplexity ratio of `static_caa` are means over all 8 + t vectors, and Integrity-32 is measured with the vector of S1 | both are measured with the one vector that is applied, as in the Gemma-3 script. The key needs `static_caa` among the arms that are run: a stored arm keeps the scores it was given |
+| `suite_b2.external_ppl_bos: true` | Gemma-2 Suite B | no start token before the text in the external perplexities | a start token before the text, as in the Gemma-3 script. The perplexities are computed from the stored generations when a run is summarized, so that every arm of a table is scored in the same way, also one taken over from another run |
+| `suite_a.steering_fit_tokens: content` | Suite A, both models | the static CAA vectors and the CAST conditions are fitted to the last four tokens of the evolution prompts, i.e. to the reference continuation | they are fitted to every content token, on which the arms act, as the task vectors of Suite B2 are |
+
+Three changes have no key. The curves of Suite B1 (`suite_b1.curve_every`, absent from the stored runs) take the target CE drop from the held-out target prompts, in the same evaluation as the forgetting KL. The small initial scale of the rewired control (`suite_b1.random_sparse_match: trainable`, which the stored runs did not use either) applies to every evolved output. WikiText that cannot be read stops a run; synthetic passages are used only with `use_wikitext=False`.
+
+The Suite B2 arms that the two rerun configs take over keep the selection of the stored runs. Those runs (script version v3 on both models) scored validation data with the BF16 output head, so in the new tables the LoReFT and dense MLP arms were selected on BF16 scores and LoRA and O-LoRA on float32 scores. Both reports name the head for every tuned arm.
+
+One difference between the two scripts remains by choice and is printed in both reports: the threshold of a task gate of `conditional_cast` is at most the 92nd percentile of its scores on off-topic tokens on Gemma-2 and at most the 95th on Gemma-3.

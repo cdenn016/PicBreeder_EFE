@@ -449,6 +449,13 @@ class SuiteAProtocolConfig:
     # P3-11 rounding test (2026-12-20): every reported metric is computed by a separate frozen model in this dtype.
     # BF16 evaluation adds a KL floor of about 4e-4 to any residual edit, so "float32" is the pure path.
     eval_dtype: str = "float32"
+    # Residuals of the evolution prompts to which the static CAA vectors and the CAST conditions are fitted:
+    # "continuation" (registered) takes the last four tokens, i.e. the reference continuation; "content" takes every
+    # content token, prompt included, on which the arms act (as the task vectors of Suite B2).
+    steering_fit_tokens: str = "continuation"
+    # Whether the functional modularity of the evolved graph counts output nodes that lie in a hidden layer of the
+    # layered form as hidden units (registered).
+    count_output_nodes_as_hidden: bool = True
     extra: dict[str, Any] = field(default_factory=dict)
 
     def rho_cap(self, rho_cal: float) -> float:
@@ -461,10 +468,18 @@ class SuiteAProtocolConfig:
         return d
 
     def fingerprint_dict(self) -> dict[str, Any]:
-        """Everything that changes per-seed results (seeds and thread count excluded)."""
+        """Everything that changes per-seed results (seeds and thread count excluded).
+
+        ``steering_fit_tokens`` and ``count_output_nodes_as_hidden`` enter only when they are not the registered settings,
+        so that stored fingerprints still match.
+        """
         d = self.to_dict()
         d.pop("seeds")
         d.pop("num_threads")
+        if d["steering_fit_tokens"] == STEERING_FIT_TOKENS[0]:
+            d.pop("steering_fit_tokens")
+        if d["count_output_nodes_as_hidden"]:
+            d.pop("count_output_nodes_as_hidden")
         return d
 
 
@@ -553,9 +568,13 @@ def build_protocol_config(cfg: Mapping[str, Any], *, overrides: Mapping[str, Any
         baselines=baselines,
         gen_max_new_tokens=int(ov.get("gen_max_new_tokens", _req(sa, "gen_max_new_tokens", "suite_a"))),
         eval_dtype=str(sa.get("eval_dtype", "float32")),
+        steering_fit_tokens=str(sa.get("steering_fit_tokens", STEERING_FIT_TOKENS[0])),
+        count_output_nodes_as_hidden=bool(sa.get("count_output_nodes_as_hidden", True)),
     )
     if proto.eval_dtype not in EVAL_DTYPES:
         raise ValueError(f"suite_a.eval_dtype must be one of {sorted(EVAL_DTYPES)}, got {proto.eval_dtype!r}")
+    if proto.steering_fit_tokens not in STEERING_FIT_TOKENS:
+        raise ValueError(f"suite_a.steering_fit_tokens must be one of {STEERING_FIT_TOKENS}, got {proto.steering_fit_tokens!r}")
     if proto.outer_generations < 1 or proto.population_size < 2 or proto.inner_generations < 1 or proto.m_live < 1:
         raise ValueError("suite_a evolution budget must be positive (population_size >= 2)")
     if any(not (math.isfinite(m) and m > 0.0) for m in proto.static_strength_mults):
@@ -567,6 +586,7 @@ def build_protocol_config(cfg: Mapping[str, Any], *, overrides: Mapping[str, Any
 # ablation). Under ``eval_dtype="float32"`` these are re-cached by the float32 evaluation model; the training splits
 # (off_evo*, off_dorm, evo_all, a_val) stay with the BF16 model that runs evolution and baseline training.
 EVAL_DTYPES: dict[str, torch.dtype] = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+STEERING_FIT_TOKENS: tuple[str, ...] = ("continuation", "content")  # the first is the registered setting
 EVAL_PC_SPLITS: tuple[str, ...] = ("evo0", "evo1", "test_std", "test_para", "comp_dual", "comp_decoy")
 EVAL_OFF_SPLITS: tuple[str, ...] = ("off_test_wiki", "off_test_unrel")
 
@@ -2016,6 +2036,17 @@ def _make_baseline_module(
     raise KeyError(arm)
 
 
+def steering_fit_residuals(cache: CachedPrefixBatch, fit_tokens: str) -> torch.Tensor:
+    """Hook residuals (N, d) of the on-topic rows of ``cache`` that the CAA vectors and CAST conditions are fitted to.
+
+    ``"continuation"``: the last four tokens of every row; ``"content"``: all its content tokens.
+    """
+    if fit_tokens == "content":
+        return cache.hidden_at_hook[cache.content_mask.bool()].float()
+    ends = [int(n) for n in cache.seq_lengths.tolist()]
+    return torch.cat([cache.hidden_at_hook[i, max(1, n - 4) : n].float() for i, n in enumerate(ends)], dim=0)
+
+
 def build_and_train_baselines(
     seed: int,
     runner: CachedTailRunner,
@@ -2049,18 +2080,13 @@ def build_and_train_baselines(
     val_selection: dict[str, Any] = {}
     baseline_selection: dict[str, Any] = {}
 
-    # Arm 3: Static CAA. A17: last four content-token residuals per prompt (the A3 pooling, which A2's CAST used).
+    # Arm 3: Static CAA. A17: by default the last four content-token residuals per prompt (``steering_fit_residuals``).
     t_s = time.perf_counter()
     pos_res_by_skill: list[torch.Tensor] = []
     with torch.no_grad():
         for k in range(k_atoms):
             idx = torch.nonzero(sk_evo == k, as_tuple=False).reshape(-1)
-            sub = c_evo.slice_batch(idx)
-            toks = [
-                sub.hidden_at_hook[i, max(1, int(sub.seq_lengths[i].item()) - 4) : int(sub.seq_lengths[i].item())].float()
-                for i in range(sub.batch_size)
-            ]
-            pos_res_by_skill.append(torch.cat(toks, dim=0))
+            pos_res_by_skill.append(steering_fit_residuals(c_evo.slice_batch(idx), proto.steering_fit_tokens))
         off_res = c_off.hidden_at_hook[c_off.content_mask].float()
         caa = StaticSteeringBaseline.fit_caa_directions(pos_res_by_skill, off_res, rho=gamma_tilde, cap_mode="smooth")
     baselines["static_caa"] = caa
@@ -2272,6 +2298,7 @@ def evaluate_arm_uniform(
     genome: Genome | None = None,
     layerized_dag: LayerizedDAG | None = None,
     layerize_max_diff: float = 0.0,
+    count_output_nodes: bool = True,
     deeper_layer: int,
 ) -> dict[str, Any]:
     """Uniformly evaluate ANY arm across A-Test, A-Comp, A-Off, Integrity-32, Geometry & Modularity."""
@@ -2502,7 +2529,7 @@ def evaluate_arm_uniform(
     if layerized_dag is not None and genome is not None:
         with torch.enable_grad():
             mrep = analyze_router_modularity_and_maps(
-                arm_name, layerized_dag, u_mod_eval, genome=genome, corr_threshold=0.98
+                arm_name, layerized_dag, u_mod_eval, genome=genome, corr_threshold=0.98, count_output_nodes=count_output_nodes
             )
         q_reach = float(mrep.q_reach)
         q_reach_norm = float(mrep.q_reach_norm)
@@ -4693,6 +4720,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                     genome=er_opt["genome"] if er_opt is not None else None,
                     layerized_dag=er_opt["layerized_dag"] if er_opt is not None else None,
                     layerize_max_diff=er_opt["layerize_max_diff"] if er_opt is not None else 0.0,
+                    count_output_nodes=proto.count_output_nodes_as_hidden,
                     deeper_layer=deeper_layer,
                 )
                 m_res = arm_metrics[arm_name]

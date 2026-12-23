@@ -864,6 +864,17 @@ def _live_units(support: Sequence[torch.Tensor]) -> list[torch.Tensor]:
     return live
 
 
+def _output_units(support: Sequence[torch.Tensor], evolved: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+    """Per layer, which units compute or carry an output: the last layer, and every unit its carriers copy from.
+
+    ``support[l]`` is (w_out, w_in) bool; ``evolved[l]`` (w_out,) is False on the units that only carry a value on.
+    """
+    units = [torch.ones((int(support[-1].shape[0]),), dtype=torch.bool)]
+    for mask, ev in zip(reversed(support[1:]), reversed(evolved[1:])):
+        units.insert(0, mask[units[0] & ~ev].any(dim=0))
+    return units
+
+
 def _parameter_counts(support: Sequence[torch.Tensor], trained: Sequence[torch.Tensor]) -> dict[str, int]:
     """Trainable parameters (incoming edges plus one bias per trained unit), in all and on units an output reads.
 
@@ -987,6 +998,8 @@ class _RewiredGraphRouter(nn.Module):
     Drawing every source independently would keep only the nominal count: units would lose their last consumer.
     Edges into units that reach no output stay as they are. ``rewired_edge_frac`` is the share of the live evolved
     edges that the reference does not have; it is small when a layer offers few exchanges.
+    ``output_init_scale`` shrinks the initial weights of every evolved output unit, also of those that end before the
+    last layer and are carried to it, so that all outputs start close to zero.
     """
 
     def __init__(self, reference: LayerizedDAG, *, seed: int = 42, output_init_scale: float = 0.05) -> None:
@@ -995,11 +1008,14 @@ class _RewiredGraphRouter(nn.Module):
         self.num_layers = len(self.layer_widths) - 1
         gen = torch.Generator(device="cpu").manual_seed(int(seed))
         layers = nn.ModuleList()
-        live = _live_units([m.detach().cpu().bool() for m in reference.support_masks])[1:]
+        supports = [m.detach().cpu().bool() for m in reference.support_masks]
+        evolved_units = [m.detach().cpu().bool() for m in reference.is_novel_mask]
+        live = _live_units(supports)[1:]
+        outputs = _output_units(supports, evolved_units)
         n_live_edges, n_new_edges = 0, 0
         for idx in range(self.num_layers):
-            support = reference.support_masks[idx].detach().cpu().bool()  # (w_out, w_in)
-            evolved = reference.is_novel_mask[idx].detach().cpu().bool()  # (w_out,)
+            support = supports[idx]  # (w_out, w_in)
+            evolved = evolved_units[idx]  # (w_out,)
             w_out, w_in = int(support.shape[0]), int(support.shape[1])
             mask = torch.zeros((w_out, w_in), dtype=torch.float32)
             carrier = torch.zeros((w_out, w_in), dtype=torch.float32)
@@ -1008,7 +1024,7 @@ class _RewiredGraphRouter(nn.Module):
                 fan_in = int(support[row].sum().item())
                 if bool(evolved[row]):
                     mask[row, support[row]] = 1.0
-                    std[row] = 1.0 / math.sqrt(max(1, fan_in))
+                    std[row] = (float(output_init_scale) if bool(outputs[idx][row]) else 1.0) / math.sqrt(max(1, fan_in))
                 else:
                     carrier[row, support[row]] = 1.0
             rows = evolved & live[idx]
@@ -1016,9 +1032,8 @@ class _RewiredGraphRouter(nn.Module):
             n_live_edges += int(mask[rows].sum().item())
             n_new_edges += int(((mask > 0.5) & ~support)[rows].sum().item())
             layer = _MaskedLinear(w_in, w_out, mask, carrier_weight=carrier)
-            scale = float(output_init_scale) if idx == self.num_layers - 1 else 1.0
             with torch.no_grad():
-                layer.weight.copy_(torch.randn((w_out, w_in), generator=gen, dtype=torch.float32) * std * scale * mask)
+                layer.weight.copy_(torch.randn((w_out, w_in), generator=gen, dtype=torch.float32) * std * mask)
             layers.append(layer)
             self.register_buffer(f"act_ids_{idx}", reference.layer_act_ids[idx].detach().cpu().long().clone())
         self.layers = layers

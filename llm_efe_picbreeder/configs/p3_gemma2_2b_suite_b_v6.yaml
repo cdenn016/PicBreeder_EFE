@@ -2,11 +2,15 @@
 #
 # Corrected protocol: the LoRA and O-LoRA T0 start is selected on Suite A's val split, the random sparse control has the
 # trainable and live parameter counts of the evolved graph, Suite B1 is evaluated in float32, and it logs forgetting KL
-# and target CE drop at every update, so that P3-H4 is scored at a matched CE drop. The registered values are given
-# beside the new keys.
+# and target CE drop on held-out prompts at every update, so that P3-H4 is scored at a matched CE drop. Static steering
+# is scored with the vector that is applied, and the external perplexities have a start token before the text. The
+# registered values are given beside the new keys.
 #
 # Smallest rerun: Suite B1 runs the headline dormancy cell only (the cell P3-H4 is scored on), and Suite B2 reruns the
-# three arms the corrections touch and keeps the other arms of the registered run. For a complete rerun delete
+# four arms the corrections touch and keeps the other arms of the registered run (static_caa is not trained and takes
+# about two minutes per seed). The kept LoReFT and dense MLP arms were selected on validation scores from the BF16
+# output head, the rerun arms on float32 scores, which the report states. The perplexities of all arms, kept ones
+# included, are computed from the stored generations when the run is summarized. For a complete rerun delete
 # suite_b1.dormancy_cells, suite_b2.arms and suite_b2.keep_arms_from.
 # Only the keys Suite B reads are listed; Suite A checkpoints and the Phase 0 artifact come from their registered folders.
 
@@ -35,9 +39,11 @@ suite_b1:
   lambda_dorm: 1.0
 
 suite_b2:
-  arms: [random_sparse_mask, continual_lora_qv, continual_olora_qv]
+  arms: [random_sparse_mask, continual_lora_qv, continual_olora_qv, static_caa]
   keep_arms_from: llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b/runs
   t0_lora_selection: val  # registered: fixed_budget
+  static_applied_vector: true  # registered: false (WikiText: mean over all vectors, Integrity-32: vector of the first skill)
+  external_ppl_bos: true  # registered: false (no start token before the text, unlike the Gemma-3 script)
   t0_warmstart_steps: 120
   steps_per_task: 50
   batch_size: 16

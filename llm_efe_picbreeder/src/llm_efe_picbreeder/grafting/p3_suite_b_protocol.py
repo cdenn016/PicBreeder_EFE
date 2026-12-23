@@ -15,7 +15,8 @@ during training), and the SAE geometry. The decisions implemented here are recor
 * decision 11: one evaluation-guard threshold set (the former Gemma-2 set) and trigger counts;
 * decision 12a: P3-H4 from per-seed forgetting-KL ratios counted against the registered 4/5 bars, with a
   paired test on log ratios; the ratios to Sparse-DAG are read at a matched target CE drop from the curves
-  that Suite B1 logs during training, and without a match there is no verdict;
+  that Suite B1 logs during training (both on held-out prompts and from the evaluation model), and without a match
+  there is no verdict;
 * decision 12b: P3-H5 on the Adam Sparse-DAG arm only, with the registered thresholds;
 * the stage 2 baseline tuning procedure for the Suite B2 trained baselines (three-point learning-rate grid
   selected on each task's ``val`` split with ``ValidationEarlyStopper``).
@@ -49,7 +50,7 @@ from llm_efe_picbreeder.grafting.sae_span_graft import (
     compute_dormancy_hinge,
     measure_layerized_off_support_awakening,
 )
-from llm_efe_picbreeder.grafting.stage2_controls import ValidationEarlyStopper, interpolate_at_lift
+from llm_efe_picbreeder.grafting.stage2_controls import NO_ADAPTER_ARM, ValidationEarlyStopper, interpolate_at_lift
 
 PROTOCOL_VERSION = "p3_suite_b_protocol/2026-12-23-v2"  # v2: matched-CE-drop scoring, LoRA T0 start selected on val, live-parameter-matched random sparse control
 
@@ -83,7 +84,8 @@ B2_LR_GRID_ARMS: tuple[str, ...] = (
 # adds a rounding floor of the size of the B1 forgetting KLs, so "float32" is the pure path ("bfloat16": registered).
 B1_EVAL_DTYPES: dict[str, torch.dtype] = {"float32": torch.float32, "bfloat16": torch.bfloat16}
 B1_EVAL_DTYPE_DEFAULT = "float32"
-# Forgetting KL and target CE drop are logged every N updates of the B1 runs P3-H4 compares (0: registered, no curves).
+# Forgetting KL and target CE drop (held-out prompts, one evaluation) are logged every N updates of the B1 runs P3-H4
+# compares (0: registered, no curves).
 B1_CURVE_EVERY_DEFAULT = 1
 # Random sparse control: "trainable" has the evolved graph's trainable and live parameters, "edges" is the registered arm.
 RANDOM_SPARSE_MATCHES: tuple[str, ...] = ("trainable", "edges")
@@ -557,7 +559,7 @@ def train_sae_span_graft(
     lr_for_awaken: float | None = None,
     stopper: ValidationEarlyStopper | None = None,
     n_probe: int = CE_PROBE_SIZE,
-    curve_fn: Callable[[], float] | None = None,
+    curve_fn: Callable[[], tuple[float, float]] | None = None,
     curve_every: int = B1_CURVE_EVERY_DEFAULT,
 ) -> dict[str, Any]:
     r"""Live frozen-tail training of an SAE-span graft: $\mathcal{L} = \mathrm{CE} + \lambda_{\mathrm{dorm}}\mathcal{L}_{\mathrm{dorm}}$.
@@ -569,9 +571,11 @@ def train_sae_span_graft(
     first ``n_probe`` training items before and after training. Leaky STE is backward-only and is off at
     evaluation (``graft.cap.leaky_ste_eps`` is left at 0).
 
-    ``curve_fn`` returns the untouched-skill forgetting KL of the current parameters against T0. When given, that KL
-    and the CE drop on the probe are logged every ``curve_every`` updates and after the last one (``curve_steps``,
-    ``forget_kl_curve``, ``ce_drop_curve``; update 0 is zero in both). Logging leaves the training run unchanged.
+    ``curve_fn`` evaluates the current parameters and returns the untouched-skill forgetting KL against T0 and the NLL
+    of the held-out target prompts, both from the evaluation that computes the reported metrics. When given, it is
+    called once before training, every ``curve_every`` updates and after the last one, and the KL and the drop of the
+    NLL below its starting value are logged (``curve_steps``, ``forget_kl_curve``, ``ce_drop_curve``). Logging leaves
+    the training run unchanged.
     """
     t0 = time.perf_counter()
     tv = pack_view(train_pack)
@@ -601,14 +605,17 @@ def train_sae_span_graft(
     ce_curve: list[float] = []
     last_dorm = init_dorm
     n_updates = 0
-    curve: dict[str, list[Any]] = (
-        {"curve_steps": [0], "ce_drop_curve": [0.0], "forget_kl_curve": [0.0]} if curve_fn is not None else {}
-    )
+    curve: dict[str, list[Any]] = {}
+    start_nll = 0.0
+    if curve_fn is not None:
+        start_kl, start_nll = curve_fn()
+        curve = {"curve_steps": [0], "ce_drop_curve": [0.0], "forget_kl_curve": [float(start_kl)]}
 
     def _log_curve_point(step: int) -> None:
+        kl, nll = curve_fn()
         curve["curve_steps"].append(int(step))
-        curve["ce_drop_curve"].append(float(init_ce - _probe_ce(graft, runner, tv, probe_idx)))
-        curve["forget_kl_curve"].append(float(curve_fn()))
+        curve["ce_drop_curve"].append(float(start_nll - nll))
+        curve["forget_kl_curve"].append(float(kl))
 
     if stopper is not None:
         stopper.start()
@@ -1004,6 +1011,35 @@ def keep_stored_b2_arms(
     }
 
 
+def b2_val_heads(seed_runs: Sequence[Mapping[str, Any]], arm: str, *, step_key: str) -> list[str]:
+    """Output heads of the validation scores on which the runs of a Suite B2 arm were selected; empty without a selection.
+
+    Read from the arm records (``val_head`` in the summary or the measurement status), so that an arm kept from a stored
+    run shows the head of that run. Script versions up to v3 wrote no ``val_head`` and used the BF16 head; ``step_key``
+    names the mean selected step in their summary (negative or ``None`` without a selection).
+    """
+    heads: set[str] = set()
+    for run in seed_runs:
+        rec = run["suite_b2"]["arms"][arm]
+        fields = {**rec["summary"], **(rec.get("measurement_status") or {})}
+        step = fields.get(step_key)
+        if "val_head" in fields or (step is not None and float(step) >= 0.0):
+            heads.add(str(fields.get("val_head", "bfloat16")))
+    return sorted(heads)
+
+
+def val_head_sentence(heads_by_arm: Mapping[str, Sequence[str]]) -> str:
+    """Report sentence that names the output head behind the validation scores of every tuned arm ('' without one)."""
+    by_head: dict[str, list[str]] = {}
+    for arm, heads in heads_by_arm.items():
+        for head in heads:
+            by_head.setdefault(head, []).append(f"`{arm}`")
+    if not by_head:
+        return ""
+    parts = [f"with a `{head}` output head for {', '.join(arms)}" for head, arms in sorted(by_head.items())]
+    return f"The validation data on which learning rate and step were selected were scored {' and '.join(parts)}."
+
+
 def check_suite_a_ckpt_version(ck: Mapping[str, Any], seed: int, *, allow_legacy: bool, suite_a_script: str) -> dict[str, Any]:
     """Refuse a Suite A checkpoint without ``suite_a_ckpt_version >= 2`` unless ``allow_legacy`` (row B19)."""
     ver = int(ck.get("suite_a_ckpt_version", 0) or 0)
@@ -1065,9 +1101,10 @@ def seeds_needed(n: int, fraction: float) -> int:
 def h4_seed_inputs(cells: Mapping[str, Mapping[str, Any]], *, port_max_diff: float) -> dict[str, Any]:
     """Per-seed H4 inputs from one dormancy cell's records keyed ``regime__optimizer__arch``.
 
-    Each record must carry ``untouched_forgetting_kl`` and ``probe_ce_drop``; the Adam and SGD
-    ``dense_ufr_x`` records must carry ``step1_awakening`` with ``row_j_off_awaken_frac``. The compatible Adam
-    records need ``forget_kl_curve`` and ``ce_drop_curve`` for a verdict (runs before protocol v2 have none).
+    Each record must carry ``untouched_forgetting_kl`` and ``probe_ce_drop`` (the drop on training prompts at the end,
+    descriptive); the Adam and SGD ``dense_ufr_x`` records must carry ``step1_awakening`` with
+    ``row_j_off_awaken_frac``. The compatible Adam records need ``forget_kl_curve`` and ``ce_drop_curve`` for a verdict
+    (runs before protocol v2 have none).
     """
     out: dict[str, Any] = {"port_max_diff": float(port_max_diff), "fkl": {}, "ce_drop": {}, "curves": {}}
     for k, rec in cells.items():
@@ -1100,22 +1137,22 @@ def _log_paired(num: Sequence[float], den: Sequence[float]) -> dict[str, Any]:
 
 
 def _ce_drop_points(seed_inputs: Mapping[str, Any], key: str) -> list[dict[str, float]]:
-    r"""Target CE drop and $\sqrt{\mathrm{KL}}$ of one run at its logged steps and at its end.
+    r"""Target CE drop and $\sqrt{\mathrm{KL}}$ of one run at its logged steps, the last of which is its end.
 
     Interpolation is linear in $\sqrt{\mathrm{KL}}$: for a small edit $\delta$ the KL grows like $\delta^2$ and the CE
     drop like $\delta$, so a chord in the KL itself would overstate it.
     """
     cv = seed_inputs["curves"][key]
-    pairs = [*zip(cv["ce_drop"], cv["forget_kl"]), (float(seed_inputs["ce_drop"][key]), float(seed_inputs["fkl"][key]))]
-    return [{"lift": c, "root_kl": math.sqrt(f)} for c, f in pairs if math.isfinite(c) and f >= 0.0]
+    return [{"lift": c, "root_kl": math.sqrt(f)} for c, f in zip(cv["ce_drop"], cv["forget_kl"]) if math.isfinite(c) and f >= 0.0]
 
 
 def _matched_ce(per_seed: Sequence[Mapping[str, Any]], key_cmp: str, key_sp: str) -> dict[str, Any]:
     """Comparator over Sparse-DAG forgetting KL per seed, both at the largest target CE drop that both runs reached.
 
-    Both runs are read by one rule, the lowest KL at which a run reaches the drop, so that two equal runs give one
-    whichever of them sets the drop. A seed on which either run ends without a positive drop has no matched ratio
-    (``None``): an edit that did not move its target forgets little by construction.
+    Drop and KL come from the logged curves only, i.e. from one evaluation on held-out prompts. Both runs are read by
+    one rule, the lowest KL at which a run reaches the drop, so that two equal runs give one whichever of them sets the
+    drop. A seed on which either run ends without a positive drop has no matched ratio (``None``): an edit that did not
+    move its target forgets little by construction.
     """
     if any(key not in s.get("curves", {}) for s in per_seed for key in (key_cmp, key_sp)):
         return {"possible": False, "reason": "per-step forgetting-KL and CE-drop curves were not logged; CE drops are reported beside the ratios"}
@@ -1123,7 +1160,7 @@ def _matched_ce(per_seed: Sequence[Mapping[str, Any]], key_cmp: str, key_sp: str
     drops: list[float | None] = []
     for s in per_seed:
         runs = [_ce_drop_points(s, key) for key in (key_cmp, key_sp)]
-        moved = all(float(s["ce_drop"][key]) > 0.0 for key in (key_cmp, key_sp))
+        moved = all(s["curves"][key]["ce_drop"][-1] > 0.0 for key in (key_cmp, key_sp))
         d = min(max(p["lift"] for p in run) for run in runs) if moved else math.nan
         r = _ratio(*(interpolate_at_lift(run, d, metric="root_kl") ** 2 for run in runs)) if moved else math.nan
         ratios.append(r if math.isfinite(r) else None)
@@ -1345,7 +1382,7 @@ def _matched_dominance(
     sp_lifts: Sequence[float],
     cmp_points_by_seed: Sequence[Sequence[Mapping[str, Any]]] | None,
 ) -> dict[str, Any]:
-    r"""Seeds where the comparator matches or beats Sparse-DAG on BWT and WikiText KL.
+    r"""Seeds where the comparator matches or beats Sparse-DAG on current-task lift, BWT and WikiText KL.
 
     With sweep points (keys ``lift``, ``neg_bwt_top1``, ``collateral_kl``), seed $i$ is dominated when ONE achieved
     operating point $p$ of the comparator satisfies all three conditions at once,
@@ -1354,8 +1391,8 @@ def _matched_dominance(
     frontiers could pair coordinates from different runs into a point no run achieves (audit P3-8). A seed with no
     finite sweep point falls back to the trained point and is counted in ``n_trained_point_fallback``.
 
-    Without sweep points (``mode == "trained_point"``) the comparator's trained point is tested on BWT and KL only;
-    its current-task lift is not matched to Sparse-DAG's.
+    Without sweep points (``mode == "trained_point"``) the comparator's trained point must satisfy the same three
+    conditions: an adapter that learned less than Sparse-DAG does not dominate it.
     """
     n = len(sp["bwt_top1_incl_t0"])
     dom: list[bool] = []
@@ -1372,8 +1409,8 @@ def _matched_dominance(
                 dominating.append([{k: pt.get(k) for k in ("knob", "value", "lift", "neg_bwt_top1", "collateral_kl")} for pt in hits])
                 continue
             fallback += 1
-        c_bwt, c_kl = cmp["bwt_top1_incl_t0"][i], cmp["wiki_kl_t6"][i]
-        dom.append(bool(c_bwt >= s_bwt and c_kl <= s_kl))
+        c_lift, c_bwt, c_kl = (float(cmp[f][i]) for f in ("cur_lift_t1_t6", "bwt_top1_incl_t0", "wiki_kl_t6"))
+        dom.append(bool(c_lift >= float(sp_lifts[i]) and c_bwt >= s_bwt and c_kl <= s_kl))
         dominating.append([])
     return {
         "dominated_seeds": dom,
@@ -1382,7 +1419,7 @@ def _matched_dominance(
         "method": (
             "joint dominance at one achieved sweep point with lift >= the Sparse-DAG trained lift"
             if cmp_points_by_seed is not None
-            else "trained-point comparison on BWT and T6 WikiText KL (lift not matched)"
+            else "trained-point comparison: lift >= the Sparse-DAG trained lift, BWT and T6 WikiText KL no worse"
         ),
         "dominating_points": dominating if cmp_points_by_seed is not None else None,
         "n_trained_point_fallback": int(fallback if cmp_points_by_seed is not None else n),
@@ -1402,6 +1439,11 @@ def score_p3_h5(
     summaries (``canonical_b2_arm_summary``). ``me_ppl_max_per_seed`` is the largest ME-PPL over the audited
     generations of the primary arm per seed (or one overall value). ``pareto_points_by_arm[arm]`` (stage 2
     sweep) is a per-seed list of sweep points, used to compare at matched current-task lift.
+
+    The registered criterion divides raw top-1 accuracies, so an arm that leaves the model as it is can meet it. Beside
+    it, ``gain_ratio_per_seed`` and ``mean_gain_ratio`` divide the gains above the unedited model (``None`` without a
+    ``no_adapter`` arm or when the reference gains nothing), and a seed whose mean lift over the unedited model on
+    T1..T6 is not positive never counts as confirmation.
     """
     if resolve_headline_cell(b2_dormancy_cell) == HEADLINE_UNDECIDED:
         return {"verdict": VERDICT_REFUSED, "verdict_refused": True, "reason": "Suite B2 has no headline dormancy cell"}
@@ -1418,6 +1460,16 @@ def score_p3_h5(
     cols = {c: _arm_cols(arms_per_seed, c) for c in set(comps) | set(refs)}
 
     acc_ratio = {r: [sp["cur_top1_t1_t6"][i] / max(1e-12, cols[r]["cur_top1_t1_t6"][i]) for i in range(n)] for r in refs}
+    floor = [float(s["cur_top1_t1_t6"]) for s in arms_per_seed[NO_ADAPTER_ARM]] if NO_ADAPTER_ARM in arms_per_seed else None
+
+    def _gain_ratio(num: float, ref: float, base: float) -> float | None:
+        return (num - base) / (ref - base) if ref > base else None
+
+    gain_ratio = {
+        r: [None if floor is None else _gain_ratio(sp["cur_top1_t1_t6"][i], cols[r]["cur_top1_t1_t6"][i], floor[i]) for i in range(n)]
+        for r in refs
+    }
+    seed_gains = [sp["cur_lift_t1_t6"][i] > 0.0 for i in range(n)]
     seed_ok: list[bool] = []
     per_comp: dict[str, Any] = {}
     for c in comps:
@@ -1436,7 +1488,7 @@ def score_p3_h5(
         ok = all(acc_ratio[r][i] >= th["go_acc_ratio"] for r in refs)
         ok = ok and all(per_comp[c]["per_seed_all_three"][i] for c in comps)
         ok = ok and sp["max_wiki_ppl_ratio_t1_t6"][i] <= th["go_max_wiki_ppl"]
-        seed_ok.append(bool(ok))
+        seed_ok.append(bool(ok and seed_gains[i]))
 
     me_vals = [float(x) for x in (me_ppl_max_per_seed or [])]
     me_ok = bool(me_vals) and all(math.isfinite(v) and v < th["me_ppl_collapse"] for v in me_vals)
@@ -1461,6 +1513,10 @@ def score_p3_h5(
     }
     mean_acc_ratio = {
         r: float(np.mean(sp["cur_top1_t1_t6"])) / max(1e-12, float(np.mean(cols[r]["cur_top1_t1_t6"]))) for r in refs
+    }
+    mean_gain_ratio = {
+        r: None if floor is None else _gain_ratio(*(float(np.mean(x)) for x in (sp["cur_top1_t1_t6"], cols[r]["cur_top1_t1_t6"], floor)))
+        for r in refs
     }
     mean_max_ppl = float(np.mean(sp["max_wiki_ppl_ratio_t1_t6"]))
     kills = {
@@ -1494,6 +1550,9 @@ def score_p3_h5(
         "per_seed_conjunction": seed_ok,
         "acc_ratio_per_seed": acc_ratio,
         "mean_acc_ratio": mean_acc_ratio,
+        "gain_ratio_per_seed": gain_ratio,
+        "mean_gain_ratio": mean_gain_ratio,
+        "seed_gains_over_unedited": seed_gains,
         "mean_of_max_wiki_ppl": mean_max_ppl,
         "per_comparator": per_comp,
         "dominance": dominance,
@@ -1504,13 +1563,14 @@ def score_p3_h5(
         "thresholds": dict(th),
         "interpretation": {
             "go_conjunction": "per seed: >= 90% of every present LoReFT and O-LoRA current-task top-1, and strictly higher BWT, "
-            "strictly lower T6 WikiText KL and strictly lower max WikiText PPL ratio than every comparator, and max PPL ratio <= 1.05 over T1..T6",
+            "strictly lower T6 WikiText KL and strictly lower max WikiText PPL ratio than every comparator, and max PPL ratio <= 1.05 over T1..T6; "
+            "a seed without a positive current-task lift over the unedited model never counts",
             "integrity": "zero drop at every step T1..T6 (tolerance 1e-6)",
             "acc_kill": "ratio of seed means (the registered kill gives no seed count)",
             "ppl_kill": "mean over seeds of the per-seed max PPL ratio over T1..T6 (no seed count registered)",
             "matched_accuracy": "dominance kill: for swept dominators (H5_SWEPT_DOMINATORS) with sweep points, one achieved point must "
             "reach at least the Sparse-DAG trained lift and match or beat its BWT and T6 WikiText KL jointly; every other "
-            "dominator (loreft_r1, or no sweep) is a trained-point comparison",
+            "dominator (loreft_r1, or no sweep) is compared at its trained point under the same three conditions",
         },
         "protocol_version": PROTOCOL_VERSION,
     }
@@ -1704,6 +1764,7 @@ def protocol_record(
         "clip_schedule": "steps 0 and 1 unclipped only while awakening is measured",
         "nonfinite_step_rule": "skip and count on non-finite logits, softcap excess (softcapped models), non-finite loss or gradient norm",
         "ce_drop": f"fixed {CE_PROBE_SIZE}-prompt training-slice probe before and after training",
+        "matched_ce_drop": "held-out target prompts at every logged update, in the evaluation of the forgetting KL",
         "guard": guard_policy(fp32_head),
         "b2_lr_grid": {"enabled": bool(lr_grid_enabled), "mults": [float(m) for m in lr_grid_mults], "arms": list(lr_grid_arms), "selection": "ValidationEarlyStopper on each task's val split"},
         "orth_leak_headline": "realized BF16 (h + dh) - h; FP32 design recomputation reported beside it",
@@ -1734,6 +1795,14 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
                 for r in rsc
             )
             + f"; `match = {rsc[0].get('match')}`."
+        )
+    if h5.get("mean_gain_ratio"):
+        lines.append(
+            "- Current-task top-1 of the graft as a share of each reference, raw (registered criterion) and as gain above the unedited model: "
+            + "; ".join(
+                f"`{r}` `{h5['mean_acc_ratio'][r]:.3f}` and " + ("`not defined`" if g is None else f"`{g:.3f}`") for r, g in h5["mean_gain_ratio"].items()
+            )
+            + f". Seeds with a positive lift over the unedited model: `{sum(h5['seed_gains_over_unedited'])}/{h5['n_seeds']}`."
         )
     lines += dict.fromkeys(  # one line, not one per seed
         f"- Suite B2 arms kept from `{r['source']}` (`{r['source_script_version']}`): {', '.join(r['kept'])}; rerun: {', '.join(r['rerun'])}."
@@ -1766,7 +1835,7 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
             )
         lines.append("")
         lines.append("Counts are seeds meeting each registered threshold; GO needs every column at the 4/5 bar (port 5/5). Only the headline cell carries the verdict.")
-        lines.append("Matched columns compare forgetting at the largest target CE drop that both runs ended with; a seed is unmatched when either run ends without a positive drop or no curves were logged.")
+        lines.append("Matched columns compare forgetting at the largest target CE drop that both runs reached, drop and forgetting measured in one evaluation on held-out prompts; a seed is unmatched when either run ends without a positive drop or no curves were logged.")
     if guard_triggers:
         lines.append("")
         lines.append(
@@ -1784,7 +1853,7 @@ def add_protocol_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--b2-lr-grid", dest="b2_lr_grid", action="store_true", default=None, help="Baseline tuning: x1/3, x1, x3 lr grid on val for the Suite B2 trained baselines (default on)")
     parser.add_argument("--no-b2-lr-grid", dest="b2_lr_grid", action="store_false")
     parser.add_argument("--b1-eval-dtype", type=str, choices=sorted(B1_EVAL_DTYPES), default=None, help="Suite B1 evaluation model dtype (YAML suite_b1.eval_dtype, default float32; bfloat16 reproduces the registered BF16 evaluation)")
-    parser.add_argument("--b1-curve-every", type=int, default=None, help="Log forgetting KL and target CE drop every N updates of the compatible Adam B1 runs (YAML suite_b1.curve_every, default 1; 0 logs none, as registered, and leaves P3-H4 without a verdict)")
+    parser.add_argument("--b1-curve-every", type=int, default=None, help="Log forgetting KL and target CE drop (held-out prompts, evaluation model) every N updates of the compatible Adam B1 runs (YAML suite_b1.curve_every, default 1; 0 logs none, as registered, and leaves P3-H4 without a verdict)")
     parser.add_argument("--random-sparse-match", type=str, choices=RANDOM_SPARSE_MATCHES, default=None, help="Random sparse control: 'trainable' (default) has the evolved graph's trainable and live parameters, 'edges' is the registered arm (YAML suite_b1.random_sparse_match)")
     parser.add_argument("--t0-lora-selection", type=str, choices=T0_LORA_SELECTIONS, default=None, help="LoRA/O-LoRA T0 warm start: step and learning rate selected on Suite A's val split (default) or the registered fixed budget (YAML suite_b2.t0_lora_selection)")
 
