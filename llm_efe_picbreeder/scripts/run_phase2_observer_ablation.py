@@ -398,6 +398,8 @@ def build_concept_dag_hooks(
         crossover_rate=float(sub_cfg["crossover_rate"]),
         elitism=2,
         target_species=int(sub_cfg["target_species"]),
+        # A configuration without the key is one of the stored runs and keeps their operators.
+        legacy_operators=bool(sub_cfg.get("legacy_operators", True)),
     )
     tracker = ConceptInnovationTracker()
     speciator = ConceptSpeciator(dag_cfg)
@@ -1067,7 +1069,9 @@ def run_single_regime_seed(
     # Validate final population DAG invariants (structural hygiene verification)
     final_pop: list[ConceptDAG] = run_state["last_population"]
     for g in final_pop:
-        validate_dag_invariants(g, max_nodes=dag_cfg.max_nodes, max_depth=dag_cfg.max_depth)
+        validate_dag_invariants(
+            g, max_nodes=dag_cfg.max_nodes, max_depth=dag_cfg.max_depth, require_heads=not dag_cfg.legacy_operators
+        )
 
     # 1. Final Archive Diversity Suite in common frozen whitened S^{127}
     ls = whitening.chordal_quantiles
@@ -2077,8 +2081,12 @@ def write_phase2_report(summary: dict[str, Any], report_path: Path) -> None:
     c_llm = summary["paired_comparisons"].get("full_frozen_batchbald_vs_llm_as_judge", {})
     if c_raw and c_onl and c_knn and c_llm:
         def _w(comp: dict[str, Any], key: str) -> str:
-            d = comp.get(key, {})
-            return f"{d.get('wins_a', d.get('wins', 0))}/{d.get('n', 0)}"
+            return f"{comp[key]['a_wins']}/{comp[key]['n']}"
+
+        def _fold(comp: dict[str, Any], key: str, dec: int = 2) -> str:
+            """How many times lower, or higher, the full observer is than the baseline."""
+            r = comp[key]["ratio_b_over_a"]
+            return f"`{r:.{dec}f}x` lower" if r >= 1.0 else f"`{comp[key]['ratio_a_over_b']:.{dec}f}x` higher"
 
         def _p1(comp: dict[str, Any], key: str) -> str:
             d = comp.get(key, {})
@@ -2092,10 +2100,10 @@ def write_phase2_report(summary: dict[str, Any], report_path: Path) -> None:
                 (
                     f"- **Lag-10 Revisit & EoT Jitter:** "
                     f"`full_frozen_batchbald` Lag-10 revisit = `{c_raw['lag10_revisit_rate']['a_mean']:.5f}` vs. "
-                    f"Raw `{c_raw['lag10_revisit_rate']['b_mean']:.5f}` (`{c_raw['lag10_revisit_rate']['ratio_b_over_a']:.2f}x` lower, `{_w(c_raw, 'lag10_revisit_rate')}`), "
-                    f"Online `{c_onl['lag10_revisit_rate']['b_mean']:.5f}` (`{c_onl['lag10_revisit_rate']['ratio_b_over_a']:.2f}x` lower, `{_w(c_onl, 'lag10_revisit_rate')}`), "
-                    f"ASAL k-NN `{c_knn['lag10_revisit_rate']['b_mean']:.5f}` (`{c_knn['lag10_revisit_rate']['ratio_b_over_a']:.2f}x` lower, `{_w(c_knn, 'lag10_revisit_rate')}`), "
-                    f"LLM-as-Judge `{c_llm['lag10_revisit_rate']['b_mean']:.5f}` (`{c_llm['lag10_revisit_rate']['ratio_b_over_a']:.1f}x` lower, `{_w(c_llm, 'lag10_revisit_rate')}`). "
+                    f"Raw `{c_raw['lag10_revisit_rate']['b_mean']:.5f}` ({_fold(c_raw, 'lag10_revisit_rate')}, `{_w(c_raw, 'lag10_revisit_rate')}`), "
+                    f"Online `{c_onl['lag10_revisit_rate']['b_mean']:.5f}` ({_fold(c_onl, 'lag10_revisit_rate')}, `{_w(c_onl, 'lag10_revisit_rate')}`), "
+                    f"ASAL k-NN `{c_knn['lag10_revisit_rate']['b_mean']:.5f}` ({_fold(c_knn, 'lag10_revisit_rate')}, `{_w(c_knn, 'lag10_revisit_rate')}`), "
+                    f"LLM-as-Judge `{c_llm['lag10_revisit_rate']['b_mean']:.5f}` ({_fold(c_llm, 'lag10_revisit_rate', 1)}, `{_w(c_llm, 'lag10_revisit_rate')}`). "
                     f"Vs. `online_whitened_rff`: Archive RBF Gram eRank `{c_onl['archive_rbf_gram_erank']['ratio_a_over_b']:.2f}x` (`{_w(c_onl, 'archive_rbf_gram_erank')}`), "
                     f"Vendi `{c_onl['archive_vendi_score']['ratio_a_over_b']:.2f}x` (`{_w(c_onl, 'archive_vendi_score')}`), "
                     f"Archive KoLeo (`{_w(c_onl, 'archive_koleo_entropy')}`). "
@@ -2171,12 +2179,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
     parser.add_argument("--resume", action="store_true", help="Resume from saved per-(regime, seed) checkpoints.")
     parser.add_argument("--report-only", action="store_true", help="Skip evolution and regenerate summary/CSV/figure/report from checkpoints.")
+    parser.add_argument("--report-dir", type=str, default=None, help="With --report-only: write the summary, figure and report into this folder and leave the folder of the runs as it is.")
     parser.add_argument("--skip-figure", action="store_true", help="Skip matplotlib figure rendering.")
     parser.add_argument("--probe", action="store_true", help="Run a quick 5-gen Seed-42 timing & sanity probe into outputs/paper2/phase2_observer/probe/ without touching main runs/.")
     parser.add_argument("--gens", type=int, default=None, help="Override outer_gens.")
     parser.add_argument("--seeds", type=int, nargs="+", default=None, help="Override seed list.")
     parser.add_argument("--regimes", type=str, nargs="+", default=None, help="Override regime list.")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.report_dir is not None and not args.report_only:
+        parser.error("--report-dir needs --report-only")
+    return args
 
 
 def main() -> None:
@@ -2297,6 +2309,10 @@ def main() -> None:
             _atomic_write_json(ckpt_p, payload)
             runs_by_regime[reg][int(s)] = payload
 
+    if args.report_dir is not None:
+        out_dir = (REPO_ROOT / args.report_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+
     # 4. Aggregate 5-seed summary, write CSV/JSON/Figure/Report, and verify zero path leaks
     summary = aggregate_phase2_results(
         runs_by_regime=runs_by_regime,
@@ -2307,6 +2323,7 @@ def main() -> None:
         lexicon_summary=lex_summary,
         out_dir=out_dir,
     )
+    summary["artifacts"]["runs_dir"] = _repo_rel_posix(runs_dir)  # with --report-dir not below out_dir
 
     if not args.skip_figure:
         fig_path = out_dir / "figures" / "phase2_observer_ablation.png"

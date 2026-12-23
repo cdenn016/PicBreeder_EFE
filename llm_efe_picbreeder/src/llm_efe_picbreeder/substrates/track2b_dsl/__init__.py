@@ -13,6 +13,7 @@ from llm_efe_picbreeder.substrates.track2b_dsl.alpha_eot import (
     compute_r_exec,
     make_clean_concept_labels,
     sample_alpha_renaming,
+    structural_view_seed,
 )
 from llm_efe_picbreeder.substrates.track2b_dsl.executor import (
     ExecutionResult,
@@ -129,5 +130,6 @@ __all__ = [
     "rewrite_ast_with_macros",
     "sample_alpha_renaming",
     "structural_distance_ast",
+    "structural_view_seed",
     "validate_program_ast",
 ]

@@ -467,6 +467,25 @@ class ConceptDAG:
         )
 
 
+def _head_edges(dag: ConceptDAG, node_id: int) -> list[ConceptEdge] | None:
+    """Enabled inputs that can give an operator its head noun or subject; ``None`` for nodes that need neither.
+
+    Without such an input the realizer prints a noun that is not in the genome.
+    """
+    kind = dag.nodes[node_id].kind
+    inc = dag.incoming_edges(node_id, enabled_only=True)
+    if kind == ConceptNodeKind.MOD_OP:
+        return [e for e in inc if e.role != "modifier"]
+    if kind == ConceptNodeKind.REL_OP:
+        return [e for e in inc if e.role != "object"]
+    return None
+
+
+def _headless_operators(dag: ConceptDAG) -> list[int]:
+    """Operators whose head noun or subject is missing; inactive ones count, since a later mutation can activate them."""
+    return [nid for nid in sorted(dag.nodes) if _head_edges(dag, nid) == []]
+
+
 def validate_dag_invariants(
     dag: ConceptDAG,
     *,
@@ -474,8 +493,12 @@ def validate_dag_invariants(
     max_depth: int = 6,
     check_all_edges_depth: bool = True,
     macro_library: MacroLibrary | None = None,
+    require_heads: bool = True,
 ) -> None:
-    """Assert all strict Track-2 Concept-DAG structural invariants."""
+    """Assert all strict Track-2 Concept-DAG structural invariants.
+
+    ``require_heads=False`` admits operators without a head noun or subject, which ``legacy_operators`` leave behind.
+    """
     if len(dag.nodes) > max_nodes:
         raise AssertionError(
             f"ConceptDAG {dag.genome_id} has {len(dag.nodes)} nodes > max_nodes={max_nodes}."
@@ -641,6 +664,11 @@ def validate_dag_invariants(
                 raise AssertionError(
                     f"ConceptDAG {dag.genome_id} ROOT node {nid} has duplicate 'primary' edges."
                 )
+
+    if require_heads and (headless := _headless_operators(dag)):
+        raise AssertionError(
+            f"ConceptDAG {dag.genome_id} operator nodes {headless} have no enabled head noun or subject."
+        )
 
 
 def _can_enable_edge_dag(dag: ConceptDAG, edge: ConceptEdge) -> bool:
@@ -1348,8 +1376,13 @@ def mutate_toggle_or_prune(
     rng: random.Random,
     *,
     min_active_nodes: int = 8,
+    legacy_operators: bool = False,
 ) -> bool:
-    """Controlled structural simplification: toggle an optional edge or prune dead/redundant nodes."""
+    """Controlled structural simplification: toggle an optional edge or prune dead/redundant nodes.
+
+    The only head noun or subject of an operator is not optional: it is neither disabled nor pruned, also where the
+    operator is inactive, since a later mutation can make it active again.
+    """
     # 1. Try pruning unreachable (inactive) non-root nodes first with 55% probability.
     # Never prune an inactive node that still feeds an existing MACRO_CALL node (prune the MACRO_CALL first).
     active = dag.active_node_ids()
@@ -1358,10 +1391,15 @@ def mutate_toggle_or_prune(
         for e in dag.edges.values()
         if e.out_id in dag.nodes and dag.nodes[e.out_id].kind == ConceptNodeKind.MACRO_CALL
     }
+    needed_edges: set[int] = set()
+    if not legacy_operators:
+        heads = [_head_edges(dag, nid) for nid in dag.nodes]
+        needed_edges = {h[0].innovation for h in heads if h is not None and len(h) == 1}
+    needed_sources = {dag.edges[eid].in_id for eid in needed_edges}
     inactive = [
         nid
         for nid in dag.nodes
-        if nid not in active and nid != dag.root_id and nid not in macro_arg_sources
+        if nid not in active and nid != dag.root_id and nid not in macro_arg_sources and nid not in needed_sources
     ]
     if inactive and rng.random() < 0.55:
         drop_id = rng.choice(inactive)
@@ -1396,7 +1434,7 @@ def mutate_toggle_or_prune(
             for e in dag.incoming_edges(edge.out_id, enabled_only=True)
             if e.innovation != edge.innovation
         ]
-        if not siblings:
+        if not siblings or edge.innovation in needed_edges:
             continue
 
         # Preserve MACRO_CALL argument bindings and binary arity on CLAUSE_JOIN / REL_OP
@@ -1451,6 +1489,9 @@ class ConceptDAGConfig:
     compat_threshold_min: float = 0.4
     compat_threshold_max: float = 6.0
     target_species: int = 5
+    # True repeats the operators of the runs stored before 2026-12-22, which could remove the head noun or subject of
+    # an operator, so that the realizer printed a noun of its own.
+    legacy_operators: bool = False
 
 
 def mutate_dag(
@@ -1465,6 +1506,7 @@ def mutate_dag(
     """Apply in-place NEAT structural & parametric mutations to ``dag`` and return it."""
     cfg = config or ConceptDAGConfig()
     changed = False
+    before = None if cfg.legacy_operators or _headless_operators(dag) else dag.clone(new_genome_id=dag.genome_id)
 
     if rng.random() < cfg.swap_primitive_rate:
         changed = mutate_swap_primitive(dag, rng, lexicon) or changed
@@ -1514,7 +1556,11 @@ def mutate_dag(
         )
 
     if rng.random() < cfg.toggle_or_prune_rate:
-        changed = mutate_toggle_or_prune(dag, rng) or changed
+        changed = mutate_toggle_or_prune(dag, rng, legacy_operators=cfg.legacy_operators) or changed
+
+    if before is not None and _headless_operators(dag):  # a mutation took the head noun or subject of an operator
+        dag.nodes, dag.edges = before.nodes, before.edges
+        changed = False
 
     if not changed:
         mutate_swap_primitive(dag, rng, lexicon)
@@ -1538,8 +1584,13 @@ def crossover(
     generation: int | None = None,
     max_nodes: int = 24,
     max_depth: int = 6,
+    legacy_operators: bool = False,
 ) -> ConceptDAG:
-    """NEAT innovation-aligned crossover preserving strict DAG acyclicity & bounds."""
+    """NEAT innovation-aligned crossover preserving strict DAG acyclicity & bounds.
+
+    An edge that the fitter parent uses stays enabled when the other parent has disabled it: the other parent's
+    replacement is a disjoint gene, which the child receives only if the scores tie.
+    """
     if score_b > score_a:
         p1, p2 = parent_b, parent_a
         tie = False
@@ -1586,7 +1637,7 @@ def crossover(
             if not e1.enabled or not e2.enabled:
                 slot = (chosen.out_id, chosen.role)
                 if slot in p1_occupied or slot in p2_occupied:
-                    chosen.enabled = False
+                    chosen.enabled = e1.enabled and not tie and not legacy_operators
                 else:
                     chosen.enabled = rng.random() >= 0.75
         elif e1 is not None:
@@ -1681,8 +1732,9 @@ def crossover(
         for eid in [eid for eid, e in child.edges.items() if e.in_id in drop_set or e.out_id in drop_set]:
             child.edges.pop(eid, None)
 
-    # Fallback guarantee: ensure ROOT has at least one enabled incoming path
-    if not child.incoming_edges(rid, enabled_only=True):
+    # Fallback guarantee: ensure ROOT has at least one enabled incoming path and no operator lost its head noun or
+    # subject to an edge that the size, depth or cycle limits kept out
+    if not child.incoming_edges(rid, enabled_only=True) or (not legacy_operators and _headless_operators(child)):
         fallback = p1.clone(
             new_genome_id=child.genome_id,
             parents=child.parents,
@@ -1932,6 +1984,7 @@ def reproduce_population(
                 generation=next_gen,
                 max_nodes=cfg.max_nodes,
                 max_depth=cfg.max_depth,
+                legacy_operators=cfg.legacy_operators,
             )
         else:
             child = p1.clone(
