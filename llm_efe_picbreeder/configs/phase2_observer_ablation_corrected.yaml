@@ -1,6 +1,9 @@
 # Copy of phase2_observer_ablation_l8.yaml for the rerun with the corrected graph operators. It differs in the output
-# folder and in substrate.legacy_operators: mutation and crossover no longer remove the head noun or subject of an
-# operator, which made the realizer print a noun of its own.
+# folder and in two settings:
+#   substrate.legacy_operators            mutation and crossover no longer remove the head noun or subject of an operator,
+#                                         which made the realizer print a noun of its own
+#   evolution.rescore_frontier_from_mean  the novelty pool is rescored with the noise of the accepted scores; the k-NN
+#                                         observer has no noise and scores the entries relative to each other, as before
 # Phase 2 (Track 2 — Table 2 / Hypothesis H1):
 # Epistemic Observer & Anisotropy Ablation on Tier-1 Gemma-3-1B + Gemma Scope 2
 # Exact specification from 00_MASTER_RESEARCH_PLAN.md (§4, §5.2 Phase 2, §5.3 H1).
@@ -90,6 +93,7 @@ evolution:
   slots_per_niche: 3
   margin_threshold: 0.0
   max_frontier_size: 64
+  rescore_frontier_from_mean: false
   rank_by: u_detail_eot
   tau_dup: 0.995
   clone_cos_threshold: 0.9995

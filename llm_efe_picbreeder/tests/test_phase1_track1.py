@@ -13,7 +13,7 @@ Verifies every critical mathematical & engineering invariant without requiring e
 8. Exact matched evaluation budget parity across Cascading EFE, Flat Branching, and Fixed-Goal Direct.
 9. Behavioral-parity Dense SGD & ReLU twins + full UFR suite end-to-end.
 10. Controlled Z_17 x Z_17 algorithmic companion exact symmetry group invariants.
-11. Exact 5-seed paired statistics (ddof=1 SD, 2^5=32 sign-flip p-values, raw-float ratio, 10k bootstrap).
+11. Exact 5-seed paired statistics (ddof=1 SD, 2^5=32 sign-flip p-values, raw-float ratio, paired-t interval).
 """
 
 from __future__ import annotations
@@ -493,7 +493,7 @@ def test_algo_symbol_circuit_exact_symmetries() -> None:
 
 
 def test_paired_seed_stats_exactness() -> None:
-    """Verify ddof=1 SD, exact 2^5=32 sign-flip p-values, raw-float ratio & 10k bootstrap CI."""
+    """Verify ddof=1 SD, exact 2^5=32 sign-flip p-values, raw-float ratio & paired-t 95% interval."""
     a = [1.0, 2.0, 3.0, 4.0, 5.0]
     b = [0.5, 1.0, 1.5, 2.0, 2.5]
     st = paired_seed_stats(a, b, higher_is_better=True, n_bootstrap=10_000, seed=42)

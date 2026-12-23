@@ -204,7 +204,7 @@ def paired_t_ci95(diffs: Sequence[float]) -> tuple[float, float]:
 
 
 def with_paired_t_ci(ps_d: dict[str, Any], vals_a: Sequence[float], vals_b: Sequence[float]) -> dict[str, Any]:
-    """Replace the percentile-bootstrap ``ci95_diff_lo/hi`` of ``paired_seed_stats`` with the paired t 95% interval on ``a - b``."""
+    """Set ``ci95_diff_lo/hi`` to the paired t 95% interval on ``a - b`` and name the method."""
     if len(vals_a) != len(vals_b):
         raise ValueError(f"arms are not paired: {len(vals_a)} vs {len(vals_b)}")
     lo, hi = paired_t_ci95([float(x) - float(y) for x, y in zip(vals_a, vals_b)])
@@ -234,6 +234,13 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(_json_sanitize(payload), f, indent=2)
+    os.replace(tmp, path)
+
+
+def atomic_torch_save(path: Path, payload: dict[str, Any]) -> None:
+    """Write ``payload`` under a name of this process and rename it, so that another run never reads a partial file."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    torch.save(payload, tmp)
     os.replace(tmp, path)
 
 
@@ -371,6 +378,10 @@ class UnifiedBatchLLMMutator(BaseLLMMutator):
     ``clean_generated_proposition`` filter while eliminating 4x sequential operator loops
     and 4x small-batch retry overhead on CPU via native HF ``DynamicCache.batch_select_indices``
     plus dynamic active-row pruning as sentences finish.
+
+    With ``config.retry_own_request`` a request whose text fails is repeated once, and a second failure copies the
+    parent, by the rules of ``BaseLLMMutator``. Without it the batch holds a quarter more requests, drawn at random, whose
+    texts fill the slots that fail (runs stored before 2026-12-23).
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -553,11 +564,13 @@ class UnifiedBatchLLMMutator(BaseLLMMutator):
             return []
         if self._custom_generate_fn is not None or self._unified_pfx_kv is None:
             return super().apply_batch_mutations(requests, tracker, rng, generation=generation)
+        if self.cfg.retry_own_request:
+            return self._apply_with_own_retries(requests, tracker, rng, generation=generation)
 
         n_req = len(requests)
         req_list = list(requests)
-        # Single-pass 1.25x oversampling eliminates 90%+ of tiny slow CPU retry loops while preserving
-        # exact parent lineage, exact operator prompts, and >=98% clean novel mutations!
+        # Single-pass 1.25x oversampling avoids most of the small, slow retry batches. A spare is recorded with its own
+        # parents and operator, so the mix of parents and operators changes by the slots that it fills.
         extra_reqs: list[tuple[str, PropositionGenome, PropositionGenome | None]] = []
         if n_req >= 4 and self.cfg.max_retries > 0:
             n_extra = max(2, int(math.ceil(0.25 * n_req)))
@@ -655,6 +668,7 @@ class UnifiedBatchLLMMutator(BaseLLMMutator):
                             break
                 if picked is not None:
                     used_spare_ids.add(picked.genome_id)
+                    self.total_spares_used += 1
                     self.total_clean_first_try += 1
                     results[i] = picked
                 else:
@@ -689,7 +703,51 @@ class UnifiedBatchLLMMutator(BaseLLMMutator):
                 cleaned = self._fallback_variation(pa.text, op_name, rng)
                 results[req_i] = _make_genome(op_name, pa, pb, cleaned)
 
-        return [g for g in results if g is not None]
+        return self._emit(results)
+
+    def _apply_with_own_retries(
+        self,
+        requests: Sequence[tuple[str, PropositionGenome, PropositionGenome | None]],
+        tracker: PropositionIDTracker,
+        rng: random.Random,
+        *,
+        generation: int,
+    ) -> list[PropositionGenome]:
+        """One batch with every request, then one with the requests that failed; a second failure copies the parent."""
+        results: list[PropositionGenome | None] = [None] * len(requests)
+        failed = list(range(len(requests)))
+        self.total_generated += len(requests)
+        for op_name, _, _ in requests:
+            self.op_counts[op_name] = self.op_counts.get(op_name, 0) + 1
+
+        for boost in (0.0, 0.12) if self.cfg.max_retries > 0 else (0.0,):
+            if not failed:
+                break
+            if boost > 0.0:
+                self.total_retries += len(failed)
+            raw_outs = self._generate_unified_batch(
+                [requests[i][0] for i in failed],
+                [
+                    self._format_suffix(op, pa.text, pb.text if pb is not None else None)
+                    for op, pa, pb in (requests[i] for i in failed)
+                ],
+                temperature=max(0.2, float(self.cfg.temperature) + boost),
+                top_p=float(self.cfg.top_p),
+                seed=rng.randrange(1, 2**31 - 1),
+            )
+            for i, raw_text in zip(failed, raw_outs, strict=True):
+                op_name, pa, pb = requests[i]
+                results[i] = self._validate_and_build_child(
+                    raw_text=raw_text, op_name=op_name, pa=pa, pb=pb, tracker=tracker, generation=generation
+                )
+            failed = [i for i in failed if results[i] is None]
+            if boost == 0.0:
+                self.total_clean_first_try += len(requests) - len(failed)
+
+        for i in failed:
+            op_name, pa, _ = requests[i]
+            results[i] = self._fallback_copy(op_name, pa, rng, tracker=tracker, generation=generation)
+        return self._emit(results)
 
 
 # ---------------------------------------------------------------------------
@@ -1837,7 +1895,7 @@ def load_or_build_gemma2_2b_prep(
         }
     saved["cache_config"] = prep_cache_config
     prep_pt.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(saved, prep_pt)
+    atomic_torch_save(prep_pt, saved)
     return load_or_build_gemma2_2b_prep(prep_pt, encoder, sae_mat, sae_jr, scrub_cfg, mat_key, jr_key)
 
 
@@ -1857,7 +1915,7 @@ def run_ista_audit_for_arms(
     lr: float = 0.2,
     top_k_per_seed: int = 16,
 ) -> dict[str, Any]:
-    """Run 5-step W_dec-grounded ISTA check on Top-16 elites across all 5 seeds per arm."""
+    """Run 5-step W_dec-grounded ISTA check on Top-16 elites across all seeds per arm."""
     results: dict[str, Any] = {}
     for arm, (clean_bank, sae_obj) in arm_bank_sae_map.items():
         if arm not in runs_by_arm:
@@ -2162,8 +2220,10 @@ def execute_single_evolution_run(
         outer_pop=int(evo["outer_pop"]),
         outer_parents=int(evo["outer_parents"]),
         outer_elitism=int(evo["outer_elitism"]),
-        # A configuration without the key is one of the stored runs.
+        # A configuration without the next three keys is one of the stored runs.
         rebase_unimproved_bursts=bool(evo.get("rebase_unimproved_bursts", True)),
+        rescore_frontier_from_mean=bool(evo.get("rescore_frontier_from_mean", True)),
+        register_burst_feedback=bool(evo.get("register_burst_feedback", False)),
         lambda_epi=float(evo["lambda_epi"]),
         lambda_prag=float(evo["lambda_prag"]),
         boltzmann_beta=float(evo["boltzmann_beta"]),
@@ -2248,7 +2308,7 @@ def execute_single_evolution_run(
 
 
 # ---------------------------------------------------------------------------
-# 5-Seed Statistics, Publication Figure & Comprehensive Markdown Report
+# Statistics Over Seeds, Publication Figure & Comprehensive Markdown Report
 # ---------------------------------------------------------------------------
 
 
@@ -2441,7 +2501,7 @@ def plot_phase5b_figure(
     ax_a.legend(loc="lower right", frameon=True, framealpha=0.92)
     ax_a.grid(alpha=0.25, linestyle=":")
 
-    # Panel B: Exp A Final 5-Seed Comparison at 3,600 Evals (V5 Niches, Top-8, Top-16 u_detail, Gram eRank)
+    # Panel B: Exp A Final Comparison Over the Seeds at 3,600 Evals (V5 Niches, Top-8, Top-16 u_detail, Gram eRank)
     ax_b = axes[0, 1]
     if all(a in arm_summaries for a in EXP_A_ARMS):
         # Twin axis: Niches & eRank on left, Top-8/Top-16 u_detail on right? Better: clean normalized grouped or dual sub-metrics!
@@ -2468,7 +2528,7 @@ def plot_phase5b_figure(
         ax_b.set_xticklabels([lbl for _, lbl in m_items])
         ax_b.set_ylim(0.0, 1.18)
         ax_b.set_ylabel("Score / Normalized Coverage")
-        ax_b.set_title("B. Exp A: 3,600-Eval Final Metrics (5 Seeds)")
+        ax_b.set_title(f"B. Exp A: 3,600-Eval Final Metrics ({int(arm_summaries[c_arm]['valid_niches_v5_tight']['n'])} Seeds)")
         ax_b.legend(loc="lower right", frameon=True, framealpha=0.92)
         ax_b.grid(axis="y", alpha=0.25, linestyle=":")
         for rect, (k, _), sc, sd_v in zip(b1, m_items, scales, c_sds):
@@ -2820,6 +2880,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     ista = summary.get("ista_audits", {})
     cf = summary.get("cross_family_audits", {})
     blind = summary.get("blind_top16_audit")
+    n_s = len(summary["seeds"])
 
     def _pm(arm: str, m: str, dec: int = 2) -> str:
         if arm not in asum or m not in asum[arm]:
@@ -2847,7 +2908,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     cum_s = float(summary.get("cumulative_run_wall_time_sec", 0.0))
     cf_s = sum(float(md.get("wall_time_s", 0.0)) for md in cf.get("models", {}).values()) if cf else 0.0
     lines.append(
-        f"- **Wall Time (6 pinned CPU cores):** Cumulative 20 evolution runs = `{cum_s:.1f} s` (`{cum_s/60.0:.2f} min`) | "
+        f"- **Wall Time (6 pinned CPU cores):** Cumulative {len(asum) * n_s} evolution runs = `{cum_s:.1f} s` (`{cum_s/60.0:.2f} min`) | "
         f"Cross-family external-model audits (`Pythia-160M` + `GPT-2`) = `{cf_s:.1f} s`"
     )
     lines.append("")
@@ -2881,9 +2942,9 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     # Section 1.2 Paired stats Exp A
     c_key_a = "llm_mut_cascading_3600__vs__llm_mut_flat_3600"
     if c_key_a in paired:
-        lines.append("### 1.2 Experiment A Exact 5-Seed Paired Statistics (`2^5` Sign-Flip & Paired t 95% CI, Raw Ratios)")
+        lines.append(f"### 1.2 Experiment A Exact {n_s}-Seed Paired Statistics (`2^{n_s}` Sign-Flip & Paired t 95% CI, Raw Ratios)")
         lines.append("")
-        lines.append("| Metric | Cascading Mean | Flat Mean | Raw Ratio | Paired Diff (Casc - Flat) | 95% Paired t CI | Wins (`k/5`) | Sign-Flip `p` (`2-sided` / `1-sided`) |")
+        lines.append(f"| Metric | Cascading Mean | Flat Mean | Raw Ratio | Paired Diff (Casc - Flat) | 95% Paired t CI | Wins (`k/{n_s}`) | Sign-Flip `p` (`2-sided` / `1-sided`) |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for mk, mlbl, dec in [
             ("valid_niches_v5_tight", "Valid V5 Niches (Tight 4.2)", 2),
@@ -2938,7 +2999,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     if c_key_b in paired:
         lines.append("### 2.2 Experiment B Paired Statistics & Live Feature-Absorption / Niche-Redundancy Audit")
         lines.append("")
-        lines.append("| Metric | Matryoshka 32k (`mean ± SD`) | JumpReLU 16k (`mean ± SD`) | Raw Ratio | Paired Diff (Mat - JR) | 95% Paired t CI | Mat Wins (`k/5`) | Sign-Flip `p` (`2-sided` / `1-sided`) |")
+        lines.append(f"| Metric | Matryoshka 32k (`mean ± SD`) | JumpReLU 16k (`mean ± SD`) | Raw Ratio | Paired Diff (Mat - JR) | 95% Paired t CI | Mat Wins (`k/{n_s}`) | Sign-Flip `p` (`2-sided` / `1-sided`) |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
         for mk, mlbl, dec in [
             ("valid_niches_v5_tight", "Valid V5 Niches (Tight 4.0)", 2),
@@ -3024,7 +3085,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             lines.append("")
 
     # Section 4: 5-Step ISTA Audit
-    lines.append("## 4. 5-Step ISTA Sparse-Coding Admission Check (`W_dec` Grounded, Top-16 x 5 Seeds)")
+    lines.append(f"## 4. 5-Step ISTA Sparse-Coding Admission Check (`W_dec` Grounded, Top-16 x {n_s} Seeds)")
     lines.append("")
     if ista:
         lines.append("| Arm | Peak-Token Verified Rate | Peak Top-1 Preserved | Peak Code Cosine | Peak Target Retention | Peak Recon MSE Improv. | Mean-Pooled Cosine |")
@@ -3261,6 +3322,8 @@ def main() -> None:
                 soft_min_words=int(m_cfg["soft_min_words"]),
                 max_retries=int(m_cfg["max_retries"]),
                 use_prefix_kv_cache=bool(m_cfg.get("use_prefix_kv_cache", True)),
+                # A configuration without the key is one of the stored runs.
+                retry_own_request=bool(m_cfg.get("retry_own_request", False)),
             )
         )
         run_timing_probe(cfg, mut)
@@ -3352,6 +3415,8 @@ def main() -> None:
                 soft_min_words=int(m_cfg["soft_min_words"]),
                 max_retries=int(m_cfg["max_retries"]),
                 use_prefix_kv_cache=bool(m_cfg.get("use_prefix_kv_cache", True)),
+                # A configuration without the key is one of the stored runs.
+                retry_own_request=bool(m_cfg.get("retry_own_request", False)),
             )
         )
         print(

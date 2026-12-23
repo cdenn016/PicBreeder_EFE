@@ -169,7 +169,9 @@ def score_draw(cfg: dict[str, Any], sentences: Sequence[str], seed: int, cache: 
         return batch
 
     names = {f.name for f in dataclasses.fields(Track2CascadingConfig)}
-    run_cfg = Track2CascadingConfig(mode="flat_branching", seed=int(seed), outer_gens=gens, **{k: v for k, v in evo.items() if k in names})
+    # A key that the config lacks means the behavior of the stored runs, as in the scripts of the other arms.
+    settings = {"rescore_frontier_from_mean": True, "register_burst_feedback": False, **{k: v for k, v in evo.items() if k in names}}
+    run_cfg = Track2CascadingConfig(mode="flat_branching", seed=int(seed), outer_gens=gens, **settings)
     observer = WhitenedBatchRffBlrObserver(
         whitening=whitening, num_features=int(evo["rff_dim"]), sigma0_sq=float(evo["sigma0_sq"]), alpha_jit=float(evo["alpha_jit"]),
         cholesky_refresh_interval=int(evo["cholesky_refresh_interval"]), seed=int(seed), device="cpu")

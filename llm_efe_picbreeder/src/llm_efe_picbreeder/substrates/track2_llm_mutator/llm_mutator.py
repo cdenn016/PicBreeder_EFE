@@ -462,6 +462,10 @@ class LLMMutatorConfig:
     soft_min_words: int = 9
     max_retries: int = 1
     use_prefix_kv_cache: bool = True
+    # Read by the mutator of phase 5B alone; BaseLLMMutator always retries a failed slot with its own request. False
+    # repeats the runs stored before 2026-12-23: a spare of another request filled a failed slot, with other parents and
+    # often another operator, and a retry that copied its parent was accepted.
+    retry_own_request: bool = True
 
 
 class BaseLLMMutator:
@@ -498,7 +502,9 @@ class BaseLLMMutator:
         # Number of batches where the prefix-KV sampler raised and model.generate was used instead
         self.kv_path_fallbacks: int = 0
         self._kv_fallback_warned: bool = False
-        self.op_counts: dict[str, int] = {k: 0 for k in MUTATION_OPERATOR_PREFIXES}
+        self.op_counts: dict[str, int] = {k: 0 for k in MUTATION_OPERATOR_PREFIXES}  # as requested
+        self.emitted_op_counts: dict[str, int] = {}  # of the genomes that were returned
+        self.total_spares_used: int = 0
 
         if self.tokenizer is not None:
             self.tokenizer.padding_side = "left"
@@ -815,6 +821,34 @@ class BaseLLMMutator:
         self.total_fallbacks += 1
         return parent_text
 
+    def _fallback_copy(
+        self,
+        op_name: str,
+        parent: PropositionGenome,
+        rng: random.Random,
+        *,
+        tracker: PropositionIDTracker,
+        generation: int,
+    ) -> PropositionGenome:
+        """The unchanged parent in the place of a child whose retry failed too."""
+        child = PropositionGenome(
+            genome_id=tracker.next_genome_id(),
+            text=self._fallback_variation(parent.text, op_name, rng),
+            parents=(parent.genome_id,),
+            generation=int(generation),
+            operator="fallback_copy",
+            elaboration_depth=parent.elaboration_depth,
+        )
+        setattr(child, "_is_elitism_clone", True)  # an unmutated copy, for the lineage tracker of the engine
+        return child
+
+    def _emit(self, results: Sequence[PropositionGenome | None]) -> list[PropositionGenome]:
+        """Count the operators of the genomes that leave the mutator and return these genomes."""
+        out = [g for g in results if g is not None]
+        for g in out:
+            self.emitted_op_counts[g.operator] = self.emitted_op_counts.get(g.operator, 0) + 1
+        return out
+
     def _validate_and_build_child(
         self,
         *,
@@ -927,33 +961,16 @@ class BaseLLMMutator:
                         tracker=tracker,
                         generation=generation,
                     )
-                    if child is not None:
-                        results[req_i] = child
-                    else:
-                        fb_text = self._fallback_variation(pa.text, op_name, rng)
-                        results[req_i] = PropositionGenome(
-                            genome_id=tracker.next_genome_id(),
-                            text=fb_text,
-                            parents=(pa.genome_id,),
-                            generation=int(generation),
-                            operator="fallback_copy",
-                            elaboration_depth=pa.elaboration_depth,
-                        )
+                    if child is None:
+                        child = self._fallback_copy(op_name, pa, rng, tracker=tracker, generation=generation)
+                    results[req_i] = child
             elif retry_positions:
                 for local_j in retry_positions:
                     req_i = idxs[local_j]
-                    _, pa, pb = requests[req_i]
-                    fb_text = self._fallback_variation(pa.text, op_name, rng)
-                    results[req_i] = PropositionGenome(
-                        genome_id=tracker.next_genome_id(),
-                        text=fb_text,
-                        parents=(pa.genome_id,),
-                        generation=int(generation),
-                        operator="fallback_copy",
-                        elaboration_depth=pa.elaboration_depth,
-                    )
+                    pa = requests[req_i][1]
+                    results[req_i] = self._fallback_copy(op_name, pa, rng, tracker=tracker, generation=generation)
 
-        return [g for g in results if g is not None]
+        return self._emit(results)
 
     # Single-item convenience methods matching the 4 named Picbreeder operators
     def elaborate_detail(
@@ -994,6 +1011,8 @@ class BaseLLMMutator:
             "total_fallbacks": int(self.total_fallbacks),
             "kv_path_fallbacks": int(self.kv_path_fallbacks),
             "op_counts": dict(self.op_counts),
+            "emitted_op_counts": dict(self.emitted_op_counts),
+            "total_spares_used": int(self.total_spares_used),
             "cached_prefix_lengths": self.cached_prefix_lengths,
         }
 
@@ -1112,14 +1131,14 @@ def build_llm_mutator_hooks(
         n_elites = min(int(elitism), len(order), max(0, int(pop_size) - len(next_pop)))
         for k in range(n_elites):
             p = parents[order[k]]
-            next_pop.append(
-                p.clone(
-                    new_genome_id=tracker.next_genome_id(),
-                    parents=(p.genome_id,),
-                    generation=int(generation),
-                    is_burst_refined=False,
-                )
+            elite = p.clone(
+                new_genome_id=tracker.next_genome_id(),
+                parents=(p.genome_id,),
+                generation=int(generation),
+                is_burst_refined=False,
             )
+            setattr(elite, "_is_elitism_clone", True)  # an unmutated copy, for the lineage tracker of the engine
+            next_pop.append(elite)
 
         rem = max(0, int(pop_size) - len(next_pop))
         if rem == 0:

@@ -646,6 +646,7 @@ class _ObserverTelemetryProxy:
 
         # Exact per-generation text-score cache for LlmAsJudgeObserver
         self._is_llm_judge = isinstance(inner, LlmAsJudgeObserver)
+        self.scores_embeddings = not self._is_llm_judge
         self._judge_cache_history_key: tuple[str, ...] | None = None
         self._judge_cache_map: dict[str, tuple[float, float, float]] = {}
 
@@ -1040,6 +1041,8 @@ def run_single_regime_seed(
         strict_nll_parent_mask=bool(evo["strict_nll_parent_mask"]),
         nll_gate_block_penalty=float(evo["nll_gate_block_penalty"]),
         max_bursts=0,
+        # A configuration without the key is one of the stored runs.
+        rescore_frontier_from_mean=bool(evo.get("rescore_frontier_from_mean", True)),
         slots_per_niche=int(evo["slots_per_niche"]),
         margin_threshold=float(evo["margin_threshold"]),
         max_frontier_size=int(evo["max_frontier_size"]),
@@ -1306,7 +1309,7 @@ def run_single_regime_seed(
 
 
 # ---------------------------------------------------------------------------
-# 5-Seed Aggregation, Paired Statistics & Hypothesis H1 Go/No-Go Verdict
+# Aggregation Over Seeds, Paired Statistics & Hypothesis H1 Go/No-Go Verdict
 # ---------------------------------------------------------------------------
 
 
@@ -1320,7 +1323,7 @@ def aggregate_phase2_results(
     lexicon_summary: dict[str, Any],
     out_dir: Path,
 ) -> dict[str, Any]:
-    """Aggregate 5-seed ddof=1 means/SDs, exact paired stats, Seed-42 elites, and H1 Go/No-Go."""
+    """Aggregate ddof=1 means/SDs over the seeds, exact paired stats, Seed-42 elites, and H1 Go/No-Go."""
     n_boot = int(cfg["diagnostics"]["bootstrap_resamples"])
     boot_seed = int(cfg["diagnostics"]["bootstrap_seed"])
     all_metric_specs = METRIC_SPECS + COMPANION_METRIC_SPECS
@@ -1659,7 +1662,7 @@ def _evaluate_h1_verdict(
 
 
 def write_summary_csv(summary: dict[str, Any], csv_path: Path) -> None:
-    """Write clean flat CSV containing exact raw-float 5-seed ddof=1 means, SDs, and per-seed rows."""
+    """Write clean flat CSV containing exact raw-float ddof=1 means and SDs over the seeds, and per-seed rows."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     regimes = summary["regimes"]
     seeds = summary["seeds"]
@@ -1735,7 +1738,7 @@ def generate_phase2_figure(summary: dict[str, Any], fig_path: Path) -> None:
         left=0.06, right=0.985, top=0.865, bottom=0.09, wspace=0.28, hspace=0.38
     )
 
-    # Row 1: 3 Trajectory Panels (mean +/- 1 SD ddof=1 across 5 matched seeds)
+    # Row 1: 3 Trajectory Panels (mean +/- 1 SD ddof=1 across the matched seeds)
     traj_panels = [
         (axes[0, 0], "archive_rbf_gram_erank", "(A) Archive RBF Gram eRank (↑)", "RBF Gram eRank"),
         (axes[0, 1], "archive_koleo_entropy", "(B) Archive KoLeo Entropy (↑)", "KoLeo Entropy (nats)"),
@@ -1928,7 +1931,7 @@ def write_phase2_report(summary: dict[str, Any], report_path: Path) -> None:
         "",
         "---",
         "",
-        "## 1. Table 2 — 5-Seed Epistemic Observer & Anisotropy Ablation (`Mean ± 1 SD`, `ddof=1`)",
+        f"## 1. Table 2 — {n_s}-Seed Epistemic Observer & Anisotropy Ablation (`Mean ± 1 SD`, `ddof=1`)",
         "",
         "| Epistemic Regime | Archive `eRank` (↑) | RBF Gram `eRank` (↑) | `Vendi (q=1)` (↑) | `KoLeo` (↑) | `Sem. Entropy` (↑) | Lag-10 Revisit (↓) | Mean `V_EoT` (↓) | Valid Niches (↑) | Max `u_detail` (↑) | Top-8 `u_detail` (↑) | DAG Nodes / Depth | Wall / Run (s) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -1983,9 +1986,9 @@ def write_phase2_report(summary: dict[str, Any], report_path: Path) -> None:
             "",
             "---",
             "",
-            "## 2. Paired 5-Seed Statistical Comparisons (`full_frozen_batchbald` vs. Each Baseline)",
+            f"## 2. Paired {n_s}-Seed Statistical Comparisons (`full_frozen_batchbald` vs. Each Baseline)",
             "",
-            "Exact `k/5` paired win/tie counts, exact `2^5 = 32` two-sided/one-sided sign-flip permutation `p`-values, `10,000`-resample paired bootstrap 95% CIs on `(Full - Baseline)`, and exact raw-float ratios.",
+            f"Exact `k/{n_s}` paired win/tie counts, exact `2^{n_s} = {2**n_s}` two-sided/one-sided sign-flip permutation `p`-values, paired-t 95% intervals on `(Full - Baseline)`, and exact raw-float ratios.",
             "",
         ]
     )
@@ -2014,7 +2017,7 @@ def write_phase2_report(summary: dict[str, Any], report_path: Path) -> None:
             [
                 f"### `full_frozen_batchbald` vs. `{base_reg}` ({REGIME_LABELS[base_reg]})",
                 "",
-                "| Metric | Full Mean ± SD | Baseline Mean ± SD | Mean Diff (`Full - Base`) | Wins / Ties | Raw Ratio (`Full/Base`) | Exact `p_two` / `p_one` | 95% Bootstrap CI (`Full - Base`) |",
+                "| Metric | Full Mean ± SD | Baseline Mean ± SD | Mean Diff (`Full - Base`) | Wins / Ties | Raw Ratio (`Full/Base`) | Exact `p_two` / `p_one` | Paired-t 95% CI (`Full - Base`) |",
                 "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
@@ -2313,7 +2316,7 @@ def main() -> None:
         out_dir = (REPO_ROOT / args.report_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 4. Aggregate 5-seed summary, write CSV/JSON/Figure/Report, and verify zero path leaks
+    # 4. Aggregate the seeds, write CSV/JSON/Figure/Report, and verify zero path leaks
     summary = aggregate_phase2_results(
         runs_by_regime=runs_by_regime,
         seeds=seeds,

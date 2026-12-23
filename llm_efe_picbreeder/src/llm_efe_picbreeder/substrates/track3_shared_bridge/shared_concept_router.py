@@ -55,7 +55,7 @@ import random
 import re
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -1761,9 +1761,10 @@ def build_behavioral_parity_twins(
         m = lay_evolved.clone_model()
         m.reinitialize_lecun(seed=run_seed)
         if count_all_twin_units:
-            # Trained from scratch, no hidden unit of the twin is a mere relay of an earlier value.
+            # Trained from scratch, no hidden unit of the twin is a mere relay of an earlier value or an output node.
             for novel in m.hidden_is_novel_masks:
                 novel.fill_(True)
+            m.layer_specs[1:-1] = [[replace(s, neat_node_id=-1, is_novel=True) for s in specs] for specs in m.layer_specs[1:-1]]
         return m
 
     dense_sgd_twin, sgd_parity = _train_multioutput_parity_model(
@@ -1970,8 +1971,17 @@ def compute_functional_jacobian_modularity(
     *,
     max_samples: int | None = None,
     active_std_eps: float = 1e-4,
+    count_output_nodes: bool = True,
 ) -> tuple[float, float, float]:
     """Compute exact functional sensitivity modularity ``(Q_func, Q_func_norm, specificity)``.
+
+    A hidden unit counts if it computes a value of its own, which a relay unit of a layered port does not.
+    The layered port of a router also puts every output node that lies less deep than the deepest one into
+    a hidden layer. ``count_output_nodes=False`` leaves these nodes out, so that the evolved hidden nodes
+    remain. The rule is the same for twins: one that keeps the unit marks of the port is counted at the
+    positions of the evolved hidden nodes, and one whose units are all marked as its own has neither a
+    relay unit nor an output node in a hidden layer, so that every hidden unit counts, as in
+    ``SharedDenseMLPTwin``. The default counts the output nodes, as the stored runs do.
 
     Uses every row of ``coords`` by default. With ``max_samples`` set, an evenly spaced subset is taken
     instead of a prefix: training inputs are stored evolved texts first, so a prefix over-represents them.
@@ -2033,12 +2043,15 @@ def compute_functional_jacobian_modularity(
             sens_blocks[l_i].append(s_col)
 
     # Filter to structurally novel (for LayerizedDAG) AND non-constant hidden units
+    skipped_ids = {s.neat_node_id for s in model.layer_specs[-1]} if is_layerized and not count_output_nodes else set()
     rows: list[torch.Tensor] = []
     for l_i, ht in enumerate(hidden_tensors):
         s_mat = torch.stack(sens_blocks[l_i], dim=1)  # (w_l, C)
         sd_h = ht.detach().cpu().std(dim=0, unbiased=False)
         novel_m = model.hidden_is_novel_masks[l_i].detach().cpu() if is_layerized else torch.ones((int(ht.shape[1]),), dtype=torch.bool)
         for j in range(int(ht.shape[1])):
+            if skipped_ids and model.layer_specs[l_i + 1][j].neat_node_id in skipped_ids:
+                continue
             if bool(novel_m[j].item()) and float(sd_h[j].item()) > active_std_eps and float(s_mat[j].sum().item()) > 1e-10:
                 rows.append(s_mat[j])
 
@@ -2059,8 +2072,12 @@ def analyze_router_modularity_and_maps(
     *,
     genome: Genome | None = None,
     corr_threshold: float = 0.98,
+    count_output_nodes: bool = True,
 ) -> RouterModularityReport:
-    """Compute Novel Internal Maps (|rho|<=0.98), Structural Q_reach, and Functional Q_func."""
+    """Compute Novel Internal Maps (|rho|<=0.98), Structural Q_reach, and Functional Q_func.
+
+    ``count_output_nodes`` goes to :func:`compute_functional_jacobian_modularity` and touches no other field.
+    """
     x = coords.detach().cpu().float()
     with torch.no_grad():
         h_list_dev, _, _ = model.forward_with_activations(x.to(model.device))
@@ -2097,7 +2114,9 @@ def analyze_router_modularity_and_maps(
         q_reach = 0.0
         q_reach_norm = 0.0
 
-    q_func, q_func_norm, specificity = compute_functional_jacobian_modularity(model, coords)
+    q_func, q_func_norm, specificity = compute_functional_jacobian_modularity(
+        model, coords, count_output_nodes=count_output_nodes
+    )
 
     return RouterModularityReport(
         model_name=model_name,

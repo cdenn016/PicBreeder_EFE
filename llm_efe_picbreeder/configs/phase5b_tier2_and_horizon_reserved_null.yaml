@@ -1,7 +1,9 @@
 # Phase 5B with a reserved null set. Same as phase5b_tier2_and_horizon.yaml, except that
 # audit.cross_family_null_n WikiText-2 passages are set aside for the cross-family audit before probe
 # positives are chosen, so the null set does not shrink with the number of seeds and arms (this also
-# holds for ten seeds given with --seeds).
+# holds for ten seeds given with --seeds). Four settings with a comment below also differ from the stored runs:
+# mutator.retry_own_request, evolution.rebase_unimproved_bursts, evolution.register_burst_feedback and
+# evolution.rescore_frontier_from_mean.
 
 experiment:
   name: phase5b_tier2_and_horizon_reserved_null
@@ -23,6 +25,8 @@ mutator:
   soft_min_words: 9
   max_retries: 1
   use_prefix_kv_cache: true
+  # A slot whose text fails is retried with its own request; no spare of another request fills it.
+  retry_own_request: true
 
 sae_scrubber:
   min_word_len: 4
@@ -77,6 +81,10 @@ exp_a_horizon:
     # Every burst = 216 evals = exactly 6 outer gens of 36! Flat = (64 + 6 * b_act) x 36 = 3,600 exact evals (7,200 V=2 passes)
     # A burst that improves nothing is neither rebased nor registered, so that it cannot count as lost.
     rebase_unimproved_bursts: false
+    # The genomes that a burst adds to the next generation are registered before the hooks place them there.
+    register_burst_feedback: true
+    # The novelty pool is rescored with the noise of the accepted scores.
+    rescore_frontier_from_mean: false
     outer_gens_cascading: 64
     outer_pop: 36
     outer_parents: 10
@@ -130,6 +138,9 @@ exp_b_tier2:
     hook_layer: 20
     hook_site: resid_post
     local_files_only: true
+    # Shared on purpose with phase5b_tier2_and_horizon.yaml: the whitening map and the concept banks do not depend on
+    # the seed or the campaign, and all campaigns use the same ones. The file is rebuilt only if it is missing or its
+    # settings differ.
     shared_prep_pt: llm_efe_picbreeder/outputs/paper2/phase5b_tier2_and_horizon/runs/gemma2_2b_shared_prep.pt
     matryoshka_sae:
       repo_id: chanind/gemma-2-2b-batch-topk-matryoshka-saes-w-32k-l0-40
@@ -201,6 +212,10 @@ exp_b_tier2:
     # 24 outer gens x 24 pop (576) + 4 bursts x 8 gens x 12 pop (384) = 960 exact evals (1,920 V=2 passes)
     # A burst that improves nothing is neither rebased nor registered, so that it cannot count as lost.
     rebase_unimproved_bursts: false
+    # The genomes that a burst adds to the next generation are registered before the hooks place them there.
+    register_burst_feedback: true
+    # The novelty pool is rescored with the noise of the accepted scores.
+    rescore_frontier_from_mean: false
     outer_gens_cascading: 24
     outer_pop: 24
     outer_parents: 8

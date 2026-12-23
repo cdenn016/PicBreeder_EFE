@@ -167,8 +167,9 @@ def test_configurations_select_the_edit_protocol() -> None:
     new, base = load("phase7_shared_bridge_learned_edits.yaml"), load("phase7_shared_bridge.yaml")
     assert new["audit"].pop("edit_learned_r2_min") == scr.LEARNED_R2_MIN
     assert new["audit"].pop("count_all_twin_units") is True
+    assert new["audit"].pop("count_output_nodes_as_hidden") is False
     assert new["experiment"].pop("output_dir") != base["experiment"].pop("output_dir")
     for d in (new, base):
         for k in ("name", "num_threads"):
             d["experiment"].pop(k)
-    assert new == base  # neither key is in the registered configuration, and nothing else differs
+    assert new == base  # none of the three keys is in the registered configuration, and nothing else differs

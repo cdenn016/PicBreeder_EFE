@@ -1220,6 +1220,9 @@ class LlmAsJudgeObserver:
     (GECCO 2026, VLM-Picbreeder) and Bradley et al. (ICLR 2024, QDAIF).
     """
 
+    # Every score is a pass of the model over the text, so the engine does not rescore its novelty pool with this observer.
+    scores_embeddings: bool = False
+
     DEFAULT_SYSTEM_PROMPT = (
         "Evaluate whether the candidate conceptual statement is genuinely novel, "
         "coherent, and interesting compared to previously discovered ideas.\n"

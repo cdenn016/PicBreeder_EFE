@@ -430,6 +430,7 @@ def build_program_ast_hooks(
                     generation=generation,
                     is_burst_refined=False,
                 )
+                setattr(c, "_is_elitism_clone", True)  # an unmutated copy, for the lineage tracker of the engine
                 injected.append(c)
 
         if branch_parents:
@@ -611,11 +612,9 @@ def build_program_ast_hooks(
                 generation=generation,
                 reset_tracker=False,
             )
-            # Ensure ancestry traces back to rebased_elite
-            for h in hyb:
-                if rebased_elite.genome_id not in h.parents:
-                    h.parents = (rebased_elite.genome_id,) + h.parents
-                injected.append(h)
+            # Parents are drawn from the whole pool, so a hybrid names the elite only if it was drawn; the others descend
+            # from outer winners alone and must not carry the tag of this burst.
+            injected.extend(hyb)
         return injected
 
     hooks = Track2SubstrateHooks(
@@ -1318,7 +1317,7 @@ def aggregate_benchmark(
     cfg: dict[str, Any],
     total_wall_s: float,
 ) -> dict[str, Any]:
-    """Compute exact 5-seed ddof=1 means/SDs, paired comparisons, and Phase 6 Go/No-Go verdict."""
+    """Compute exact ddof=1 means/SDs over the seeds, paired comparisons, and Phase 6 Go/No-Go verdict."""
     metric_keys = [
         "valid_occupied_niches_v5",
         "trace_only_valid_niches_v5",
@@ -1422,7 +1421,7 @@ def aggregate_benchmark(
             }
         )
 
-    # Paired 5-seed statistical comparisons (ddof=1, k/5 wins, exact 2^5 sign-flip p, 10k bootstrap CI)
+    # Paired statistical comparisons over the n seeds (ddof=1, k/n wins, exact 2^n sign-flip p, paired-t 95% CI)
     def _pair(runs_a: list[dict[str, Any]], runs_b: list[dict[str, Any]], key: str, higher: bool = True) -> dict[str, Any]:
         va = [float(r["metrics"][key]) for r in runs_a]
         vb = [float(r["metrics"][key]) for r in runs_b]
@@ -1624,7 +1623,8 @@ def generate_publication_figure(
 
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.5), dpi=180)
     fig.suptitle(
-        "Phase 6 / Track 2B (Substrate B2): Zero-Template Executable Program AST-DAG in Gemma-3-1B + SAE Space (5 Seeds)",
+        "Phase 6 / Track 2B (Substrate B2): Zero-Template Executable Program AST-DAG in Gemma-3-1B + SAE Space "
+        f"({summary['arms']['cascading_ast_stitch']['num_seeds']} Seeds)",
         fontsize=12.5,
         fontweight="bold",
         y=0.98,
@@ -1833,6 +1833,9 @@ def write_phase6_report(
     report_path.parent.mkdir(parents=True, exist_ok=True)
     go = summary["go_nogo"]
     b_info = summary["concept_bank_filter"]
+    n_s = int(summary["arms"]["cascading_ast_stitch"]["num_seeds"])
+    parity = summary["parity_checks"]
+    n_parity = sum(p["exact_eval_parity"] and p["exact_fwd_parity"] for p in parity)
 
     def _pm(arm: str, key: str, fmt: str = ".3f") -> str:
         st = summary["arms"][arm]["metrics"][key]
@@ -1856,7 +1859,7 @@ def write_phase6_report(
         "| Gate Criterion | Status | Observed Value |",
         "| :--- | :---: | :--- |",
         f"| Zero natural-language string literals / English words / comments | **{'PASS' if go['gates']['zero_english_and_literals_verified'] else 'FAIL'}** | `100%` of archive elites passed `check_zero_english_and_literals` |",
-        f"| Exact Eval & `V=2` Forward-Pass Parity (`Cascading == Flat == Direct`) | **{'PASS' if go['gates']['exact_eval_and_v2_forward_parity'] else 'FAIL'}** | `5/5` seeds exact match (`{summary['parity_checks'][0]['casc_evals']}` evals / `{summary['parity_checks'][0]['casc_fwd']}` passes) |",
+        f"| Exact Eval & `V=2` Forward-Pass Parity (`Cascading == Flat == Direct`) | **{'PASS' if go['gates']['exact_eval_and_v2_forward_parity'] else 'FAIL'}** | `{n_parity}/{len(parity)}` seeds exact match (`{parity[0]['casc_evals']}` evals / `{parity[0]['casc_fwd']}` passes) |",
         f"| Positive Concept Emergence under `V_audit=5` AST $\\alpha$-Renaming + Seed-Jitter EoT (`> Random Null`) | **{'PASS' if go['gates']['positive_alpha_eot_emergence_gt_null'] else 'FAIL'}** | Cascading `{go['observed']['casc_valid_niches_v5']:.2f}` vs. Null `{go['observed']['null_valid_niches_v5']:.2f}` valid niches (Trace-Only: `{go['observed']['casc_trace_only_niches_v5']:.2f}`) |",
         f"| Degenerate / Constant-Loop Rate `< 10%` | **{'PASS' if go['gates']['degenerate_loop_rate_under_10pct'] else 'FAIL'}** | Archive `{100*go['observed']['casc_archive_degen_rate']:.2f}%`, Final Pop `{100*go['observed']['casc_final_pop_degen_rate']:.2f}%` |",
         f"| Smooth Continuous $\\theta_{{\\text{{const}}}}$ $\\mathrm{{Fact}}(r)$ > Random AST Null | **{'PASS' if go['gates']['fact_r_strictly_exceeds_random_ast'] else 'FAIL'}** | Cascading `{go['observed']['casc_fact_r']:.4f}` vs. Random Null `{go['observed']['null_fact_r']:.4f}` |",
@@ -1866,7 +1869,7 @@ def write_phase6_report(
         "",
         "---",
         "",
-        "## 2. Appendix Table A2: 5-Seed Track-2B Benchmark (`mean ± SD`, `ddof=1`)",
+        f"## 2. Appendix Table A2: {n_s}-Seed Track-2B Benchmark (`mean ± SD`, `ddof=1`)",
         "",
         "| Metric | Cascading AST + Stitch | Flat Branching AST | Direct-Goal AST | Random AST Null |",
         "| :--- | :---: | :---: | :---: | :---: |",
@@ -1891,9 +1894,9 @@ def write_phase6_report(
         f"| **5-Step ISTA Code Cosine Agreement** | {_pm('cascading_ast_stitch', 'ista_code_cosine')} | {_pm('flat_ast_branching', 'ista_code_cosine')} | {_pm('direct_goal_ast', 'ista_code_cosine')} | {_pm('random_ast_null', 'ista_code_cosine')} |",
         "",
         *input_length_report_lines(summary),
-        "### Paired 5-Seed Statistical Comparisons (Exact $2^5$ Sign-Flip & 10k Paired Bootstrap 95% CI)",
+        f"### Paired {n_s}-Seed Statistical Comparisons (Exact $2^{{{n_s}}}$ Sign-Flip & Paired-t 95% CI)",
         "",
-        "| Comparison | Metric | Mean Diff (`A - B`) | Paired Wins | Exact $p_{\\text{two}}$ | Exact $p_{\\text{one}}$ | 95% Bootstrap CI |",
+        "| Comparison | Metric | Mean Diff (`A - B`) | Paired Wins | Exact $p_{\\text{two}}$ | Exact $p_{\\text{one}}$ | Paired-t 95% CI |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
     ]
 
@@ -1993,32 +1996,23 @@ def write_phase6_report(
                 )
             lines.append("")
 
-    arm_stats = summary.get("arm_summary", {})
-    verdict_info = summary.get("verdict", {})
-    def _p6m(arm_k: str, m_k: str, dec: int = 2) -> str:
-        st = arm_stats.get(arm_k, {}).get(m_k)
-        if not isinstance(st, dict) or "mean" not in st:
-            return "N/A"
-        return f"{st['mean']:.{dec}f} ± {st.get('sd_ddof1', 0.0):.{dec}f}"
-
     lines.extend(
         [
             "---",
             "",
             "## 6. Scientific Diagnosis (Computed Dynamically)",
             "",
-            f"- **Overall Phase 6 Verdict:** `{verdict_info.get('overall_verdict', 'UNKNOWN')}` "
-            f"(`{verdict_info.get('gates_passed', 0)}/{verdict_info.get('gates_total', 0)}` gates passed).",
-            f"- **Zero-Template Niche Discovery (`V_audit=5`):** `cascading_ast_stitch` = `{_p6m('cascading_ast_stitch', 'valid_occupied_niches_v5', 2)}` "
-            f"vs. `flat_ast_branching` = `{_p6m('flat_ast_branching', 'valid_occupied_niches_v5', 2)}`, "
-            f"`direct_goal_ast` = `{_p6m('direct_goal_ast', 'valid_occupied_niches_v5', 2)}`, "
-            f"`random_ast_null` = `{_p6m('random_ast_null', 'valid_occupied_niches_v5', 2)}`.",
-            f"- **Continuous `theta_const` Sweep `Fact(r)`:** `cascading_ast_stitch` = `{_p6m('cascading_ast_stitch', 'theta_sweep_fact_r', 4)}`, "
-            f"`flat_ast_branching` = `{_p6m('flat_ast_branching', 'theta_sweep_fact_r', 4)}`, "
-            f"`direct_goal_ast` = `{_p6m('direct_goal_ast', 'theta_sweep_fact_r', 4)}`, "
-            f"`random_ast_null` = `{_p6m('random_ast_null', 'theta_sweep_fact_r', 4)}`.",
-            f"- **Top-8 `u_detail_eot` (`V_audit=5`):** `cascading_ast_stitch` = `{_p6m('cascading_ast_stitch', 'v5_top8_u_detail_eot', 3)}` "
-            f"vs. `flat_ast_branching` = `{_p6m('flat_ast_branching', 'v5_top8_u_detail_eot', 3)}`.",
+            f"- **Overall Phase 6 Verdict:** `{go['verdict']}` (`{sum(go['gates'].values())}/{len(go['gates'])}` gates passed).",
+            f"- **Zero-Template Niche Discovery (`V_audit=5`):** `cascading_ast_stitch` = `{_pm('cascading_ast_stitch', 'valid_occupied_niches_v5', '.2f')}` "
+            f"vs. `flat_ast_branching` = `{_pm('flat_ast_branching', 'valid_occupied_niches_v5', '.2f')}`, "
+            f"`direct_goal_ast` = `{_pm('direct_goal_ast', 'valid_occupied_niches_v5', '.2f')}`, "
+            f"`random_ast_null` = `{_pm('random_ast_null', 'valid_occupied_niches_v5', '.2f')}`.",
+            f"- **Continuous `theta_const` Sweep `Fact(r)`:** `cascading_ast_stitch` = `{_pm('cascading_ast_stitch', 'theta_sweep_fact_r', '.4f')}`, "
+            f"`flat_ast_branching` = `{_pm('flat_ast_branching', 'theta_sweep_fact_r', '.4f')}`, "
+            f"`direct_goal_ast` = `{_pm('direct_goal_ast', 'theta_sweep_fact_r', '.4f')}`, "
+            f"`random_ast_null` = `{_pm('random_ast_null', 'theta_sweep_fact_r', '.4f')}`.",
+            f"- **Top-8 `u_detail_eot` (`V_audit=5`):** `cascading_ast_stitch` = `{_pm('cascading_ast_stitch', 'v5_top8_u_detail_eot', '.3f')}` "
+            f"vs. `flat_ast_branching` = `{_pm('flat_ast_branching', 'v5_top8_u_detail_eot', '.3f')}`.",
             "",
         ]
     )
@@ -2308,8 +2302,10 @@ def main() -> None:
                 if arm == "cascading_ast_stitch":
                     run_cfg = Track2CascadingConfig(
                         mode="cascading_efe",
-                        # A configuration without the key is one of the stored runs.
+                        # A configuration without the next three keys is one of the stored runs.
                         rebase_unimproved_bursts=bool(ev_c.get("rebase_unimproved_bursts", True)),
+                        rescore_frontier_from_mean=bool(ev_c.get("rescore_frontier_from_mean", True)),
+                        register_burst_feedback=bool(ev_c.get("register_burst_feedback", False)),
                         seed=seed,
                         outer_gens=int(ev_c["cascading_outer_gens"]),
                         outer_pop=int(ev_c["outer_pop"]),
@@ -2354,6 +2350,7 @@ def main() -> None:
                 elif arm == "flat_ast_branching":
                     run_cfg = Track2CascadingConfig(
                         mode="flat_branching",
+                        rescore_frontier_from_mean=bool(ev_c.get("rescore_frontier_from_mean", True)),
                         seed=seed,
                         outer_gens=paired_matched_gens,
                         outer_pop=int(ev_c["outer_pop"]),
@@ -2384,6 +2381,7 @@ def main() -> None:
                 elif arm == "direct_goal_ast":
                     run_cfg = Track2CascadingConfig(
                         mode="flat_branching",
+                        rescore_frontier_from_mean=bool(ev_c.get("rescore_frontier_from_mean", True)),
                         seed=seed,
                         outer_gens=paired_matched_gens,
                         outer_pop=int(ev_c["outer_pop"]),

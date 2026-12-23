@@ -95,10 +95,14 @@ def _values(metric_values: Mapping[str, Mapping[str, Sequence[float]]], metric: 
     return [float(v) if v is not None else float("nan") for v in by[label]]
 
 
-def _finite_mean(vals: Sequence[float]) -> float:
-    arr = np.asarray(vals, dtype=np.float64)
-    arr = arr[np.isfinite(arr)]
-    return float(arr.mean()) if arr.size else float("nan")
+def _common_means(columns: Sequence[Sequence[float]], seeds: Sequence[int]) -> tuple[list[float], dict[str, Any]]:
+    """Mean of every column over the seeds that are finite in all of them; NaN if there is no such seed or the lengths differ."""
+    if len({len(c) for c in columns}) != 1:
+        return [float("nan")] * len(columns), {"status": "unpaired"}
+    arr = np.asarray(columns, dtype=np.float64)  # (columns, seeds)
+    keep = np.isfinite(arr).all(axis=0)
+    info = {"seeds_used": [int(s) for s, k in zip(seeds, keep) if k], "seeds_dropped": [int(s) for s, k in zip(seeds, keep) if not k]}
+    return ([float(m) for m in arr[:, keep].mean(axis=1)] if keep.any() else [float("nan")] * len(columns)), info
 
 
 def _paired(ref: Sequence[float], ctrl: Sequence[float], *, higher_is_better: bool, seeds: Sequence[int]) -> dict[str, Any]:
@@ -158,11 +162,11 @@ def _match_clause(mv: Mapping[str, Any], ctrl: str, seeds: Sequence[int]) -> tup
     novel_part = None if ratio is None else bool(ratio <= MATCH_NOVEL_RATIO_MAX)
     # Amendment 2026-12-15 (audit L3): "matches" now means "not significantly worse". A control whose mean
     # PCA energy is at most UFR's (lower is better) matches it whatever the p-value; before, a control
-    # significantly better on PCA failed to match.
+    # significantly better on PCA failed to match. Both means run over the seeds of the paired test.
     if p is None or not math.isfinite(p):
         pca_part = None
     else:
-        ctrl_at_least_as_good = bool(_finite_mean(c_pca) <= _finite_mean(r_pca))
+        ctrl_at_least_as_good = bool(cmp["mean_b"] <= cmp["mean_a"])
         pca_part = bool(ctrl_at_least_as_good or p > MATCH_PCA_P_MIN)
     inputs["novel_part"] = novel_part
     inputs["pca_part"] = pca_part
@@ -221,11 +225,11 @@ def _dissociation(mv: Mapping[str, Any], seeds: Sequence[int]) -> tuple[bool | N
         return None, {"missing": missing}
     rho_c, info_c = _ratio_of_means(vals["compat_sgdtwin"], vals["compat_sparse"], seeds)
     rho_i, info_i = _ratio_of_means(vals["incompat_sgdtwin"], vals["incompat_sparse"], seeds)
-    a_c = _finite_mean(vals["compat_sparse_adapt"])
-    a_i = _finite_mean(vals["incompat_sparse_adapt"])
-    a_i_sgd = _finite_mean(vals["incompat_sgdtwin_adapt"])
+    (a_c, a_i, a_i_sgd), info_a = _common_means(
+        [vals["compat_sparse_adapt"], vals["incompat_sparse_adapt"], vals["incompat_sgdtwin_adapt"]], seeds
+    )
     inputs = {"rho_compat": rho_c, "rho_incompat": rho_i, "rho_compat_seeds": info_c, "rho_incompat_seeds": info_i,
-              "adapt_sparse_compat": a_c, "adapt_sparse_incompat": a_i, "adapt_sgdtwin_incompat": a_i_sgd}
+              "adapt_sparse_compat": a_c, "adapt_sparse_incompat": a_i, "adapt_sgdtwin_incompat": a_i_sgd, "adapt_seeds": info_a}
     ratio_part: bool | None
     if rho_c is None or rho_i is None:
         ratio_part = None

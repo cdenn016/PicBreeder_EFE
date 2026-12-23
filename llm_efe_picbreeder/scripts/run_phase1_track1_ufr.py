@@ -1,4 +1,4 @@
-"""Phase 1 (Track 1): Weight-Space FER-Teacher -> UFR-Student 5-Seed Runner & Report Generator.
+"""Phase 1 (Track 1): Weight-Space FER-Teacher -> UFR-Student Multi-Seed Runner & Report Generator.
 
 Executes the full Table 1 / Hypothesis H4 benchmark from ``00_MASTER_RESEARCH_PLAN.md``:
 1. Offline frozen teacher extraction (N=4,096 real multi-domain texts, M=64 curated SAE fields,
@@ -7,17 +7,17 @@ Executes the full Table 1 / Hypothesis H4 benchmark from ``00_MASTER_RESEARCH_PL
      ``apply_b_dec_to_input=False``)
    - Cross-Check Teacher: ``google/gemma-2-2b`` (L20) +
      ``chanind/gemma-2-2b-batch-topk-matryoshka-saes-w-32k-l0-40`` (32k, ``apply_b_dec_to_input=True``)
-2. 5-Seed (``[42, 137, 256, 512, 1024]``) 3-Arm Exact-Parity Goal-Free Evolution
+2. 3-Arm Exact-Parity Goal-Free Evolution on the configured seeds
    (``cascading_efe`` vs. ``flat_efe`` vs. ``fixed_goal`` at exact matched eval budget ``12,480``).
-3. 30 Lossless ``LayerizedDAG`` Ports per teacher (Top-2/seed x 5 seeds x 3 arms; strict
+3. Lossless ``LayerizedDAG`` Ports per teacher (Top-2/seed x 3 arms, 30 for 5 seeds; strict
    ``max|Delta| <= 1e-5``) + Behavioral-Parity Dense SGD & ReLU Twins + All 4 Kumar/Lehman metrics:
    - Deduplicated Novel Internal Maps (``|rho| <= 0.98``)
    - Orthonormal PCA Factorization / Symmetry Energy ``L_G^{PCA}``
    - Active Paired Column-Sweep Smoothness, Jitter & Validity-Conditioned ``Fact(r)`` (Eq. M9)
    - 4-Way Adam & Vanilla-SGD ``UFR+X`` Compatible vs. Incompatible Forgetting Double-Dissociation
-4. Controlled Algorithmic Companion (``Z_17 x Z_17`` modular torus, 5 seeds, exact ``G_algo``).
-5. Exact 5-seed statistics (``ddof=1`` SD, raw-float ratios, ``k/5`` wins, ``2^5=32`` sign-flip p,
-   10k bootstrap 95% CI), publication figures (``track1_ufr_showdown.png`` &
+4. Controlled Algorithmic Companion (``Z_17 x Z_17`` modular torus, same seeds, exact ``G_algo``).
+5. Exact statistics over the ``n`` seeds (``ddof=1`` SD, raw-float ratios, ``k/n`` wins, ``2^n`` sign-flip p,
+   paired-t 95% intervals), publication figures (``track1_ufr_showdown.png`` &
    ``track1_forgetting_flip.png``), ``summary.json``, ``summary.csv``, and
    ``PHASE1_TRACK1_REPORT.md`` with strictly repo-relative POSIX paths (zero privacy leaks!).
 
@@ -183,13 +183,16 @@ def _audit_single_elite(
         polish_steps=int(audit_cfg.get("twin_polish_steps", 1200)),
     )
 
-    # Criterion 2: Novel Internal Maps (|rho|<=0.98) & Orthonormal PCA Symmetry Energy
+    # Criterion 2: Novel Internal Maps (|rho|<=0.98) & Orthonormal PCA Symmetry Energy. Without the key the
+    # symmetry energies of raw units and outputs are not centered, as in the stored runs; no report prints them.
+    center_even_part = bool(audit_cfg.get("center_symmetry_even_part", False))
     maps_efe = analyze_hidden_maps_and_pca(
         lay_efe,
         dataset.coords,
         concept_fields=dataset.concept_fields,
         symmetry_flip_axes=dataset.symmetry_flip_axes,
         symmetry_perms=symmetry_perms,
+        center_even_part=center_even_part,
     )
     maps_sgd = analyze_hidden_maps_and_pca(
         sgd_twin,
@@ -197,6 +200,7 @@ def _audit_single_elite(
         concept_fields=dataset.concept_fields,
         symmetry_flip_axes=dataset.symmetry_flip_axes,
         symmetry_perms=symmetry_perms,
+        center_even_part=center_even_part,
     )
     maps_relu = analyze_hidden_maps_and_pca(
         relu_twin,
@@ -204,6 +208,7 @@ def _audit_single_elite(
         concept_fields=dataset.concept_fields,
         symmetry_flip_axes=dataset.symmetry_flip_axes,
         symmetry_perms=symmetry_perms,
+        center_even_part=center_even_part,
     )
 
     # Criterion 3: Paired Active Column Sweeps & Validity-Conditioned Fact(r) (Eq. M9)
@@ -511,7 +516,7 @@ def run_benchmark_for_dataset(
     top_k_elites: int = 2,
     symmetry_perms: Sequence[torch.Tensor] | None = None,
 ) -> dict[str, Any]:
-    """Run the complete 5-seed x 3-arm Track-1 benchmark and 30-port UFR audit on ``dataset``."""
+    """Run the complete 3-arm Track-1 benchmark and the UFR audit of every port on ``dataset`` for all ``seeds``."""
     t_start = time.perf_counter()
     evaluator = Track1CircuitEvaluator(
         num_inputs=dataset.num_inputs, num_outputs=1, output_mode="sigmoid", device="cpu"
@@ -520,7 +525,7 @@ def run_benchmark_for_dataset(
     n_boot = int(audit_cfg.get("bootstrap_resamples", 10_000))
 
     print(
-        f"\n================ [{dataset.teacher_name}] 5-Seed Track-1 Benchmark "
+        f"\n================ [{dataset.teacher_name}] {len(seeds)}-Seed Track-1 Benchmark "
         f"(N={dataset.num_points}, M={dataset.num_concepts}, budget={evo_cfg.total_eval_budget}) ================"
     )
 
@@ -684,7 +689,7 @@ def run_benchmark_for_dataset(
             f"CompatAdam(Sp/UFRX/SGD)={c_rec['compat_adam_sparse_mse']:.4f}/{c_rec['compat_adam_ufrx_mse']:.4f}/{c_rec['compat_adam_sgdtwin_mse']:.4f}"
         )
 
-    # Compute exact 5-seed paired statistical comparisons (n = len(seeds))
+    # Compute exact paired statistical comparisons (n = len(seeds))
     casc = per_seed_records["cascading_efe"]
     flat = per_seed_records["flat_efe"]
     fg_arm = per_seed_records["fixed_goal"]
@@ -1239,7 +1244,7 @@ def _plot_figures(results: dict[str, dict[str, Any]], fig_dir: Path) -> dict[str
     ax.legend(loc="upper center", ncol=2, frameon=True, framealpha=0.94, fontsize=8.0)
 
     fig2.suptitle(
-        "Phase 1 (Track 1): 4-Way Adam vs. Vanilla-SGD UFR+X Continual-Edit Double-Dissociation (5 Seeds)",
+        f"Phase 1 (Track 1): 4-Way Adam vs. Vanilla-SGD UFR+X Continual-Edit Double-Dissociation ({len(results[teacher_keys[0]]['seeds'])} Seeds)",
         fontsize=12.5,
         fontweight="bold",
         y=0.985,
@@ -1349,6 +1354,7 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
     teachers = summary["teachers"]
     figs = summary["figures"]
     verdict = summary["h4_verdict"]
+    n = len(summary["seeds"])
 
     def _pm(pair: Sequence[float], prec: int = 3) -> str:
         return f"{pair[0]:.{prec}f} ± {pair[1]:.{prec}f}"
@@ -1364,7 +1370,7 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
         "",
         "## 1. Executive Table 1 — Weight-Space FER → UFR Showdown (Cascading EFE vs. Parity Dense Twins)",
         "",
-        "All values are exact 5-seed means ± sample SD (`ddof=1`), with paired `k/5` win counts, exact `2^5 = 32` sign-flip permutation `p`-values (`p_two` / `p_one`), raw-float ratios, and 10,000-resample paired bootstrap 95% CIs.",
+        f"All values are exact {n}-seed means ± sample SD (`ddof=1`), with paired `k/{n}` win counts, exact `2^{n} = {1 << n}` sign-flip permutation `p`-values (`p_two` / `p_one`), raw-float ratios, and paired-t 95% intervals.",
         "",
         "| Frozen Teacher | Ports (`max|Δ|`) | SGD Twin Parity (`R²` / `PSNR`) | Novel Maps (`EFE` vs `SGD`, Ratio) | PCA `L_G^PCA` (`EFE` vs `SGD`, Wins) | Active `Fact(r)` (`EFE` vs `SGD`, Wins) | Active Jitter (`EFE` vs `SGD`) | Core H4 Gates |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -1462,9 +1468,9 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
             "",
             "---",
             "",
-            "## 4. Exact Paired Statistical Details (`2^5` Sign-Flip & 10,000-Resample Bootstrap 95% CIs)",
+            f"## 4. Exact Paired Statistical Details (`2^{n}` Sign-Flip & Paired-t 95% Intervals)",
             "",
-            "| Teacher | Comparison | `A` Mean ± SD | `B` Mean ± SD | Wins (`A`) | Exact `p_two` / `p_one` | 95% Bootstrap CI (`A - B`) |",
+            "| Teacher | Comparison | `A` Mean ± SD | `B` Mean ± SD | Wins (`A`) | Exact `p_two` / `p_one` | Paired-t 95% CI (`A - B`) |",
             "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
         ]
     )

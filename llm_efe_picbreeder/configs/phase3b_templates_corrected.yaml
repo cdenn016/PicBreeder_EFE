@@ -1,6 +1,9 @@
 # Copy of phase3b_deepity_cure_l8.yaml for the rerun of the two template arms with the corrected graph operators. It
 # differs in the output folder, the arms, dag_substrate.legacy_operators (mutation and crossover no longer remove the
-# head noun or subject of an operator) and evolution.rebase_unimproved_bursts (a burst without gain keeps its source).
+# head noun or subject of an operator), evolution.rebase_unimproved_bursts (a burst without gain keeps its source),
+# evolution.register_burst_feedback (the genomes that a burst adds to the next generation are registered) and
+# evolution.rescore_frontier_from_mean (the novelty pool is rescored with the noise of the accepted scores). The two
+# settings of bursts have no effect on the template arms, which have no bursts.
 # The language-model arms do not use the graph operators. Copy their ten run files from phase3b_deepity_cure_l8/runs
 # into the runs folder of this output first; the report and the validation audits then compare all four arms.
 # Option C / Track 2A: Phase 3B Deepity-Cure, Cascading Exaptation & Phase 5 Compositional UFR
@@ -127,10 +130,12 @@ evolution:
   burst_inject_children: 3
   burst_inject_crossovers: 2
   rebase_unimproved_bursts: false
+  register_burst_feedback: true
   # Symmetric Concept Archive (Proposition 5)
   slots_per_niche: 3
   margin_threshold: 0.0
   max_frontier_size: 64
+  rescore_frontier_from_mean: false
   rank_by: u_detail_eot
   tau_dup: 0.995
   clone_cos_threshold: 0.9995
