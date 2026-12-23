@@ -1,0 +1,4 @@
+# Options of scripts/run_picbreeder_positive_control.py (--config). The stored run fine-tuned at 3e-3, where the
+# one-round forgetting test diverges on the released networks. Used for both stages, levels and twins.
+output_dir: outputs/paper1/picbreeder_positive_control_lr1e-4
+forget_lr: 1.0e-4

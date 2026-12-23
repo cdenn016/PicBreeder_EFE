@@ -25,16 +25,22 @@ value and every comparison if any of its $K$ required twins misses parity: the d
 dense metrics and the sparse twins for the sparse forgetting metrics. Hidden symmetry and column
 sweeps use every genome, as in Paper 2. Excluded counts and per-twin $R^2$/PSNR are in the
 ``parity`` block of :func:`aggregate_selector_ufr`.
+
+Fine-tuning that does not learn the edit cannot measure forgetting (:func:`edit_learned`). The ``edit_learned``
+block of :func:`aggregate_selector_ufr` lists such runs and repeats the forgetting comparisons without them.
 """
 
 from __future__ import annotations
 
+import argparse
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
+import yaml
 
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics.twin_parity import (
@@ -93,6 +99,15 @@ def render_is_fp32_determined(audit: Mapping[str, Any], *, cap: float = LAYERIZE
     s = float(s)
     return math.isfinite(s) and s <= float(cap)
 
+
+# Fine-tuning learned the edit if it lowered the error inside the mask, i.e. if the ratio of the final to the initial
+# error lies below this value. Otherwise it diverged or stood still, and its held-out error and drift say nothing
+# about forgetting. The ratios are stored, so that a stricter value can be applied later.
+EDIT_LEARNED_MAX_RATIO = 1.0
+# Largest initial error inside the mask that the ``warm_shift`` edit (0.85 x + (0.22, 0.12, 0), clamped) can give a
+# picture, reached at (0, 0, 1). Older audits hold the final error only; one above this value cannot have learned.
+WARM_SHIFT_MAX_INITIAL_MSE = (0.22**2 + 0.12**2 + 0.15**2) / 3.0
+
 # Metrics compared between the evolved genome and its twins.
 UFR_METRICS: tuple[str, ...] = (
     "num_novel_maps",
@@ -106,10 +121,17 @@ UFR_METRICS: tuple[str, ...] = (
     "col_sweep_mid_jitter",
     "col_sweep_min_id_retention",
     "col_sweep_sym_preservation",
+    # The same means over the sweeps that move the picture. Audits written before these were stored lack them.
+    "col_sweep_active_straightness",
+    "col_sweep_active_mid_jitter",
+    "col_sweep_active_min_id_retention",
+    "col_sweep_active_sym_preservation",
     "dense_forget_held_out_mse",
     "dense_forget_dinov2_drift",
+    "dense_forget_in_mask_adaptation_ratio",
     "sparse_forget_held_out_mse",
     "sparse_forget_dinov2_drift",
+    "sparse_forget_in_mask_adaptation_ratio",
 )
 
 # Direction of each metric: True when a larger value is better. Fewer novel maps, lower symmetry
@@ -127,10 +149,16 @@ UFR_METRIC_HIGHER_IS_BETTER: dict[str, bool] = {
     "col_sweep_mid_jitter": False,
     "col_sweep_min_id_retention": True,
     "col_sweep_sym_preservation": True,
+    "col_sweep_active_straightness": True,
+    "col_sweep_active_mid_jitter": False,
+    "col_sweep_active_min_id_retention": True,
+    "col_sweep_active_sym_preservation": True,
     "dense_forget_held_out_mse": False,
     "dense_forget_dinov2_drift": False,
+    "dense_forget_in_mask_adaptation_ratio": False,
     "sparse_forget_held_out_mse": False,
     "sparse_forget_dinov2_drift": False,
+    "sparse_forget_in_mask_adaptation_ratio": False,
 }
 assert set(UFR_METRIC_HIGHER_IS_BETTER) == set(UFR_METRICS)
 
@@ -142,8 +170,10 @@ PARITY_FILTERED_METRICS: frozenset[str] = frozenset(
         "num_structural_novel",
         "dense_forget_held_out_mse",
         "dense_forget_dinov2_drift",
+        "dense_forget_in_mask_adaptation_ratio",
         "sparse_forget_held_out_mse",
         "sparse_forget_dinov2_drift",
+        "sparse_forget_in_mask_adaptation_ratio",
     }
 )
 
@@ -151,6 +181,51 @@ PARITY_FILTERED_METRICS: frozenset[str] = frozenset(
 def twin_family(metric: str) -> str:
     """``"sparse"`` for the sparse forgetting metrics (sparse twins), ``"dense"`` otherwise."""
     return "sparse" if metric.startswith("sparse_") else "dense"
+
+
+def edit_learned(metrics: Mapping[str, Any], family: str) -> bool | None:
+    """Whether the fine-tuning of one network lowered the error inside the mask.
+
+    ``metrics`` is the record of an evolved genome or of a twin, ``family`` is ``"dense"`` or ``"sparse"``. ``None``
+    means that the record cannot tell: it holds no initial error, and its final error is not above
+    :data:`WARM_SHIFT_MAX_INITIAL_MSE`.
+    """
+    ratio = metrics.get(f"{family}_forget_in_mask_adaptation_ratio")
+    if ratio is not None:
+        return float(ratio) < EDIT_LEARNED_MAX_RATIO  # a NaN did not learn
+    final = metrics.get(f"{family}_forget_in_mask_mse_final")
+    return None if final is None or float(final) <= WARM_SHIFT_MAX_INITIAL_MSE else False
+
+
+def parse_args_with_config(parser: argparse.ArgumentParser, argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse ``argv``; the YAML file named by ``--config`` replaces defaults, and flags on the command line win."""
+    parser.add_argument("--config", type=str, default=None, help="YAML file with values for the other options, e.g. configs/reruns/*.yaml.")
+    args = parser.parse_args(argv)
+    if args.config is None:
+        return args
+    values = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
+    if unknown := sorted(set(values) - (set(vars(args)) - {"config"})):
+        parser.error(f"{args.config} sets unknown options: {', '.join(unknown)}")
+    # Defaults are not checked by argparse, so the values of the file are.
+    for action in parser._actions:
+        if action.dest not in values or values[action.dest] is None:
+            continue
+        value = values[action.dest]
+        if action.nargs == 0:
+            if not isinstance(value, bool):
+                parser.error(f"{args.config}: {action.dest} must be true or false, not {value!r}")
+            continue
+        if isinstance(value, list) != (action.nargs in ("+", "*")):
+            parser.error(f"{args.config}: {action.dest} must be {'a list' if action.nargs in ('+', '*') else 'a single value'}, not {value!r}")
+        try:
+            items = [parser._get_value(action, str(v)) for v in (value if isinstance(value, list) else [value])]
+            for item in items:
+                parser._check_value(action, item)
+        except argparse.ArgumentError as err:
+            parser.error(f"{args.config}: {err}")
+        values[action.dest] = items if isinstance(value, list) else items[0]
+    parser.set_defaults(**values)
+    return parser.parse_args(argv)
 
 
 def canonicalize_for_renderer(genome: Genome) -> Genome:
@@ -308,6 +383,8 @@ def _structural_metrics(
         "novel_map_fraction": float(maps.novel_map_fraction),
         # Live-unit denominator (audit D2); reported beside the all-unit fraction, not in UFR_METRICS.
         "novel_map_fraction_active": float(maps.novel_map_fraction_active),
+        "num_novel_live_maps": float(maps.num_novel_live_maps),
+        "num_active_hidden_neurons": float(maps.num_active_hidden_neurons),
         "num_structural_novel": float(maps.num_structural_novel),
         "total_hidden_neurons": float(maps.total_hidden_neurons),
         "raw_hidden_sym_energy": float(maps.raw_hidden_sym_energy),
@@ -317,9 +394,16 @@ def _structural_metrics(
         "col_sweep_mid_jitter": float(sweeps.mean_mid_sweep_jitter),
         "col_sweep_min_id_retention": float(sweeps.mean_min_identity_retention),
         "col_sweep_sym_preservation": float(sweeps.mean_sym_preservation),
+        "col_sweep_num_active": float(sweeps.num_active_sweeps),
+        "col_sweep_active_straightness": float(sweeps.active_mean_path_straightness),
+        "col_sweep_active_mid_jitter": float(sweeps.active_mean_mid_sweep_jitter),
+        "col_sweep_active_min_id_retention": float(sweeps.active_mean_min_identity_retention),
+        "col_sweep_active_sym_preservation": float(sweeps.active_mean_sym_preservation),
         "dense_forget_held_out_mse": float(fg.held_out_mse),
         "dense_forget_dinov2_drift": float(fg.dinov2_cosine_drift),
+        "dense_forget_in_mask_mse_initial": float(fg.in_mask_mse_initial),
         "dense_forget_in_mask_mse_final": float(fg.in_mask_mse_final),
+        "dense_forget_in_mask_adaptation_ratio": float(fg.in_mask_adaptation_ratio),
     }
 
 
@@ -349,7 +433,9 @@ def _sparse_forgetting(
     return {
         "sparse_forget_held_out_mse": float(rep.held_out_mse),
         "sparse_forget_dinov2_drift": float(rep.dinov2_cosine_drift),
+        "sparse_forget_in_mask_mse_initial": float(rep.in_mask_mse_initial),
         "sparse_forget_in_mask_mse_final": float(rep.in_mask_mse_final),
+        "sparse_forget_in_mask_adaptation_ratio": float(rep.in_mask_adaptation_ratio),
     }
 
 
@@ -497,7 +583,19 @@ def audit_genome_against_twins(
         "twins": twins,
         "twin_spread": spread,
         "parity": audit_parity(twins, include_sparse=include_sparse),
+        "edit_learned": audit_edit_learned({"evolved": evolved, "twins": twins}),
     }
+
+
+def audit_edit_learned(audit: Mapping[str, Any]) -> dict[str, dict[str, Any] | None]:
+    """:func:`edit_learned` of the evolved genome and of every twin, per family; ``None`` for a family without records."""
+    runs = [audit.get("evolved") or {}, *audit.get("twins", [])]
+    out: dict[str, dict[str, Any] | None] = {}
+    for fam in ("dense", "sparse"):
+        flags = [edit_learned(r, fam) for r in runs]
+        has_family = any(f"{fam}_forget_in_mask_mse_final" in r for r in runs)
+        out[fam] = {"evolved": flags[0], "twins": flags[1:]} if has_family else None
+    return out
 
 
 def audit_parity(
@@ -617,6 +715,56 @@ def selector_parity_block(
     return out
 
 
+def edit_learned_block(
+    records_by_arm: Mapping[str, Sequence[Mapping[str, Any]]],
+    seeds: Sequence[int],
+    *,
+    reference_arm: str = REFERENCE_ARM,
+    r2_min: float | None = R2_MIN,
+    psnr_min: float | None = PSNR_MIN,
+) -> dict[str, Any]:
+    """Runs that did not learn the edit, per arm and family, and the forgetting comparisons without their genomes.
+
+    A genome leaves the comparisons of a family if its own fine-tuning, or that of any of its twins, is known not to
+    have learned the edit. Runs whose record cannot tell stay in and are counted. Genomes whose render is not
+    float32-determined enter no metric and are not counted.
+    """
+    out: dict[str, Any] = {
+        "max_ratio": float(EDIT_LEARNED_MAX_RATIO),
+        "rule": "a run learned the edit if its final in-mask error lies below max_ratio times its initial one; without a "
+        "stored initial error, a final error above the largest possible initial one shows that it did not",
+        "per_arm": {arm: {} for arm in records_by_arm},
+        "not_learned": [],
+        "comparisons": {},
+    }
+    for fam in ("dense", "sparse"):
+        kept: dict[str, list[Mapping[str, Any]]] = {}
+        for arm, recs in records_by_arm.items():
+            kept[arm] = []
+            counts = {"num_runs": 0, "num_not_learned": 0, "num_unknown": 0}
+            for r in recs:
+                flags = audit_edit_learned(r["audit"])[fam]
+                if flags is None or not render_is_fp32_determined(r["audit"]):
+                    continue
+                runs = {"evolved": flags["evolved"], **{f"twin {k}": v for k, v in enumerate(flags["twins"])}}
+                failed = [name for name, learned in runs.items() if learned is False]
+                counts["num_runs"] += len(runs)
+                counts["num_not_learned"] += len(failed)
+                counts["num_unknown"] += sum(learned is None for learned in runs.values())
+                if failed:
+                    out["not_learned"].append({"arm": arm, "seed": int(r["seed"]), "rank": int(r.get("rank", 0)),
+                                               "genome_id": r["audit"].get("genome_id"), "family": fam, "runs": failed})
+                else:
+                    kept[arm].append(r)
+            if counts["num_runs"]:
+                out["per_arm"][arm][fam] = {**counts, "num_genomes_kept": len(kept[arm])}
+        if any(kept.values()):
+            sub = aggregate_selector_ufr(kept, seeds, reference_arm=reference_arm, r2_min=r2_min, psnr_min=psnr_min,
+                                         metrics=[m for m in UFR_METRICS if m.startswith(f"{fam}_forget_")])
+            out["comparisons"][fam] = {"per_arm": sub["per_arm"], "reference_vs_arm": sub["reference_vs_arm"]}
+    return out
+
+
 def aggregate_selector_ufr(
     records_by_arm: Mapping[str, Sequence[Mapping[str, Any]]],
     seeds: Sequence[int],
@@ -624,6 +772,7 @@ def aggregate_selector_ufr(
     reference_arm: str = REFERENCE_ARM,
     r2_min: float | None = R2_MIN,
     psnr_min: float | None = PSNR_MIN,
+    metrics: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     r"""Seed-level statistics per arm and between the reference arm and each other arm.
 
@@ -638,6 +787,9 @@ def aggregate_selector_ufr(
     dropped from that metric's paired tests (``seeds_dropped``). Exclusion counts are in ``parity``.
     A genome whose render is not float32-determined is excluded from every metric; those genomes are
     listed in ``fp32_ill_conditioned``.
+
+    ``edit_learned`` (:func:`edit_learned_block`) holds the forgetting comparisons without the genomes whose
+    fine-tuning did not learn the edit. ``metrics`` restricts the comparisons to some metrics and leaves that block out.
     """
 
     def _lvl(recs: Sequence[Mapping[str, Any]], m: str, field: str) -> list[float] | None:
@@ -646,7 +798,7 @@ def aggregate_selector_ufr(
     per_arm: dict[str, Any] = {}
     for arm, recs in records_by_arm.items():
         arm_out: dict[str, Any] = {"num_genomes": len(recs)}
-        for m in UFR_METRICS:
+        for m in metrics or UFR_METRICS:
             ev = _lvl(recs, m, "evolved")
             tw = _lvl(recs, m, "twin_mean")
             if ev is None or tw is None:
@@ -676,7 +828,7 @@ def aggregate_selector_ufr(
     others = [a for a in records_by_arm if a != reference_arm]
     if reference_arm in records_by_arm:
         ref = records_by_arm[reference_arm]
-        for m in UFR_METRICS:
+        for m in metrics or UFR_METRICS:
             m_out: dict[str, Any] = {}
             p_raw: dict[str, float] = {}
             p_eff: dict[str, float] = {}
@@ -730,4 +882,6 @@ def aggregate_selector_ufr(
         },
         "per_arm": per_arm,
         "reference_vs_arm": between,
+        **({} if metrics else {"edit_learned": edit_learned_block(records_by_arm, seeds, reference_arm=reference_arm,
+                                                                  r2_min=r2_min, psnr_min=psnr_min)}),
     }
