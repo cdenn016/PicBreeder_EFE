@@ -1,0 +1,74 @@
+# Experiment 11 of docs/hypotheses_2026-12-21_protocols.md: edits stopped on validation data, then carried through Suite C1.
+# The blocks model, routing, suite_c1, suite_c2 and controls are those of configs/p4_equal_gain_gemma3_1b.yaml, i.e., of the
+# registered run; run_p4_stopped_stream.py --dry-run lists any value that differs. Suite C2 is not run; its block is
+# read by the comparison with the registered settings only.
+
+experiment:
+  name: p4_stopped_stream_gemma3_1b
+  splits: [42, 256, 512, 1024, 2027, 3141, 4243, 5501, 6067]   # 42 is the registered split and serves check 1 only
+  arms: [span64, free_r4, routed_lora_r4]
+  output_root: llm_efe_picbreeder/outputs/paper4/p4_stopped_stream/gemma3_1b
+  equal_gain_run: llm_efe_picbreeder/outputs/paper4/p4_equal_gain/gemma3_1b   # stored unit times and values for the dry run
+  registered_config: llm_efe_picbreeder/configs/p4_gemma3_1b.yaml
+  num_interop_threads: 1
+  cpu_bf16: true
+  local_files_only: true
+  use_wikitext: true
+
+model:
+  model_id: google/gemma-3-1b-pt
+  hook_layer: 17
+  hook_site: resid_post
+  deeper_layer: 22
+  final_logit_softcapping: null
+  primary_sae:
+    sae_loader: gemma_scope2
+    repo_id: google/gemma-scope-2-1b-pt
+    layers: [13, 17, 22]
+    width: "16k"
+    l0: medium
+    site: resid_post
+    apply_b_dec_to_input: false
+    center_input_mean: false
+
+routing:
+  shrinkage: 1.0
+  sae_weight: 0.35
+  key_atoms_per_task: 64
+  lambda_bg: 2.0
+  std_margin: 0.60
+  pos_blend: 0.25
+  beta_soft: 2.0
+  t0_anchor_gamma: 0.85
+  use_union_bound: false
+  alpha_fp: 0.01
+
+suite_c1:
+  batch_size: 12
+  steps_per_task: 35
+  max_length: 32
+  rho_cap: 1.0
+  read_rank: 4
+  m_grid: [16, 64, 256]
+  lr_modular: 0.010
+
+suite_c2:
+  batch_size: 12
+  steps_per_task: 28
+  max_length: 40
+  rho_cap: 1.0
+  read_rank: 4
+  kv_rank: 4
+  lr_modular: 0.010
+
+controls:
+  routed_peft_rank: 4
+  routed_lora_alpha: 8.0
+  routed_lr_loreft: 0.002
+  routed_lr_lora: 0.001
+
+equal_gain:                       # name of the block that the functions of run_p4_equal_gain.py read
+  registered_split_seed: 42       # this split keeps the registered case lists, any other permutes them
+  span_atoms: 64
+  rank: 4
+  t0_prompts_per_family: 4        # needed to build the bench; the 128 prompts of the registered evaluation replace these
