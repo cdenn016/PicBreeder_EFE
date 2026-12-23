@@ -12,6 +12,7 @@ import json
 import math
 import weakref
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -395,6 +396,56 @@ def test_threads_are_limited_and_the_dry_run_loads_no_model(
     assert not (tmp_path / "out").exists()
 
 
+def _campaign_with(kl_over_stored: float, monkeypatch: pytest.MonkeyPatch, out: Path, **options: Any) -> list[int]:
+    """The campaign's own loop over splits 42 and 256, with splits that only store a KL; returns the splits that were computed."""
+    registered, computed = st.REGISTERED_KL["gemma3_1b"], []
+
+    def _split(_bench: Any, _tasks: Any, units: list[Any], current: set[Any], out_dir: Path, store: Any) -> None:
+        todo = [u for u in units if u not in current]
+        computed.extend([todo[0].seed] if todo else [])
+        for u in todo:
+            (out_dir / u.stem).parent.mkdir(parents=True, exist_ok=True)
+            (out_dir / f"{u.stem}.pt").write_bytes(b"")
+            store(u, {"final": {"kl_t0_bf16": registered[u.arm] * kl_over_stored}})
+
+    monkeypatch.setattr(st, "run_split", _split)
+    bench = SimpleNamespace(cfg=eg.load_config(CONFIGS[0]), safe_eval=SimpleNamespace(snapshot_stats=dict))
+    streams = {s: SimpleNamespace(tasks=lambda _suite: []) for s in (42, 256)}
+    st.run_campaign(bench, streams, st.plan_units(st.ARM_NAMES, (42, 256)), out, registered=registered, **options)
+    return computed
+
+
+def test_the_registered_split_is_compared_before_the_others_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _campaign_with(1.009, monkeypatch, tmp_path / "good") == [42, 256]
+    text = capsys.readouterr().out
+    assert "check 1, free_r4: pass (stored 0.9095, now 0.9177)" in text
+    assert text.index("check 1") < text.index("units/seed_256")
+    for _ in range(2):  # also when the finished split is only read again
+        with pytest.raises(SystemExit, match="span64, free_r4, routed_lora_r4.*--go-on"):
+            _campaign_with(1.02, monkeypatch, tmp_path / "bad")
+        assert not (tmp_path / "bad" / "units" / "seed_256").exists()
+        assert "check 1, span64: FAIL (stored 0.1864, now 0.1901)" in capsys.readouterr().out
+    assert _campaign_with(1.02, monkeypatch, tmp_path / "bad", go_on=True) == [256]
+
+
+@pytest.mark.parametrize("options, go_on", [([], False), (["--go-on"], True)])
+def test_a_campaign_gets_the_registered_values_of_its_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: list[str], go_on: bool) -> None:
+    cfg = eg.load_config(CONFIGS[1])
+    cfg["experiment"].update(output_root=str(tmp_path / "out"), equal_gain_run=str(tmp_path / "eg"), use_wikitext=False, splits=[42])
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    monkeypatch.setattr(eg, "_cached_weights", lambda repo: repo)
+    monkeypatch.setattr(st.CachedTailRunner, "from_pretrained", lambda *a, **k: SimpleNamespace(final_logit_softcapping=cfg["model"]["final_logit_softcapping"]))
+    monkeypatch.setattr(core, "load_model_saes_from_cfg", lambda *a, **k: ({int(cfg["model"]["hook_layer"]): None}, None))
+    monkeypatch.setattr(st, "StreamBench", lambda *a: None)
+    seen: list[dict[str, Any]] = []
+    monkeypatch.setattr(st, "run_campaign", lambda *a, **k: seen.append(k))
+    st.main(["--config", str(path), "--num-threads", "2", *options])
+    assert seen == [{"registered": st.REGISTERED_KL["gemma2_2b"], "go_on": go_on}]
+
+
 # ---------------------------------------------------------------------------
 # Analysis
 # ---------------------------------------------------------------------------
@@ -508,21 +559,39 @@ def test_verdict_names_failed_checks_and_a_reduced_design(tmp_path: Path, capsys
     assert "reproduction of routed_lora_r4" in lora and "nothing to do" not in lora
     _analyze(paths[:1])
     assert "both models" in _line(capsys.readouterr().out, "VERDICT")
-    # What was not compared does not pass.
+    # A changed setting is named.
+    cfg = eg.load_config(paths[0])
+    cfg["experiment"]["use_wikitext"] = False
+    for u in st.plan_units(st.ARM_NAMES, (42, *st.SPLITS)):
+        path = tmp_path / "a" / st.MODELS[0] / f"{u.stem}.json"
+        core.atomic_write_json(path, {**json.loads(path.read_text(encoding="utf-8")), **st.unit_header(cfg, u)})
+    paths[0].write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    _analyze(paths)
+    assert "experiment.use_wikitext" in _line(capsys.readouterr().out, "VERDICT")
+
+
+def test_an_unfinished_campaign_shows_its_checks_and_no_outcome(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    def _checks_only(paths: list[Path], words: str) -> str:
+        with pytest.raises(SystemExit, match=words):
+            st.main(["--analyze", "--config", *map(str, paths)])
+        text = capsys.readouterr().out
+        assert not any(w in text for w in ("Outcome", "PRIMARY", "VERDICT", "ratio", "Described"))
+        assert not list(paths[0].parent.glob("analysis.json")) and not list(paths[0].parent.glob("*.md"))
+        return text
+
+    paths = _fake(tmp_path / "a")
     (tmp_path / "a" / st.MODELS[0] / f"{st.Unit(256, FREE, 2, 'train').stem}.json").unlink()
-    checks = _analyze(paths)["checks"]
-    capsys.readouterr()
-    assert [checks[k]["ok"] for k in ("shared_read", "same_router", "validation_disjoint")] == [False, True, False]
-    assert checks["shared_read"]["tasks"] == 95 and checks["validation_disjoint"]["runs"] == 323
+    text = _checks_only(paths, "no outcome: campaign not complete, 1 units absent")
+    # What was not compared does not pass.
+    assert "FAIL (95 of 96 tasks compared" in _line(text, "Check 0b") and "FAIL (323 of 324 runs" in _line(text, "Check 3")
+    assert ": pass (" in _line(text, "Check 1") and ": pass (" in _line(text, "Check 2")
     # A shorter plan in the configuration does not shorten the analysis, and a changed setting is named.
     paths = _fake(tmp_path / "b")
     cfg = eg.load_config(paths[0])
     cfg["experiment"].update(splits=[42], arms=[SPAN, FREE])
     cfg["suite_c1"]["lr_modular"] = 0.02
     paths[0].write_text(yaml.safe_dump(cfg), encoding="utf-8")
-    res = _analyze(paths)
-    verdict = _line(capsys.readouterr().out, "VERDICT")
-    assert "suite_c1.lr_modular" in verdict and "campaign not complete" in verdict and res["checks"]["complete"]["absent"] == 237
+    assert "237 absent" in _line(_checks_only(paths, "237 units absent.*suite_c1.lr_modular"), "Check 0,")
 
 
 def test_failed_router_overlap_and_read_checks_are_named(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

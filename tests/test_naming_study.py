@@ -65,6 +65,14 @@ def test_clean_up_of_names(raw: str, clean: str) -> None:
     assert ns.clean_name(raw) == clean and ns.clean_name(clean) == clean
 
 
+def test_a_clean_name_stays_as_it_is_when_cleaned_again() -> None:
+    """The exported names are cleaned a second time when the list comes back, misspelled plurals included."""
+    assert [ns.clean_name(t) for t in ("womens face", "Children's drawing", "childrens drawing", "mens")] == ["woman face", "child drawing", "child drawing", "man"]
+    words = [w + end for w in (*ns.IRREGULAR, *ns.IRREGULAR.values(), *ns.UNCHANGED, *ns.ARTICLES, "bird", "bus", "fly", "box") for end in ("", "s", "es", "ies", "ss")]
+    for text in (t for w in words for t in (w, f"{w} face", f"red {w}")):
+        assert ns.clean_name(ns.clean_name(text)) == ns.clean_name(text), text
+
+
 def test_groups_are_read_from_lines_and_nothing_is_no_name() -> None:
     groups = ns.read_groups("# a rule\n\nbird = Duck = the birds\nabstract = nothing\ncat\n")
     assert ns.group_of("Ducks", groups) == ns.group_of("a bird", groups) == "bird"
@@ -156,7 +164,23 @@ def test_words_for_patterns_count_as_nothing_and_are_listed() -> None:
     assert result["primary"]["mean_a"] == 1.0 and result["primary"]["mean_b"] == 0.0 and result["gate"] == {"human": 1.0, "rewired": 0.0, "pass": True}
     assert result["counted_as_nothing"] == ["stripe"] and "COUNTED AS NOTHING: stripe" in lines
     assert result["pilot_list"]["primary"]["mean_b"] == 1.0  # the pilot's list does not know the word
-    assert result["without_merging"]["mean_a"] == 1.0 and result["without_merging"]["mean_b"] == 0.0
+    # Without the list the word is a name like any other; with only its line for nothing it is none.
+    assert result["without_merging"]["mean_a"] == 1.0 and result["without_merging"]["mean_b"] == 1.0
+    assert result["without_merging_but_nothing"]["mean_a"] == 1.0 and result["without_merging_but_nothing"]["mean_b"] == 0.0
+    clean_up_only, nothing_kept = (t for t in lines if t.startswith("WITHOUT ANY MERGING"))
+    assert "only the clean-up applied: human-bred 1.000" in clean_up_only and "evolved 1.000" in clean_up_only
+    assert "still count as nothing: human-bred 1.000" in nothing_kept and "evolved 0.000" in nothing_kept
+
+
+@pytest.mark.parametrize("raters, mark", [(5, ""), (3, " [NOT THE PROTOCOL: 3 raters instead of 5]")])
+def test_the_outcome_names_a_departure_from_the_protocol(raters: int, mark: str) -> None:
+    rows = _key()
+    for rate in ({"human": 0.9, "evolved": 0.1, "rewired": 0.0}, {"human": 0.0, "evolved": 0.0, "rewired": 0.0}):  # tested, and void
+        result, lines = ns.analyze(rows, _answers(rows, rate, raters=raters), {}, {})
+        assert result["departures"] == (["3 raters instead of 5"] if mark else [])
+        for start in ("PRIMARY", "VERDICT", "SECOND", "CHECK 1"):
+            line, = (t for t in lines if t.startswith(start))
+            assert line.endswith(mark) and ("NOT THE PROTOCOL" in line) == bool(mark)
 
 
 @pytest.mark.parametrize("human, rewired, passed", [(0.20, 0.10, True), (0.19, 0.0, False), (0.40, 0.20, True), (0.40, 0.24, False)])
@@ -397,14 +421,32 @@ def test_from_answers_to_report(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
         run("--stage", "score")
 
 
+def test_a_list_that_comes_back_unchanged_reaches_the_score(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out = _study(monkeypatch, tmp_path)
+    run = lambda *argv: ns.main([*argv, "--output-dir", str(out)])  # noqa: E731
+    exported = out / "names_to_merge.txt"
+    _answer_all(out, "pilot", lambda k, r: "childrens drawing" if k["source"] == "human" else None)
+    run("--stage", "names")
+    (out / "synonyms_pilot.txt").write_bytes(exported.read_bytes())
+    names = ["womens face", "woman face", "a woman's face", "childrens drawing", "teeths"]
+    _answer_all(out, "rater", lambda k, r: names[r - 1] if k["source"] == "human" else None)
+    run("--stage", "names")
+    assert [t for t in exported.read_text(encoding="utf-8").splitlines() if not t.startswith("#")] == ["child drawing", "tooth", "woman face"]
+    (out / "synonyms_main.txt").write_bytes(exported.read_bytes())
+    capsys.readouterr()
+    run("--stage", "score")
+    assert "PRIMARY" in capsys.readouterr().out and json.loads((out / "analysis.json").read_text(encoding="utf-8"))["primary"]["mean_a"] == 1.0
+
+
 # --- the page's script ----------------------------------------------------------------------------------------------
 
 NODE = shutil.which("node")
-# As much of a browser as the page uses; elements exist only if the page has their id.
+# As much of a browser as the page uses; elements exist only if the page has their id. Every open() is a tab of its own with
+# the storage in common; use(tab) goes to a tab, and the others hear of a write only if `events` is set.
 FAKE_BROWSER = r"""
 const fs = require("fs"), html = fs.readFileSync(process.argv[2], "utf8");
 const scripts = [...html.matchAll(/<script(?: id="(\w+)")?>([\s\S]*?)<\/script>/g)].map((m) => m[2]);
-let focused = null, saved = [], clock = 0, store = {}, blocked = false, full = false;
+let focused = null, saved = [], clock = 0, store = {}, blocked = false, full = false, events = false, tabs = [];
 class Element {
   constructor(id) { Object.assign(this, { id, hidden: false, value: "", checked: false, textContent: "", attributes: {}, handlers: {} }); }
   addEventListener(t, f) { this.handlers[t] = f; }
@@ -417,21 +459,31 @@ class Element {
   append() {}
 }
 let elements;
+function use(tab) { elements = tab.elements; globalThis.document = tab.document; globalThis.window = tab.window; }
+function look(hidden) { document.hidden = hidden; document.fire("visibilitychange"); }
 function open() {
   elements = Object.fromEntries([...html.matchAll(/<[^>]*\sid="([\w-]+)"[^>]*>/g)].map((m) =>
     [m[1], Object.assign(new Element(m[1]), { hidden: / hidden>$/.test(m[0]) })]));
-  elements.data.textContent = html.match(/id="data">([\s\S]*?)<\/script>/)[1];
+  const own = elements;
+  own.data.textContent = html.match(/id="data">([\s\S]*?)<\/script>/)[1];
   globalThis.document = Object.assign(new Element("document"), { hidden: false, body: new Element("body"), createElement: (t) => new Element(t),
-    getElementById: (id) => { if (!elements[id]) throw new Error("no element " + id); return elements[id]; } });
+    getElementById: (id) => { if (!own[id]) throw new Error("no element " + id); return own[id]; } });
   globalThis.window = Object.assign(new Element("window"), { confirm: () => true, scrollTo() {} });
   Object.defineProperty(globalThis, "localStorage", { configurable: true, get() {
     if (blocked) throw new Error("denied");
-    return { getItem: (k) => store[k] ?? null, setItem: (k, v) => { if (full) throw new Error("full"); store[k] = String(v); }, removeItem: (k) => { delete store[k]; } }; } });
+    return { getItem: (k) => store[k] ?? null, removeItem: (k) => { delete store[k]; }, setItem: (k, v) => {
+      if (full) throw new Error("full");
+      store[k] = String(v);
+      if (events) for (const t of tabs) if (t.window !== window) t.window.fire("storage", { key: k });
+    } }; } });
   Object.defineProperty(globalThis, "performance", { configurable: true, value: { now: () => clock } });
   globalThis.Blob = class { constructor(parts) { this.text = parts.join(""); } };
   globalThis.URL = { createObjectURL: (b) => b.text, revokeObjectURL() {} };
   globalThis.setTimeout = () => 0;
-  new Function(scripts.join("\n"))();
+  const tab = { elements, document, window };
+  tabs.push(tab);
+  new Function("document", "window", scripts.join("\n"))(document, window);
+  return tab;
 }
 const $ = (id) => elements[id];
 const start = () => { $("agree").checked = true; $("start").click(); };
@@ -528,6 +580,53 @@ const load = async (text) => { $("file").files = [{ text: async () => text }]; a
   open(); await load(older);
   equal([JSON.stringify(store) === kept, /not loaded/.test($("file-problem").textContent), $("found-text").textContent.includes("3 of 5")], [true, true, true], "an older file does not replace a longer state");
 })().catch((e) => { console.error(e); process.exit(1); });
+""")
+
+
+def test_a_second_tab_never_loses_answers(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    page = _study(monkeypatch, tmp_path) / "send" / "rater_1.html"
+    _node(tmp_path, page, r"""
+const kept = () => JSON.parse(Object.values(store)[0]).answers.map((a) => a.name);
+const stopped = (n, what) => equal([$("task").hidden, $("intro").hidden, $("found").hidden, $("found-text").textContent.includes(`${n} of 15`), /another window or tab/.test($("found-text").textContent)],
+  [true, false, false, true, true], what);
+
+// The first tab stays open on a picture while a second one goes on and is closed.
+const first = open(); start(); answer("a", true); answer("b", true); look(true);
+open(); equal(/another window/.test($("found-text").textContent), false, "opened again, no other tab has gone on");
+$("continue").click(); for (const n of ["c", "d", "e"]) answer(n, true); look(true);
+use(first); look(false); stopped(5, "the first tab is looked at"); equal(focused.id, "continue", "the next step has the focus");
+look(true); equal(kept(), ["a", "b", "c", "d", "e"], "and left again");
+look(false); $("continue").click(); equal([$("progress").textContent, $("name").value], ["6 of 15", ""], "it goes on where the second one was");
+answer("f", false); equal(kept(), ["a", "b", "c", "d", "e", "f"], "one answer more");
+
+// Two windows side by side, so that neither is hidden: the first answer to a picture counts.
+store = {}; const left = open(); start(); answer("a", true); $("name").value = "draft";
+const right = open(); $("continue").click(); answer("b", true);
+use(left); answer("later", true); stopped(2, "an answer in the window that was left behind"); equal(kept(), ["a", "b"], "it is not kept");
+$("continue").click(); equal([$("progress").textContent, $("name").value], ["3 of 15", ""], "no draft of an earlier picture"); answer("c", true);
+use(right); $("pause").click(); stopped(3, "pause"); $("continue").click(); $("pause").click();
+use(left); answer("d", true); use(right); $("resume").click(); stopped(4, "after a pause"); equal(kept(), ["a", "b", "c", "d"], "all are kept");
+
+// Tabs that still show the first screen.
+store = {}; const early = open(), late = open(); start(); answer("a", true);
+use(early); start(); stopped(1, "start in a tab that was opened before the first answer");
+use(late); answer("b", true); use(early);
+let asked = 0; window.confirm = () => { asked += 1; return true; };
+$("restart").click(); stopped(2, "more answers than were offered"); equal([asked, kept()], [0, ["a", "b"]], "nothing is deleted unseen");
+$("restart").click(); equal([asked, Object.keys(store).length], [1, 0], "deleted when asked");
+start(); answer("new", true); use(late); look(true); look(false); stopped(1, "the other tab does not bring the deleted answers back"); equal(kept(), ["new"], "the new start stays");
+
+// Only the time spent differs: nobody is stopped.
+store = {}; const slow = open(); start(); answer("a", true); look(true);
+open(); $("continue").click(); clock += 5000; look(true);
+use(slow); look(false); equal($("task").hidden, false, "no new answer elsewhere"); answer("b", true); equal(kept(), ["a", "b"], "the tab goes on");
+
+// Where the browser reports a write to the other tabs, they stop at once; a finished page stays.
+events = true; store = {}; const one = open(); start(); answer("a", true);
+const two = open(); $("continue").click(); answer("b", true); use(one); stopped(2, "told at once");
+$("continue").click(); for (let i = 3; i <= 15; i++) answer("x", true); equal($("end").hidden, false, "finished");
+use(two); stopped(15, "the other one is told"); $("restart").click(); start(); answer("again", true);
+use(one); equal($("end").hidden, false, "the end stays on the screen");
 """)
 
 

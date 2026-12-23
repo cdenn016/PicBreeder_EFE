@@ -1,9 +1,7 @@
 <#
 .SYNOPSIS
     Campaigns after the main re-run of 2026-12-10: first Paper 4 at the registered five seeds, then the
-    supplementary campaign (ten-seed Paper 1 steps, the two Paper 1 stage 2 controls, the restored
-    Paper 1 items, Paper 2 Phase 1, and the pre-registered factored-representation factorial
-    p1x_factorial_ufr, which waits for p1_ufr_forgetting, p1_kumar and the main campaign's hero run).
+    supplementary campaign (ten-seed Paper 1 steps, the two Paper 1 stage 2 controls and Paper 2 Phase 1).
 
 .DESCRIPTION
     Requirements: docs/stage2-decisions_2026-12-09.md, addenda of 2026-12-10. Documentation:
@@ -56,9 +54,10 @@ $P4ConsoleLog = Join-Path $P4LogDir "console.log"
 # p1_sanity_checks (fixed seed 0, no ten-seed variant) is left out: the main campaign completed it, and a
 # rerun would be identical and is refused by the stale-output check. p1x_factorial_ufr is left out: its
 # fit pilot returned "not comparable" (pre-registration, Pilot outcome 2026-12-11), so the runner refuses.
+# p1_rff_vs_exact_gp is left out: it analyzes one archive, so it has no ten-seed run and the orchestrator refuses it.
 $Steps = @(
     "p1_ablations", "p1_phase10_ablation", "p1_cascading", "p1_semantic_emergence", "p1_phase5",
-    "p1_ufr_forgetting", "p1_kumar", "p1_weight_space", "p1_rff_vs_exact_gp",
+    "p1_ufr_forgetting", "p1_kumar", "p1_weight_space",
     "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched", "p2_phase1"
 )
 $Common = @(

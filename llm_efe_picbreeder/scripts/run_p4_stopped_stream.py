@@ -13,7 +13,11 @@ The six modules of one kind form a stream, which is evaluated behind the router 
 the cases, of which 42 is the registered one. A unit is one training run (``t<nn>_<arm>.json`` and ``.pt``) or one
 stream (``stream_<kind>_<arm>.json``) under ``units/seed_<split>``.
 
-``--analyze`` reads both models. For edits $a$ and $b$ the value of a split is the mean over the models of
+After split 42 the KL of the fixed streams is compared with the stored values (check 1), and the campaign stops if one
+is missed; ``--go-on`` overrides.
+
+``--analyze`` reads both models; while units are absent it prints the checks and no outcome.
+For edits $a$ and $b$ the value of a split is the mean over the models of
 $\ln K_a - \ln K_b$, where $K$ is the KL on the 128 T0 prompts after the sixth task. Primary outcome: stopped
 unconfined over stopped span, exact two-sided sign-flip test over the splits and 95% t interval. Supported if the
 upper limit lies below 1 and the lift on the test prompts is not lower by more than 0.1 nats, refuted if the lower
@@ -407,8 +411,31 @@ def run_split(
             store(u, stream_unit(bench, u, _pack, out_dir))
 
 
-def run_campaign(bench: StreamBench, streams: dict[int, eg.Streams], units: Sequence[Unit], out_dir: Path) -> None:
-    """Compute every unit that is not on disk, one file per unit, written atomically."""
+def reproduces(got: float | None, stored: float) -> bool:
+    """Whether a fixed edit at the registered split returns the stored KL on T0 (check 1)."""
+    return got is not None and abs(got / stored - 1.0) <= REPRODUCTION_TOLERANCE
+
+
+def compare_with_registered(registered: Mapping[str, float], out_dir: Path, *, go_on: bool) -> None:
+    """Print check 1 for the fixed streams of the registered split; stop if one of them misses its stored KL, unless ``go_on``."""
+    missed = []
+    for arm, want in registered.items():
+        row = core._read_json_or_none(out_dir / f"{Unit(CHECK_SPLIT, arm, 0, 'fixed').stem}.json")
+        if row is None:  # the campaign leaves this arm out
+            continue
+        got = float(row["final"]["kl_t0_bf16"])
+        ok = reproduces(got, want)
+        missed += [] if ok else [arm]
+        print(f"[{EXPERIMENT}] check 1, {arm}: {'pass' if ok else 'FAIL'} (stored {want:.4f}, now {got:.4f})", flush=True)
+    if missed and not go_on:
+        raise SystemExit(f"the fixed edits of split {CHECK_SPLIT} do not return the stored KL within {REPRODUCTION_TOLERANCE:.0%}: {', '.join(missed)}; "
+                         "stopped before the other splits. With --resume --go-on the campaign continues, and the verdict then names the check.")
+
+
+def run_campaign(
+    bench: StreamBench, streams: dict[int, eg.Streams], units: Sequence[Unit], out_dir: Path, *, registered: Mapping[str, float] | None = None, go_on: bool = False
+) -> None:
+    """Compute every unit that is not on disk, one file per unit, written atomically. ``registered``: stored KL per arm for check 1."""
     cfg = bench.cfg
     code = {"git_commit": eg.git_commit(eg.REPO_ROOT), "code_diff_sha256": eg.code_diff_sha256(eg.REPO_ROOT), "num_threads": torch.get_num_threads()}
     current = {u for u in units if unit_status(cfg, u, out_dir) == "current"}
@@ -429,6 +456,8 @@ def run_campaign(bench: StreamBench, streams: dict[int, eg.Streams], units: Sequ
     for seed in dict.fromkeys(u.seed for u in units):
         run_split(bench, streams[seed].tasks("c1"), [u for u in units if u.seed == seed], current, out_dir, _store)
         gc.collect()  # anything of the split that is part of a reference cycle
+        if seed == CHECK_SPLIT and registered:
+            compare_with_registered(registered, out_dir, go_on=go_on)
 
 
 # ---------------------------------------------------------------------------
@@ -488,7 +517,7 @@ def _mean(xs: Sequence[float]) -> float:
 
 
 def analyze(cfgs: Sequence[dict[str, Any]], out: Path) -> dict[str, Any]:
-    """Checks, primary outcome, verdict, second family and description, printed and written to ``out``."""
+    """Checks, primary outcome, verdict, second family and description, printed and written to ``out``; the checks only while units are absent."""
     import analyze_p4_equal_gain as ana
 
     models = [str(c["experiment"]["name"]).replace(f"{EXPERIMENT}_", "") for c in cfgs]
@@ -547,7 +576,7 @@ def analyze(cfgs: Sequence[dict[str, Any]], out: Path) -> dict[str, Any]:
         for arm, want in REGISTERED_KL[m].items():
             row = rows.get((m, Unit(CHECK_SPLIT, arm, 0, "fixed")))
             got = row["final"]["kl_t0_bf16"] if row else None
-            ok = got is not None and abs(got / want - 1.0) <= REPRODUCTION_TOLERANCE
+            ok = reproduces(got, want)
             checks["reproduction"].append({"model": m, "arm": arm, "stored": want, "measured": got, "ok": ok})
             say(f"Check 1, T0 KL after T6 of the fixed edit returns the stored value within 1%, {m} {arm}: {ana._mark(ok)} (stored {want:.4f}, now {'none' if got is None else format(got, '.4f')})")
             if not ok:
@@ -590,6 +619,9 @@ def analyze(cfgs: Sequence[dict[str, Any]], out: Path) -> dict[str, Any]:
                 say(f"  {m} split {s}, stopped (patience): {', '.join('absent' if x is None else '{stopped} ({patience})'.format(**x) for x in mine)}")
         if marked:
             fault(arm, f"stopping had nothing to do for {arm}")
+
+    if absent:  # nothing is written, and the outcome of the splits that are finished stays unseen
+        raise SystemExit("no outcome: " + "; ".join(faults["all"]))
 
     # ----- comparisons -----
     finals: dict[tuple[str, int, Edit], dict[str, Any]] = {
@@ -727,8 +759,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--config", nargs="+", default=None, help="one file for a campaign; with --analyze both, which is the default there")
     ap.add_argument("--num-threads", type=int, default=eg.DEFAULT_THREADS, help=f"at most {eg.MAX_THREADS}")
     ap.add_argument("--resume", action="store_true", help="continue a campaign; finished units are kept")
+    ap.add_argument("--go-on", action="store_true", help="go on after split 42 although its fixed edits miss the stored KL (check 1)")
     ap.add_argument("--dry-run", action="store_true", help="check settings, inputs and output folder and print the plan; loads no model")
-    ap.add_argument("--analyze", action="store_true", help="analyze the finished units of both models")
+    ap.add_argument("--analyze", action="store_true", help="analyze the units of both models; an unfinished campaign gets its checks only")
     args = ap.parse_args(argv)
     if not (1 <= args.num_threads <= eg.MAX_THREADS):
         raise SystemExit(f"--num-threads must lie between 1 and {eg.MAX_THREADS}, got {args.num_threads}")
@@ -779,7 +812,8 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"expected softcap {mcfg['final_logit_softcapping']}, got {runner.final_logit_softcapping}")
     saes, _ = core.load_model_saes_from_cfg(cfg, need_multilayer=False, need_controls=False)
     t0 = time.perf_counter()
-    run_campaign(StreamBench(cfg, runner, saes[int(mcfg["hook_layer"])], suite_a), streams, units, out_dir)
+    model = str(exp["name"]).replace(f"{EXPERIMENT}_", "")
+    run_campaign(StreamBench(cfg, runner, saes[int(mcfg["hook_layer"])], suite_a), streams, units, out_dir, registered=REGISTERED_KL.get(model), go_on=args.go_on)
     print(f"[{EXPERIMENT}] done in {(time.perf_counter() - t0) / 60.0:.1f} min", flush=True)
 
 
