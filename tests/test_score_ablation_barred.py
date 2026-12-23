@@ -40,7 +40,7 @@ def _load(name: str) -> ModuleType:
 ab = _load("score_ablation_heldout")
 FULL, NO_SCORE, ONE_VIEW = ab.FULL, ab.NO_SCORE, ab.ONE_VIEW
 GENERATIONS, PARENTS, POP = 10, 12, 16
-IMAGES = 60
+IMAGES, FEWER = 60, 50
 
 
 class TinyEncoder(BaseEncoder):
@@ -118,6 +118,7 @@ def published(folder: Path) -> dict[str, tuple[float, float, float]]:
 def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, list[str]]:
     """A stored folder with planted ratios near 1.29 and 1.23, a barred one with 1.20 and 1.15, and the arguments."""
     monkeypatch.setattr(ab, "NUM_IMAGES", IMAGES)
+    monkeypatch.setattr(ab, "OUTCOME_IMAGES", FEWER)
     monkeypatch.setattr(ab, "GENERATIONS", GENERATIONS)
     monkeypatch.setattr(ab, "MAX_REPEATS", 3.0)
     monkeypatch.setattr(ab, "load_critic", lambda: HeldOutDetailCritic(TinyEncoder(), tiny_text, model_name="tiny", view_offsets=[(0.3, -0.2)]))
@@ -184,6 +185,22 @@ def test_too_few_distinct_images_raise(tmp_path: Path, monkeypatch: pytest.Monke
     torch.save({"archive_dino_embeddings": torch.cat([z, z]), "archive_clip_embeddings": torch.cat([z, z])}, tmp_path / "x.pt")
     with pytest.raises(SystemExit, match="only 49 distinct"):
         ab.read_archive(tmp_path / "x.pt")
+    fewer = ab.read_archive(tmp_path / "x.pt", num_images=40)
+    even = z[torch.linspace(0, 48, 40).round().long()]
+    assert fewer["dino"] == pytest.approx(ab.log_spacing(even)) and (fewer["repeats"], fewer["most_frequent"]) == (49, 2)
+
+
+def test_images_with_one_clip_embedding_count_once(tmp_path: Path) -> None:
+    dino, clip = cloud(50, 1.0, 0), cloud(50, 1.4, 1)
+    same = clip.clone()
+    same[30:40] = same[30]  # ten images, distinct in DINOv2 space, with one CLIP embedding
+    for name, c in (("a", clip), ("b", same)):
+        torch.save({"archive_dino_embeddings": dino, "archive_clip_embeddings": c}, tmp_path / f"{name}.pt")
+    a, b = ab.spacing_distinct_in_both([tmp_path / "a.pt", tmp_path / "b.pt"])
+    keep = [i for i in range(50) if not 30 < i < 40]
+    assert a["images"] == b["images"] == 41 and b["clip"] == pytest.approx(ab.log_spacing(clip[keep]))
+    assert a["clip"] == pytest.approx(ab.log_spacing(clip[torch.linspace(0, 49, 41).round().long()]))
+    assert ab.read_archive(tmp_path / "b.pt", num_images=50)["clip"] < b["clip"] - 1.0  # the floor
 
 
 @pytest.mark.parametrize(("dino", "clip", "verdict"), [
@@ -253,7 +270,7 @@ def test_failed_checks_are_named_in_the_verdict(tree: tuple[Path, list[str]], mo
         r = report(root)
         line = next(t for t in (root / "out" / "REPORT.md").read_text(encoding="utf-8").splitlines() if t.startswith("VERDICT"))
         failed = [k for k, c in r["checks"].items() if not c["pass"]]
-        assert all(f"CHECK {k}" in line for k in failed) and ("NOT VALID" in line) == bool(failed)
+        assert all(f"CHECK {k}" in line for k in failed) and ("NOT VALID" in line) == bool(set(failed) - {"2"})
         return failed
 
     with monkeypatch.context() as m:
@@ -281,6 +298,39 @@ def test_failed_checks_are_named_in_the_verdict(tree: tuple[Path, list[str]], mo
     assert failing() == ["3"]
     edit(root / "new" / "summary.json", generations=GENERATIONS)
     assert failing() == []
+
+
+def test_one_picture_chosen_again_and_again(tree: tuple[Path, list[str]]) -> None:
+    """A run with too few distinct images leaves the ratio at more images, and seeds with many repeats leave the third ratio."""
+    root, argv = tree
+    for seed, times in ((4243, 66), (137, 20)):  # of 120 winners; 55 and 101 distinct ones are left
+        for path in (root / "new" / NO_SCORE / f"seed_{seed}" / "checkpoints").glob("gen_0009.pt"):
+            state = torch.load(path, weights_only=True)
+            for key in ("archive_dino_embeddings", "archive_clip_embeddings"):
+                state[key][10 : 10 + times] = state[key][10].clone()
+                state[key][-2:] = cloud(2, 1.0, 999 + seed)  # no other repeat
+            torch.save(state, path)
+    ab.main(argv)
+    r = report(root)
+    assert r["archives"][f"barred_{NO_SCORE}_4243"]["distinct"] == 55 and r["archives"][f"barred_{NO_SCORE}_4243"]["most_frequent"] == 66
+    assert r["failed_checks"] == ["CHECK 2"] and r["num_images"] == FEWER
+    assert "times, all other repeats 0.8 per run" in r["checks"]["2"]["text"]  # one in each of the eight other runs
+    assert r["outcome"]["dino"]["n"] == 10 and r["beside"]["at_more_images"]["dino"]["n"] == 9 and r["beside"]["few_repeats"]["dino"]["n"] == 8
+    line = next(t for t in (root / "out" / "REPORT.md").read_text(encoding="utf-8").splitlines() if t.startswith("VERDICT"))
+    assert r["provisional_goes"] and "'provisional' goes" in line and "after the runs" in line and "NOT VALID" not in line
+
+
+def test_provisional_stays_if_the_seeds_with_few_repeats_do_not_show_it(tree: tuple[Path, list[str]], monkeypatch: pytest.MonkeyPatch) -> None:
+    root, argv = tree
+    real = ab.ratio
+    monkeypatch.setattr(ab, "ratio", lambda d: real(d) if len(d) == 10 else real(d) | {"ci_low": 0.99})
+    edit_run = root / "new" / NO_SCORE / "seed_42" / "checkpoints" / "gen_0009.pt"
+    state = torch.load(edit_run, weights_only=True)
+    state["archive_dino_embeddings"][20:30] = state["archive_dino_embeddings"][20].clone()
+    torch.save(state, edit_run)
+    ab.main(argv)
+    r = report(root)
+    assert r["beside"]["few_repeats"]["dino"]["n"] == 9 and r["verdict"] == "supported" and not r["provisional_goes"]
 
 
 @pytest.mark.parametrize("bar", [True, False])

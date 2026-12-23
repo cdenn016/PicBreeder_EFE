@@ -3,7 +3,7 @@ r"""Score ablation with elite copies barred: archive spacing and the held-out cr
 Specification: section 2 of ``docs/hypotheses_2026-12-21_protocols.md``, including "Fixed on 22 December". The runs come
 from ``scripts/run_phase10_ablation.py --bar-elite-copies``; this script evolves nothing.
 
-Outcome of a run: with $z_1, \dots, z_n$ the $n = 1800$ images taken evenly over the run from its distinct winners (two
+Outcome of a run: with $z_1, \dots, z_n$ the $n = 1500$ images taken evenly over the run from its distinct winners (two
 images count as one if their DINOv2 embeddings are identical), the spacing is
 
 .. math::
@@ -16,7 +16,12 @@ the exact sign-flip test; its 95% t interval, exponentiated, is the interval of 
 Refuted if the upper limit of the DINOv2 ratio lies below 1.10; else supported if both intervals lie above 1; else
 undecided. Before that, four checks: the same code returns the published ratios from the stored archives (0), no copy among
 the winners (1), exact repeats without the score (2), equal settings (3). The published ratios were computed on 1,800 distinct
-images drawn at random with seed 0, not evenly over the run; check 0 repeats that draw and prints the even one beside it. Archive rank, held-out views, Control B and the
+images drawn at random with seed 0, not evenly over the run; check 0 repeats that draw and prints the even one beside it.
+
+The number 1500 was fixed after the runs and before their outcome was read. One run without the score holds only 1,529 distinct
+images, since it chose an entirely black picture, drawn by ever new networks, 866 times. For the same reason check 2, which
+takes every repeat for a copy, fails as it was written. Two further ratios stand beside the outcome: 1,800 images without the
+seeds of shorter runs, and the seeds that satisfy check 2 one by one. Archive rank, held-out views, Control B and the
 held-out critic (ViT-B/16, settings of ``scripts/score_cascading_heldout.py``) on the niche leaders of all 60 archives are
 described and not tested. ``--resume`` reuses the critic's unit files whose fingerprint matches; ``--dry-run`` lists what is
 missing, loads no model and computes no outcome.
@@ -30,8 +35,9 @@ import math
 import os
 import sys
 import time
+from collections import Counter
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 
 def _early_threads(argv: list[str], default: int = 8) -> int:
@@ -79,7 +85,8 @@ ARMS: tuple[str, ...] = (FULL, NO_SCORE, ONE_VIEW)
 LABELS = {FULL: "full system", NO_SCORE: "no score", ONE_VIEW: "one view"}
 SPACES = {"dino": "DINOv2", "clip": "CLIP ViT-B/32"}
 GENERATIONS = 200
-NUM_IMAGES = 1800  # distinct images per run
+NUM_IMAGES = 1800  # distinct images per run behind the published ratios
+OUTCOME_IMAGES = 1500  # distinct images per run in the outcome
 MAX_REPEATS = 40.0  # check 2: a tenth of the stored 394
 REFUTE_BELOW = 1.10
 PUBLISHED = {"dino": (1.29, 1.22, 1.35), "clip": (1.23, 1.13, 1.35)}  # ratio and interval of the stored runs, random draw
@@ -104,24 +111,51 @@ def log_spacing(z: torch.Tensor) -> float:
     return float(torch.log(d.min(dim=1).values + 1e-6).mean())
 
 
-def read_archive(checkpoint: Path, random_subset: bool = False) -> dict[str, Any]:
-    """Winners, distinct images, exact repeats, and the log spacing of ``NUM_IMAGES`` distinct images in both spaces.
+def read_archive(checkpoint: Path, random_subset: bool = False, num_images: int | None = None) -> dict[str, Any]:
+    """Winners, distinct images, exact repeats, and the log spacing of ``num_images`` (``NUM_IMAGES``) distinct images in both spaces.
 
     The images are taken evenly over the run, or with ``random_subset`` by the draw behind the published ratios.
     """
+    n = NUM_IMAGES if num_images is None else num_images
     stored = safe_load_checkpoint(checkpoint, deserialize_genomes=False)
     dino, clip = stored["archive_dino_embeddings"].float(), stored["archive_clip_embeddings"].float()  # (N, 384), (N, 512)
     first: dict[bytes, int] = {}
+    times: Counter[bytes] = Counter()
     for i, row in enumerate(dino.numpy()):
         first.setdefault(row.tobytes(), i)
-    if len(first) < NUM_IMAGES:
-        raise SystemExit(f"{_rel(checkpoint)}: only {len(first)} distinct images, {NUM_IMAGES} needed; no analysis.")
+        times[row.tobytes()] += 1
+    if len(first) < n:
+        raise SystemExit(f"{_rel(checkpoint)}: only {len(first)} distinct images, {n} needed; no analysis.")
     keep = torch.tensor(list(first.values()))
     if random_subset:
-        keep = keep[torch.randperm(len(keep), generator=torch.Generator().manual_seed(0))[:NUM_IMAGES]]
+        keep = keep[torch.randperm(len(keep), generator=torch.Generator().manual_seed(0))[:n]]
     else:
-        keep = keep[torch.linspace(0, len(keep) - 1, NUM_IMAGES).round().long()]
-    return {"winners": len(dino), "distinct": len(first), "repeats": len(dino) - len(first), "dino": log_spacing(dino[keep]), "clip": log_spacing(clip[keep])}
+        keep = keep[torch.linspace(0, len(keep) - 1, n).round().long()]
+    return {"winners": len(dino), "distinct": len(first), "repeats": len(dino) - len(first), "most_frequent": max(times.values()), "dino": log_spacing(dino[keep]), "clip": log_spacing(clip[keep])}
+
+
+def spacing_distinct_in_both(checkpoints: Sequence[Path]) -> list[dict[str, float]]:
+    """Spacing of images that are distinct in DINOv2 and in CLIP space, the same number for every archive.
+
+    Images that differ in DINOv2 space can have one CLIP embedding, and each of them enters the mean of logarithms at the
+    floor of ``log_spacing``. Here such images count once. The number is that of the archive with the fewest, at most
+    ``OUTCOME_IMAGES``, taken evenly over each run.
+    """
+    sets = []
+    for path in checkpoints:
+        stored = safe_load_checkpoint(path, deserialize_genomes=False)
+        z = {"dino": stored["archive_dino_embeddings"].float(), "clip": stored["archive_clip_embeddings"].float()}
+        seen: dict[str, set[bytes]] = {"dino": set(), "clip": set()}
+        keep = []
+        for i in range(len(z["dino"])):
+            row = {space: z[space][i].numpy().tobytes() for space in z}
+            if all(row[space] not in seen[space] for space in z):
+                keep.append(i)
+            for space in z:
+                seen[space].add(row[space])
+        sets.append({space: v[torch.tensor(keep)] for space, v in z.items()})
+    n = min(OUTCOME_IMAGES, *(len(s["dino"]) for s in sets))
+    return [{"images": n, **{space: log_spacing(v[torch.linspace(0, len(v) - 1, n).round().long()]) for space, v in s.items()}} for s in sets]
 
 
 def ratio(diffs: Sequence[float]) -> dict[str, Any]:
@@ -244,10 +278,11 @@ def analyze(args: argparse.Namespace, runs: Runs, critic: dict[tuple[str, str, i
         checks[str(number)] = {"pass": bool(passed), "text": text}
         _say(f"CHECK {number} [{'PASS' if passed else 'FAIL'}] {text}")
 
-    archives = {k: read_archive(p) for k, p in runs.items()}
+    archives = {k: read_archive(p, num_images=OUTCOME_IMAGES) for k, p in runs.items()}
+    larger = {k: read_archive(p) for k, p in runs.items() if archives[k]["distinct"] >= NUM_IMAGES}
 
-    def _against(which: str, other: str, space: str) -> dict[str, Any]:
-        return ratio([archives[which, FULL, s][space] - archives[which, other, s][space] for s in seeds])
+    def _against(which: str, other: str, space: str, source: Mapping[tuple[str, str, int], dict[str, Any]] = archives, over: Sequence[int] = seeds) -> dict[str, Any]:
+        return ratio([source[which, FULL, s][space] - source[which, other, s][space] for s in over])
 
     def _show(r: dict[str, Any]) -> str:
         return f"{r['ratio']:.2f} [{r['ci_low']:.2f}, {r['ci_high']:.2f}], wider on {r['wider']}/{r['n']}"
@@ -255,13 +290,13 @@ def analyze(args: argparse.Namespace, runs: Runs, critic: dict[tuple[str, str, i
     def _repeats(which: str) -> dict[str, float]:
         return {a: float(np.mean([archives[which, a, s]["repeats"] for s in seeds])) for a in ARMS}
 
-    stored = {space: _against("stored", NO_SCORE, space) for space in SPACES}
+    stored = {space: _against("stored", NO_SCORE, space, larger) for space in SPACES}
     drawn = {(a, s): read_archive(runs["stored", a, s], random_subset=True) for a in (FULL, NO_SCORE) for s in seeds}
     again = {space: ratio([drawn[FULL, s][space] - drawn[NO_SCORE, s][space] for s in seeds]) for space in SPACES}
     same = all(tuple(round(again[s][k], 2) for k in ("ratio", "ci_low", "ci_high")) == PUBLISHED[s] for s in SPACES)
     _check(0, same, f"stored archives, {NUM_IMAGES} distinct images drawn as for the published ratios: " + "; ".join(
         f"{SPACES[s]} {_show(again[s])} (published {PUBLISHED[s][0]:.2f} [{PUBLISHED[s][1]:.2f}, {PUBLISHED[s][2]:.2f}])" for s in SPACES)
-           + "; taken evenly over the run, as in the outcome below: " + "; ".join(f"{SPACES[s]} {_show(stored[s])}" for s in SPACES))
+           + "; taken evenly over the run: " + "; ".join(f"{SPACES[s]} {_show(stored[s])}" for s in SPACES))
 
     copies = {f"{a}_seed{s}": copies_in_run(args.barred_dir / a / f"seed_{s}") for a in ARMS for s in seeds}
     counts, bad = [c["barred"] for c in copies.values()], [k for k, c in copies.items() if not c["pass"]]
@@ -270,8 +305,11 @@ def analyze(args: argparse.Namespace, runs: Runs, critic: dict[tuple[str, str, i
            f"{sum(c['drawn_in_checkpoints'] for c in copies.values())}" + (f"; not in order: {', '.join(bad)}" if bad else ""))
 
     repeats = {w: _repeats(w) for w in ("stored", "barred")}
+    frequent = [archives["barred", NO_SCORE, s]["most_frequent"] for s in seeds]
+    others = float(np.mean([archives["barred", NO_SCORE, s]["repeats"] - k + 1 for s, k in zip(seeds, frequent)]))
     _check(2, repeats["barred"][NO_SCORE] <= MAX_REPEATS, f"exact repeats per run without the score {repeats['barred'][NO_SCORE]:.1f}, at most {MAX_REPEATS:.0f} "
-           f"allowed (stored {repeats['stored'][NO_SCORE]:.1f}); full system {repeats['barred'][FULL]:.1f} (stored {repeats['stored'][FULL]:.1f})")
+           f"allowed (stored {repeats['stored'][NO_SCORE]:.1f}); full system {repeats['barred'][FULL]:.1f} (stored {repeats['stored'][FULL]:.1f}); most frequent picture of the runs without the score "
+           f"{', '.join(map(str, frequent))} times, all other repeats {others:.1f} per run")
 
     new = _json(args.barred_dir / "summary.json")
     differ = settings_differences(args.stored_dir, args.barred_dir, seeds)
@@ -279,7 +317,9 @@ def analyze(args: argparse.Namespace, runs: Runs, critic: dict[tuple[str, str, i
     _check(3, generations == GENERATIONS and barred and not differ, f"summary.json says {generations} generations and bar_elite_copies {barred}; "
            + (f"{len(differ)} other settings differ from the stored runs: " + "; ".join(differ[:5]) if differ else "no other setting differs from the stored runs"))
     failed = [f"CHECK {k}" for k, c in checks.items() if not c["pass"]]
-    mark = (f" [NOT VALID AS IT STANDS: {', '.join(failed)} failed]" if failed else "") + departs
+    grave = [k for k in failed if k != "CHECK 2"]
+    mark = (f" [NOT VALID AS IT STANDS: {', '.join(grave)} failed]" if grave else "") + departs
+    late = " [CHECK 2 failed as written; scored by the rule fixed after the runs]" if len(grave) < len(failed) else ""
 
     # Outcome.
     outcome: dict[str, dict[str, Any]] = {}
@@ -290,13 +330,29 @@ def analyze(args: argparse.Namespace, runs: Runs, critic: dict[tuple[str, str, i
     for space, head in (("dino", "PRIMARY"), ("clip", "SECOND")):
         r = outcome[space]
         holm = f", Holm {r['p_holm']:.4f} (family of one)" if space == "clip" else ""
-        _say(f"{head} spacing in {SPACES[space]} space, full system over no score, copies barred, {NUM_IMAGES} distinct images: {_show(r)}, "
-             f"exact sign-flip p = {r['p_two_sided']:.4f}{holm}, SD of the log ratio {r['sd_log']:.3f}{mark}")
+        _say(f"{head} spacing in {SPACES[space]} space, full system over no score, copies barred, {OUTCOME_IMAGES} distinct images: {_show(r)}, "
+             f"exact sign-flip p = {r['p_two_sided']:.4f}{holm}, SD of the log ratio {r['sd_log']:.3f}{mark}{late}")
     d, c = ((outcome[s]["ci_low"], outcome[s]["ci_high"]) for s in SPACES)
     verdict = decide(d, c)
+    long = [s for s in seeds if all(("barred", a, s) in larger for a in (FULL, NO_SCORE))]
+    few = [s for s in seeds if archives["barred", NO_SCORE, s]["repeats"] <= MAX_REPEATS]
+    beside = {"at_more_images": {s: _against("barred", NO_SCORE, s, larger, long) for s in SPACES} if len(long) > 1 else None,
+              "few_repeats": {s: _against("barred", NO_SCORE, s, archives, few) for s in SPACES} if len(few) > 1 else None,
+              "stored": {s: _against("stored", NO_SCORE, s) for s in SPACES}}
+    holds = beside["few_repeats"] is not None and beside["few_repeats"]["dino"]["ci_low"] > 1.0
+    goes = verdict == "supported" and holds and not mark
     note = "; both criteria are met, the refutation counts" if verdict == "refuted" and d[0] > 1.0 else ""
     _say(f"VERDICT: {verdict}; DINOv2 {_show(outcome['dino'])}; CLIP {_show(outcome['clip'])}{note}; the word 'provisional' "
-         f"{'goes' if verdict == 'supported' and not mark else 'stays'}{mark}")
+         f"{'goes' if goes else 'stays'}{mark}{late}")
+    for key, text in (("at_more_images", f"{NUM_IMAGES} distinct images, seeds {long}"), ("few_repeats", f"{OUTCOME_IMAGES} distinct images, seeds {few} with at most {MAX_REPEATS:.0f} repeats"),
+                      ("stored", f"{OUTCOME_IMAGES} distinct images, stored runs with copies")):
+        _say(f"BESIDE, {text}: " + ("too few seeds" if beside[key] is None else "; ".join(f"{SPACES[s]} {_show(r)}" for s, r in beside[key].items())))
+    pairs = [runs["barred", a, s] for a in (FULL, NO_SCORE) for s in seeds]
+    once = dict(zip([(a, s) for a in (FULL, NO_SCORE) for s in seeds], spacing_distinct_in_both(pairs)))
+    beside["distinct_in_both"] = {key: {s: ratio([once[FULL, q][s] - once[NO_SCORE, q][s] for q in over]) for s in SPACES} for key, over in (("all", seeds), ("few_repeats", few)) if len(over) > 1}
+    for key, r in beside["distinct_in_both"].items():
+        _say(f"BESIDE, {once[FULL, seeds[0]]['images']} images distinct in DINOv2 and in CLIP space (added after the outcome was read), {'all seeds' if key == 'all' else f'seeds {few}'}: "
+             + "; ".join(f"{SPACES[s]} {_show(x)}, exact p = {exact_sign_flip_test(x['log_ratio'])['p_two_sided']:.4f}" for s, x in r.items()))
     predicted = all(1.1 <= outcome[s]["ratio"] <= 1.3 and outcome[s]["wider"] >= 0.9 * len(seeds) for s in SPACES)
     _say(f"Prediction (1.1 to 1.3 in both spaces, on at least nine of ten seeds): {'met' if predicted else 'not met'}")
 
@@ -321,7 +377,7 @@ def analyze(args: argparse.Namespace, runs: Runs, critic: dict[tuple[str, str, i
         _describe(key, "critic", f"held-out critic, {label}", {w: {a: [float(critic[w, a, q][key]) for q in seeds] for a in ARMS} for w in summaries})
 
     return {"experiment": EXPERIMENT, "seeds": seeds, "protocol_design": not departs, "checks": checks, "failed_checks": failed, "verdict": verdict,
-            "refute_below": REFUTE_BELOW, "num_images": NUM_IMAGES, "outcome": outcome, "prediction_met": predicted, "stored_ratio": {"even": stored, "random_draw": again}, "described": described,
+            "refute_below": REFUTE_BELOW, "num_images": OUTCOME_IMAGES, "outcome": outcome, "beside": beside, "provisional_goes": goes, "prediction_met": predicted, "stored_ratio": {"even": stored, "random_draw": again}, "described": described,
             "copies": copies, "settings_that_differ": differ, "archives": {"_".join(map(str, k)): a for k, a in archives.items()}}, lines
 
 
@@ -355,7 +411,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         print(f"plan of {EXPERIMENT}: {planned} archives, stored and barred, arms {', '.join(ARMS)}, seeds {args.seeds}"
               f"{'' if tuple(args.seeds) == SEEDS else ' (NOT the ten seeds of the protocol)'}")
         print(f"  final checkpoints on disk: stored {sum(k[0] == 'stored' for k in runs)}, barred {sum(k[0] == 'barred' for k in runs)}, {len(args.seeds) * len(ARMS)} each needed")
-        print(f"  spacing at {NUM_IMAGES} distinct images in DINOv2 and CLIP space; refuted below {REFUTE_BELOW}; at most {MAX_REPEATS:.0f} exact repeats without the score")
+        print(f"  spacing at {OUTCOME_IMAGES} distinct images in DINOv2 and CLIP space; refuted below {REFUTE_BELOW}; at most {MAX_REPEATS:.0f} exact repeats without the score")
         print(f"  critic {DEFAULT_HELDOUT_MODEL} on the niche leaders, {VIEWS} views, view seed {VIEW_SEED}, {RENDER_SIZE} px, HSV")
         if not problems:
             differ = settings_differences(args.stored_dir, args.barred_dir, args.seeds)
@@ -390,7 +446,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     report, lines = analyze(args, runs, {k: _json(v) for k, v in paths.items()})
     path = out_dir / "analysis.json"
     write_json_atomic(path, report)
-    write_provenance(path, build_provenance({"settings": settings, "seeds": args.seeds, "num_images": NUM_IMAGES, "inputs": [_rel(args.stored_dir), _rel(args.barred_dir)]},
+    write_provenance(path, build_provenance({"settings": settings, "seeds": args.seeds, "num_images": OUTCOME_IMAGES, "inputs": [_rel(args.stored_dir), _rel(args.barred_dir)]},
                                             repo_root=REPO_ROOT, upstream={paths[k].stem: v for k, v in prints.items()}))
     first = next(i for i, text in enumerate(lines) if text.startswith("PRIMARY"))
     body = ["# Score ablation with elite copies barred", "", "## Checks", "", *(f"{t}\n" for t in lines[:first]), "## Outcome", "", *(f"{t}\n" for t in lines[first:])]

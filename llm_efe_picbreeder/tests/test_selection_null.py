@@ -10,7 +10,9 @@ import copy
 import hashlib
 import json
 import math
+import os
 import random
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -491,6 +493,23 @@ def test_gate_prints_checks_and_yes_or_no_only(tmp_path: Path, capsys: pytest.Ca
     assert lines[-1].startswith(f"Mean of A exceeds mean of B by at least 4 niches: {answer}")
     assert all(x.startswith(("- PASS", "- FAIL")) for x in lines[:-1]) and len(lines) > 4
     assert not any("mean of B" in x for x in lines[:-1]) and not (tmp_path / "analysis.json").exists()
+
+
+@pytest.mark.parametrize("option", [["--gate"], []])
+def test_the_script_runs_in_a_process_of_its_own(tmp_path: Path, option: list[str]) -> None:
+    """NumPy's matrix product starts a second OpenMP runtime beside that of torch and aborts such a process."""
+    _write(tmp_path, {"A": [70, 68, 69, 71, 70, 66, 68, 72, 70, 69], "B": [60, 62, 61, 59, 60, 63, 61, 60, 62, 58], "C": [50, 52, 51, 53, 50, 49, 52, 51, 50, 54]})
+    done = subprocess.run([sys.executable, str(Path(ana.__file__)), "--root", str(tmp_path), *option], capture_output=True, text=True, encoding="utf-8",
+                          env={**os.environ, "PYTHONIOENCODING": "utf-8", "OMP_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"}, timeout=120)
+    assert done.returncode == 0, done.stderr[-500:]
+    assert ("yes, run D1 and D2" if option else "Primary outcome: supported") in done.stdout
+
+
+def test_the_rank_correlation_is_that_of_scipy() -> None:
+    rng = random.Random(4)
+    x = [rng.gauss(0.0, 1.0) for _ in range(300)]
+    y = [rng.randrange(4) + (v > 0.5) for v in x]  # many ties, as in the numbers of children
+    assert ana._rank_correlation(x, y) == pytest.approx(float(sps.spearmanr(x, y).statistic), abs=1e-12)
 
 
 def test_folder_guard_and_threads(tmp_path: Path) -> None:
