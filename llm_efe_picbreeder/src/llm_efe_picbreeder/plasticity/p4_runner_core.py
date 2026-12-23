@@ -412,6 +412,24 @@ def _p3_input_ids(cfg: dict[str, Any], seed: int) -> dict[str, str | None]:
     return {k: file_sha256(p) if p is not None and p.exists() else None for k, p in paths.items()}
 
 
+def _taken_from_id(cfg: dict[str, Any], suite: str, seed: int) -> dict[str, str | None]:
+    """Identity of the stored seed file whose arms this seed takes over; empty for a run that trains every arm."""
+    if f"suite_{suite.lower()}" not in _taken_over(cfg):
+        return {}
+    src = _unchanged_source(cfg)
+    payload = None if src is None else _read_json_or_none(src[1] / f"{suite.lower()}_seed_{int(seed)}.json")
+    return {"taken_from": _upstream_id(payload) if payload else None}
+
+
+def _seed_input_ids(cfg: dict[str, Any], suite: str, seed: int) -> dict[str, str | None]:
+    """Identities of the files a seed of Suite C1 or C2 reads, as they enter its fingerprint."""
+    return {**(_p3_input_ids(cfg, seed) if suite.upper() == "C1" else {}), **_taken_from_id(cfg, suite, seed)}
+
+
+def _c2_fingerprint(cfg: dict[str, Any], seed: int, input_ids: dict[str, str | None]) -> str:
+    return p4_config_seed_fingerprint(cfg, seed, suite="C2", upstream=json.dumps(input_ids, sort_keys=True) if input_ids else "")
+
+
 def _c1_fingerprint(cfg: dict[str, Any], seed: int, input_ids: dict[str, str | None]) -> str:
     return p4_config_seed_fingerprint(cfg, seed, suite="C1", upstream=json.dumps(input_ids, sort_keys=True))
 
@@ -419,19 +437,20 @@ def _c1_fingerprint(cfg: dict[str, Any], seed: int, input_ids: dict[str, str | N
 def _expected_seed_fps(cfg: dict[str, Any], suite: str, seed: int, runs_dir: Path) -> tuple[str, ...]:
     """The fingerprints under which a stored seed file is current: the present one and the registered run's.
 
-    For a Paper 3 input that is no longer on disk the hash recorded in the stored file is used, so that
-    ``--suite aggregate`` works without the checkpoints.
+    For an input that is no longer on disk the identity recorded in the stored file is used, so that
+    ``--suite aggregate`` works without the checkpoints and without the run whose arms were taken over.
     """
     suite, upstream = suite.upper(), ""
-    if suite == "C1":
-        stored = _read_json_or_none(runs_dir / f"c1_seed_{int(seed)}.json") or {}
+    if suite in ("C1", "C2"):
+        stored = _read_json_or_none(runs_dir / f"{suite.lower()}_seed_{int(seed)}.json") or {}
         recorded = (stored.get("fingerprint") or {}).get("p3_inputs") or {}
-        present = _c1_fingerprint(cfg, seed, {k: v or recorded.get(k) for k, v in _p3_input_ids(cfg, seed).items()})
+        ids = {k: v or recorded.get(k) for k, v in _seed_input_ids(cfg, suite, seed).items()}
+        present = (_c1_fingerprint if suite == "C1" else _c2_fingerprint)(cfg, seed, ids)
     elif suite == "C3":
         upstream = _upstream_id(_read_json_or_none(runs_dir / f"c1_seed_{int(seed)}.json"))
         present = _c3_expected_fp(cfg, seed, runs_dir)
     else:
-        present = p4_config_seed_fingerprint(cfg, seed, suite=suite)
+        raise ValueError(f"unknown suite {suite!r}")
     registered = _registered_fingerprint(cfg, seed, suite=suite, upstream=upstream)
     return (present,) if registered is None else (present, registered)
 
@@ -5393,7 +5412,8 @@ def deviations_of_config(cfg: dict[str, Any]) -> list[dict[str, Any]]:
                 "hypotheses": ["P4-H1", "P4-H2", "P4-H3", "P4-H5"],
                 "item": "training forward of the routed grafts, GRACE and WISE",
                 "registered": "edit on every content token (gate at least 0.25)",
-                "scorer": "unchanged; the arms are trained through the gate they are evaluated with",
+                "scorer": "unchanged; every trained arm is trained through the gate it is evaluated with. The rows marked as views "
+                "evaluate a trained module behind another gate and may edit tokens on which it was never trained",
                 "direction": "neither (protocol of the runs)",
                 "post_hoc": True,
                 "date": "2026-12-23",
@@ -5951,6 +5971,8 @@ def _write_markdown_report(summary: dict[str, Any], out_path: Path) -> None:
             cells = [_fmt_cell(md.get(k)) for _, k in cols]
             lf = (lifts.get(arm) or {}).get(lift_key)
             lf_txt = f"{lf['mean_lift']:+.4f} ({lf['seeds_above_base']}/{lf['n']})" if isinstance(lf, dict) else "n/a"
+            if arm in (sd.get("views_behind_another_gate") or []):
+                arm = f"{arm} (view: trained behind another gate)"
             rec = md.get("own_token_route_recall")
             if isinstance(rec, dict):
                 arm = (
@@ -5987,6 +6009,21 @@ def _write_markdown_report(summary: dict[str, Any], out_path: Path) -> None:
         f.write(md_text)
 
 
+def _view_arms(runs: Sequence[dict[str, Any]]) -> list[str]:
+    """Rows that evaluate a module of another row behind a gate it was not trained with."""
+    return sorted({a for r in runs for a, x in r["arms"].items() if str(x.get("source", "")).startswith("zero_retrain")})
+
+
+def _stored_summary_stop(summary_dir: Path, overwrite: bool) -> str | None:
+    """Why an aggregation may not write into ``summary_dir``: it holds the summary of an earlier one."""
+    if overwrite or not (summary_dir / "summary.json").exists():
+        return None
+    return (
+        f"{_repo_rel_posix(summary_dir)} already holds summary.json, and stored results are not overwritten. "
+        "--summary-dir writes the new summary and report elsewhere; --overwrite replaces them."
+    )
+
+
 def run_aggregation(
     cfg: dict[str, Any],
     seeds: Sequence[int],
@@ -6001,10 +6038,12 @@ def run_aggregation(
     """Aggregate the seed files under ``out_dir/runs``; summary, table, report and figures go to ``summary_dir`` (default ``out_dir``).
 
     A stored blind audit is used if it was computed from these seed files. If not, it stops the aggregation, unless
-    ``overwrite`` asks for a new one in its place.
+    ``overwrite`` asks for a new one in its place. A summary that is already there stops it as well.
     """
     runs_dir = out_dir / "runs"
     summary_dir = out_dir if summary_dir is None else summary_dir
+    if (stop := _stored_summary_stop(summary_dir, overwrite)) is not None:
+        raise SystemExit(stop)
     fig_dir = summary_dir / "figures"
     c1_runs, c2_runs, c3_runs = [], [], []
     fp_status: dict[str, dict[str, str]] = {}
@@ -6183,6 +6222,7 @@ def run_aggregation(
         "suite_c1": {
             "arms": c1_agg,
             "base_ungrafted": c1_base,
+            "views_behind_another_gate": _view_arms(c1_runs),
             "reference_accuracy": _reference_accuracy(floors["suite_c1"], c1_runs),
             "lift_over_base": c1_lift,
             "validation_selection": c1_val_sel,
@@ -6195,6 +6235,7 @@ def run_aggregation(
         "suite_c2": {
             "arms": c2_agg,
             "base_ungrafted": c2_base,
+            "views_behind_another_gate": _view_arms(c2_runs),
             "reference_accuracy": _reference_accuracy(floors["suite_c2"], c2_runs),
             "lift_over_base": c2_lift,
             "n16_scaling_probe": c2_runs[0]["n16_scaling_probe"],
@@ -6452,6 +6493,10 @@ def run_p4_cli(
             audit = blind_audit_status(suite, seeds, runs_dir)
             if audit != "missing" and (need or audit != "current"):
                 in_the_way.append(f"{suite.lower()}_blind_audit.json ({audit})")
+    if args.suite in ("all", "aggregate"):  # known before the hours of training, not after them
+        summary_stop = _stored_summary_stop(_resolve_repo_path(args.summary_dir) if args.summary_dir else out_dir, bool(args.overwrite))
+        if summary_stop is not None and not (in_the_way or args.dry_run):
+            raise SystemExit(summary_stop)
     if in_the_way and not args.overwrite:
         stop = (
             f"{_repo_rel_posix(runs_dir)} already holds {', '.join(in_the_way)}, and stored results are not overwritten. "
@@ -6660,7 +6705,7 @@ def run_p4_cli(
                     base_step0_cache,
                     p3_a_ckpt_dir=p3_a_ckpt_dir,
                 )
-                c1_inputs = _p3_input_ids(cfg, s)
+                c1_inputs = _seed_input_ids(cfg, "C1", s)
                 attach_fingerprint(res_c1, _c1_fingerprint(cfg, s, c1_inputs), seed=s)
                 res_c1["fingerprint"]["p3_inputs"] = c1_inputs
                 if is_ver:
@@ -6747,7 +6792,10 @@ def run_p4_cli(
                     base_integrity,
                     n16_probe_cache,
                 )
-                attach_fingerprint(res_c2, p4_config_seed_fingerprint(cfg, s, suite="C2"), seed=s)
+                c2_inputs = _seed_input_ids(cfg, "C2", s)
+                attach_fingerprint(res_c2, _c2_fingerprint(cfg, s, c2_inputs), seed=s)
+                if c2_inputs:
+                    res_c2["fingerprint"]["p3_inputs"] = c2_inputs
                 if is_ver:
                     _exit_strict_policy(safe_eval, strict_default=bool(args.force_consensus_evals))
                     sync_continuation_base_precision(safe_eval, c2_splits)

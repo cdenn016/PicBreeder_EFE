@@ -38,13 +38,13 @@ python llm_efe_picbreeder/scripts/run_p4_phase0_preflight.py
 python llm_efe_picbreeder/scripts/run_p4_all_gemma3.py --suite c1 --num-threads 6
 python llm_efe_picbreeder/scripts/run_p4_all_gemma3.py --suite c2 --num-threads 6
 python llm_efe_picbreeder/scripts/run_p4_all_gemma3.py --suite c3 --num-threads 6
-python llm_efe_picbreeder/scripts/run_p4_all_gemma3.py --suite aggregate
+python llm_efe_picbreeder/scripts/run_p4_all_gemma3.py --suite aggregate  # add --summary-dir <folder> or --overwrite if a summary is already there
 
 # Gemma-2-2B (config: llm_efe_picbreeder/configs/p4_gemma2_2b.yaml)
 python llm_efe_picbreeder/scripts/run_p4_all_gemma2.py --suite c1 --num-threads 6
 python llm_efe_picbreeder/scripts/run_p4_all_gemma2.py --suite c2 --num-threads 6
 python llm_efe_picbreeder/scripts/run_p4_all_gemma2.py --suite c3 --num-threads 6
-python llm_efe_picbreeder/scripts/run_p4_all_gemma2.py --suite aggregate
+python llm_efe_picbreeder/scripts/run_p4_all_gemma2.py --suite aggregate  # likewise
 
 # Tests (root suite and llm_efe_picbreeder suite)
 PYTHONPATH="src:llm_efe_picbreeder/src" python -m pytest tests llm_efe_picbreeder/tests -q
