@@ -180,16 +180,23 @@ def crossover(
     rng: random.Random,
     max_nodes: int | None = None,
     max_conns: int | None = None,
+    tie_inherits_both: bool = True,
 ) -> Genome:
     """NEAT gene-aligned crossover preserving the strict feedforward DAG invariant.
 
-    - Uses symmetric tie-breaking when ``|score1 - score2| < 1e-12`` (VC-07).
+    - Genes that only one parent has come from the parent with the higher score.
+    - Uses symmetric tie-breaking when ``|score1 - score2| < 1e-12`` (VC-07): the child gets the unmatched genes of
+      both parents, or, with ``tie_inherits_both=False``, those of one parent drawn at random. Either rule makes
+      one draw for the tie.
     - Crosses over matching non-input node genes (``activation_id`` and ``bias``).
     - Enforces ``max_nodes`` and ``max_conns`` caps on ties when provided.
     - Maintains incremental adjacency for fast cycle checking (VC-21).
     """
     tie = abs(score1 - score2) < 1e-12
-    if tie:
+    if tie and not tie_inherits_both:
+        # The parent drawn here supplies every gene that only one of the two has.
+        p1, p2 = (parent1, parent2) if rng.random() < 0.5 else (parent2, parent1)
+    elif tie:
         if rng.random() < 0.5:
             p1, p2 = parent2, parent1
         else:
@@ -232,7 +239,7 @@ def crossover(
                 chosen.enabled = rng.random() >= 0.75
         elif c1 is not None:
             chosen = c1.clone()
-        elif tie and c2 is not None:
+        elif tie and tie_inherits_both and c2 is not None:
             chosen = c2.clone()
 
         if chosen is None:
@@ -509,6 +516,7 @@ def reproduce_population(
                     rng,
                     max_nodes=neat_cfg.max_nodes,
                     max_conns=neat_cfg.max_conns,
+                    tie_inherits_both=neat_cfg.tie_inherits_both,
                 )
             else:
                 child = p1.clone(

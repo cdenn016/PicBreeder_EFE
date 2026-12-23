@@ -1062,6 +1062,7 @@ class ExaptationBurstRunner:
                     rng,
                     max_nodes=self.burst_neat_cfg.max_nodes,
                     max_conns=self.burst_neat_cfg.max_conns,
+                    tie_inherits_both=self.burst_neat_cfg.tie_inherits_both,
                 )
             else:
                 child = p1.clone(

@@ -215,7 +215,9 @@ class MultiNicheBranchingArchive:
       slot, so elitism clones cannot fill a bucket even when it has free capacity. It may only
       replace its twin when its primary rank key improves by more than ``5e-4``.
     - Frontier pool: keeps up to ``max_frontier_size`` highest-``bald_score`` stepping-stone
-      genomes regardless of margin, preserving open-ended pre-object stepping stones.
+      genomes regardless of margin, preserving open-ended pre-object stepping stones. Elitism clones
+      get new ids, so copies of one genotype can fill it; with ``reject_frontier_copies`` a genome
+      whose :func:`genotype_signature` the pool already holds is not added.
     - Branching: ``sample_branch_parents(k, rng)`` prioritizes under-explored niches
       (fewest historical branch injections) so no single motif crowds out the population.
     """
@@ -228,6 +230,7 @@ class MultiNicheBranchingArchive:
         rank_by: str = "eot_margin",
         dedup_cos_threshold: float | None = None,
         reject_duplicate_genotypes: bool = True,
+        reject_frontier_copies: bool = False,
     ) -> None:
         if rank_by not in ("eot_margin", "u_detail_eot"):
             raise ValueError(
@@ -245,6 +248,7 @@ class MultiNicheBranchingArchive:
             float(dedup_cos_threshold) if dedup_cos_threshold is not None else None
         )
         self.reject_duplicate_genotypes: bool = bool(reject_duplicate_genotypes)
+        self.reject_frontier_copies: bool = bool(reject_frontier_copies)
 
         self.niches: dict[str, list[NicheEntry]] = {}
         self.frontier_pool: list[NicheEntry] = []
@@ -385,6 +389,9 @@ class MultiNicheBranchingArchive:
                 self.frontier_pool[-1]
             ):
                 will_add_frontier = True
+                if self.reject_frontier_copies:
+                    sig = genotype_signature(genome)
+                    will_add_frontier = all(genotype_signature(e.genome) != sig for e in self.frontier_pool)
 
         if not will_add_niche and not will_add_frontier:
             return {
@@ -615,6 +622,7 @@ class MultiNicheBranchingArchive:
             "rank_by": self.rank_by,
             "dedup_cos_threshold": self.dedup_cos_threshold,
             "reject_duplicate_genotypes": self.reject_duplicate_genotypes,
+            "reject_frontier_copies": self.reject_frontier_copies,
             "niches": {
                 concept: [e.to_dict() for e in bucket]
                 for concept, bucket in self.niches.items()
@@ -636,6 +644,7 @@ class MultiNicheBranchingArchive:
         # Checkpoints written before genotype dedup existed were built without it; resume them
         # under the same admission rule rather than switching rules mid-run.
         self.reject_duplicate_genotypes = bool(state.get("reject_duplicate_genotypes", False))
+        self.reject_frontier_copies = bool(state.get("reject_frontier_copies", False))
         self.niches = {
             str(concept): [NicheEntry.from_dict(entry) for entry in bucket]
             for concept, bucket in state["niches"].items()
@@ -873,6 +882,7 @@ class BranchingEvolutionRunner:
             max_frontier_size=resolved_frontier,
             rank_by=resolved_rank_by,
             dedup_cos_threshold=archive_dedup_cos_threshold,
+            reject_frontier_copies=cfg.branching.reject_frontier_copies,
         )
 
         self._dino_archive = IncrementalArchiveStats(

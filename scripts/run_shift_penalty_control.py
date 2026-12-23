@@ -32,11 +32,15 @@ Standard rendering.
 
 ``uniform_random_barred``    parents drawn uniformly among the candidates that are not elite copies
                              (Boltzmann selection with $\beta = 0$, since mode ``uniform`` ignores the bar).
+``uniform_random_barred_one_parent``
+                             the same, but the genes that only one of two parents has come from one of them,
+                             drawn at random, and not from both (``neat.tie_inherits_both`` false). Under random
+                             selection all scores are equal, so this rule decides every crossover.
 
 The three reference arms exist because the clone-control runs kept no genomes.
 
 Each run stores the genomes of its winners (``winner_genomes.json.gz``) so that an archive can be
-re-rendered under the other renderer afterwards.
+re-rendered under the other renderer afterwards. ``--config`` reads the options from a YAML file.
 """
 
 from __future__ import annotations
@@ -74,6 +78,7 @@ import run_knn_clone_control as control  # noqa: E402
 
 from efe_picbreeder.cppn import Genome  # noqa: E402
 from efe_picbreeder.cppn.supersample import SupersampledRenderer  # noqa: E402
+from efe_picbreeder.diagnostics.selector_ufr import parse_args_with_config  # noqa: E402
 from efe_picbreeder.encoder import DINOv2Encoder  # noqa: E402
 from efe_picbreeder.engine import EvolutionRunner  # noqa: E402
 from efe_picbreeder.engine.runner import build_observer  # noqa: E402
@@ -98,6 +103,7 @@ class ShiftArm:
     update_uses_jitter: bool = True
     route_jitter: bool = False  # wrap the observer in JitterRoutingObserver
     aa_factor: int = 1
+    tie_inherits_both: bool = True  # crossover of parents with equal scores (neat.tie_inherits_both)
 
 
 ARMS: dict[str, ShiftArm] = {
@@ -114,6 +120,7 @@ ARMS: dict[str, ShiftArm] = {
         ShiftArm("rff_blr_update_only", control.RFF_CONFIG, score_uses_jitter=False, update_uses_jitter=True, route_jitter=True),
         ShiftArm("rff_blr_reference", control.RFF_CONFIG, route_jitter=True),
         ShiftArm("uniform_random_barred", "configs/uniform_random_barred_dinov2.yaml"),
+        ShiftArm("uniform_random_barred_one_parent", "configs/uniform_random_barred_dinov2.yaml", tie_inherits_both=False),
     ]
 }
 
@@ -133,6 +140,7 @@ def build_cfg(arm: ShiftArm, seed: int, *, pop_size: int, num_parents: int, gene
         cfg.encoder.alpha_jit = float(arm.alpha_jit)
     if arm.jitter_max_shift_px is not None:
         cfg.encoder.jitter_max_shift_px = float(arm.jitter_max_shift_px)
+    cfg.neat.tie_inherits_both = arm.tie_inherits_both
     return cfg
 
 
@@ -231,10 +239,10 @@ def run_one(
     return summary
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
-    parser.add_argument("--arms", type=str, nargs="+", required=True, choices=sorted(ARMS), help="Arms to run, in the order given.")
+    parser.add_argument("--arms", type=str, nargs="+", default=None, choices=sorted(ARMS), help="Arms to run, in the order given (required).")
     parser.add_argument("--pop-size", type=int, default=48)
     parser.add_argument("--num-parents", type=int, default=12)
     parser.add_argument("--generations", type=int, default=200)
@@ -243,8 +251,14 @@ def main() -> None:
     parser.add_argument("--output-dir", type=str, default="outputs/paper1/shift_penalty_control_10seed")
     parser.add_argument("--num-threads", type=int, default=8, help="CPU intra-op threads (at most 8 here).")
     parser.add_argument("--resume", action="store_true", help="Reuse completed runs on disk.")
-    args = parser.parse_args()
+    return parser
 
+
+def main() -> None:
+    parser = build_parser()
+    args = parse_args_with_config(parser)
+    if not args.arms:
+        parser.error("name the arms to run with --arms or in the file of --config")
     if args.num_threads > 8:
         raise SystemExit("--num-threads above 8 is not allowed on this machine.")
     torch.set_num_threads(int(args.num_threads))

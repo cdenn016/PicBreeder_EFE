@@ -304,7 +304,7 @@ def _compute_run_config_fingerprint(
 
     ``bar_elite_copies`` enters only when it is set, so the fingerprints of stored runs do not change.
     """
-    cfg_dict = dataclasses.asdict(cfg)
+    cfg_dict = cfg.to_dict()
     # Exclude non-algorithmic runtime/path fields so moving output dirs or switching device doesn't invalidate.
     cfg_dict.pop("diagnostics", None)
     if isinstance(cfg_dict.get("evolution"), dict):

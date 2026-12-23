@@ -849,6 +849,7 @@ class CascadingExaptationRunner:
             max_frontier_size=resolved_frontier,
             rank_by=resolved_rank_by,
             dedup_cos_threshold=archive_dedup_cos_threshold,
+            reject_frontier_copies=cfg.branching.reject_frontier_copies,
         )
 
         self._cached_trivial_dino_batch: EncodedBatch | None = None
@@ -1383,6 +1384,7 @@ class CascadingExaptationRunner:
                 self.rng,
                 max_nodes=self.cfg.neat.max_nodes,
                 max_conns=self.cfg.neat.max_conns,
+                tie_inherits_both=self.cfg.neat.tie_inherits_both,
             )
             mutate_genome(hybrid, self.cfg.neat, self.cfg.cppn, self.tracker, self.rng)
             injected.append(hybrid)

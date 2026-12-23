@@ -1,0 +1,10 @@
+# Options of scripts/run_selection_growth_factorial.py (--config): the drift cell of the stored RGB run and the random
+# graphs matched to it, with the genes that only one parent has taken from one of the two parents, drawn at random. All
+# other settings are those of selection_growth_factorial_rgb_lr1e-4, with which this run is compared: the forgetting probe
+# runs at 1e-4, and live units are counted by the present rule.
+output_dir: outputs/paper1/selection_growth_factorial_rgb_one_parent
+cells: [G-DRIFT, R-MATCHED]
+color_mode: rgb
+drift_crossover: one_parent
+forget_lr: 1.0e-4
+seed_preset: dev5_plus_fresh5

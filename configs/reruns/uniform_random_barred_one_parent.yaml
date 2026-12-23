@@ -1,0 +1,7 @@
+# Options of scripts/run_shift_penalty_control.py (--config): the runs of outputs/paper1/uniform_random_barred_10seed
+# with one change. In the stored runs a child of two parents gets the genes that only one of them has from both, because
+# all scores are equal under random selection, and the networks grow to the limit of 64 nodes. Here one of the two
+# parents, drawn at random, supplies them.
+output_dir: outputs/paper1/uniform_random_barred_one_parent_10seed
+arms: [uniform_random_barred_one_parent]
+seeds: [42, 137, 256, 512, 1024, 2027, 3141, 4243, 5501, 6067]

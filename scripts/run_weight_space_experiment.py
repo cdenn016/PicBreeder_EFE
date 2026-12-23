@@ -684,7 +684,7 @@ def save_metrics_comparison_figure(
     panels = [
         (axes[0, 0], straightness, "Path Straightness / Geodesic Efficiency (higher = cleaner 1D axis)", "{:.3f}", (0.0, 1.08)),
         (axes[0, 1], axis_erank, "Axis Effective Rank across Top-8 Weights (higher = more independent axes)", "{:.2f}", (0.0, 8.6)),
-        (axes[1, 0], off_diag_cos, "Mean Off-Diagonal |cos(v_i, v_j)| (lower = more orthogonal / factorized)", "{:.3f}", (0.0, max(off_diag_cos) * 1.25 + 0.05)),
+        (axes[1, 0], off_diag_cos, "Mean Off-Diagonal |cos(v_i, v_j)| (lower = more orthogonal / factorized)", "{:.3f}", (0.0, max((c for c in off_diag_cos if math.isfinite(c)), default=0.0) * 1.25 + 0.05)),
         (axes[1, 1], mid_jitter, "Mid-Sweep Spatial Jitter Variance (lower = structurally stable, less aliasing)", "{:.4f}", (0.0, max(mid_jitter) * 1.28 + 0.002)),
     ]
 

@@ -4,7 +4,8 @@ r"""Rank fidelity of the RFF-BLR observer against the exact-kernel GP, and the j
 prior and noise model, conditions both on the same winners every generation, and on request scores
 one candidate batch under both. It reports
 
-* the Spearman rank correlation of the two BALD vectors (and of the two epistemic variances), and
+* the Spearman rank correlation of the two BALD vectors (and of the two epistemic variances),
+* the ratio of the two mean epistemic variances over the candidates where both are finite, and
 * for each observer, the share of the across-candidate score variance carried by the jitter term.
 
 For the share, write the BALD score as
@@ -196,8 +197,8 @@ class RankFidelityProbe:
         e_ex = s_ex.epistemic.detach().double().cpu().numpy()
         a_rff = s_rff.aleatoric.detach().double().cpu().numpy()
         a_ex = s_ex.aleatoric.detach().double().cpu().numpy()
-        ratio = e_rff / np.maximum(e_ex, 1e-300)
-        fin = np.isfinite(ratio)
+        fin = np.isfinite(e_rff) & np.isfinite(e_ex)
+        mean_ex = float(np.mean(e_ex[fin])) if fin.any() else 0.0
         out: dict[str, Any] = {
             "rankfid_spearman_bald": spearman_finite(b_rff, b_ex),
             "rankfid_spearman_epistemic": spearman_finite(e_rff, e_ex),
@@ -205,7 +206,7 @@ class RankFidelityProbe:
             "rankfid_jitter_share_exact": jitter_variance_share(b_ex, a_ex),
             "rankfid_mean_epi_rff": float(np.nanmean(e_rff)),
             "rankfid_mean_epi_exact": float(np.nanmean(e_ex)),
-            "rankfid_mean_epi_ratio_rff_over_exact": float(np.mean(ratio[fin])) if fin.any() else math.nan,
+            "rankfid_mean_epi_ratio_rff_over_exact": float(np.mean(e_rff[fin])) / mean_ex if mean_ex > 0.0 else math.nan,
             "rankfid_num_observations": float(self.exact.num_observations),
         }
         return {k: float(v) for k, v in out.items()}

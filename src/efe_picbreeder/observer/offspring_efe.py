@@ -120,7 +120,8 @@ class OffspringEfeObserver(BaseObserver):
     bound after construction. ``heteroscedastic_views=False`` gives every policy the same view noise,
     which leaves the leverage as the only policy-dependent quantity. ``bar_clones`` gives the
     unmutated elitism clones a score of minus infinity; they are still used as possible parents of
-    the next generation's pairs.
+    the next generation's pairs. ``single_view_noise`` (``observer.offspring_single_view_noise`` of a
+    config) selects the view noise that :meth:`content_spectrum` takes off.
     """
 
     def __init__(
@@ -139,6 +140,7 @@ class OffspringEfeObserver(BaseObserver):
         min_shift_variance: float = 3.0e-6,
         min_scale: float = 0.02,
         min_pairs_for_slope: int = 96,
+        single_view_noise: bool = False,
         seed: int = 0,
         population_getter: Callable[[], Sequence[Any]] | None = None,
     ) -> None:
@@ -158,6 +160,7 @@ class OffspringEfeObserver(BaseObserver):
         self.min_shift_variance = float(min_shift_variance)
         self.min_scale = float(min_scale)
         self.min_pairs_for_slope = int(min_pairs_for_slope)
+        self.single_view_noise = bool(single_view_noise)
         self._population_getter = population_getter
         self._rff = RffBlrObserver(
             embed_dim=self.embed_dim, num_features=self.num_features, lengthscales=lengthscales, seed=int(seed), device="cpu"
@@ -241,9 +244,17 @@ class OffspringEfeObserver(BaseObserver):
         return (v / ((v - 1.0) * self.embed_dim)) * torch.exp(log_jitter)
 
     def content_spectrum(self) -> torch.Tensor:
-        r"""Eigenvalues of $C$ less the view noise in a measured displacement, $2\bar\sigma_a^2/V$, shape ``(d,)``."""
-        evals = torch.linalg.eigvalsh(self.displacement_covariance()) / self.leverage_normalizer()
-        return (evals - 2.0 * self.mean_view_noise() / self.num_views).clamp_min(0.0)
+        r"""Eigenvalues of $C$: the residual second moment $S$ less its view noise, shape ``(d,)``.
+
+        A displacement is the difference of two single views, so $S = (1 + \bar\ell) C + 2\bar\sigma_a^2 I$. With
+        ``single_view_noise`` the eigenvalues are $(s_j - 2\bar\sigma_a^2) / (1 + \bar\ell)$. Otherwise, as in the stored
+        runs, they are $s_j / (1 + \bar\ell) - 2\bar\sigma_a^2 / V$, which takes off about half as much for $V = 2$.
+        """
+        evals = torch.linalg.eigvalsh(self.displacement_covariance())
+        noise = 2.0 * self.mean_view_noise()
+        if self.single_view_noise:
+            return ((evals - noise) / self.leverage_normalizer()).clamp_min(0.0)
+        return (evals / self.leverage_normalizer() - noise / self.num_views).clamp_min(0.0)
 
     def expected_free_energy(
         self, psi: torch.Tensor, log_jitter: torch.Tensor | None
