@@ -176,10 +176,21 @@ def _mean(values: Sequence[float]) -> float:
     return float(sum(values) / len(values))
 
 
+def _rank_correlation(x: Sequence[float], y: Sequence[float]) -> float:
+    """Spearman's coefficient as the Pearson coefficient of mid-ranks.
+
+    ``scipy.stats.spearmanr`` multiplies matrices with the MKL of NumPy, whose OpenMP runtime aborts the process if that
+    of torch is loaded as well, which it is in this script.
+    """
+    a, b = (sps.rankdata(v) for v in (x, y))
+    a, b = a - a.mean(), b - b.mean()
+    return float((a * b).sum() / math.sqrt(float((a * a).sum()) * float((b * b).sum())))
+
+
 def correlation(run: dict[str, Any], score: str = "utility") -> float:
     """Spearman correlation between the score and the number of children over all members of the 49 generations that have a successor."""
     record = run["selection_record"]
-    return float(sps.spearmanr([x for row in record[score] for x in row], [x for row in record["children"] for x in row]).statistic)
+    return _rank_correlation([x for row in record[score] for x in row], [x for row in record["children"] for x in row])
 
 
 def search_checks(a: Sequence[dict[str, Any]], b: Sequence[dict[str, Any]], c: Sequence[dict[str, Any]] = ()) -> list[dict[str, Any]]:
