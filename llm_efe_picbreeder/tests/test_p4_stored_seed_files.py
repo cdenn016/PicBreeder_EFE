@@ -159,7 +159,7 @@ def test_blind_audit_of_other_seeds_stops_the_aggregation(tmp_path: Path, p3_fil
     assert [core.blind_audit_status(t, [42, 137], runs) for t in audits] == ["current", "current"]
 
     with pytest.raises(RuntimeError, match="c1_blind_audit.json"):
-        _cli(config, "--suite", "aggregate", "--seeds", "42")
+        _cli(config, "--suite", "aggregate", "--seeds", "42", "--summary-dir", str(tmp_path / "elsewhere"))
     with pytest.raises(SystemExit, match=r"c1_blind_audit.json \(stale\)"):
         _cli(config, "--suite", "all", "--seeds", "42", "--resume")
     assert audits == {t: (runs / f"{t.lower()}_blind_audit.json").read_bytes() for t in audits}
@@ -201,3 +201,52 @@ def test_summary_may_go_to_a_folder_outside_the_repository(tmp_path: Path) -> No
     assert len(figures) == 3
     for name in figures.values():
         assert (tmp_path / "figures" / name).exists() and not Path(name).is_absolute()
+
+
+def test_a_stored_summary_is_replaced_on_request_only(tmp_path: Path, p3_files: dict[str, str]) -> None:
+    """The seeds match and nothing has to be computed; the stored summary and report still stay."""
+    config, cfg, runs = _config(tmp_path, **p3_files)
+    _store(runs, "c1_seed_42", core._expected_seed_fps(cfg, "C1", 42, runs)[0])
+    _store(runs, "c2_seed_42", core._expected_seed_fps(cfg, "C2", 42, runs)[0])
+    _store(runs, "c3_seed_42", core._c3_expected_fp(cfg, 42, runs))
+    for t in ("C1", "C2"):
+        _store(runs, f"{t.lower()}_blind_audit", core._blind_audit_fingerprint(t, [42], runs))
+    (tmp_path / "out" / "summary.json").write_text("{}", encoding="utf-8")
+    for args in (("--suite", "aggregate"), ("--suite", "all", "--resume")):
+        with pytest.raises(SystemExit, match="already holds summary.json"):
+            _cli(config, *args, "--seeds", "42")
+    assert (tmp_path / "out" / "summary.json").read_text(encoding="utf-8") == "{}"
+    assert core._stored_summary_stop(tmp_path / "elsewhere", False) is None and core._stored_summary_stop(tmp_path / "out", True) is None
+
+
+@pytest.mark.parametrize("suite, arm", [("C1", "p3_loreft_r4"), ("C2", "loreft_r4")])
+def test_a_seed_with_arms_of_another_run_is_stale_once_that_run_changes(tmp_path: Path, p3_files: dict[str, str], suite: str, arm: str) -> None:
+    config, old, old_runs = _config(tmp_path, **p3_files)
+    new = json.loads(json.dumps(old))
+    new["experiment"].update({"output_root": str(tmp_path / "new"), "unchanged_from": str(config)})
+    new[f"suite_{suite.lower()}"]["unchanged_arms"] = [arm]
+    runs, name = tmp_path / "new" / "runs", f"{suite.lower()}_seed_42"
+    _store(old_runs, name, core._expected_seed_fps(old, suite, 42, old_runs)[0], "first")
+    ids = core._seed_input_ids(new, suite, 42)
+    payload = core.attach_fingerprint({"timestamp_utc": "t"}, core._expected_seed_fps(new, suite, 42, runs)[0], seed=42)
+    payload["fingerprint"]["p3_inputs"] = ids
+    core.atomic_write_json(runs / f"{name}.json", payload)
+
+    def _status() -> str:
+        return core.seed_json_status(runs / f"{name}.json", core._expected_seed_fps(new, suite, 42, runs))
+
+    assert ids["taken_from"] and _status() == "current"
+    stored = (old_runs / f"{name}.json").read_bytes()
+    _store(old_runs, name, core._expected_seed_fps(old, suite, 42, old_runs)[0], "computed again")
+    assert _status() == "stale"
+    (old_runs / f"{name}.json").rename(old_runs / "moved.json")
+    assert _status() == "current"  # the run is not on disk: the recorded identity counts
+    (old_runs / f"{name}.json").write_bytes(stored)
+    assert _status() == "current"
+
+
+def test_the_report_marks_modules_behind_another_gate(tmp_path: Path) -> None:
+    runs = [{"arms": {"grace_codebook": {"source": "trained"}, "grace_codebook_loose": {"source": "zero_retrain_key_ablation"}}}]
+    assert core._view_arms(runs) == ["grace_codebook_loose"]
+    row = next(r for r in core.deviations_of_config({"routing": {"train_gate": "deployed"}}) if r["id"] == "T1")
+    assert "views" in row["scorer"] and "never trained" in row["scorer"]
