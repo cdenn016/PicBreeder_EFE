@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Naming pictures</title>
+<style>
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; padding: 1.5rem; background: #c8c8c8; color: #1a1a1a; font: 1.0625rem/1.5 system-ui, sans-serif; }
+main { max-width: 54rem; margin: 0 auto; }
+.text { max-width: 40rem; }
+h1 { font-size: 1.5rem; line-height: 1.25; }
+h2 { font-size: 1.2rem; }
+.row { display: flex; flex-wrap: wrap; gap: 1.5rem 2.5rem; align-items: flex-start; }
+.buttons { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1.25rem 0; }
+#picture { flex: none; display: block; width: 384px; height: 384px; }
+#answer { flex: 1 1 18rem; }
+label { cursor: pointer; }
+#name { display: block; width: 100%; margin: .4rem 0 .75rem; padding: .55rem .7rem; font: inherit; color: inherit; background: #fff; border: 1px solid #555; border-radius: 4px; }
+fieldset { margin: 1.5rem 0 0; padding: 0; border: 0; }
+legend { padding: 0; margin-bottom: .4rem; }
+.choice { display: inline-flex; align-items: center; gap: .5rem; min-height: 2.75rem; margin-right: 2rem; }
+input[type=radio], input[type=checkbox] { width: 1.25rem; height: 1.25rem; accent-color: #1f4e79; }
+button { min-height: 2.75rem; padding: .5rem 1.1rem; font: inherit; color: #1a1a1a; background: #f0f0f0; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
+button:hover:enabled { background: #fff; }
+button.main, button[aria-pressed=true] { color: #fff; background: #1f4e79; border-color: #1f4e79; }
+button.main:hover:enabled { background: #163a5a; }
+button:disabled { color: #5a5a5a; cursor: default; }
+button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible, h1:focus-visible { outline: 3px solid #8a3a00; outline-offset: 2px; }
+h1:focus { outline: none; }
+.problem { min-height: 1.5em; margin: .75rem 0 0; color: #8a1010; font-weight: 600; }
+.note { padding: .75rem 1rem; background: #f3ead0; border-radius: 4px; }
+textarea { width: 100%; height: 8rem; font: .85rem/1.4 ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<main>
+<noscript><p>This page needs JavaScript, which is switched off in this browser.</p></noscript>
+
+<p id="no-storage" class="note" role="alert" hidden>This browser does not keep your answers at the moment. Before you close the page, press "Save answers to a file". When you come back, load that file on the first screen and go on.</p>
+
+<section id="intro" class="text" aria-labelledby="intro-title">
+  <h1 id="intro-title">Naming pictures</h1>
+  {{INFORMATION}}
+  <p>Questions and contact: {{CONTACT}}</p>
+  <div id="found" class="note" hidden>
+    <p id="found-text"></p>
+    <div class="buttons"><button type="button" class="main" id="continue">Continue</button><button type="button" id="restart">Start again</button></div>
+  </div>
+  <div id="consent">
+    <p><label class="choice"><input type="checkbox" id="agree"> I am 18 or older, have read this and agree to take part.</label></p>
+    <p id="agree-problem" class="problem" role="alert"></p>
+    <div class="buttons"><button type="button" class="main" id="start">Start</button></div>
+  </div>
+  <p><label for="file">Go on from a file that you saved earlier:</label><br><input type="file" id="file" accept=".json,application/json"></p>
+  <p id="file-problem" class="problem" role="alert"></p>
+</section>
+
+<section id="task" aria-label="Pictures" hidden>
+  <p id="progress" role="status"></p>
+  <div class="row">
+    <img id="picture" alt="" width="384" height="384">
+    <form id="answer" novalidate>
+      <label for="name">What do you see? At most three words.</label>
+      <input id="name" type="text" maxlength="60" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-describedby="problem">
+      <button type="button" id="nothing" aria-pressed="false">Nothing recognizable</button>
+      <fieldset>
+        <legend>Would you keep this picture if you were collecting interesting pictures?</legend>
+        <label class="choice"><input type="radio" name="keep" id="keep-yes" value="yes"> Yes</label>
+        <label class="choice"><input type="radio" name="keep" id="keep-no" value="no"> No</label>
+      </fieldset>
+      <p id="problem" class="problem" role="alert"></p>
+      <div class="buttons"><button type="submit" class="main" id="next">Next</button><button type="button" id="back">Back one picture</button></div>
+    </form>
+  </div>
+  <div class="buttons"><button type="button" id="pause">Pause</button><button type="button" id="save">Save answers to a file</button></div>
+</section>
+
+<section id="paused" class="text" hidden>
+  <h1 id="paused-title" tabindex="-1">Pause</h1>
+  <p id="paused-text"></p>
+  <div class="buttons"><button type="button" class="main" id="resume">Continue</button><button type="button" id="save-paused">Save answers to a file</button></div>
+</section>
+
+<section id="end" class="text" hidden>
+  <h1 id="end-title" tabindex="-1">Thank you, all pictures are answered</h1>
+  <p>Please save your answers and send the file <strong id="end-file"></strong> back. The contact is: {{CONTACT}}</p>
+  <div class="buttons"><button type="button" class="main" id="save-end">Save answers to a file</button></div>
+  <details><summary>If no file appears</summary>
+    <p><label for="copy">Copy this text and send it instead:</label></p>
+    <textarea id="copy" readonly></textarea>
+  </details>
+  <h2>About the pictures</h2>
+  <p id="credit"></p>
+</section>
+</main>
+
+<script type="application/json" id="data">{{DATA}}</script>
+<script id="logic">
+"use strict";
+// Functions that do not touch the page.
+const NO_ANSWER = "Please type what you see, or press \"Nothing recognizable\".";
+
+function cleanInput(text) {
+  return text.normalize("NFC").replace(/[\p{Cc}\p{Z}]/gu, " ").replace(/\p{C}/gu, "").replace(/ +/g, " ").trim();
+}
+
+function checkName(text) {
+  const name = cleanInput(text);
+  const words = (name.match(/[\p{L}\p{N}][\p{L}\p{N}\p{M}'\u2019-]*/gu) || []).length;
+  if (words === 0) return { name, problem: NO_ANSWER };
+  if (words > 3) return { name, problem: "That is a little long. Please use at most three words." };
+  return { name, problem: null };
+}
+
+// A saved state, checked against the pictures of this page; null if it does not belong here.
+function restore(saved, page) {
+  if (!saved || saved.study !== page.study || saved.kind !== page.kind || saved.rater !== page.rater) return null;
+  if (!Array.isArray(saved.answers) || saved.answers.length > page.pictures.length) return null;
+  const answers = [];
+  for (const [i, a] of saved.answers.entries()) {
+    if (!a || a.code !== page.pictures[i].code || typeof a.keep !== "boolean" || !(a.seconds >= 0)) return null;
+    if (a.name !== null && (typeof a.name !== "string" || checkName(a.name).problem)) return null;
+    answers.push({ code: a.code, name: a.name === null ? null : cleanInput(a.name), keep: a.keep, seconds: Number(a.seconds) });
+  }
+  return { answers, open: saved.open_seconds >= 0 ? Number(saved.open_seconds) : 0 };
+}
+</script>
+<script>
+"use strict";
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const page = JSON.parse($("data").textContent);
+  const total = page.pictures.length;
+  const storageKey = `naming_study/${page.study}/${page.kind}_${page.rater}`;
+  const fileName = `naming_study_${page.kind}_${page.rater}.json`;
+
+  let state = { answers: [], open: 0 };  // open: seconds spent so far on the first picture without an answer
+  let view = 0;           // the picture on the screen: the first one without an answer, or the one before it
+  let nothing = false;
+  let draft = null;       // what was entered for the open picture while the one before it is looked at again
+  let since = null;       // start of the running clock
+  let spent = 0;          // seconds spent on the picture on the screen
+  let storage = true;
+  let unsaved = false;
+  let shownAt = 0;        // when the picture on the screen appeared
+
+  const round = (seconds) => Math.round(seconds * 10) / 10;
+  const stored = () => ({ study: page.study, kind: page.kind, rater: page.rater, complete: state.answers.length === total,
+                          open_seconds: round(state.open), answers: state.answers });
+
+  function setStorage(works) {
+    storage = works;
+    $("no-storage").hidden = works;
+  }
+
+  // Tried at every answer, since a write may work again later.
+  function keepState() {
+    unsaved = true;
+    try { localStorage.setItem(storageKey, JSON.stringify(stored())); setStorage(true); } catch (e) { setStorage(false); }
+  }
+
+  function readState() {
+    try {
+      localStorage.setItem(storageKey + "/test", "1");
+      localStorage.removeItem(storageKey + "/test");
+      return restore(JSON.parse(localStorage.getItem(storageKey)), page);
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) setStorage(false);
+      return null;
+    }
+  }
+
+  // The clock runs while a picture can be seen.
+  function startClock() { if (since === null) since = performance.now(); }
+  function stopClock() {
+    if (since === null) return;
+    spent += (performance.now() - since) / 1000;
+    since = null;
+    if (view === state.answers.length) state.open = spent; else state.answers[view].seconds = round(spent);
+  }
+
+  function showOnly(id) { for (const s of ["intro", "task", "paused", "end"]) $(s).hidden = s !== id; }
+
+  function setNothing(on) {
+    nothing = on;
+    $("nothing").setAttribute("aria-pressed", String(on));
+    if (on) $("name").value = "";
+  }
+
+  function fill(entry) {
+    setNothing(entry !== null && entry.nothing);
+    $("name").value = entry === null ? "" : entry.text;
+    $("keep-yes").checked = entry !== null && entry.keep === true;
+    $("keep-no").checked = entry !== null && entry.keep === false;
+    $("problem").textContent = "";
+  }
+
+  function entered() { return { nothing, text: $("name").value, keep: $("keep-yes").checked ? true : $("keep-no").checked ? false : null }; }
+
+  function show(index) {
+    view = index;
+    const answer = state.answers[view];
+    spent = answer ? answer.seconds : state.open;
+    $("picture").src = "data:image/webp;base64," + page.pictures[view].data;
+    $("picture").alt = `Picture ${view + 1}`;
+    $("progress").textContent = `${view + 1} of ${total}`;
+    $("back").disabled = view === 0 || view < state.answers.length;
+    $("next").textContent = view === total - 1 ? "Finish" : "Next";
+    if (answer) fill({ nothing: answer.name === null, text: answer.name === null ? "" : answer.name, keep: answer.keep });
+    else { fill(draft); draft = null; }
+    showOnly("task");
+    startClock();
+    shownAt = performance.now();
+    $("name").focus({ preventScroll: true });
+    window.scrollTo(0, 0);
+  }
+
+  function refuse(text, id) {
+    $("problem").textContent = text;
+    $(id).focus();
+  }
+
+  function next() {
+    const now = entered();
+    let name = null;
+    if (!now.nothing) {
+      const checked = checkName(now.text);
+      if (checked.problem) return refuse(checked.problem, "name");
+      name = checked.name;
+    }
+    if (now.keep === null) return refuse("Please also answer the question above with yes or no.", "keep-yes");
+    stopClock();
+    const isNew = view === state.answers.length;
+    state.answers[view] = { code: page.pictures[view].code, name, keep: now.keep, seconds: round(spent) };
+    if (isNew) state.open = 0;
+    keepState();
+    go();
+  }
+
+  function go() { if (state.answers.length === total) finish(); else show(state.answers.length); }
+
+  function finish() {
+    $("end-file").textContent = fileName;
+    $("copy").value = JSON.stringify(stored());
+    $("credit").textContent = atob("{{CREDIT}}");
+    showOnly("end");
+    $("end-title").focus();
+  }
+
+  function save() {
+    const running = since !== null;
+    stopClock();
+    if (running) startClock();
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(stored(), null, 1)], { type: "application/json" }));
+    link.download = fileName;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    unsaved = false;
+  }
+
+  function offer(found) {
+    state = found;
+    $("found-text").textContent = `You have answered ${state.answers.length} of ${total} pictures.`;
+    $("found").hidden = false;
+    $("consent").hidden = true;
+  }
+
+  $("start").addEventListener("click", () => {
+    if (!$("agree").checked) {
+      $("agree-problem").textContent = "Please tick the box first if you agree to take part.";
+      $("agree").focus();
+      return;
+    }
+    go();
+  });
+  $("continue").addEventListener("click", () => { keepState(); go(); });
+  $("restart").addEventListener("click", () => {
+    if (!window.confirm("Delete the answers that are kept here and start again?")) return;
+    state = { answers: [], open: 0 };
+    if (storage) try { localStorage.removeItem(storageKey); } catch (e) { setStorage(false); }
+    $("found").hidden = true;
+    $("consent").hidden = false;
+    $("agree").focus();
+  });
+  $("file").addEventListener("change", async () => {
+    const file = $("file").files[0];
+    if (!file) return;
+    let found = null;
+    try { found = restore(JSON.parse(await file.text()), page); } catch (e) { /* not a file of this page */ }
+    $("file-problem").textContent = found ? "" : `This file does not belong to this page. Please choose ${fileName}.`;
+    if (!found) return;
+    const kept = readState(), here = kept ? kept.answers.length : 0;
+    if (found.answers.length <= here || found.answers.length === 0) {
+      $("file-problem").textContent = `The file holds ${found.answers.length} answers and this browser ${here}. The file was not loaded.`;
+      return;
+    }
+    offer(found);
+    $("continue").focus();
+  });
+
+  // The second half of a double click and a key held down do not answer the next picture.
+  $("answer").addEventListener("submit", (e) => { e.preventDefault(); if (performance.now() - shownAt > 400) next(); });
+  $("answer").addEventListener("keydown", (e) => {
+    if (e.repeat && e.key === "Enter") e.preventDefault();
+    if (e.isComposing || e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+    const inText = e.target === $("name"), inChoice = e.target === $("keep-yes") || e.target === $("keep-no");
+    if (e.key === "Enter" && (inText || inChoice)) {
+      e.preventDefault();
+      const now = entered();
+      if (inText && now.keep === null && (now.nothing || !checkName(now.text).problem)) $("keep-yes").focus(); else next();
+    } else if (!inText && (e.key === "y" || e.key === "Y" || e.key === "n" || e.key === "N")) {
+      const choice = $(e.key.toLowerCase() === "y" ? "keep-yes" : "keep-no"), other = $(e.key.toLowerCase() === "y" ? "keep-no" : "keep-yes");
+      e.preventDefault();
+      other.checked = false;
+      choice.checked = true;
+      choice.focus();
+    }
+  });
+  $("name").addEventListener("input", () => { if ($("name").value !== "") setNothing(false); });
+  $("nothing").addEventListener("click", () => {
+    setNothing(!nothing);
+    $("problem").textContent = "";
+    if (nothing) $("keep-yes").focus();
+  });
+  $("back").addEventListener("click", () => {
+    if (view === 0 || view < state.answers.length) return;
+    stopClock();
+    draft = entered();
+    show(view - 1);
+  });
+  $("pause").addEventListener("click", () => {
+    stopClock();
+    keepState();
+    $("paused-text").textContent = `You have answered ${state.answers.length} of ${total} pictures. ` + (storage
+      ? "Your answers are kept in this browser. You may close the page and open the same file again later. In a private window they are lost: if you are not sure, save them to a file first."
+      : "This browser does not keep your answers. Please save them to a file before you close the page.");
+    showOnly("paused");
+    $("paused-title").focus();
+  });
+  $("resume").addEventListener("click", () => {
+    showOnly("task");
+    startClock();
+    $("name").focus();
+  });
+  for (const id of ["save", "save-paused", "save-end"]) $(id).addEventListener("click", save);
+  $("picture").addEventListener("error", () => { $("problem").textContent = "This browser cannot show the picture. Please open the file in a current version of Chrome, Edge, Firefox or Safari."; });
+
+  document.addEventListener("visibilitychange", () => {
+    if ($("task").hidden) return;
+    if (document.hidden) { stopClock(); keepState(); } else startClock();
+  });
+  window.addEventListener("beforeunload", (e) => { if (!storage && unsaved) { e.preventDefault(); e.returnValue = true; } });
+
+  const found = readState();
+  if (found && found.answers.length > 0) offer(found);
+})();
+</script>
+</body>
+</html>
