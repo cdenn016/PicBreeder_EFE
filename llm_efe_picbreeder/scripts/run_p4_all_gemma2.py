@@ -5,11 +5,15 @@ cross-family auditing, and pre-registered hypothesis scoring (`P4-H1..P4-H5`)
 to the shared ``llm_efe_picbreeder.plasticity.p4_runner_core`` module so every
 metric and gate is bitwise identical across ``Gemma-3-1B`` and ``Gemma-2-2B``.
 
-BF16 consensus flags (audit F2: headline continuation metrics are single BF16 passes
-by default; only the off-topic and base passes run consensus):
+The default config is that of the registered run, whose seed files are kept: ``--suite aggregate`` scores them
+again, and a run that would replace them stops unless ``--overwrite`` is given. The routed arms trained through
+the gate they are evaluated with have their own config and folder:
 
-  --force-consensus-evals       force the 2-pass BF16 consensus check (with FP32 lm_head
-                                fallback) on EVERY continuation eval.
+  --config llm_efe_picbreeder/configs/p4_gemma2_2b_deployed_gate.yaml
+
+BF16 consensus flags (every continuation, off-topic and base pass runs the 2-pass BF16 consensus check):
+
+  --force-consensus-evals       also run the final norm and lm_head of every continuation eval in FP32.
   --verify-consensus-seed INT   re-run that one seed's continuation evals with
                                 force_consensus=True and eval_fp32_lm_head=True and
                                 report any mismatch against the standard pass.
