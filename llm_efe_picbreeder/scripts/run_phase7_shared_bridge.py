@@ -1,4 +1,4 @@
-"""Phase 7 (Track 3): Shared-Weight Modular UFR Neural Bridge — 5-Seed Runner & Report.
+"""Phase 7 (Track 3): Shared-Weight Modular UFR Neural Bridge — Multi-Seed Runner & Report.
 
 Closes the architectural bridge between Track 1 (weight-space ``UFR+X`` on NEAT)
 and Track 2A (autonomously evolved coherent English concepts in frozen
@@ -27,8 +27,8 @@ and Track 2A (autonomously evolved coherent English concepts in frozen
      5-model x 2-optimizer x 3-protocol true shared-weight ``UFR+X`` continual-edit
      forgetting double-dissociation (incl. Rank-4 LoRA & Prop. 6 Step-1/Step-2
      off-support awakening).
-3. Computes exact 5-seed statistics (``ddof=1`` SD, raw-float ratios, paired ``k/5``
-   wins, exact ``2^5 = 32`` sign-flip p-values, 10k paired bootstrap 95% CIs),
+3. Computes exact statistics over the ``n`` seeds (``ddof=1`` SD, raw-float ratios, paired ``k/n``
+   wins, exact ``2^n`` sign-flip p-values, paired-t 95% intervals),
    generates ``phase7_shared_bridge.png``, ``summary.json``, ``summary.csv``,
    ``PHASE7_SHARED_BRIDGE_REPORT.md``, and runs an automated zero-leak audit.
 """
@@ -307,18 +307,20 @@ def run_single_seed(
         "dense_lora_twin": _eval_real_r2(lora_twin),
     }
 
-    # Structural & Functional Modularity + Novel Internal Maps (|rho| <= 0.98)
+    # Structural & Functional Modularity + Novel Internal Maps (|rho| <= 0.98). Configurations without the
+    # key count the output nodes in hidden layers of the layered form as hidden units, as the stored runs do.
+    count_output_nodes = bool(a_cfg.get("count_output_nodes_as_hidden", True))
     mod_efe = analyze_router_modularity_and_maps(
-        "efe_modular_router", lay_efe, ds.x_train, genome=res_efe.best_genome
+        "efe_modular_router", lay_efe, ds.x_train, genome=res_efe.best_genome, count_output_nodes=count_output_nodes
     )
     mod_dir = analyze_router_modularity_and_maps(
-        "direct_multitask_neat", lay_dir, ds.x_train, genome=res_dir.best_genome
+        "direct_multitask_neat", lay_dir, ds.x_train, genome=res_dir.best_genome, count_output_nodes=count_output_nodes
     )
     mod_sgd = analyze_router_modularity_and_maps(
-        "dense_sgd_twin", sgd_twin, ds.x_train, genome=None
+        "dense_sgd_twin", sgd_twin, ds.x_train, genome=None, count_output_nodes=count_output_nodes
     )
     mod_lora = analyze_router_modularity_and_maps(
-        "dense_lora_twin", lora_twin, ds.x_train, genome=None
+        "dense_lora_twin", lora_twin, ds.x_train, genome=None, count_output_nodes=count_output_nodes
     )
 
     # Configurations without this key choose the edited concepts as registered, without checking that
@@ -421,6 +423,10 @@ def run_single_seed(
             "direct_multitask_neat": mod_dir.to_dict(),
             "dense_sgd_twin": mod_sgd.to_dict(),
             "dense_lora_twin": mod_lora.to_dict(),
+        },
+        "functional_modularity_units": {
+            "count_output_nodes_as_hidden": count_output_nodes,
+            "count_all_twin_units": bool(a_cfg.get("count_all_twin_units", False)),
         },
         "forgetting": forgetting,
         "adaptation_sweep": adaptation_sweep,
@@ -596,7 +602,7 @@ def render_stage2_track3_markdown(s2: dict[str, Any]) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# 5-Seed Statistical Aggregation, Verdict, CSV, Figure & Report
+# Statistical Aggregation over Seeds, Verdict, CSV, Figure & Report
 # ---------------------------------------------------------------------------
 
 
@@ -619,12 +625,28 @@ def summarize_learned_channels(seed_runs: Sequence[dict[str, Any]]) -> dict[str,
     return out
 
 
+# Off-support weights of dense_ufr_plus_x at the first two steps of the single edit: report label, share
+# moved by more than half the step size, share with a nonzero gradient.
+PROP6_ROWS: tuple[tuple[str, str, str], ...] = (
+    ("Step 1, row `c1` of `W^(L)`", "step1_wL_row_awaken_frac", "step1_wL_row_grad_support_frac"),
+    ("Step 1, all layers", "step1_active_grad_awaken_frac", "step1_active_grad_support_frac"),
+    ("Step 2, upstream weights without gradient at step 1", "step2_cascade_awaken_frac", "step2_cascade_grad_support_frac"),
+)
+
+GATE_NOTES: dict[str, str] = {
+    "prop6_adam_vs_sgd_awakening_confirmed": "holds by construction for nonzero clipped gradients up to one half",
+}
+
+
 def aggregate_5seed_results(
     seed_runs: list[dict[str, Any]],
     *,
     n_bootstrap: int = 10_000,
 ) -> dict[str, Any]:
-    """Compute exact 5-seed ddof=1 stats, ratios, k/5 wins, 2^5 sign-flip p, & bootstrap CIs."""
+    """Compute ddof=1 stats, ratios, k/n wins, exact 2^n sign-flip p and paired-t 95% intervals over the n seeds.
+
+    ``n_bootstrap`` is accepted for old callers and ignored.
+    """
     seeds = [int(r["seed"]) for r in seed_runs]
     n = len(seed_runs)
 
@@ -710,8 +732,10 @@ def aggregate_5seed_results(
                         _collect(lambda r, k=key: r["forgetting"]["results"][k]["step2_cascade_awaken_frac"])
                     ),
                 }
-                # Means over learned channels: absent in older runs, undefined in a seed without any.
+                # Gradient support and means over learned channels: absent in older runs; the latter are
+                # undefined in a seed without any learned channel.
                 for fld in (
+                    *(f for _, _, f in PROP6_ROWS),
                     "other_learned_forgetting_mse",
                     "other_learned_val_forgetting_mse",
                     "cumulative_untouched_learned_mse",
@@ -721,7 +745,7 @@ def aggregate_5seed_results(
                     if known:
                         fg_summary[key][fld] = _desc(known)
 
-    # Exact paired comparisons (2^n sign-flip + 10k bootstrap CI)
+    # Exact paired comparisons (2^n sign-flip + paired-t 95% interval)
     paired_specs: list[tuple[str, list[float], list[float], bool]] = [
         (
             "novel_maps_efe_vs_sgd_twin",
@@ -918,7 +942,7 @@ def aggregate_5seed_results(
 
 
 def write_summary_csv(path: Path, agg: dict[str, Any]) -> None:
-    """Write flat machine-readable CSV of all 5-seed metrics & paired comparisons."""
+    """Write flat machine-readable CSV of all metrics over seeds & paired comparisons."""
     path.parent.mkdir(parents=True, exist_ok=True)
     rows: list[dict[str, Any]] = []
 
@@ -1223,7 +1247,7 @@ def write_markdown_report(
         "# Phase 7 (Track 3) Report: Shared-Weight Modular UFR Neural Concept Router Bridge",
         "",
         f"**Timestamp (UTC):** `{now_utc}`  ",
-        f"**Seeds:** `{agg['seeds']}` (`n={agg['n_seeds']}`, `ddof=1` sample SD, exact `2^{agg['n_seeds']}={1 << agg['n_seeds']}` sign-flip p-values, 10,000-resample paired bootstrap 95% CIs)  ",
+        f"**Seeds:** `{agg['seeds']}` (`n={agg['n_seeds']}`, `ddof=1` sample SD, exact `2^{agg['n_seeds']}={1 << agg['n_seeds']}` sign-flip p-values, paired-t 95% intervals)  ",
         f"**Frozen Teacher:** `google/gemma-3-1b-pt` (`L17 resid_post`) + `google/gemma-scope-2-1b-pt` (`16k JumpReLU`, `apply_b_dec=False`) + Phase-0 Frozen Whitening + Train-Fitted ZCA (`r=8 -> C=8`)  ",
         f"**Corpus:** Autonomously evolved Track-2A coherent propositions (`outputs/paper2/phase3b_deepity_cure/runs/`) + clean WikiText-2 `train` (`N_train={seed_runs[0]['n_train']}`) & strictly held-out unseen WikiText-2 `val+test` (`N_val={seed_runs[0]['n_val']}`)  ",
         f"**Total Wall Time:** `{total_wall_time_s:.1f} s` (cached teacher extraction: `{extraction_wall_time_s:.1f} s`)  ",
@@ -1267,6 +1291,18 @@ def write_markdown_report(
             f"{_fmt(m['train_r2_mean'], 3)} | {_fmt(m['val_r2_mean'], 3)} |"
         )
 
+    units = seed_runs[0].get("functional_modularity_units", {})  # absent in older runs, which had neither option
+    lines.extend(
+        [
+            "",
+            "The functional modularity counts hidden units that compute a value of their own, not the relay units of the layered form. "
+            f"Output nodes that lie in a hidden layer of the layered form are {'counted' if units.get('count_output_nodes_as_hidden', True) else 'left out'}; "
+            "the dense SGD twin is counted "
+            + ("over all of its hidden units" if units.get("count_all_twin_units", False) else "at the positions of the units counted in the EFE router")
+            + ", the LoRA twin over all of its hidden units.",
+        ]
+    )
+
     lines.extend(
         [
             "",
@@ -1304,14 +1340,24 @@ def write_markdown_report(
             f"{_fmt(fs['target_adapt_ratio'], 3)} | {p6} |"
         )
 
-    p6_act_adam = 100.0 * fg["compat_single_adam_dense_ufr_plus_x"]["step1_active_grad_awaken_frac"]["mean"]
-    p6_act_sgd = 100.0 * fg["compat_single_sgd_dense_ufr_plus_x"]["step1_active_grad_awaken_frac"]["mean"]
-    p6_s2_adam = 100.0 * fg["compat_single_adam_dense_ufr_plus_x"]["step2_cascade_awaken_frac"]["mean"]
-    p6_s2_sgd = 100.0 * fg["compat_single_sgd_dense_ufr_plus_x"]["step2_cascade_awaken_frac"]["mean"]
-    lines.append(
-        f"\n- **Proposition 6 Multi-Output Off-Support Awakening (`dense_ufr_plus_x`):** "
-        f"Step-1 Active-Grad Awakening **`{p6_act_adam:.1f}%` (Adam)** vs **`{p6_act_sgd:.1f}%` (SGD)**; "
-        f"Step-2 Upstream Cascade Awakening **`{p6_s2_adam:.1f}%` (Adam)** vs **`{p6_s2_sgd:.1f}%` (SGD)**."
+    def _pct_adam_sgd(field: str) -> str:
+        pair = [fg[f"compat_single_{opt}_dense_ufr_plus_x"].get(field) for opt in ("adam", "sgd")]
+        return " / ".join(f"`{100.0 * d['mean']:.1f}%`" for d in pair) if all(pair) else "—"
+
+    lines.extend(
+        [
+            "",
+            "**Proposition 6: off-support weights of `dense_ufr_plus_x` during the single edit.** At step 1 the share moved by more than "
+            "half the step size `η` is taken over the off-support weights with a nonzero gradient, and the share with a nonzero gradient over all "
+            "off-support weights; at step 2 both are taken over the weights named in the row.",
+            "",
+            "| Off-support weights | Moved by more than `η/2` (Adam / SGD) | Nonzero gradient (Adam / SGD) |",
+            "| :--- | :---: | :---: |",
+            *[f"| {label} | {_pct_adam_sgd(moved)} | {_pct_adam_sgd(support)} |" for label, moved, support in PROP6_ROWS],
+            "",
+            "Adam's first step is close to `η` for every nonzero gradient, and an SGD step exceeds `η/2` only where the clipped gradient exceeds one half. "
+            "The first column therefore differs between the optimizers by construction as long as no clipped gradient exceeds one half; the second does not depend on the step rule.",
+        ]
     )
 
     lc = agg["learned_channels"]
@@ -1346,8 +1392,8 @@ def write_markdown_report(
             "",
             "### 3B. Sequential 3-Step Continual Concept Edits (`compat_seq3`: $c_1 \\to c_2 \\to c_3$) & Incompatible Entangled 4-Concept XOR Control (`incompat_entangled`)",
             "",
-            "| Shared-Weight Architecture | Seq-3 Adam: Step Other-7 MSE (↓) | **Seq-3 Adam: Prev-Edited Forgetting MSE (↓)** | **Seq-3 Adam: Cum. Untouched-5 MSE (↓)** | Seq-3 Adam: Adapt Ratio (↓) | Incompat XOR Adam: Adapt Ratio | Incompat XOR Adam: Outside-Mask MSE |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Shared-Weight Architecture | Seq-3 Adam: Step Other-7 MSE (↓) | **Seq-3 Adam: Prev-Edited Forgetting MSE (↓)** | **Seq-3 Adam: Cum. Untouched-5 MSE (↓)** | Seq-3 Adam: Adapt Ratio (↓) | Incompat XOR Adam: Adapt Ratio | Incompat XOR Adam: Untouched-4 MSE | Incompat XOR Adam: Outside-Mask MSE of the 4 Edited Outputs |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
     for mk, label in fg_display:
@@ -1359,7 +1405,8 @@ def write_markdown_report(
             f"**{_fmt_sci(s3['cumulative_untouched5_mse'])}** | "
             f"{_fmt(s3['target_adapt_ratio'], 3)} | "
             f"{_fmt(inc['target_adapt_ratio'], 3)} | "
-            f"{_fmt_sci(inc['other_channels_forgetting_mse'])} |"
+            f"{_fmt_sci(inc['other_channels_forgetting_mse'])} | "
+            f"{_fmt_sci(inc['same_channel_outside_mse'])} |"
         )
 
     lines.extend(
@@ -1367,9 +1414,9 @@ def write_markdown_report(
             "",
             "---",
             "",
-            "## 4. Exact 5-Seed Paired Statistical Tests (`2^5 = 32` Sign-Flip & 10,000-Resample Bootstrap 95% CIs)",
+            f"## 4. Exact {agg['n_seeds']}-Seed Paired Statistical Tests (`2^{agg['n_seeds']} = {1 << agg['n_seeds']}` Sign-Flip & Paired-t 95% Intervals)",
             "",
-            "| Paired Comparison (`A` vs `B`) | `A` Mean ± SD | `B` Mean ± SD | Ratio (`B/A` or `A/B`) | Wins (`A`) | Exact `p_two` / `p_one` | 95% Bootstrap CI (`A - B`) |",
+            "| Paired Comparison (`A` vs `B`) | `A` Mean ± SD | `B` Mean ± SD | Ratio (`B/A` or `A/B`) | Wins (`A`) | Exact `p_two` / `p_one` | Paired-t 95% CI (`A - B`) |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
@@ -1417,7 +1464,8 @@ def write_markdown_report(
         ]
     )
     for gname, gok in gates.items():
-        lines.append(f"  - `{gname}`: **{'PASS' if gok else 'FAIL'}**")
+        note = f" ({GATE_NOTES[gname]})" if gname in GATE_NOTES else ""
+        lines.append(f"  - `{gname}`: **{'PASS' if gok else 'FAIL'}**{note}")
 
     lines.extend(
         [

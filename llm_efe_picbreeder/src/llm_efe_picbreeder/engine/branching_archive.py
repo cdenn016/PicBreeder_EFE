@@ -32,7 +32,7 @@ import copy
 import math
 import random
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Literal, Protocol, Sequence, runtime_checkable
 
 import torch
 import torch.nn.functional as F
@@ -120,6 +120,7 @@ class ArchiveEntry:
     num_edges: int = 0
     branch_uses: int = 0
     z_white: torch.Tensor | None = field(default=None, repr=False)
+    raw_views: torch.Tensor | None = field(default=None, repr=False)  # (V, d) residuals behind bald_score
     sae_scores: torch.Tensor | None = field(default=None, repr=False)
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -253,6 +254,7 @@ class SymmetricConceptArchive:
         bald_score: float,
         generation: int,
         z_white: torch.Tensor | None = None,
+        raw_views: torch.Tensor | None = None,
         text: str = "",
         r_nat: float = 0.0,
         sae_scores: torch.Tensor | None = None,
@@ -351,6 +353,7 @@ class SymmetricConceptArchive:
             }
 
         sae_cpu = sae_scores.detach().float().cpu().clone() if sae_scores is not None else None
+        raw_cpu = raw_views.detach().cpu().clone() if raw_views is not None else None
         meta_copy = dict(metadata) if metadata is not None else {}
 
         niche_added = False
@@ -376,6 +379,7 @@ class SymmetricConceptArchive:
                 r_nat=rn_val,
                 source="niche",
                 z_white=z_unit.clone() if z_unit is not None else None,
+                raw_views=raw_cpu,
                 sae_scores=sae_cpu,
                 metadata=meta_copy,
             )
@@ -412,6 +416,7 @@ class SymmetricConceptArchive:
                 frontier_score=f_score,
                 source="frontier",
                 z_white=z_unit.clone() if z_unit is not None else None,
+                raw_views=raw_cpu,
                 sae_scores=sae_cpu,
                 metadata=dict(meta_copy),
             )
@@ -437,7 +442,11 @@ class SymmetricConceptArchive:
         }
 
     def rescore_frontier(self, observer: Any) -> int:
-        """Re-score stored frontier entries under the current observer to prevent stale-BALD freeze (E2)."""
+        """Re-score stored frontier entries from their whitened mean vectors, as the runs without the views did.
+
+        A mean vector has no spread over the wrappers and no penalty, so the noise of the accepted score is replaced by
+        the base noise and older entries rise above new ones. An observer that cannot score the vectors changes nothing.
+        """
         if not self.frontier_pool:
             return 0
         valid_entries = [e for e in self.frontier_pool if e.z_white is not None]
@@ -454,7 +463,28 @@ class SymmetricConceptArchive:
             return 0
         if int(new_scores.shape[0]) != len(valid_entries):
             return 0
-        for e, sc in zip(valid_entries, new_scores.tolist()):
+        return self._set_frontier_scores(valid_entries, new_scores)
+
+    def rescore_frontier_views(
+        self, score: Callable[[torch.Tensor, list[str], torch.Tensor], torch.Tensor]
+    ) -> int:
+        """Re-score frontier entries with ``score(raw_views, texts, r_nat)``, the function that scored them on entry.
+
+        Views and penalty are those of the accepted score, so an entry keeps its noise. Under the observers with random
+        features its score then changes only with the state of the observer. The k-NN observer also counts the other
+        vectors of a batch as neighbors, so that it scores the entries relative to each other and not to the population
+        with which they entered.
+        """
+        entries = [e for e in self.frontier_pool if e.raw_views is not None]
+        if not entries:
+            return 0
+        raw = torch.stack([e.raw_views for e in entries], dim=0)  # (N, V, d)
+        r_nat = torch.tensor([e.r_nat for e in entries], dtype=torch.float32)  # (N,)
+        return self._set_frontier_scores(entries, score(raw, [e.text for e in entries], r_nat))
+
+    def _set_frontier_scores(self, entries: Sequence[ArchiveEntry], scores: torch.Tensor) -> int:
+        """Give ``entries`` their finite new scores and rank the pool again; returns the number of entries."""
+        for e, sc in zip(entries, scores.detach().cpu().float().reshape(-1).tolist(), strict=True):
             if math.isfinite(sc):
                 e.bald_score = float(sc)
                 e.frontier_score = float(sc)
@@ -465,7 +495,7 @@ class SymmetricConceptArchive:
             ),
             reverse=True,
         )
-        return len(valid_entries)
+        return len(entries)
 
     def sample_branch_parents(
         self,

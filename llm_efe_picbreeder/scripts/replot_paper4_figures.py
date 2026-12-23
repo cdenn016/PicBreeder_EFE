@@ -492,7 +492,11 @@ def plot_fig_c3_sharedbank(g3: dict[str, Any], g2: dict[str, Any], out_path: Pat
 def collect_cross_model_arms(
     g3: dict[str, Any], g2: dict[str, Any]
 ) -> list[dict[str, Any]]:
-    """Collect the 31 matched non-decay arms spanning Suites C1, C2, and C3."""
+    """Collect the 31 matched non-decay arms spanning Suites C1, C2, and C3.
+
+    ``exchanged`` marks the five arms of Suite C2 whose keys were exchanged after training. Their KL is the
+    divergence from the arm with the original key, not from the arm's own output after each task.
+    """
     rows: list[dict[str, Any]] = []
     for k3 in g3["suite_c1"]["arms"]:
         if k3.endswith("_decay"):
@@ -529,6 +533,7 @@ def collect_cross_model_arms(
                 "acc_g2": float(s2["final_avg_top1_t1_t12"]["mean"]) * 100.0,
                 "fkl_g3": float(f3["mean"]),
                 "fkl_g2": float(f2["mean"]),
+                "exchanged": "final_forget_kl_t1_t11" not in s3,
             }
         )
     for k in g3["suite_c3"]["arms"]:
@@ -564,15 +569,21 @@ def plot_fig_cross_model(
         ("c3", "Shared bank", "#2CA02C"),
     ]
 
+    def _scatter(ax: plt.Axes, xy: Any) -> None:
+        """One marker per arm at ``xy(row)``: filled, or hollow if the keys were exchanged after training."""
+        for sk, lbl, col in suite_styles:
+            sub = [r for r in rows if r["suite"] == sk]
+            filled = [xy(r) for r in sub if not r.get("exchanged")]
+            hollow = [xy(r) for r in sub if r.get("exchanged")]
+            ax.scatter(*zip(*filled), s=46, color=col, edgecolors="white", linewidths=0.7, label=lbl, zorder=4)
+            if hollow:
+                ax.scatter(
+                    *zip(*hollow), s=36, facecolors="white", edgecolors=col, linewidths=1.5, label=f"{lbl}, keys exchanged", zorder=5
+                )
+
     # Panel A: Final accuracy
     ax = axes[0]
-    for sk, lbl, col in suite_styles:
-        sub = [r for r in rows if r["suite"] == sk]
-        ax.scatter(
-            [r["acc_g3"] for r in sub],
-            [r["acc_g2"] for r in sub],
-            s=46, color=col, edgecolors="white", linewidths=0.7, label=lbl, zorder=4,
-        )
+    _scatter(ax, lambda r: (r["acc_g3"], r["acc_g2"]))
     ax.plot([12, 45], [12, 45], "--", color="#7F7F7F", lw=1.0, zorder=2)
     ax.set_xlim(12.0, 45.0)
     ax.set_ylim(12.0, 45.0)
@@ -583,13 +594,7 @@ def plot_fig_cross_model(
 
     # Panel B: Forgetting KL (log-log)
     ax = axes[1]
-    for sk, lbl, col in suite_styles:
-        sub = [r for r in rows if r["suite"] == sk]
-        ax.scatter(
-            [max(1e-5, r["fkl_g3"]) for r in sub],
-            [max(1e-5, r["fkl_g2"]) for r in sub],
-            s=46, color=col, edgecolors="white", linewidths=0.7, zorder=4,
-        )
+    _scatter(ax, lambda r: (max(1e-5, r["fkl_g3"]), max(1e-5, r["fkl_g2"])))
     ax.plot([1e-5, 10.0], [1e-5, 10.0], "--", color="#7F7F7F", lw=1.0, zorder=2)
     ax.set_xscale("log")
     ax.set_yscale("log")

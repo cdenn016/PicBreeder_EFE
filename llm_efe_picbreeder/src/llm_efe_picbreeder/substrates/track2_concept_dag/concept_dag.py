@@ -1958,6 +1958,7 @@ def reproduce_population(
             generation=next_gen,
             is_burst_refined=False,
         )
+        setattr(elite, "_is_elitism_clone", True)  # an unmutated copy, for the lineage tracker of the engine
         next_pop.append(elite)
 
     by_species: dict[int, list[int]] = {}

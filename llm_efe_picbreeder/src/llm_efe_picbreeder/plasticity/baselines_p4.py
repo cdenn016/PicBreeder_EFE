@@ -57,17 +57,24 @@ class GRACEAdapter(nn.Module):
     """Lifelong Key-Value Codebook Adapter with Epsilon-Ball Deferral (``GRACE``).
 
     Faithful frozen-backbone residual-stream implementation:
-      - Stores raw unit-residual activation keys ``k_m in S^{d-1}`` (supporting 1 or
-        multiple sub-keys per task via deterministic spherical k-means),
+      - Stores activation keys ``k_m in S^{d-1}`` of the unit residuals, from which the off-topic
+        mean is subtracted if ``center_by_bg_mean`` (supporting 1 or multiple sub-keys per task
+        via deterministic spherical k-means),
       - Learns unconstrained per-entry residual value perturbations ``v_m in R^d``
         (dimensionless relative to ``||h||_2`` and smoothly capped by ``rho_cap`` so
         it transfers cleanly across the ``46.5x`` Gemma-3 / Gemma-2 norm span!),
-      - Implements GRACE's exact conflict-resolution radius shrinkage: when a new key
-        falls within an existing key's deferral ball, overlapping radii are shrunk to
-        ``0.5 * ||k_new - k_old||_2`` to avoid hard key overlap,
-      - Exposes both ``threshold_mode="tight"`` (train-quantile + conflict-shrunk)
-        and ``threshold_mode="loose"`` (off-topic-only calibrated) on identical learned
-        values so Suite C2 measures both sides of Theorem 3 cleanly,
+      - Exposes two thresholds ``tau`` on the cosine similarity to a key (balls of radius
+        ``sqrt(2 (1 - tau))``) on identical learned values so Suite C2 measures both sides of
+        Theorem 3 cleanly. ``threshold_mode="loose"`` lies ``loose_off_std_margin`` standard deviations
+        above the largest off-topic similarity, provided the ``tight_train_quantile`` of the training
+        similarities lies above that. If not, it depends on both groups: it is the midpoint between
+        that quantile and the largest off-topic similarity, or else its 99% quantile, or, where the
+        groups overlap still more, the larger of the training quantile and the 95% off-topic quantile,
+        held below the training median. ``"tight"`` is the larger of the loose threshold and the
+        training quantile,
+      - With ``shrink_on_conflict``, a tight ball that contains the key of another task shrinks to
+        ``0.95 * ||k_new - k_old||_2``, just short of that key (GRACE halves the distance). Balls may
+        still overlap; a token inside several goes to the nearest key. Loose balls do not shrink,
       - Guarantees exact bitwise ``0.0`` deferral outside every epsilon-ball!
     """
 

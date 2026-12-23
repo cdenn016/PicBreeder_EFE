@@ -377,12 +377,16 @@ def test_the_hooks_of_phase_3_pass_the_operator_setting_on(stem: str) -> None:
 
 def test_only_the_new_configurations_use_the_corrected_protocol() -> None:
     changes = {
-        ("phase2_observer_ablation_l8", "phase2_observer_ablation_corrected"): {"substrate.legacy_operators": False},
+        ("phase2_observer_ablation_l8", "phase2_observer_ablation_corrected"): {
+            "substrate.legacy_operators": False, "evolution.rescore_frontier_from_mean": False},
         ("phase3_sae_eot_ablation", "phase3_sae_eot_ablation_corrected"): {
             "substrate.legacy_operators": False, "audit.words_from_text": True, "audit.common_archive": True,
+            "evolution.rescore_frontier_from_mean": False,
             "naive_zscore_corpus.moments_cache": "llm_efe_picbreeder/outputs/paper2/phase3_sae_eot_corrected/naive_zscore_moments.pt"},
         ("phase3b_deepity_cure_l8", "phase3b_templates_corrected"): {
-            "dag_substrate.legacy_operators": False, "evolution.rebase_unimproved_bursts": False, "arms": ["madlibs_tight_nll", "madlibs_loose_ref"]},
+            "dag_substrate.legacy_operators": False, "evolution.rebase_unimproved_bursts": False,
+            "evolution.rescore_frontier_from_mean": False, "evolution.register_burst_feedback": True,
+            "arms": ["madlibs_tight_nll", "madlibs_loose_ref"]},
     }
 
     def flat(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -534,6 +538,14 @@ def test_the_diagnosis_of_phase_2_prints_the_counted_wins(tmp_path: Path) -> Non
     del entry["a_wins"]
     with pytest.raises(KeyError, match="a_wins"):
         _diagnosis(summary, tmp_path / "report.md")
+
+
+def test_the_report_of_phase_2_names_the_interval_and_the_number_of_seeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "SEEDS", SEEDS[:3])
+    _diagnosis(_phase2_summary(tmp_path), tmp_path / "report.md")
+    text = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert "Paired-t 95% CI" in text and "ootstrap" not in text and "5-Seed" not in text
+    assert "3-Seed" in text and "`k/3`" in text and "`2^3 = 8`" in text
 
 
 # ---------------------------------------------------------------------------

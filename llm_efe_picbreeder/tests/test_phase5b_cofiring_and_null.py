@@ -163,4 +163,7 @@ def test_configuration_reserves_the_null_passages() -> None:
     new["experiment"].pop("name"), base["experiment"].pop("name")
     for part in ("exp_a_horizon", "exp_b_tier2"):
         assert new[part]["evolution"].pop("rebase_unimproved_bursts") is False
+        assert new[part]["evolution"].pop("rescore_frontier_from_mean") is False
+        assert new[part]["evolution"].pop("register_burst_feedback") is True
+    assert new["mutator"].pop("retry_own_request") is True
     assert new == base

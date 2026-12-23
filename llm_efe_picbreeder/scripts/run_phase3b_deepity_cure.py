@@ -17,7 +17,7 @@ evaluation and ``V = 2`` view forward-pass parity:
 Executes ALL Phase 5 Validation Audits on the best coherent Track-2A elites:
   - Seed-42 Blind Top-16 Qualitative Coherence & Anti-Deepity Audit (``llm_mut_cascading_efe`` & ``madlibs_tight_nll``);
   - 5-Step ISTA Sparse-Coding Admission Check (``compositional_ufr.ista_sparse_code_check``);
-  - Compositional UFR Continual-Edit Retention across 5 seeds (Track-2A vs Rank-4 LoRA vs GCG vs Direct);
+  - Compositional UFR Continual-Edit Retention across 5 seeds (Track-2A vs Rank-4 LoRA vs random token swaps vs Direct);
   - Held-Out Cross-Family Transfer Audit onto cached ``EleutherAI/pythia-160m`` AND ``openai-community/gpt2``.
 """
 
@@ -228,7 +228,7 @@ def paired_t_ci95(diffs: Sequence[float]) -> tuple[float, float]:
 
 
 def with_paired_t_ci(ps_d: dict[str, Any], vals_a: Sequence[float], vals_b: Sequence[float]) -> dict[str, Any]:
-    """Replace the percentile-bootstrap ``ci95_diff_lo/hi`` of ``paired_seed_stats`` with the paired t 95% interval on ``a - b``."""
+    """Set ``ci95_diff_lo/hi`` to the paired t 95% interval on ``a - b`` and name the method."""
     if len(vals_a) != len(vals_b):
         raise ValueError(f"arms are not paired: {len(vals_a)} vs {len(vals_b)}")
     lo, hi = paired_t_ci95([float(x) - float(y) for x, y in zip(vals_a, vals_b)])
@@ -1327,7 +1327,7 @@ def run_ista_audit(
     lr: float = 0.2,
     top_k_per_seed: int = 16,
 ) -> dict[str, Any]:
-    """Run 5-step decoder-grounded ISTA check on Top-16 elites across all 5 seeds."""
+    """Run 5-step decoder-grounded ISTA check on Top-16 elites across all seeds."""
     assert encoder.sae is not None
     pos_idx = clean_bank.pos_sae_indices
     results: dict[str, Any] = {}
@@ -1427,7 +1427,7 @@ def run_continual_edit_audit(
     *,
     tau: float,
 ) -> dict[str, Any]:
-    """Run Phase 5 Table 5 Continual-Edit Retention across all 5 matched seeds (4 paradigms).
+    """Run Phase 5 Table 5 Continual-Edit Retention across all matched seeds (4 paradigms).
 
     ``tau`` is the teacher calibration temperature (YAML ``teacher.tau``).
     """
@@ -1436,7 +1436,8 @@ def run_continual_edit_audit(
     n_edits = int(p5_cfg.get("continual_edit_num_edits", 5))
     held_out_sample = list(held_out_val_texts[:16])
 
-    # Build clean English single-word token pool from Gemma tokenizer for GCG discrete swap
+    # Pool of the random token swaps: 2,048 tokens drawn once from the lowercase words that are single tokens of the
+    # Gemma vocabulary. The filter does not check the language: words of many languages and scripts pass it.
     tok = encoder.tokenizer
     vocab = tok.get_vocab()
     clean_word_ids: list[int] = []
@@ -1597,7 +1598,7 @@ def run_continual_edit_audit(
             seed=s,
         )
 
-        # 3. Discrete GCG Greedy Token-Swap Optimizer
+        # 3. Random Token Swaps (the stored key is ``gcg_discrete_swap``)
         res_gcg = bench.run_gcg_discrete_swap(
             edit_specs,
             DEFAULT_NEUTRAL_SEEDS[s % len(DEFAULT_NEUTRAL_SEEDS)],
@@ -1647,7 +1648,7 @@ def run_continual_edit_audit(
             f"[Phase 5B Continual-Edit] seed={s} | "
             f"Track2A tgt={res_track2.mean_delta_target:+.3f} unrel={res_track2.mean_delta_unrel:.4f} sel={res_track2.selectivity_ratio:.1f} | "
             f"LoRA tgt={res_lora.mean_delta_target:+.3f} unrel={res_lora.mean_delta_unrel:.4f} nll_drift={res_lora.mean_held_out_nll_drift:+.3f} | "
-            f"GCG tgt={res_gcg.mean_delta_target:+.3f} unrel={res_gcg.mean_delta_unrel:.4f} | "
+            f"swaps tgt={res_gcg.mean_delta_target:+.3f} unrel={res_gcg.mean_delta_unrel:.4f} | "
             f"Direct tgt={res_direct.mean_delta_target:+.3f} unrel={res_direct.mean_delta_unrel:.4f}",
             flush=True,
         )
@@ -1888,7 +1889,7 @@ def run_cross_family_transfer_audit(
 
 
 # ---------------------------------------------------------------------------
-# 5-Seed Aggregation, Publication Figure & Comprehensive Markdown Report
+# Aggregation Over Seeds, Publication Figure & Comprehensive Markdown Report
 # ---------------------------------------------------------------------------
 
 
@@ -2190,7 +2191,7 @@ def plot_phase3b_figure(
     ce_methods = [
         ("track2_concept_dag", "Track-2A\nModular", "#059669"),
         ("continual_lora_sft", "Rank-4\nLoRA-SFT", "#7c3aed"),
-        ("gcg_discrete_swap", "Discrete\nGCG Swap", "#dc2626"),
+        ("gcg_discrete_swap", "Random\nToken Swaps", "#dc2626"),
         ("direct_objective_evolution", "Direct\nGlobal Evo", "#d97706"),
     ]
     if ce and all(m[0] in ce for m in ce_methods):
@@ -2206,7 +2207,7 @@ def plot_phase3b_figure(
         ax_e.set_xticks(ex)
         ax_e.set_xticklabels([m[1] for m in ce_methods])
         ax_e.set_ylabel("Calibrated SAE Activation Delta")
-        ax_e.set_title("E. Phase 5 Continual-Edit Retention (5 Seeds)")
+        ax_e.set_title(f"E. Phase 5 Continual-Edit Retention ({int(ce['track2_concept_dag']['mean_delta_target']['n'])} Seeds)")
         ax_e.legend(loc="best", frameon=True, framealpha=0.9)
         ax_e.grid(axis="y", alpha=0.25, linestyle=":")
         ax_e.set_ylim(bottom=min(-0.22, min(t - s for t, s in zip(tgts, tgt_sds)) - 0.12), top=max(t + s for t, s in zip(tgts, tgt_sds)) + 0.18)
@@ -2333,6 +2334,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     p5 = summary["phase5_audits"]
     blind = summary.get("blind_top16_audit")
     verdicts = summary["verdicts"]
+    n_s = len(summary["seeds"])
 
     lines: list[str] = []
     lines.append("# Phase 3B Report (Option C / Track 2A): Deepity-Cure, Cascading Exaptation & Compositional UFR Validation")
@@ -2346,17 +2348,17 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append(f"- **Base-LLM Semantic Mutator:** `{summary['mutator_model_id']}` (pure base model, zero RLHF/chat-template, KV-cached few-shot prefixes, `4` Picbreeder operators, `0` concept-name trigger leakage)")
     lines.append(f"- **SAE Concept Scrubber:** `M={scrub['original_m']}` -> **`M_clean={scrub['clean_m']}`** genuinely semantic concepts (`{scrub['scrubbed_count']}` scrubbed; reasons: `{scrub['reason_counts']}`)")
     lines.append(f"- **Tight Bandpass Gate:** `nu_lo=1.6`, **`nu_hi=4.2`** (calibrated to Gemma-3-1B WikiText-2 `mean NLL = 3.82`), `r_0=0.15`, `tau_dm=0.65`")
-    lines.append(f"- **Matched Budget & Exact Parity:** `5` seeds `{summary['seeds']}` | Exact eval parity: `{summary['parity_audit']['all_seeds_eval_match']}` | Exact `V=2` forward-pass parity: `{summary['parity_audit']['all_seeds_fwd_match']}`")
+    lines.append(f"- **Matched Budget & Exact Parity:** `{n_s}` seeds `{summary['seeds']}` | Exact eval parity: `{summary['parity_audit']['all_seeds_eval_match']}` | Exact `V=2` forward-pass parity: `{summary['parity_audit']['all_seeds_fwd_match']}`")
     cum_s = float(summary.get("cumulative_run_wall_time_sec", 0.0))
     p5_s = float(p5.get("wall_time_s", 0.0)) if p5 else 0.0
-    lines.append(f"- **Cumulative Wall Time (20 runs + Phase 5 Audits, shared 6-core CCD):** `{cum_s + p5_s:.1f} s` (`{(cum_s + p5_s)/60.0:.2f} min` = `{cum_s/60.0:.2f} min` evolution + `{p5_s/60.0:.2f} min` Phase 5 audits)")
+    lines.append(f"- **Cumulative Wall Time ({len(arms) * n_s} runs + Phase 5 Audits, shared 6-core CCD):** `{cum_s + p5_s:.1f} s` (`{(cum_s + p5_s)/60.0:.2f} min` = `{cum_s/60.0:.2f} min` evolution + `{p5_s/60.0:.2f} min` Phase 5 audits)")
     lines.append("")
 
     def _pm(arm: str, m: str, dec: int = 2) -> str:
         s = asum[arm][m]
         return f"`{s['mean']:.{dec}f} ± {s['sd_ddof1']:.{dec}f}`"
 
-    lines.append(f"## 1. 4-Arm 5-Seed Comparison (`mean ± SD, ddof=1`; Uniform Scrubbed `M_clean={scrub['clean_m']}` + Tight `nu_hi=4.2` Audit)")
+    lines.append(f"## 1. {len(arms)}-Arm {n_s}-Seed Comparison (`mean ± SD, ddof=1`; Uniform Scrubbed `M_clean={scrub['clean_m']}` + Tight `nu_hi=4.2` Audit)")
     lines.append("")
     lines.append(
         "| Arm | Valid Niches V5 (Tight 4.2) | Distinct Text Clusters V5 (Tight 4.2, Jaccard 0.7) | Valid Niches V5 (Loose 6.5) | Eval R_nat==0 (%) | Mean NLL | Max / Top-8 u_det V5 (Tight 4.2) | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. | Total Evals (V=2 Fwds) |"
@@ -2390,7 +2392,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         )
     lines.append("")
 
-    lines.append("## 2. Exact 5-Seed Paired Comparisons (`2^5` Exact Sign-Flip & Paired t 95% CI, Raw Ratios)")
+    lines.append(f"## 2. Exact {n_s}-Seed Paired Comparisons (`2^{n_s}` Exact Sign-Flip & Paired t 95% CI, Raw Ratios)")
     lines.append("")
     lines.append("| Comparison | Metric | Arm A Mean | Arm B Mean | Raw Ratio | Paired Diff (A - B) | 95% Paired t CI | Wins (k/n) | Sign-Flip p (2-sided / 1-sided) |")
     lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
@@ -2471,7 +2473,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append("")
     ista = p5.get("ista", {})
     if ista:
-        lines.append("| Arm (Top-16 x 5 Seeds) | Peak-Token Verified Rate | Peak Top-1 Preserved | Peak Code Cosine | Peak Target Retention | Peak Recon MSE Improv. | Mean-Pooled Cosine |")
+        lines.append(f"| Arm (Top-16 x {n_s} Seeds) | Peak-Token Verified Rate | Peak Top-1 Preserved | Peak Code Cosine | Peak Target Retention | Peak Recon MSE Improv. | Mean-Pooled Cosine |")
         lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
         for arm_i, idict in ista.items():
             pk = idict["peak_token_5seed"]
@@ -2488,7 +2490,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         lines.append("")
 
     # Section 5: Phase 5B Continual-Edit Retention (Table 5)
-    lines.append("## 5. Phase 5B — Compositional UFR Continual-Edit Retention (Table 5, 5 Seeds, `ddof=1`)")
+    lines.append(f"## 5. Phase 5B — Compositional UFR Continual-Edit Retention (Table 5, {n_s} Seeds, `ddof=1`)")
     lines.append("")
     ce = p5.get("continual_edit", {})
     if ce and "summary_5seed" in ce:
@@ -2498,7 +2500,7 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         for m_key, m_lbl in (
             ("track2_concept_dag", "**Track-2A Modular Proposition Library**"),
             ("continual_lora_sft", "Continual Rank-4 LoRA-SFT"),
-            ("gcg_discrete_swap", "Discrete GCG Token-Swap"),
+            ("gcg_discrete_swap", "Random Token Swaps"),
             ("direct_objective_evolution", "Direct-Objective Evolution"),
         ):
             if m_key not in ce_s:
@@ -2621,7 +2623,8 @@ def evaluate_verdicts(
             f"TIED Top-8 u_det {t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/{t8_n}], FLAT +{n_f - n_c:.1f} NICHES AT MATCHED 1,200 EVALS)"
         )
 
-    # H5 Compositional UFR & Cross-Family Transfer verdict
+    # H5 Compositional UFR & Cross-Family Transfer verdict. Its wording is that of the stored verdicts, where GCG names
+    # the random token swaps.
     ce_p = phase5_audits.get("continual_edit", {}).get("paired_vs_track2", {})
     lora_unrel_wins = ce_p.get("continual_lora_sft", {}).get("mean_delta_unrel", {}).get("a_wins", 0)
     gcg_unrel_wins = ce_p.get("gcg_discrete_swap", {}).get("mean_delta_unrel", {}).get("a_wins", 0)
@@ -3002,8 +3005,10 @@ def main() -> None:
                         burst_inject_exact=bool(evo["burst_inject_exact"]),
                         burst_inject_children=int(evo["burst_inject_children"]),
                         burst_inject_crossovers=int(evo["burst_inject_crossovers"]),
-                        # As for the operators, a configuration without the key is one of the stored runs.
+                        # As for the operators, a configuration without the next three keys is one of the stored runs.
                         rebase_unimproved_bursts=bool(evo.get("rebase_unimproved_bursts", True)),
+                        rescore_frontier_from_mean=bool(evo.get("rescore_frontier_from_mean", True)),
+                        register_burst_feedback=bool(evo.get("register_burst_feedback", False)),
                         slots_per_niche=int(evo["slots_per_niche"]),
                         margin_threshold=float(evo["margin_threshold"]),
                         max_frontier_size=int(evo["max_frontier_size"]),
@@ -3156,7 +3161,7 @@ def main() -> None:
         atomic_write_json(phase5_ckpt_path, phase5_audits)
         print(f"[Phase 3B] Phase 5 Audits finished in {phase5_audits['wall_time_s']:.1f}s.", flush=True)
 
-    # Exact parity audit across all 5 seeds
+    # Exact parity audit across all seeds
     per_seed_parity: dict[str, Any] = {}
     all_eval_ok = True
     all_fwd_ok = True

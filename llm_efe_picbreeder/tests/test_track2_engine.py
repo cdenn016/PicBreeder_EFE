@@ -13,7 +13,7 @@ Covers all deliverables:
    OnlineWhitenedRffObserver (Thm. 3B violation), WhitenedAsalKnnObserver,
    LlmAsJudgeObserver (KV-cached single-pass), NaiveAllSaeLseScorer, NaiveZScoreSaeScorer.
 5. Phase 5 Compositional UFR: 5-step ISTA check, ContinualEditRetentionBenchmark
-   (Track-2 DAG, pure-PyTorch rank-4 LoRA-SFT, GCG discrete swap, Direct Evolution),
+   (Track-2 DAG, pure-PyTorch rank-4 LoRA-SFT, random token swaps, Direct Evolution),
    and CrossFamilyTransferAuditor (DiffMean z-score + AUROC).
 """
 
@@ -1134,7 +1134,7 @@ def test_continual_edit_retention_benchmark_all_4_arms_synthetic() -> None:
     for k, before_t in base_weights_before.items():
         assert torch.equal(teacher.model.state_dict()[k], before_t), f"Base weight mutated: {k}"
 
-    # Arm 3: Discrete GCG-style Greedy Token-Swap Optimizer
+    # Arm 3: random token swaps
     res_gcg = bench.run_gcg_discrete_swap(
         edit_specs,
         initial_text="bright crystal wave forms",

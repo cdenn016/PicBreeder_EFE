@@ -23,7 +23,7 @@ Implements all 4 quantitative weight-space criteria from ``00_MASTER_RESEARCH_PL
    - **Incompatible entangled cross-axis XOR control edit** (``incompat_xor``);
    while directly logging Proposition 6's Step-1 ``W^{(L)}`` & Step-2 ``W^{(L-1)}``
    off-support weight awakening!
-5. **Exact 5-Seed Statistical Protocol (``paired_seed_stats``):**
+5. **Exact Paired Statistical Protocol over Seeds (``paired_seed_stats``):**
    Sample SD (``ddof=1``), raw-float ratios, paired ``k/n`` win counts, exact
    ``2^n`` sign-flip permutation p-values, and paired Student-t 95% CIs on ``a - b``.
 """
@@ -151,8 +151,15 @@ def _unit_sym_energy_eq42(
     z_base: torch.Tensor,
     z_transformed_list: Sequence[torch.Tensor],
     eps: float = 1e-6,
+    *,
+    center_even_part: bool = False,
 ) -> float:
-    """Exact Eq. (4.2) irreducible even/odd group-symmetry energy for 1D map ``z_base (N,)``."""
+    r"""Eq. (4.2) even/odd group-symmetry energy of a 1D map ``z_base (N,)``.
+
+    A map $z$ that is odd under $g$ up to a constant $c$ has $z + gz = 2c$. With ``center_even_part`` the mean of
+    $z + gz$ is subtracted, so that such a map has energy 0, as an even one has. Without it the constant
+    counts as a breaking of the symmetry; that is right only for maps that are centered already.
+    """
     v = z_base.double()
     var_v = float(v.var(unbiased=False).item())
     if not z_transformed_list:
@@ -161,7 +168,8 @@ def _unit_sym_energy_eq42(
     for zt in z_transformed_list:
         vt = zt.double()
         e_even = float((v - vt).pow(2).mean().item())
-        e_odd = float((v + vt).pow(2).mean().item())
+        even = v + vt
+        e_odd = float((even - even.mean() if center_even_part else even).pow(2).mean().item())
         vals.append(min(e_even, e_odd) / (var_v + eps))
     return float(sum(vals) / len(vals))
 
@@ -178,6 +186,7 @@ def analyze_hidden_maps_and_pca(
     const_std_eps: float = 1e-4,
     active_var_eps: float = 1e-6,
     eps: float = 1e-6,
+    center_even_part: bool = True,
 ) -> HiddenMapsPCAReport:
     """Compute Criterion 2: deduplicated novel maps, orthonormal PCA ``L_G^{PCA}``, and concept purity.
 
@@ -188,6 +197,10 @@ def analyze_hidden_maps_and_pca(
 
     Orthonormal PCA ``L_G^{PCA}`` is strictly invariant to any hidden-layer orthogonal
     basis rotation ``H -> H Q`` (``Q in O(w_l)``)!
+
+    ``center_even_part`` applies to ``raw_active_sym_energy`` and ``output_sym_energy``, whose maps are not
+    centered; ``False`` repeats the values of the stored runs. The PCA energies are the same either way: their
+    components are centered on the group orbit before the projection and are not centered again.
     """
     x = coords.detach().cpu().float()
     raw_h_dev, _, out_dev = model.forward_with_activations(x.to(model.device))
@@ -255,7 +268,9 @@ def analyze_hidden_maps_and_pca(
         for j in range(w_l):
             hj = h_base[:, j]
             if float(hj.var(unbiased=False).item()) > active_var_eps:
-                raw_active_syms.append(_unit_sym_energy_eq42(hj, [ht[:, j] for ht in h_trans_l], eps=eps))
+                raw_active_syms.append(
+                    _unit_sym_energy_eq42(hj, [ht[:, j] for ht in h_trans_l], eps=eps, center_even_part=center_even_part)
+                )
 
         # G-symmetrized orthonormal PCA via eigendecomposition in float64 (exact O(w_l) rotation invariance!)
         orbit_mats = [el[l_idx].double() for el in orbit_layers_per_el]
@@ -304,7 +319,7 @@ def analyze_hidden_maps_and_pca(
 
     total_hidden = sum(int(h.shape[1]) for h in raw_layers)
     num_struct_novel = sum(int(m.sum().item()) for m in model.hidden_is_novel_masks)
-    out_sym = _unit_sym_energy_eq42(out_base, trans_out_per_g, eps=eps)
+    out_sym = _unit_sym_energy_eq42(out_base, trans_out_per_g, eps=eps, center_even_part=center_even_part)
 
     return HiddenMapsPCAReport(
         layer_widths=list(model.layer_widths),
@@ -1120,7 +1135,7 @@ def run_track1_adaptation_sweep(
 
 
 # ---------------------------------------------------------------------------
-# 4. Exact 5-Seed Statistical Protocol (ddof=1, 2^5 Sign-Flip, Paired t CI)
+# 4. Exact Paired Statistical Protocol over n Seeds (ddof=1, 2^n Sign-Flip, Paired t CI)
 # ---------------------------------------------------------------------------
 
 

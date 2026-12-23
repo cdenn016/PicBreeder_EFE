@@ -420,6 +420,24 @@ def _minus(values: list[int], d: int) -> list[int]:
     return [v - d for v in reversed(values)]
 
 
+@pytest.mark.parametrize("settings, expected", [({}, (True, False)), ({"rescore_frontier_from_mean": False, "register_burst_feedback": True}, (False, True))])
+def test_a_corpus_draw_keeps_the_stored_behavior_unless_the_config_says_otherwise(
+    monkeypatch: pytest.MonkeyPatch, settings: dict[str, bool], expected: tuple[bool, bool]
+) -> None:
+    class Stop(Exception):
+        pass
+
+    def _runner(run_cfg: Track2CascadingConfig, *_: Any) -> None:
+        raise Stop(run_cfg.rescore_frontier_from_mean, run_cfg.register_burst_feedback)
+
+    monkeypatch.setattr(corpus, "Track2CascadingRunner", _runner)
+    cfg = _tiny_config()
+    cfg["evolution"].update(settings)
+    with pytest.raises(Stop) as stop:
+        corpus.score_draw(cfg, ["one sentence."] * 48, 42, _Cache(), _auditor(), WHITENING)
+    assert stop.value.args == expected
+
+
 @pytest.mark.parametrize("ci90_high, ci95_low, mean, verdict", [(4.9, 0.5, 3.0, "refuted"), (4.9, -1.0, 2.0, "refuted"), (8.0, 0.1, 5.0, "supported"),
                                                                 (8.0, 0.1, 4.9, "undecided"), (9.0, -0.1, 5.0, "undecided"), (5.0, 0.1, 4.0, "undecided")])
 def test_decision_rule(ci90_high: float, ci95_low: float, mean: float, verdict: str) -> None:

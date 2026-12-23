@@ -138,6 +138,13 @@ class Track2CascadingConfig:
     # True repeats the runs stored before 2026-12-22: a burst that improved nothing gave its source a new id and a
     # burst tag, and was then counted as lost because the source itself still led the niche.
     rebase_unimproved_bursts: bool = False
+    # True repeats the runs stored before 2026-12-23: the novelty pool was rescored in every generation from the mean
+    # vectors of its entries, without the noise from the spread over the wrappers, so that older entries outranked new ones.
+    rescore_frontier_from_mean: bool = False
+    # False repeats the runs stored before 2026-12-23: the lineage tracker did not know the genomes that a burst adds to the
+    # next generation. Where the hooks copy them under new ids, the copies and their descendants carried no burst tag, except
+    # for the copy of the elite. The setting changes the counts of cascades and of retained bursts, not the search.
+    register_burst_feedback: bool = True
 
     # Symmetric archive hyperparameters (Proposition 5)
     slots_per_niche: int = 3
@@ -210,6 +217,8 @@ class Track2CascadingConfig:
             "burst_inject_crossovers": int(self.burst_inject_crossovers),
             "reset_niche_branch_count_on_burst": bool(self.reset_niche_branch_count_on_burst),
             "rebase_unimproved_bursts": bool(self.rebase_unimproved_bursts),
+            "rescore_frontier_from_mean": bool(self.rescore_frontier_from_mean),
+            "register_burst_feedback": bool(self.register_burst_feedback),
             "slots_per_niche": int(self.slots_per_niche),
             "margin_threshold": float(self.margin_threshold),
             "max_frontier_size": int(self.max_frontier_size),
@@ -557,7 +566,11 @@ class Track2CascadeLineageTracker:
         return rec
 
     def register_offspring(self, population: Sequence[Any], generation: int) -> None:
-        """Propagate burst ancestry strictly via ``parent_ids`` (``is_burst_refined=False``)."""
+        """Propagate burst ancestry strictly via ``parent_ids``.
+
+        An offspring is not burst-refined, except for an unmutated copy (``_is_elitism_clone``) of a burst elite: the copy
+        keeps the burst of its original, so that its admission to a niche does not count as an outer cascade.
+        """
         for g in population:
             gid = get_genome_id(g)
             existing = self.records.get(gid)
@@ -574,13 +587,18 @@ class Track2CascadeLineageTracker:
                     tags.update(p_rec.ancestry_burst_tags)
                     bids.update(p_rec.ancestry_burst_ids)
 
+            original: Track2LineageRecord | None = None
+            if getattr(g, "_is_elitism_clone", False) and len(pids) == 1:
+                original = self.records.get(int(pids[0]))
+            copied = original is not None and original.is_burst_refined
+
             rec = Track2LineageRecord(
                 genome_id=gid,
                 parent_ids=pids,
                 generation=int(generation),
-                is_burst_refined=False,
-                burst_id=None,
-                cascade_source_concept=None,
+                is_burst_refined=copied,
+                burst_id=original.burst_id if copied else None,
+                cascade_source_concept=original.cascade_source_concept if copied else None,
                 ancestry_burst_tags=frozenset(tags),
                 ancestry_burst_ids=frozenset(bids),
             )
@@ -1350,6 +1368,17 @@ class Track2CascadingRunner:
         )
         return [int(i) for i in sel_res.selected_indices], sel_res
 
+    def _rescore_frontier(self) -> None:
+        """Bring the scores of the novelty pool up to date with the observer."""
+        if self.cfg.rescore_frontier_from_mean:
+            self.archive.rescore_frontier(self.observer)
+        elif getattr(self.observer, "scores_embeddings", True):
+            self.archive.rescore_frontier_views(
+                lambda raw, texts, r_nat: _observer_score(
+                    self.observer, raw, texts=texts, r_nat=r_nat, alpha_nat=self.cfg.alpha_nat
+                ).score
+            )
+
     def _find_burst_trigger(self, gen: int) -> tuple[str, ArchiveEntry, float] | None:
         if self.cfg.max_bursts <= 0:
             return None
@@ -1419,6 +1448,7 @@ class Track2CascadingRunner:
             "r_nat": float(source_entry.r_nat),
             "text": str(source_entry.text),
             "z_white": source_entry.z_white.clone() if source_entry.z_white is not None else None,
+            "raw_views": source_entry.raw_views,
             "sae_scores": source_entry.sae_scores.clone() if source_entry.sae_scores is not None else None,
         }
 
@@ -1484,6 +1514,7 @@ class Track2CascadingRunner:
                         "r_nat": float(r_nat_t[i].item()),
                         "text": str(b_eval.texts[i]),
                         "z_white": z_mean_b[i].clone(),
+                        "raw_views": b_eval.raw_residuals[i].clone(),
                         "sae_scores": b_eval.s_pos[i].mean(dim=0).detach().cpu().float(),
                     }
 
@@ -1591,6 +1622,7 @@ class Track2CascadingRunner:
             bald_score=0.0,
             generation=outer_gen,
             z_white=best_eval_snapshot["z_white"],
+            raw_views=best_eval_snapshot["raw_views"],
             text=str(best_eval_snapshot["text"]),
             r_nat=float(best_eval_snapshot["r_nat"]),
             sae_scores=best_eval_snapshot["sae_scores"],
@@ -1616,6 +1648,7 @@ class Track2CascadingRunner:
                 bald_score=0.0,
                 generation=outer_gen,
                 z_white=best_eval_snapshot["z_white"],
+                raw_views=best_eval_snapshot["raw_views"],
                 text=str(best_eval_snapshot["text"]),
                 r_nat=float(best_eval_snapshot["r_nat"]),
                 sae_scores=best_eval_snapshot["sae_scores"],
@@ -1775,7 +1808,7 @@ class Track2CascadingRunner:
             # 1. Symmetric archive admission for ALL population candidates (exact same insert!)
             # Re-score frontier pool under current observer so stale insertion-time BALD never freezes it (E2),
             # and gate frontier admission on verified Tail-NLL whenever the tail-NLL gate is active.
-            self.archive.rescore_frontier(self.observer)
+            self._rescore_frontier()
             nll_gate_active = bool(self.cfg.tail_nll_gate_enabled and batch_eval.tail_nll_fn is not None)
             nll_eval_mask = scored["nll_evaluated_mask"]
             gen_new_concepts = 0
@@ -1794,6 +1827,7 @@ class Track2CascadingRunner:
                     bald_score=float(bald[i].item()),
                     generation=gen,
                     z_white=z_mean[i],
+                    raw_views=batch_eval.raw_residuals[i],
                     text=str(batch_eval.texts[i]),
                     r_nat=float(r_nat[i].item()),
                     sae_scores=batch_eval.s_pos[i].mean(dim=0).detach().cpu().float(),
@@ -1860,6 +1894,8 @@ class Track2CascadingRunner:
                     generation=gen + 1,
                     burst_id=b_id,
                 )
+                if self.cfg.register_burst_feedback:
+                    self.lineage.register_offspring(burst_injected, generation=gen + 1)
 
             self.generation_logs.append(
                 {

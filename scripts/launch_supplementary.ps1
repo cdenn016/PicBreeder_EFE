@@ -25,7 +25,8 @@
 
     Dependencies that only the main campaign produced (p1_hero_run, p1_ablations_legacy,
     p1_branching_2000, the Paper 3 Suite B runs) are accepted from runs/rerun_campaign/state.json through
-    --deps-from-state; the orchestrator refuses a campaign if any of them is not completed there.
+    --deps-from-state; the orchestrator refuses a campaign if any of them is not completed there, and, unless
+    --allow-external-mismatch is added to $Common and $P4Common, if the main campaign ran at another commit.
 
     Run from anywhere:  powershell -ExecutionPolicy Bypass -File scripts\launch_supplementary.ps1
 #>

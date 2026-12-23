@@ -2,11 +2,13 @@
 #
 # Corrected protocol: the LoRA and O-LoRA T0 start is selected on Suite A's val split, the random sparse control has the
 # trainable and live parameter counts of the evolved graph, Suite B1 is evaluated in float32, and it logs forgetting KL
-# and target CE drop at every update, so that P3-H4 is scored at a matched CE drop. The registered values are given
-# beside the new keys.
+# and target CE drop on held-out prompts at every update, so that P3-H4 is scored at a matched CE drop. Validation data
+# of the arms that are rerun are scored with a float32 output head, as in the Gemma-2 script. The registered values are
+# given beside the new keys.
 #
 # Smallest rerun: Suite B1 runs the headline dormancy cell only (the cell P3-H4 is scored on), and Suite B2 reruns the
-# three arms the corrections touch and keeps the other arms of the registered run. For a complete rerun delete
+# three arms the corrections touch and keeps the other arms of the registered run. The kept LoReFT and dense MLP arms
+# were selected on validation scores from the BF16 output head, which the report states. For a complete rerun delete
 # suite_b1.dormancy_cells, suite_b2.arms and suite_b2.keep_arms_from.
 # Only the keys Suite B reads are listed; Suite A checkpoints and the Phase 0 artifact come from their registered folders.
 
@@ -37,6 +39,7 @@ suite_b2:
   arms: [random_sparse_mask, continual_lora_qv, continual_olora_qv]
   keep_arms_from: llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma3_1b/runs
   t0_lora_selection: val  # registered: fixed_budget
+  val_fp32_head: true  # registered: false (validation scores of the trained baselines from the BF16 output head)
   t0_warmstart_steps: 120
   steps_per_task: 50
   lr_adam: 0.005

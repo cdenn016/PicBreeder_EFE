@@ -36,13 +36,17 @@ Guarantees:
   rerun from scratch.
 * **Persistence.** ``--output-root DIR`` keeps ``outputs/`` and ``llm_efe_picbreeder/outputs/``
   mirrored in ``DIR`` (Google Drive on Colab): restored into the checkout at start, mirrored after
-  every step and every ``--sync-every-min`` minutes while a step runs. The scripts keep writing to
+  every step and every ``--sync-every-min`` minutes while a step runs, and not by a session that was
+  refused before its first step. The scripts keep writing to
   their repo-relative folders; symlinking those folders out of the checkout is not possible because
   several scripts refuse or fail on output paths that resolve outside the repository root.
-* **Ten-seed folders.** Under a ten-seed preset every Paper 1 step that takes seeds writes to its own
-  ``*_10seed`` folder (``*_fresh10`` for ``fresh10``) or is refused; it never writes into the
-  registered five-seed folders. ``--deps-from-state`` accepts dependencies completed in another
-  campaign's state file (the supplementary campaign, ``scripts/launch_supplementary.ps1``).
+* **Ten-seed folders.** Under a ten-seed preset every Paper 1 step that takes seeds, the stage 2 controls
+  included, writes to its own ``*_10seed`` folder (``*_fresh10`` for ``fresh10``) or is refused; it never writes
+  into the registered five-seed folders.
+* **Dependencies of another campaign.** ``--deps-from-state`` accepts dependencies completed in another
+  campaign's state file (the supplementary campaign, ``scripts/launch_supplementary.ps1``). If they ran at
+  another commit or on another device or processor, the session prints a warning and is refused
+  (``--allow-external-mismatch`` overrides and is recorded).
 * **Provenance check.** After the steps, every completed step's output files are hashed into a
   per-step manifest, checked for files not written by that step (older than its start) and for
   script-level provenance records at another commit; a summary is written beside the state file.
@@ -312,13 +316,20 @@ def default_steps() -> list[Step]:
              cuda_capable=False, paper="p1"),
         Step("p1c_selector_ablated_ufr", title="Stage 2 control: selector-ablated UFR", script=f"{P1}/run_selector_ablated_ufr.py",
              outputs=("outputs/paper1/selector_ablated_ufr",), thread_flag="--num-threads", seed_mode="preset",
-             control_only=True, resume_args=("--resume",), notes="cost not measured", **p1),
+             outputs_10seed=("outputs/paper1/selector_ablated_ufr_10seed",),
+             args_10seed=("--output-dir", "outputs/paper1/selector_ablated_ufr_10seed"),
+             control_only=True, resume_args=("--resume",),
+             notes="cost not measured; the ten-seed run of December 2026 lies in outputs/paper1/selector_ablated_ufr", **p1),
         Step("p1c_exaptation_budget_matched", title="Stage 2 control: budget-matched exaptation controls",
              script=f"{P1}/run_exaptation_bursts.py", args=("--budget-matched-controls",), needs=("p1_branching_2000",),
              outputs=("outputs/paper1/phase11_exaptation/budget_matched",), seed_mode="preset", control_only=True,
+             # The script adds the folder budget_matched to its --output-dir.
+             outputs_10seed=("outputs/paper1/phase11_exaptation_10seed/budget_matched",),
+             args_10seed=("--output-dir", "outputs/paper1/phase11_exaptation_10seed"),
              fresh_args=("--no-resume",),
              notes="cost not measured; possibly thousands of generations. The script reuses runs whose provenance "
-                   "(commit included) matches unless --no-resume is given, so fresh attempts pass it", **p1),
+                   "(commit included) matches unless --no-resume is given, so fresh attempts pass it. The ten-seed run "
+                   "of December 2026 lies in outputs/paper1/phase11_exaptation/budget_matched", **p1),
         Step("p1x_factorial_ufr", "p1", "Factored-representation ingredient factorial (pre-registration 2026-12-11)",
              f"{P1}/run_factorial_ufr.py",
              ("--targets-runs-dir", "outputs/paper1/ufr_forgetting_10seed/runs", "--hero42-run-dir", "outputs/paper1/hero_run",
@@ -567,7 +578,7 @@ def check_ten_seed(step: Step, cfg: RunConfig) -> None:
         return
     if step.ten_seed_refusal:
         raise ValueError(f"{step.id}: no ten-seed run: {step.ten_seed_refusal}")
-    if step.seed_mode in PRESET_SEED_MODES and not step.control_only and not step.outputs_10seed:
+    if step.seed_mode in PRESET_SEED_MODES and not step.outputs_10seed:
         raise ValueError(f"{step.id}: no ten-seed output folder, so a {cfg.seed_preset!r} run would write into "
                          f"the registered folders {step.outputs}")
 
@@ -1209,6 +1220,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         ("--allow-commit-mismatch", "continue a state file written at another commit"),
         ("--allow-dirty", "start a campaign with tracked code changes"),
         ("--allow-device-change", "continue a state file on another device or processor"),
+        ("--allow-external-mismatch", "accept dependencies of --deps-from-state that ran at another commit, device or processor"),
         ("--allow-settings-change", "continue with other seed preset, controls, threads or extra args"),
         ("--allow-nondeterminism", "run although the determinism check found differing passes"),
         ("--allow-stale-outputs", "run although output folders hold files from before the campaign"),
@@ -1411,6 +1423,14 @@ def run(
             # when the other state lists it as failed), then completed in the other state.
             used = sorted({d for s in pending for d in needs_of[s.id]
                            if d not in completed and d not in selected_ids and d in ext_done})
+            mismatch = external_mismatch(ext_state, used, commit=commit, device=cfg.device, processors=processors)
+            if mismatch:
+                print(f"WARNING: {args.deps_from_state} holds dependencies from other conditions than this session: "
+                      f"{'; '.join(mismatch)}", file=sys.stderr, flush=True)
+                if not args.allow_external_mismatch:
+                    return refuse("results of different commits, devices or processors must not be mixed; "
+                                  "pass --allow-external-mismatch to do it anyway.")
+                record_override(state, "--allow-external-mismatch", {"state_file": str(args.deps_from_state), "differences": mismatch})
             completed |= set(used)
             state.setdefault("external_dependencies", []).append({
                 "at": _now(), "state_file": str(args.deps_from_state), "git_commit": ext_state.get("git_commit"),
@@ -1618,7 +1638,7 @@ def run(
             if session_committed:
                 save_state(state_path, state)
         finally:
-            if args.output_root is not None:
+            if args.output_root is not None and session_committed:
                 mirror.mirror()
             lock.release()
 
@@ -1635,6 +1655,27 @@ def runtime_lock(runtime: Mapping[str, Any]) -> dict[str, Any]:
         "cpu_flags": list(runtime.get("cpu_flags") or []),
         "torch": runtime.get("torch"),
     }
+
+
+def external_mismatch(ext_state: Mapping[str, Any], used: Sequence[str], *, commit: str, device: str,
+                      processors: Mapping[str, Any]) -> list[str]:
+    """How the steps ``used`` of another campaign's state file differ from this session in commit, device and processor.
+
+    The commit is the one a step ran at; a step record without it counts with the commit of its campaign.
+    """
+    if not used:
+        return []
+    out = []
+    for sid in used:
+        ran_at = ext_state["steps"][sid].get("git_commit") or ext_state.get("git_commit")
+        if ran_at != commit:
+            out.append(f"{sid} ran at commit {str(ran_at)[:10]}, not {commit[:10]}")
+    ext_device, ext_processors = (ext_state.get("settings") or {}).get("device"), ext_state.get("processors")
+    if ext_device != device:
+        out.append(f"device {ext_device}, not {device}")
+    if ext_processors != processors:
+        out.append(f"processors {ext_processors}, not {processors}")
+    return out
 
 
 def cfg_from_state(state: Mapping[str, Any], fallback: RunConfig) -> RunConfig:

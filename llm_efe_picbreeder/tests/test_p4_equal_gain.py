@@ -140,6 +140,31 @@ def test_configs_hold_the_registered_settings(path: Path) -> None:
     assert len(run.snapshot_steps(cfg, "c1")) == 8
 
 
+@pytest.mark.parametrize(
+    "path, stored",
+    zip(
+        CONFIGS,
+        (
+            "b60e3aa19d6fb5044c00e7fc75f5dfc8119b5df858bc30a672d66088d448e5e9",
+            "773b6375b53471ff9f243fca38c8ed48d2273b7b86eef935d9b06f8ec171309a",
+        ),
+    ),
+)
+def test_the_guard_of_the_stored_units_is_kept_and_another_one_is_a_setting(path: Path, stored: str) -> None:
+    """``stored`` is the fingerprint in ``units/seed_137/c1_t01_free_r4.json`` of the campaign."""
+    cfg, unit = run.load_config(path), run.Unit("train", "c1", 1, 137, "free_r4")
+    assert run.unit_header(cfg, unit)["fingerprint"] == stored
+    cfg["evaluation"] = {"keep_reproduced_outliers": True}
+    assert run.unit_header(cfg, unit)["fingerprint"] != stored
+
+
+def test_the_bench_takes_its_guard_from_the_config(suite_a: Any, bench: Any) -> None:
+    assert not bench.safe_eval.keep_reproduced_outliers and not bench._float32[1].keep_reproduced_outliers
+    cfg = {**_tiny_cfg(), "evaluation": {"keep_reproduced_outliers": True}}
+    other = run.Bench(cfg, _tiny_runner(d_model=8, num_layers=4, hook_layer=1), _tiny_sae(8, 256, seed=19), suite_a)
+    assert other.safe_eval.keep_reproduced_outliers and other._float32[1].keep_reproduced_outliers
+
+
 def test_slowed_rate_is_the_protocol_value() -> None:
     assert 0.01 * run.slow_factor(64, 1152) == pytest.approx(0.0024, abs=5e-5)
     assert 0.01 * run.slow_factor(64, 2304) == pytest.approx(0.0017, abs=5e-5)

@@ -174,7 +174,9 @@ def test_configurations_select_the_protocol(phase6: ModuleType) -> None:
     base = _config("phase6_track2b_dsl.yaml")
     del new["exec_validity"], new["teacher"]["length_before_truncation"]
     del new["substrate"]["crossover_keeps_fitter_inputs"], new["audits"]["sweep_fixed_view_names"]
-    assert new["evolution"].pop("rebase_unimproved_bursts") is False and "rebase_unimproved_bursts" not in base["evolution"]
+    for key in ("rebase_unimproved_bursts", "rescore_frontier_from_mean"):
+        assert new["evolution"].pop(key) is False and key not in base["evolution"]
+    assert new["evolution"].pop("register_burst_feedback") is True and "register_burst_feedback" not in base["evolution"]
     new["teacher"]["max_length"] = 128
     new["experiment"].update({k: base["experiment"][k] for k in ("name", "output_dir")})
     assert new == base

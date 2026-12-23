@@ -2047,7 +2047,8 @@ class ProgramASTConfig:
     compat_threshold_max: float = 6.0
     target_species: int = 5
     # False reproduces the registered crossover, which disables an input of the fitter parent
-    # whenever the other parent has disabled the same gene.
+    # whenever the other parent has disabled the same gene, and can give a node the operation of
+    # one parent and the inputs of the other.
     crossover_keeps_fitter_inputs: bool = True
 
 
@@ -2119,6 +2120,45 @@ def mutate_program_ast(
     return ast
 
 
+def _node_for_inputs_of(parent: ProgramAST, node: ProgramNode) -> ProgramNode:
+    """``node``, or the node of ``parent`` with the same id if the two take different inputs (arity or macro)."""
+    own = parent.nodes.get(node.node_id)
+    if own is None or (OP_ARITY[own.op], own.macro_id) == (OP_ARITY[node.op], node.macro_id):
+        return node
+    return own
+
+
+def _disable_incomplete_additions(child: ProgramAST, p1: ProgramAST, p2: ProgramAST) -> None:
+    """Disable what ``child`` took from ``p2`` on a tie if an operation in it lacks an input.
+
+    The limits on nodes and depth can cut off an input of such a part. A part is the subgraph behind an edge that
+    enters the active graph of ``p1`` and is not enabled in ``p1``. The arguments of a macro call are the roles that
+    the parents store for it.
+    """
+
+    def lacks_input(nid: int) -> bool:
+        node = child.nodes[nid]
+        filled = {e.role for e in child.incoming_edges(nid)}
+        if node.op != ProgramOp.MACRO_CALL:
+            return len(filled) < OP_ARITY[node.op]
+        same = [p for p in (p1, p2) if nid in p.nodes and p.nodes[nid].macro_id == node.macro_id]
+        return any(e.role not in filled for p in same for e in p.incoming_edges(nid, enabled_only=False))
+
+    own = p1.active_node_ids()
+    for innov in sorted(child.edges):
+        edge = child.edges[innov]
+        if not edge.enabled or edge.out_id not in own or (innov in p1.edges and p1.edges[innov].enabled):
+            continue
+        part, stack = {edge.in_id}, [edge.in_id]
+        while stack:
+            for e in child.incoming_edges(stack.pop()):
+                if e.in_id not in part:
+                    part.add(e.in_id)
+                    stack.append(e.in_id)
+        if any(lacks_input(nid) for nid in part):
+            edge.enabled = False
+
+
 def crossover_program_ast(
     parent_a: ProgramAST,
     parent_b: ProgramAST,
@@ -2135,8 +2175,11 @@ def crossover_program_ast(
     """NEAT innovation-aligned crossover preserving strict DAG acyclicity & bounds.
 
     With ``keep_fitter_inputs`` a matching gene that is enabled in the fitter parent stays enabled and
-    keeps that parent's argument role, so no argument slot of the fitter parent loses its input. With
-    ``False`` such a gene is disabled when the other parent has disabled it (registered behavior).
+    keeps that parent's source, target and argument role, and a node that takes different inputs in the two
+    parents (arity or macro) is the fitter parent's. No argument slot of the fitter parent loses its input,
+    and at equal scores a part of the other parent stays disabled if one of its operations lacks an input.
+    A child of two complete parents is therefore complete. With ``False`` a gene is disabled when the other
+    parent has disabled it, and end nodes come from the parent whose gene was drawn (registered behavior).
     """
     if score_b > score_a:
         p1, p2 = parent_b, parent_a
@@ -2182,9 +2225,11 @@ def crossover_program_ast(
                 pref = p2
             if keep_fitter_inputs and e1.enabled:
                 # This gene is what feeds the slot in the fitter parent; the edges by which the other
-                # parent replaced it are its own disjoint genes and are not inherited here.
-                chosen.enabled = True
-                chosen.role = e1.role
+                # parent replaced it are its own disjoint genes and are not inherited here. A rewrite
+                # into a macro call can also give the gene of the other parent another source.
+                weight = chosen.weight
+                chosen = e1.clone()
+                chosen.weight = weight
             elif not e1.enabled or not e2.enabled:
                 slot = (chosen.out_id, chosen.role)
                 if slot in p1_occupied or slot in p2_occupied:
@@ -2205,6 +2250,9 @@ def crossover_program_ast(
         v_nd = pref.nodes.get(chosen.out_id) or p1.nodes.get(chosen.out_id) or p2.nodes.get(chosen.out_id)
         if u_nd is None or v_nd is None:
             continue
+        if keep_fitter_inputs:
+            u_nd = _node_for_inputs_of(p1, u_nd)
+            v_nd = _node_for_inputs_of(p1, v_nd)
         eff_u = child.nodes.get(chosen.in_id, u_nd)
         eff_v = child.nodes.get(chosen.out_id, v_nd)
         if eff_u.op == ProgramOp.OUTPUT or eff_v.op in LEAF_OPS:
@@ -2233,6 +2281,9 @@ def crossover_program_ast(
         if chosen.enabled and not _can_enable_edge_ast(child, chosen):
             chosen.enabled = False
         child.edges[innov] = chosen
+
+    if keep_fitter_inputs and tie:
+        _disable_incomplete_additions(child, p1, p2)
 
     if not child.incoming_edges(oid, enabled_only=True):
         fb = p1.clone(
@@ -2393,14 +2444,14 @@ def reproduce_program_population(
     num_elites = min(cfg.elitism, len(sorted_elites), pop_size)
     for idx in sorted_elites[:num_elites]:
         p = population[idx]
-        next_pop.append(
-            p.clone(
-                new_genome_id=tracker.next_genome_id(),
-                parents=(p.genome_id,),
-                generation=next_gen,
-                is_burst_refined=False,
-            )
+        elite = p.clone(
+            new_genome_id=tracker.next_genome_id(),
+            parents=(p.genome_id,),
+            generation=next_gen,
+            is_burst_refined=False,
         )
+        setattr(elite, "_is_elitism_clone", True)  # an unmutated copy, for the lineage tracker of the engine
+        next_pop.append(elite)
 
     by_species: dict[int, list[int]] = {}
     for idx in parent_indices:

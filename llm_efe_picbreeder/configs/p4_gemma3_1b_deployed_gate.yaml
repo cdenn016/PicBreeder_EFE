@@ -4,9 +4,12 @@
 #                                   (registered: every content token, gate at least 0.25)
 #   wise_routing_loss, wise_routing_margin    margin loss that keeps a task above the WISE router's threshold
 #                                   (registered: no such loss)
-# Neither setting acts on the arms under unchanged_arms or on Suite C3. These are copied from the stored registered
-# run, whose five seeds they share; empty the lists to train them again. num_threads is that of the stored run
-# (given there on the command line), because the unedited model must score the same in both runs.
+#   evaluation.keep_reproduced_outliers: true    an evaluation over the outlier limits that a second pass reproduces
+#                                   is scored as it is (registered: replaced by the result of the float32 head)
+# The training settings do not act on the arms under unchanged_arms or on Suite C3, and the evaluation setting acts only
+# where a second pass reproduces an outlier, which the registered run logs once, for WISE. These arms are copied from the
+# stored registered run, whose five seeds they share; empty the lists to train them again. num_threads is that of the
+# stored run (given there on the command line), because the unedited model must score the same in both runs.
 
 # Paper 4 Primary Model Configuration:
 # google/gemma-3-1b-pt (L17 primary + L13/L17/L22 multi-layer) +
@@ -66,6 +69,9 @@ routing:
   alpha_fp: 0.01
   grace_tight_quantile: 0.15
   grace_loose_std_margin: 0.60
+
+evaluation:
+  keep_reproduced_outliers: true
 
 token_decay:
   mode: exponential

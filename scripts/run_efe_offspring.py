@@ -107,6 +107,7 @@ def run_one(
     render_size: int,
     kappa: float,
     resume: bool,
+    single_view_noise: bool = False,
 ) -> dict[str, Any]:
     """Run one arm and seed, or return its stored summary when ``resume`` finds it complete."""
     run_dir = output_dir / "runs" / f"{arm.name}_seed{seed}"
@@ -115,9 +116,12 @@ def run_one(
     ckpt_path = run_dir / "checkpoints" / f"gen_{generations - 1:04d}.pt"
     if resume and summary_path.exists() and ckpt_path.exists() and metrics_path.exists() and _count_lines(metrics_path) >= generations:
         stored = json.loads(summary_path.read_text(encoding="utf-8"))
-        if int(stored.get("generations", -1)) == generations and stored.get("arm") == arm.name and float(stored.get("kappa", -1.0)) == kappa:
+        same_noise = bool(stored["config"]["observer"].get("offspring_single_view_noise", False)) == single_view_noise
+        if int(stored.get("generations", -1)) == generations and stored.get("arm") == arm.name and float(stored.get("kappa", -1.0)) == kappa and same_noise:
             print(f"  reusing completed run {arm.name} seed={seed}", flush=True)
             return stored
+    if summary_path.exists():
+        raise SystemExit(f"{run_dir} holds a finished run, which would be deleted; pass --resume with its settings to reuse it or choose another --output-dir.")
     for stale in (metrics_path, run_dir / "lineage.json", summary_path):
         if stale.exists():
             stale.unlink()
@@ -131,6 +135,7 @@ def run_one(
         render_size=render_size,
         exp_name=arm.name,
     )
+    cfg.observer.offspring_single_view_noise = single_view_noise
     observer = OffspringEfeObserver(
         encoder.dim,
         num_features=cfg.observer.rff_dim,
@@ -139,6 +144,7 @@ def run_one(
         num_views=cfg.encoder.jitter_views,
         heteroscedastic_views=arm.heteroscedastic_views,
         bar_clones=arm.clones_barred,
+        single_view_noise=cfg.observer.offspring_single_view_noise,
         seed=cfg.evolution.seed,
     )
     runner = EvolutionRunner(cfg, encoder=encoder, observer=observer, run_dir=run_dir)
@@ -189,6 +195,8 @@ def main() -> None:
     parser.add_argument("--generations", type=int, default=200)
     parser.add_argument("--render-size", type=int, default=112)
     parser.add_argument("--kappa", type=float, default=1.0, help="Prior precision of the drift field in noise units.")
+    parser.add_argument("--single-view-noise", action="store_true",
+                        help="Set observer.offspring_single_view_noise: take the noise of two single views off the displacement spectrum (stored runs: off).")
     parser.add_argument("--output-dir", type=str, default="outputs/paper1/efe_offspring_10seed")
     parser.add_argument("--num-threads", type=int, default=8, help="CPU intra-op threads (at most 8 here).")
     parser.add_argument("--resume", action="store_true", help="Reuse completed runs on disk.")
@@ -231,6 +239,7 @@ def main() -> None:
                 render_size=args.render_size,
                 kappa=float(args.kappa),
                 resume=args.resume,
+                single_view_noise=args.single_view_noise,
             )
             f = s["efe_final"]
             print(

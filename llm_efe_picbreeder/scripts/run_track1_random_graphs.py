@@ -105,6 +105,9 @@ EQUIVALENCE_MARGIN = 0.10
 STORED_SHARES = {"primary_gemma3_1b": 0.229, "crosscheck_gemma2_2b": 0.190}
 SHARE_TOL = 1e-6  # shares are ratios of small integers, so that any changed count exceeds this
 
+# Sensitivity line that keeps a network only together with its rewiring; the line of the protocol admits each by itself.
+PAIRWISE_ADMISSION = "pairs of which both networks meet the fit rule (added after the run)"
+
 # Seconds per Cascading run (mean over the stored ten-seed run) and per audited network without the
 # learning-rate sweep (wall time of the stored five-seed run minus its evolution, over its 30 networks).
 SECONDS = {"primary_gemma3_1b": (19.3, 15.1), "crosscheck_gemma2_2b": (16.7, 21.5), TORUS: (4.6, 14.1)}
@@ -677,6 +680,8 @@ def analyze(cfg: dict[str, Any]) -> dict[str, Any]:
     primary["holm_p"] = holm_adjust({t: b["test"]["p_two_sided"] for t, b in primary["by_teacher"].items()})
     sensitivity = {
         "twins that meet the fit rule only": gap_comparison(rows1, LLM_TEACHERS, seeds1, keep=lambda r, k: r[k]["port_ok"]),
+        PAIRWISE_ADMISSION: gap_comparison(
+            rows1, LLM_TEACHERS, seeds1, keep=lambda r, k: r["evolved"]["port_ok"] and r["rewired"]["port_ok"]),
         "without the pass-through units": gap_comparison(rows1, LLM_TEACHERS, seeds1, value="share_without_pass_through"),
         "without graphs from the edge-swap fallback": gap_comparison(rows1, LLM_TEACHERS, seeds1, keep=lambda r, k: not r["rewired"]["from_fallback"]),
         "without fallback graphs that kept their wiring": gap_comparison(

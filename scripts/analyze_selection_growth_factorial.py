@@ -21,6 +21,10 @@ its standard errors are descriptive only.
 
 Genomes whose float32 one-ulp render sensitivity exceeds the selector-table bar are excluded from
 every metric, as in the selector table.
+
+``--replace-cells`` reads a second summary that holds only some of the cells, such as the drift cell
+with another crossover rule, and analyzes its cells in place of the same cells of ``--summary``. Both
+runs must have been audited with the same settings and by the same rule for live units.
 """
 
 from __future__ import annotations
@@ -165,8 +169,14 @@ def size_regression(per_genome: Sequence[tuple[str, float, float]], cells: Seque
     }
 
 
-def analyze(summary: Mapping[str, Any]) -> dict[str, Any]:
+def analyze(summary: Mapping[str, Any], replacement: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The registered analysis of ``summary``, with the cells that ``replacement`` holds taken from it."""
     audits = per_seed_audits(summary["records"])
+    other = per_seed_audits(replacement["records"]) if replacement is not None else {}
+    if replacement is not None and set(other) != set(audits):
+        raise ValueError(f"the two runs have different seeds: {sorted(audits)} and {sorted(other)}")
+    for seed, row in other.items():
+        audits[seed].update(row)
     cells = sorted({c for row in audits.values() for c in row})
     excluded = [
         {"seed": s, "cell": c, "genome_id": a.get("genome_id"), "layerize_fp32_sensitivity": a.get("layerize_fp32_sensitivity")}
@@ -256,6 +266,7 @@ def analyze(summary: Mapping[str, Any]) -> dict[str, Any]:
         "secondary": secondary,
         "per_seed_cell_means": tables,
         "per_seed_hidden_nodes": hidden,
+        **({"replaced_cells": sorted({c for row in other.values() for c in row})} if other else {}),
     }
 
 
@@ -263,10 +274,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     p.add_argument("--summary", type=str, default="outputs/paper1/selection_growth_factorial/summary.json")
     p.add_argument("--output", type=str, default="outputs/paper1/selection_growth_factorial/analysis.json")
+    p.add_argument("--replace-cells", type=str, default=None, help="Summary whose cells replace the same cells of --summary; needs --output.")
     args = p.parse_args(argv)
+    if args.replace_cells and args.output == p.get_default("output"):
+        p.error("--replace-cells needs its own --output, since the default holds the analysis of the registered run")
     src = Path(args.summary) if Path(args.summary).is_absolute() else REPO_ROOT / args.summary
     dst = Path(args.output) if Path(args.output).is_absolute() else REPO_ROOT / args.output
-    result = analyze(json.loads(src.read_text(encoding="utf-8")))
+    other = json.loads((REPO_ROOT / args.replace_cells).read_text(encoding="utf-8")) if args.replace_cells else None
+    result = analyze(json.loads(src.read_text(encoding="utf-8")), other)
     dst.write_text(json.dumps(result, indent=2), encoding="utf-8")
 
     print(f"excluded (fp32): {len(result['excluded_fp32_ill_conditioned'])}")

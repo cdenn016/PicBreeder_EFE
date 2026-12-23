@@ -3,7 +3,11 @@
 #     (a program of 24 nodes renders to about 340 tokens at most in simulated populations);
 #   - the length term of the execution-validity penalty counts tokens before the cut at max_length, so
 #     its registered limit exec_validity.len_max = 160 takes effect;
-#   - crossover keeps every input that is enabled in the fitter parent;
+#   - crossover keeps every input that is enabled in the fitter parent, and a child of two complete
+#     programs is complete;
+#   - a burst without gain keeps its source, the genomes that a burst adds to the next generation are
+#     known to the lineage tracker, so that their descendants count in the cascades, and the novelty
+#     pool is rescored with the noise of the accepted scores;
 #   - all steps of a constant sweep share register names and operand order.
 # Configurations without these keys keep the registered protocol.
 
@@ -73,6 +77,10 @@ exec_validity:
 evolution:
   # A burst that improves nothing is neither rebased nor registered, so that it cannot count as lost.
   rebase_unimproved_bursts: false
+  # The genomes that a burst adds to the next generation are registered, so that their descendants carry its tag.
+  register_burst_feedback: true
+  # The novelty pool is rescored with the noise of the accepted scores.
+  rescore_frontier_from_mean: false
   outer_pop: 32
   outer_parents: 8
   outer_elitism: 2

@@ -76,6 +76,9 @@ class NEATConfig:
     compat_threshold_max: float = 8.0
     elitism: int = 2
     use_species_sharing: bool = True
+    # Crossover of two parents with equal scores: the genes that only one of them has come from both (True, as in
+    # the stored runs) or from one parent drawn at random (False). It decides every crossover under random selection.
+    tie_inherits_both: bool = True
 
 
 @dataclass
@@ -152,6 +155,11 @@ class ObserverConfig:
     tau: float = 20.0
     gamma_amb: float = 50.0
 
+    # Offspring expected free energy: view noise taken off the spectrum of the measured displacements. False subtracts
+    # 2 sigma_a^2 / V after the division by the leverage normalizer (stored runs); True the noise of a difference of two
+    # single views, 2 sigma_a^2, before it.
+    offspring_single_view_noise: bool = False
+
 
 @dataclass
 class BranchingConfig:
@@ -165,6 +173,8 @@ class BranchingConfig:
     branch_children_per_parent: int = 2
     showcase_tile_size: int = 512
     showcase_max_items: int = 16
+    # True keeps out of the frontier pool a genome whose genotype the pool already holds under another id.
+    reject_frontier_copies: bool = False
 
 
 @dataclass
@@ -189,6 +199,15 @@ class DiagnosticsConfig:
     revisit_cos_threshold: float = 0.95
 
 
+# Fields that are newer than the stored runs, with the value that describes those runs. ``ExperimentConfig.to_dict``
+# leaves them out at that value, so that the fingerprints of stored runs, which hash the whole config, still match.
+_LATER_FIELDS: tuple[tuple[str, str, Any], ...] = (
+    ("neat", "tie_inherits_both", True),
+    ("observer", "offspring_single_view_noise", False),
+    ("branching", "reject_frontier_copies", False),
+)
+
+
 @dataclass
 class ExperimentConfig:
     """Complete experiment configuration."""
@@ -203,7 +222,12 @@ class ExperimentConfig:
     branching: BranchingConfig = field(default_factory=BranchingConfig)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        """All fields as a nested dict, without the ``_LATER_FIELDS`` that hold the value of the stored runs."""
+        out = asdict(self)
+        for section, name, stored in _LATER_FIELDS:
+            if out[section][name] == stored:
+                del out[section][name]
+        return out
 
 
 def _merge_dataclass(cls: type, data: dict[str, Any] | None) -> Any:

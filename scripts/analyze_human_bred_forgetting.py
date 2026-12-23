@@ -31,6 +31,7 @@ for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUME
     os.environ.setdefault(_var, "2")
 
 import numpy as np  # noqa: E402
+import torch  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -65,14 +66,16 @@ def random_sign_flip(d: Sequence[float] | np.ndarray, draws: int = SIGN_VECTORS,
     r"""Two-sided sign-flip p-value from random sign vectors, $p = (1 + \#\{|S_s| \ge |S_{\text{obs}}|\}) / (1 + \text{draws})$.
 
     Sums within a relative $10^{-12}$ of the observed one count as extreme, as in ``stats.sign_flip_pvalues``.
+    The sums are taken with torch in float64, because a NumPy matrix product can crash once torch is loaded.
     """
     x = np.asarray(d, dtype=np.float64)
     limit = abs(float(x.sum())) - 1e-12 * float(np.abs(x).sum())
+    values = torch.from_numpy(x)
     rng, extreme, left = np.random.default_rng(seed), 0, int(draws)
     while left:
         n = min(left, 100_000)
-        signs = 2.0 * rng.integers(0, 2, size=(n, x.size), dtype=np.int8) - 1.0  # (n, networks)
-        extreme += int(np.count_nonzero(np.abs(signs @ x) >= limit))
+        signs = torch.from_numpy(2.0 * rng.integers(0, 2, size=(n, x.size), dtype=np.int8) - 1.0)  # (n, networks)
+        extreme += int(torch.count_nonzero((signs @ values).abs() >= limit))
         left -= n
     return (1 + extreme) / (1 + int(draws))
 

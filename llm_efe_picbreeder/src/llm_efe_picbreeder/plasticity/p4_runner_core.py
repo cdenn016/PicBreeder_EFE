@@ -13,7 +13,7 @@ is 100% identical across ``Gemma-3-1B`` and ``Gemma-2-2B``:
   - Parameterizes all seed-majority win gates dynamically by ``n_s = len(seeds)``
     (zero hardcoded ``== 5`` / ``>= 4`` literals).
   - Enforces full ``SafeTailEvaluator`` guard with ``force_consensus=True`` on
-    all off-topic, near-miss, and critical base-caching passes.
+    all off-topic, near-miss, integrity, and critical base-caching passes.
   - Masks right-padded ``<pad>`` next tokens via ``attention_mask`` in off-topic
     PPL ratio evaluation.
   - Writes strict NaN-free RFC 8259 JSON atomically with ``fsync`` + ``os.replace``.
@@ -460,9 +460,11 @@ _UNROUTED_ARMS: dict[str, tuple[str, ...]] = {
     "C1": (*FRESH_P3_BASELINE_ARMS, "l1_radius_only_k8_rho100"),
     "C2": ("loreft_r4", "continual_olora_qv", "continual_lora_qv"),
 }
-# Settings that act on the routed arms, GRACE and WISE only. A config may differ in them, and in nothing else that
-# enters the fingerprint, from the run whose other arms it takes over.
+# Settings that act on the routed arms, GRACE and WISE only, and one that acts on an arm only where a second pass
+# reproduces an outlier; the stored runs log such a call, by arm, in the events of ``bf16_sanity_guard``. A config may
+# differ in them, and in nothing else that enters the fingerprint, from the run whose other arms it takes over.
 _ROUTED_ARM_KEYS: dict[str, frozenset[str]] = {
+    "evaluation": frozenset({"keep_reproduced_outliers"}),
     "routing": frozenset({"train_gate"}),
     "suite_c1": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms"}),
     "suite_c2": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms"}),
@@ -600,6 +602,7 @@ _GUARD_COUNT_KEYS: tuple[str, ...] = (
     "mismatch_diff_ge_1e-3",
     "mismatch_diff_ge_1",
     "mismatch_diff_ge_100",
+    "reproduced_outliers",
     "fp32_fallback_verified",
     "fp32_fallback_unverified",
     "events_total",
@@ -613,13 +616,21 @@ def _reset_safe_eval(safe_eval: SafeTailEvaluator) -> None:
 
 def _merge_guard_stats(stats_list: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Sum guard counters across stat dicts. Counters are exact (never truncated); only the
-    ``events`` payload list is a bounded sample (AUDIT F12)."""
+    ``events`` payload list is a bounded sample (AUDIT F12).
+
+    The registered runs do not count ``reproduced_outliers``, which are among their mismatches. The sum is over the
+    files that have the counter (None if no file has it); ``reproduced_outliers_uncounted_files`` counts the others.
+    """
     merged: dict[str, Any] = {k: 0 for k in _GUARD_COUNT_KEYS}
     merged["events"] = []
     for st in stats_list:
         for k in _GUARD_COUNT_KEYS:
             merged[k] += int(st.get(k, 0))
         merged["events"].extend(list(st.get("events", []))[:10])
+    uncounted = sum("reproduced_outliers" not in st for st in stats_list)
+    merged["reproduced_outliers_uncounted_files"] = uncounted
+    if uncounted == len(stats_list):
+        merged["reproduced_outliers"] = None
     return merged
 
 
@@ -1580,6 +1591,7 @@ def eval_integrity_probe(
                 layer_grafts=layer_grafts,
                 position_indices=side["pp"],
                 strict_kl_guard=strict_kl_guard,
+                force_consensus=True,
                 base_logits=c.base_logits,
                 target_ids=side["tgt"],
                 valid_mask=side["pv"],
@@ -1591,6 +1603,7 @@ def eval_integrity_probe(
             c,
             position_indices=side["pp"],
             strict_kl_guard=strict_kl_guard,
+            force_consensus=True,
             base_logits=c.base_logits,
             target_ids=side["tgt"],
             valid_mask=side["pv"],
@@ -1758,6 +1771,15 @@ def p4_train_gate(cfg: dict[str, Any]) -> str:
     if gate not in TRAIN_GATES:
         raise ValueError(f"routing.train_gate must be one of {TRAIN_GATES}, got {gate!r}.")
     return gate
+
+
+def p4_keep_reproduced_outliers(cfg: dict[str, Any]) -> bool:
+    """``evaluation.keep_reproduced_outliers``: score an outlier that a second pass reproduces from the first pass.
+
+    An absent key means ``False``, as in the registered runs: such a call is replaced by the result of the float32
+    head and then compared with a base from the bf16 head (see ``SafeTailEvaluator``).
+    """
+    return bool((cfg.get("evaluation") or {}).get("keep_reproduced_outliers", False))
 
 
 @torch.no_grad()
@@ -2233,6 +2255,49 @@ def _register_t0_anchors(
 
 
 @torch.no_grad()
+def _register_task_key(
+    router: BaseTriggerGate, train_pack: dict[str, Any], layer_idx: int, bg: LayerBackgroundStats
+) -> dict[str, float]:
+    """Register the key of the next task; returns what belongs in the log of that task.
+
+    ``key_*`` are the values fitted by the router, among them the threshold ``key_tau``, the scale ``key_scale`` and
+    the median score of the task's own prediction tokens ``key_pos_med``. ``pos_route_recall`` is the share of these
+    tokens that the router, with all keys stored so far, opens for this task.
+    """
+    h_pos = _gather_pred_h(train_pack, layer_idx)
+    fit = router.register_task(h_pos, bg)  # type: ignore[operator]
+    rout = router.route(h_pos, top1_only=True)
+    own = rout.active_mask & (rout.best_task_idx == router.num_tasks - 1)
+    return {**{f"key_{k}": float(v) for k, v in fit.items()}, "pos_route_recall": float(own.float().mean().item())}
+
+
+@torch.no_grad()
+def _grace_key_log(
+    grace: GRACEAdapter, task_id: int, entry_indices: Sequence[int], train_pack: dict[str, Any]
+) -> dict[str, Any]:
+    """The log of ``_register_task_key`` for the keys that ``GRACEAdapter`` has just added for a task.
+
+    ``key_taus_tight`` and ``key_taus_loose`` hold the thresholds of all keys stored so far, in the order in which they
+    were added, because a new key can raise the tight threshold of an earlier one.
+    """
+    h_pos = _gather_pred_h(train_pack, grace.layer_idx)
+    sims = grace._encode_key_space(h_pos) @ grace.keys[list(entry_indices)].T  # (N, K)
+    mode, recall = grace.threshold_mode, {}
+    for m in ("tight", "loose"):
+        grace.set_threshold_mode(m)
+        active, _, task = grace.route_entries(h_pos)
+        recall[m] = float((active & (task == int(task_id))).float().mean().item())
+    grace.set_threshold_mode(mode)
+    return {
+        "key_taus_tight": grace.taus_tight.tolist(),
+        "key_taus_loose": grace.taus_loose.tolist(),
+        "key_pos_med": float(sims.max(dim=-1).values.median().item()),
+        "pos_route_recall": recall[mode],
+        "pos_route_recall_loose": recall["loose"],
+    }
+
+
+@torch.no_grad()
 def _collect_task_deltas(
     mod: DynamicModularSAEGraft | KVFreeResidualGraft,
     task_test_packs: Sequence[dict[str, Any]],
@@ -2334,7 +2399,7 @@ def run_six_task_continual_arm(
     splits: dict[str, Any],
     base_integrity: dict[str, float],
     base_step0_cache: dict[str, Any],
-    step_train_fn: Callable[[int], dict[str, float]],
+    step_train_fn: Callable[[int], dict[str, Any]],
     get_eval_handles_fn: Callable[[], tuple[nn.Module | None, dict[int, nn.Module] | None, int]],
     compute_step6_extras_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     strict_kl_guard: bool = True,
@@ -2351,7 +2416,7 @@ def run_six_task_continual_arm(
     step_logs: list[dict[str, Any]] = []
 
     for step_t in range(0, 7):
-        train_info: dict[str, float] = {}
+        train_info: dict[str, Any] = {}
         if step_t >= 1:
             train_info = step_train_fn(step_t)
 
@@ -2906,10 +2971,11 @@ def run_suite_c1_seed(
     mod_l1 = TriggerGatedRadiusOnlyK8(base_g_l1, rtr_l1, rho_cap=rho_cap)
 
     def _train_l1(step_t: int) -> dict[str, float]:
-        rtr_l1.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
-        return train_radius_only_k8_task(
+        key = _register_task_key(rtr_l1, splits[f"t{step_t}_train"], hook_layer, bg_by_layer[hook_layer])
+        log = train_radius_only_k8_task(
             runner, mod_l1, splits[f"t{step_t}_train"], splits["off_dorm"], steps=steps, batch_size=bs, lr=0.015, seed=seed * 100 + step_t * 17
         )
+        return {**log, **key}
 
     arms["l1_radius_only_k8_rho100"] = _run_or_take(
         "l1_radius_only_k8_rho100",
@@ -2937,11 +3003,12 @@ def run_suite_c1_seed(
 
         def _train_m(step_t: int, _g=graft_m, _r=rtr_m, _m=m_val) -> dict[str, float]:
             t_idx = step_t - 1
-            _r.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
+            key = _register_task_key(_r, splits[f"t{step_t}_train"], hook_layer, bg_by_layer[hook_layer])
             _g.add_task_module(recruited_atoms[hook_layer][t_idx][_m], seed=seed * 100 + step_t * 31 + _m)
-            return train_modular_single_task(
+            log = train_modular_single_task(
                 runner, _g, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
+            return {**log, **key}
 
         def _extras_m(summ: dict[str, Any], _g=graft_m, _m=m_val) -> dict[str, Any]:
             if _m != 256:
@@ -2980,11 +3047,12 @@ def run_suite_c1_seed(
 
         def _train_ctrl(step_t: int) -> dict[str, float]:
             t_idx = step_t - 1
-            rtr_c.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_controls[first_ctrl_name])
+            key = _register_task_key(rtr_c, splits[f"t{step_t}_train"], hook_layer, bg_controls[first_ctrl_name])
             graft_c.add_task_module(recruited_atoms_controls[first_ctrl_name][t_idx][256], seed=seed * 100 + step_t * 37 + 256)
-            return train_modular_single_task(
+            log = train_modular_single_task(
                 runner, graft_c, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
+            return {**log, **key}
 
         arms[ctrl_arm_name] = run_six_task_continual_arm(
             ctrl_arm_name,
@@ -3015,12 +3083,15 @@ def run_suite_c1_seed(
 
         def _train_ml(step_t: int) -> dict[str, float]:
             t_idx = step_t - 1
+            key: dict[str, float] = {}
             for l_idx in ml_sites:
-                ml_routers[l_idx].register_task(_gather_pred_h(splits[f"t{step_t}_train"], l_idx), bg_by_layer[l_idx])
+                key_l = _register_task_key(ml_routers[l_idx], splits[f"t{step_t}_train"], l_idx, bg_by_layer[l_idx])
+                key.update({f"{k}_l{l_idx}": v for k, v in key_l.items()})
                 g_l = ml_ens.get_layer(l_idx)
                 assert isinstance(g_l, DynamicModularSAEGraft)
                 g_l.add_task_module(recruited_atoms[l_idx][t_idx][ml_m], seed=seed * 100 + step_t * 37 + l_idx)
-            return train_multilayer_ensemble_task(
+            key["pos_route_recall"] = sum(key[f"pos_route_recall_l{l_idx}"] for l_idx in ml_sites) / len(ml_sites)
+            log = train_multilayer_ensemble_task(
                 runner,
                 ml_ens,
                 t_idx,
@@ -3031,6 +3102,7 @@ def run_suite_c1_seed(
                 seed=seed * 100 + step_t * 17,
                 train_gate=train_gate,
             )
+            return {**log, **key}
 
         arms["multilayer_sae_m64"] = run_six_task_continual_arm(
             "multilayer_sae_m64",
@@ -3055,11 +3127,12 @@ def run_suite_c1_seed(
 
         def _train_kv(step_t: int, _g=kv_mod, _r=rtr_kv, _rv=rank_v) -> dict[str, float]:
             t_idx = step_t - 1
-            _r.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
+            key = _register_task_key(_r, splits[f"t{step_t}_train"], hook_layer, bg_by_layer[hook_layer])
             _g.add_task_module(seed=seed * 100 + step_t * 43 + _rv)
-            return train_modular_single_task(
+            log = train_modular_single_task(
                 runner, _g, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
+            return {**log, **key}
 
         def _extras_kv(summ: dict[str, Any], _g=kv_mod, _rv=rank_v) -> dict[str, Any]:
             nonlocal kv_r4_h_dh
@@ -3113,11 +3186,12 @@ def run_suite_c1_seed(
 
         def _train_rs(step_t: int, _g=graft_rs, _r=rtr_rs, _b=rs_bases, _m=m_rand) -> dict[str, float]:
             t_idx = step_t - 1
-            _r.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
+            key = _register_task_key(_r, splits[f"t{step_t}_train"], hook_layer, bg_by_layer[hook_layer])
             _g.add_task_module(_b[t_idx], seed=seed * 100 + step_t * 31 + _m)
-            return train_modular_single_task(
+            log = train_modular_single_task(
                 runner, _g, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
+            return {**log, **key}
 
         def _extras_rs(summ: dict[str, Any], _g=graft_rs) -> dict[str, Any]:
             h_bt, dh_bt = _collect_task_deltas(_g, t1_t6_test_packs)
@@ -3162,11 +3236,12 @@ def run_suite_c1_seed(
 
         def _train_nm(step_t: int) -> dict[str, float]:
             t_idx = step_t - 1
-            rtr_nm.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
+            key = _register_task_key(rtr_nm, splits[f"t{step_t}_train"], hook_layer, bg_by_layer[hook_layer])
             nm_mod.add_task_module(seed=seed * 100 + step_t * 43 + nm_rank)
-            return train_modular_single_task(
+            log = train_modular_single_task(
                 runner, nm_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
+            return {**log, **key}
 
         def _extras_nm(summ: dict[str, Any]) -> dict[str, Any]:
             h_bt, dh_bt = _collect_task_deltas(nm_mod, t1_t6_test_packs)
@@ -3239,14 +3314,16 @@ def run_suite_c1_seed(
         shrink_on_conflict=True,
     )
 
-    def _train_grace(step_t: int) -> dict[str, float]:
+    def _train_grace(step_t: int) -> dict[str, Any]:
         t_idx = step_t - 1
         e_ids = grace_mod.add_task_entries(
             t_idx, _gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer], num_subkeys=1, seed=seed * 100 + step_t
         )
-        return train_grace_task(
+        key = _grace_key_log(grace_mod, t_idx, e_ids, splits[f"t{step_t}_train"])
+        log = train_grace_task(
             runner, grace_mod, e_ids, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_grace"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
         )
+        return {**log, **key}
 
     arms["grace_codebook"] = run_six_task_continual_arm(
         "grace_codebook",
@@ -3304,11 +3381,12 @@ def run_suite_c1_seed(
 
         def _train_rlf(step_t: int) -> dict[str, float]:
             t_idx = step_t - 1
-            rtr_rlf.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
+            key = _register_task_key(rtr_rlf, splits[f"t{step_t}_train"], hook_layer, bg_by_layer[hook_layer])
             rlf_mod.add_task_module(seed=seed * 100 + step_t * 47 + rp_rank)
-            return train_modular_single_task(
+            log = train_modular_single_task(
                 runner, rlf_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_loreft"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
+            return {**log, **key}
 
         arm_rlf = f"routed_loreft_r{rp_rank}"
         arms[arm_rlf] = run_six_task_continual_arm(
@@ -3332,11 +3410,12 @@ def run_suite_c1_seed(
 
             def _train_rl(step_t: int) -> dict[str, float]:
                 t_idx = step_t - 1
-                rtr_rl.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
+                key = _register_task_key(rtr_rl, splits[f"t{step_t}_train"], hook_layer, bg_by_layer[hook_layer])
                 rl_mod.add_task_module(seed=seed * 100 + step_t * 53 + rp_rank)
-                return train_modular_single_task(
+                log = train_modular_single_task(
                     runner, rl_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_lora"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
                 )
+                return {**log, **key}
 
             arms[arm_rl] = run_six_task_continual_arm(
                 arm_rl,
@@ -3582,7 +3661,7 @@ def _run_c2_twelve_task_arm(
     c2_splits: dict[str, Any],
     base_integrity: dict[str, float],
     hook_layer: int,
-    step_train_fn: Callable[[int], dict[str, float]],
+    step_train_fn: Callable[[int], dict[str, Any]],
     get_eval_handles_fn: Callable[[], tuple[nn.Module | None, BaseTriggerGate | GRACEAdapter | None, int]],
     strict_kl_guard: bool = True,
 ) -> tuple[dict[str, Any], dict[int, torch.Tensor]]:
@@ -3832,6 +3911,17 @@ def run_c2_n16_trigger_scaling_probe(
             beta_soft=float(rcfg["beta_soft"]),
             t0_anchor_gamma=0.0,
         ),
+        # The registered SAE key above has no anchors on the base skills. With them it differs from ``hybrid_t0`` and
+        # ``pure_lda_t0`` in the features of the key only.
+        "pure_sae_soft_t0": SoftSAEDifferentialGate(
+            sae,
+            key_atoms_per_task=int(rcfg["key_atoms_per_task"]),
+            lambda_bg=float(rcfg["lambda_bg"]),
+            std_margin=float(rcfg["std_margin"]),
+            pos_blend=float(rcfg["pos_blend"]),
+            beta_soft=float(rcfg["beta_soft"]),
+            t0_anchor_gamma=float(rcfg["t0_anchor_gamma"]),
+        ),
         "pure_lda_t0": ShrinkageLDAGate(
             bg,
             metric="whitened_cosine",
@@ -3853,7 +3943,7 @@ def run_c2_n16_trigger_scaling_probe(
             loose_off_std_margin=float(rcfg["grace_loose_std_margin"]),
         ),
     }
-    for rname in ("hybrid_t0", "hybrid_t0_union", "pure_lda_t0"):
+    for rname in ("hybrid_t0", "hybrid_t0_union", "pure_sae_soft_t0", "pure_lda_t0"):
         _register_t0_anchors(routers[rname], c2_splits["t0_evo"], bg, hook_layer)  # type: ignore[arg-type]
 
     results: dict[str, dict[str, Any]] = {rn: {} for rn in routers}
@@ -3966,11 +4056,12 @@ def run_suite_c2_seed(
 
     def _train_c2_sae(step_t: int) -> dict[str, float]:
         t_idx = step_t - 1
-        rtr_hyb_sae.register_task(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
+        key = _register_task_key(rtr_hyb_sae, c2_splits[f"t{step_t}_train"], hook_layer, bg_primary)
         sae_hyb_mod.add_task_module(c2_atoms_256[t_idx], seed=seed * 100 + step_t * 31)
-        return train_modular_single_task(
+        log = train_modular_single_task(
             runner, sae_hyb_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c2_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
         )
+        return {**log, **key}
 
     arms["dyn_sae_m256_hybrid"], sae_ref_logits = _run_c2_twelve_task_arm(
         "dyn_sae_m256_hybrid",
@@ -4030,10 +4121,11 @@ def run_suite_c2_seed(
         ),
     }
     _register_t0_anchors(abl_routers["pure_lda_key"], c2_splits["t0_evo"], bg_primary, hook_layer)  # type: ignore[arg-type]
+    abl_steps: dict[str, list[dict[str, Any]]] = {name: [] for name in abl_routers}
     for step_t in range(1, 13):
-        h_tr = _gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer)
-        for artr in abl_routers.values():
-            artr.register_task(h_tr, bg_primary)  # type: ignore[operator]
+        for abl_name, artr in abl_routers.items():
+            key = _register_task_key(artr, c2_splits[f"t{step_t}_train"], hook_layer, bg_primary)
+            abl_steps[abl_name].append({"step": step_t, "task_id": c2.tasks[step_t - 1].task_id, "train_info": key})
     for abl_name, artr in abl_routers.items():
         arms[abl_name] = _eval_zero_retrain_c2_ablation(
             abl_name,
@@ -4047,6 +4139,7 @@ def run_suite_c2_seed(
             ref_diag_acc=arms["dyn_sae_m256_hybrid"]["diag_acc"],
             ref_logits_at_diag=sae_ref_logits,
         )
+        arms[abl_name]["steps"] = abl_steps[abl_name]
 
     # 2. kv_free_r4_hybrid + decay
     rtr_hyb_kv = _build_hybrid_router(bg_primary, sae_primary, rcfg)
@@ -4057,11 +4150,12 @@ def run_suite_c2_seed(
 
     def _train_c2_kv(step_t: int) -> dict[str, float]:
         t_idx = step_t - 1
-        rtr_hyb_kv.register_task(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
+        key = _register_task_key(rtr_hyb_kv, c2_splits[f"t{step_t}_train"], hook_layer, bg_primary)
         kv_hyb_mod.add_task_module(seed=seed * 100 + step_t * 43)
-        return train_modular_single_task(
+        log = train_modular_single_task(
             runner, kv_hyb_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c2_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
         )
+        return {**log, **key}
 
     arms["kv_free_r4_hybrid"], _ = _run_c2_twelve_task_arm(
         "kv_free_r4_hybrid",
@@ -4098,7 +4192,7 @@ def run_suite_c2_seed(
         shrink_on_conflict=True,
     )
 
-    def _train_c2_grace(step_t: int) -> dict[str, float]:
+    def _train_c2_grace(step_t: int) -> dict[str, Any]:
         t_idx = step_t - 1
         e_ids = grace_c2.add_task_entries(
             t_idx,
@@ -4107,9 +4201,11 @@ def run_suite_c2_seed(
             num_subkeys=int(c2_cfg["grace_num_subkeys"]),
             seed=seed * 100 + step_t,
         )
-        return train_grace_task(
+        key = _grace_key_log(grace_c2, t_idx, e_ids, c2_splits[f"t{step_t}_train"])
+        log = train_grace_task(
             runner, grace_c2, e_ids, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c2_cfg["lr_grace"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
         )
+        return {**log, **key}
 
     arms["grace_codebook"], grace_ref_logits = _run_c2_twelve_task_arm(
         "grace_codebook",
@@ -4136,6 +4232,10 @@ def run_suite_c2_seed(
         ref_diag_acc=arms["grace_codebook"]["diag_acc"],
         ref_logits_at_diag=grace_ref_logits,
     )
+    arms["grace_codebook_loose"]["steps"] = [
+        {"step": s["step"], "task_id": s["task_id"], "train_info": {"pos_route_recall": s["train_info"]["pos_route_recall_loose"]}}
+        for s in arms["grace_codebook"]["steps"]
+    ]
     grace_c2.set_threshold_mode("tight")
 
     # 4. wise_dual_memory
@@ -4289,11 +4389,12 @@ def run_suite_c2_seed(
 
         def _train_c2_rlf(step_t: int) -> dict[str, float]:
             t_idx = step_t - 1
-            rtr_rlf.register_task(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
+            key = _register_task_key(rtr_rlf, c2_splits[f"t{step_t}_train"], hook_layer, bg_primary)
             rlf_mod.add_task_module(seed=seed * 100 + step_t * 47 + rp_rank)
-            return train_modular_single_task(
+            log = train_modular_single_task(
                 runner, rlf_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_loreft"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
+            return {**log, **key}
 
         arm_rlf = f"routed_loreft_r{rp_rank}_hybrid"
         arms[arm_rlf], _ = _run_c2_twelve_task_arm(
@@ -4318,11 +4419,12 @@ def run_suite_c2_seed(
 
             def _train_c2_rl(step_t: int) -> dict[str, float]:
                 t_idx = step_t - 1
-                rtr_rl.register_task(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
+                key = _register_task_key(rtr_rl, c2_splits[f"t{step_t}_train"], hook_layer, bg_primary)
                 rl_mod.add_task_module(seed=seed * 100 + step_t * 53 + rp_rank)
-                return train_modular_single_task(
+                log = train_modular_single_task(
                     runner, rl_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_lora"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
                 )
+                return {**log, **key}
 
             arms[arm_rl], _ = _run_c2_twelve_task_arm(
                 arm_rl,
@@ -4973,10 +5075,12 @@ def score_pre_registered_hypotheses(
 
     sae_beats_kv_flu_wins = sum(1 for sr, kr, sf, kf in zip(sae_rep3, kv_rep3, sae_flu, kv_flu) if (sr < kr and sf >= kf))
     h2_c2 = sae_beats_kv_flu_wins >= maj_s
+    # Registered: decay cuts rep3 by >= 15% or to within +0.03 of the base. A seed on which it does not lower rep3 is
+    # no win under either limit (deviation D10).
     decay_cure_wins = sum(
         1
         for kr, dr, br, col in zip(kv_rep3, kv_dec_rep3, base_rep3, kv_dec_col)
-        if (col == 0.0 and ((kr - dr) / max(1e-9, kr) >= 0.15 or dr <= br + 0.03))
+        if (col == 0.0 and dr < kr and ((kr - dr) / max(1e-9, kr) >= 0.15 or dr <= br + 0.03))
     )
     # AUDIT F5: the 4-token Top-1 parity (max(kv_dec_drop) ~ 0) holds BY CONSTRUCTION of s0=3 (decay is
     # exactly 1.0 for offsets <= 3 and the only decayed position is never scored), so it cannot fail and
@@ -5017,6 +5121,8 @@ def score_pre_registered_hypotheses(
     c2_lor_nmkl = _extract_seed_vals(c2_runs, "loreft_r4", "near_miss_kl")
     c2_olo_nmkl = _extract_seed_vals(c2_runs, "continual_olora_qv", "near_miss_kl")
     c2_wise_para = _extract_seed_vals(c2_runs, "wise_dual_memory", "para_top1")
+    # The registered hybrid arm includes the token-decay gate of the rollout (plan, section 7.2, arm 1). Decay acts on
+    # generated text only, so the exact match is that of the decay view and every other value that of the module itself.
     c2_off_exact = _blind_avg_across_auditors(c2_blind, seeds, "dyn_sae_m256_hybrid_decay", "off_exact_text_match")
 
     h3_vs_wise = full_paired_comparison(c2_hyb_fin, c2_wise_fin, n_resamples=n_boot)
@@ -5317,8 +5423,12 @@ def score_pre_registered_hypotheses(
     if control_sae_names:
         c0 = str(control_sae_names[0])
         dm_key_c0 = f"kv_free_r4_vs_{c0}"
-        if all(dm_key_c0 in r.get("dark_matter_audits", {}) for r in c1_runs):
-            cos256_ctrl0 = [float(r["dark_matter_audits"][dm_key_c0]["by_m"]["256"]["cos_psi"]) for r in c1_runs]
+        if all(f"kv_free_r4_vs_{cn}" in r.get("dark_matter_audits", {}) for cn in control_sae_names for r in c1_runs):
+            ctrl_rows = {
+                str(cn): [r["dark_matter_audits"][f"kv_free_r4_vs_{cn}"]["by_m"]["256"] for r in c1_runs] for cn in control_sae_names
+            }
+            cos256_ctrls = {cn: [float(row["cos_psi"]) for row in rows] for cn, rows in ctrl_rows.items()}
+            cos256_ctrl0 = cos256_ctrls[c0]
             coh0 = c1_runs[0].get("coherence", {})
             coh_prim = float(coh0.get("primary_m64", {}).get("mean_cross_op_norm", 1.0))
             coh_ctrls = [
@@ -5327,30 +5437,26 @@ def score_pre_registered_hypotheses(
                 if f"{cn}_m64" in coh0
             ]
             prim_lower_coh = bool(coh_ctrls) and all(coh_prim < cc for cc in coh_ctrls)
-            prim_cov_plus3_wins = sum(1 for a, b in zip(kv_cos256, cos256_ctrl0) if (a - b) >= 0.03)
+            # Registered against both 16k SAEs, as is the coherence: a seed wins if it leads every control by 3 points.
+            cov_wins_by_ctrl = {cn: sum(1 for a, b in zip(kv_cos256, v) if (a - b) >= 0.03) for cn, v in cos256_ctrls.items()}
+            prim_cov_plus3_wins = sum(1 for a, *bs in zip(kv_cos256, *cos256_ctrls.values()) if all((a - b) >= 0.03 for b in bs))
             h5_c1 = (
                 all(v != "FAIL (NO-GO)" for v in (h1_verdict, h2_verdict, h3_verdict, h4_verdict))
                 and float(np.mean(m256_ppl)) <= 1.05
                 and float(np.mean(c2_hyb_ppl)) <= 1.05
             )
-            cos256_ctrl0_exc = [
-                _audit_row_excess(r["dark_matter_audits"][dm_key_c0]["by_m"]["256"], "256", "cos", d_model)
-                for r in c1_runs
-            ]
-            ctrl0_cos_exc_mean = _mean_or_none(cos256_ctrl0_exc)
+            ctrl_cos_exc_means = {
+                cn: _mean_or_none([_audit_row_excess(row, "256", "cos", d_model) for row in rows]) for cn, rows in ctrl_rows.items()
+            }
+            ctrl0_cos_exc_mean = ctrl_cos_exc_means[c0]
             # AUDIT F3: both cos256 values sit ~0.06 above the SAME null, so coverage must be positive
-            # over the null for BOTH the primary and the control before a +3pp gap means anything.
-            both_above_null = (
-                kv_cos_exc_mean is not None
-                and ctrl0_cos_exc_mean is not None
-                and kv_cos_exc_mean > 0.0
-                and ctrl0_cos_exc_mean > 0.0
-            )
+            # over the null for the primary AND every control before a +3pp gap means anything.
+            both_above_null = all(x is not None and x > 0.0 for x in (kv_cos_exc_mean, *ctrl_cos_exc_means.values()))
             h5_c2 = prim_lower_coh and (prim_cov_plus3_wins == all_s) and both_above_null
             h5_kill = (
                 any(v == "FAIL (NO-GO)" for v in (h1_verdict, h2_verdict, h3_verdict, h4_verdict))
                 or float(np.mean(m256_ppl)) > 1.05
-                or ((not prim_lower_coh) and float(np.mean(kv_cos256) - np.mean(cos256_ctrl0)) <= 0.0)
+                or ((not prim_lower_coh) and any(float(np.mean(kv_cos256) - np.mean(v)) <= 0.0 for v in cos256_ctrls.values()))
             )
             h5_verdict = "FAIL (NO-GO)" if h5_kill else ("PASS (GO)" if (h5_c1 and h5_c2) else "PARTIAL")
             result["P4-H5"] = {
@@ -5363,6 +5469,7 @@ def score_pre_registered_hypotheses(
                 "metrics": {
                     "primary_vs_ctrl0_cos256": full_paired_comparison(kv_cos256, cos256_ctrl0, n_resamples=n_boot),
                     "primary_cov_plus3pp_wins": f"{prim_cov_plus3_wins}/{n_s}",
+                    "primary_cov_plus3pp_wins_by_control": {cn: f"{w}/{n_s}" for cn, w in cov_wins_by_ctrl.items()},
                     "primary_cos256_excess_over_null_mean": kv_cos_exc_mean,
                     "ctrl0_cos256_excess_over_null_mean": ctrl0_cos_exc_mean,
                     "primary_cos256_null_analytic": _summ_or_none(kv_cos_null_256),
@@ -5403,7 +5510,7 @@ FORGET_KL_COLUMN_DEFINITIONS: dict[str, str] = {
 
 
 def deviations_of_config(cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """Rows, in the form of ``deviations_from_registered_plan``, for settings that change how a run trains its arms."""
+    """Rows, in the form of ``deviations_from_registered_plan``, for settings that change how a run trains or evaluates its arms."""
     rows: list[dict[str, Any]] = []
     if p4_train_gate(cfg) != "floored":
         rows.append(
@@ -5429,6 +5536,19 @@ def deviations_of_config(cfg: dict[str, Any]) -> list[dict[str, Any]]:
                 "registered": "none",
                 "scorer": f"unchanged; margin loss with weights {weights}",
                 "direction": "neither (stronger baseline)",
+                "post_hoc": True,
+                "date": "2026-12-23",
+            }
+        )
+    if p4_keep_reproduced_outliers(cfg):
+        rows.append(
+            {
+                "id": "T3",
+                "hypotheses": ["P4-H1", "P4-H2", "P4-H3", "P4-H4", "P4-H5"],
+                "item": "evaluation passes over the outlier limits that a second pass reproduces",
+                "registered": "replaced by the result of the float32 head",
+                "scorer": "unchanged; the first pass is kept, so that arm and base are read from the same head",
+                "direction": "neither (numerical protocol)",
                 "post_hoc": True,
                 "date": "2026-12-23",
             }
@@ -5529,6 +5649,28 @@ def deviations_from_registered_plan() -> list[dict[str, Any]]:
             "scorer": "final_forget_kl_t0_t5 (combined T0 collateral + T1..T5); separate columns reported, not scored",
             "direction": "neither (definition)",
             "post_hoc": False,
+        },
+        {
+            "id": "D10",
+            "hypotheses": ["P4-H2"],
+            "item": "c3 fluency cure on seeds where decay does not lower rep3",
+            "registered": "decay cuts the 48-token rep3 of kv_free_r4 by >= 15% relative (or to within +0.03 of the base)",
+            "scorer": "scores before 2026-12-23 also counted a seed within +0.03 of the base on which decay had not lowered rep3; "
+            "a win now needs a lower rep3 under either limit",
+            "direction": "now matches registration (was more lenient)",
+            "post_hoc": False,
+            "date": "2026-12-23",
+        },
+        {
+            "id": "D11",
+            "hypotheses": ["P4-H5"],
+            "item": "c2 coverage: controls compared",
+            "registered": "+3 pp higher cos_psi_256 than 16k GS1 (L0=38/71), 5/5",
+            "scorer": "scores before 2026-12-23 compared the coverage with the first control only; pass, null and kill clause "
+            "now use every control, as the coherence always did",
+            "direction": "now matches registration (was more lenient)",
+            "post_hoc": False,
+            "date": "2026-12-23",
         },
     ]
 
@@ -5744,8 +5886,8 @@ def _train_info_summary(runs: Sequence[dict[str, Any]], arm: str, key: str) -> d
 
 
 # Values of ``train_info`` that belong beside the accuracy of an arm: the share of a task's own training prediction
-# tokens that the WISE router sends to side memory right after the merge, and the loss on the training prompts in the
-# forward that was trained and in the one that is evaluated.
+# tokens that the arm's router opens for the task (for WISE, sends to side memory) once its key is stored, and the loss
+# on the training prompts in the forward that was trained and in the one that is evaluated.
 _TRAIN_INFO_METRICS: dict[str, str] = {
     "pos_route_recall": "own_token_route_recall",
     "train_ce_trained_forward": "train_ce_trained_forward",
@@ -6560,6 +6702,7 @@ def run_p4_cli(
             runner,
             continuation_force_consensus=True,
             continuation_fp32_lm_head=bool(args.force_consensus_evals),
+            keep_reproduced_outliers=p4_keep_reproduced_outliers(cfg),
         )
         # Base continuation logits are cached in the head precision the arms are scored with;
         # --verify-consensus-seed toggles it later through sync_continuation_base_precision.
@@ -6858,6 +7001,7 @@ __all__ = [
     "run_suite_c2_seed",
     "run_suite_c3_seed",
     "score_pre_registered_hypotheses",
+    "p4_keep_reproduced_outliers",
     "p4_train_gate",
     "run_wise_task",
     "train_grace_task",

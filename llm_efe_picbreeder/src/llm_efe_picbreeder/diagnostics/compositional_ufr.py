@@ -15,8 +15,8 @@ Implements ``00_MASTER_RESEARCH_PLAN.md`` (§2.3, §5.2 Phase 5, H5) and
      (1) Track-2 Compositional Concept-DAG (localized surgical sub-DAG/macro edit),
      (2) Continual Rank-4 LoRA-SFT (pure-PyTorch reversible rank-4 LoRA on frozen
          LLM attention/MLP projections — handles both ``nn.Linear`` and GPT-2 ``Conv1D``!),
-     (3) Discrete GCG-style Greedy Token-Swap Optimizer (adversarial/direct discrete
-         token substitution baseline under matched compute),
+     (3) Random token swaps (random single-token replacements of one text, of which the
+         best is kept if it raises the target; no gradient is used),
      (4) Direct-Objective Evolution (same Concept-DAG without BALD/branching/localization).
 3. ``CrossFamilyTransferAuditor``:
    Fits clean DiffMean linear concept probes on a held-out external model family
@@ -670,7 +670,8 @@ class ContinualEditRetentionBenchmark:
     Paradigms compared under sequential localized concept edits:
       1. ``track2_concept_dag`` — localized surgical sub-DAG/macro edit;
       2. ``continual_lora_sft`` — pure-PyTorch rank-4 LoRA on frozen LLM attention/MLP;
-      3. ``gcg_discrete_swap`` — GCG-style greedy discrete token-swap optimization;
+      3. ``gcg_discrete_swap`` — random token swaps, the best of which is kept (the key is
+         historical: the method has no gradient and is not greedy coordinate gradient, GCG);
       4. ``direct_objective_evolution`` — unconstrained global Concept-DAG evolution
          without BALD/branching/surgical localization.
     """
@@ -696,7 +697,7 @@ class ContinualEditRetentionBenchmark:
           - Cross-niche library drift across all other concepts (capturing interference
             whenever niches share a mutable macro library or shared multi-concept DAG).
         Also supports passing a single shared multi-concept DAG directly (non-dict
-        ``archive_dags``), matching the shared-artifact protocol of GCG/Direct.
+        ``archive_dags``), matching the shared-artifact protocol of the token swaps and of Direct.
         """
         rng = random.Random(int(seed))
         ho_list = [str(t) for t in held_out_texts] if held_out_texts else []
@@ -1082,11 +1083,13 @@ class ContinualEditRetentionBenchmark:
         vocab_pool_ids: Sequence[int] | None = None,
         seed: int = 42,
     ) -> ContinualMethodSummary:
-        """Discrete GCG-style Greedy Token-Swap Optimizer under matched compute.
+        """Random token swaps on one shared token string.
 
-        Sequentially mutates a single shared discrete token string via greedy
-        coordinate token swaps maximizing target SAE concept activation (classic
-        direct discrete optimization / adversarial SAE-illusion baseline).
+        Each of ``n_steps`` steps per edit draws ``candidates_per_step`` replacements of a single token,
+        position and new token (from ``vocab_pool_ids``) both at random, and keeps the one with the highest
+        activation of the target if that raises it. No gradient chooses the candidates, unlike in the greedy
+        coordinate gradient method (GCG), so this is a weaker baseline. The method name and the key
+        ``gcg_discrete_swap`` are those of the stored results.
         """
         rng = random.Random(int(seed))
         tokenizer = teacher.tokenizer

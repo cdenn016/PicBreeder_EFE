@@ -479,7 +479,7 @@ def test_device_helper_defaults_to_cpu() -> None:
 
 TEN_SEED_P1_STEPS: tuple[str, ...] = (
     "p1_ablations", "p1_phase10_ablation", "p1_cascading", "p1_semantic_emergence", "p1_phase5",
-    "p1_ufr_forgetting", "p1_kumar", "p1_weight_space",
+    "p1_ufr_forgetting", "p1_kumar", "p1_weight_space", "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched",
 )
 LAUNCHER = REPO_ROOT / "scripts" / "launch_supplementary.ps1"
 
@@ -530,7 +530,7 @@ def test_every_preset_step_has_a_ten_seed_folder_or_refuses() -> None:
     cfg = rar.RunConfig(seed_preset="dev5_plus_fresh5", with_controls=True)
     registered = _registered_outputs()
     for s in rar.default_steps():
-        if s.paper != "p1" or s.control_only:
+        if s.paper != "p1":
             continue
         if s.seed_mode in ("preset", "preset_replaces_seeds") or s.ten_seed_refusal:
             try:
@@ -611,7 +611,7 @@ def test_paper4_campaign_runs_its_own_preflight_over_a_failed_one_in_the_main_st
     main.write_text(json.dumps({"git_commit": "b" * 40, "steps": {
         "phase0": {"status": "completed"}, "suite_b": {"status": "completed"}, "preflight": {"status": "failed"},
         "p4": {"status": "skipped"}}}), encoding="utf-8")
-    argv = ["--only", "preflight", "p4", "--deps-from-state", str(main), "--keep-going"]
+    argv = ["--only", "preflight", "p4", "--deps-from-state", str(main), "--keep-going", "--allow-external-mismatch"]
     assert _run(tmp_path, argv, steps=steps) == 0
     st = _state(tmp_path)
     assert st["steps"]["preflight"]["status"] == "completed" and st["steps"]["p4"]["status"] == "completed"
@@ -619,7 +619,7 @@ def test_paper4_campaign_runs_its_own_preflight_over_a_failed_one_in_the_main_st
     assert st["external_dependencies"][-1]["steps"] == ["phase0", "suite_b"]
     # Only --only p4 now: the preflight is completed in this campaign's state, so the main state's
     # failed record is never consulted for it (it is not listed among the external dependencies).
-    assert _run(tmp_path, ["--only", "p4", "--rerun", "p4", "--deps-from-state", str(main)], steps=steps) == 0
+    assert _run(tmp_path, ["--only", "p4", "--rerun", "p4", "--deps-from-state", str(main), "--allow-external-mismatch"], steps=steps) == 0
     st = _state(tmp_path)
     assert st["external_dependencies"][-1]["steps"] == ["phase0", "suite_b"]
     assert st["steps"]["p4"]["attempts"] == 2
@@ -843,8 +843,59 @@ def test_dependencies_completed_in_another_campaign_are_accepted(tmp_path: Path)
     other.write_text(json.dumps({"git_commit": "b" * 40, "steps": {"a_first": {"status": "failed"}}}), encoding="utf-8")
     assert _run(tmp_path, ["--only", "b_second", "--deps-from-state", str(other)], steps=steps) == rar.EXIT_REFUSED
     other.write_text(json.dumps({"git_commit": "b" * 40, "steps": {"a_first": {"status": "completed"}}}), encoding="utf-8")
-    assert _run(tmp_path, ["--only", "b_second", "--deps-from-state", str(other)], steps=steps) == 0
+    assert _run(tmp_path, ["--only", "b_second", "--deps-from-state", str(other), "--allow-external-mismatch"], steps=steps) == 0
     st = _state(tmp_path)
     assert st["steps"]["b_second"]["status"] == "completed" and "a_first" not in st["steps"]
     ext = st["external_dependencies"][-1]
     assert ext["steps"] == ["a_first"] and ext["git_commit"] == "b" * 40
+
+
+def test_dependencies_from_other_conditions_need_a_flag(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Commit, device and processor of the steps taken from another campaign are compared with this session."""
+    ok = (sys.executable, "-c", "print(1)")
+    steps = [rar.Step("a_first", "p1", "first", raw_command=ok, estimate_h=0.1),
+             rar.Step("b_second", "p1", "second", raw_command=ok, needs=("a_first",), estimate_h=0.1)]
+    other = tmp_path / "main" / "state.json"
+    other.parent.mkdir(parents=True)
+    here = {"git_commit": "a" * 40, "settings": {"device": "cpu"}, "processors": rar.runtime_lock(fake_runtime("cpu")),
+            "steps": {"a_first": {"status": "completed", "git_commit": "a" * 40}}}
+
+    def _start(change: dict[str, Any], *flags: str) -> int:
+        other.write_text(json.dumps({**here, **change}), encoding="utf-8")
+        return _run(tmp_path, ["--only", "b_second", "--deps-from-state", str(other), *flags], steps=steps)
+
+    for change, text in (({"steps": {"a_first": {"status": "completed", "git_commit": "c" * 40}}}, "a_first ran at commit cccccccccc"),
+                         ({"settings": {"device": "cuda"}}, "device cuda, not cpu"),
+                         ({"processors": {**here["processors"], "torch": "9.9"}}, "9.9")):
+        assert _start(change) == rar.EXIT_REFUSED
+        err = capsys.readouterr().err
+        assert "WARNING" in err and text in err and "--allow-external-mismatch" in err
+        assert not (tmp_path / "campaign" / "state.json").exists()
+    assert _start({"settings": {"device": "cuda"}}, "--allow-external-mismatch") == 0
+    (override,) = _state(tmp_path)["overrides"]
+    assert override["flag"] == "--allow-external-mismatch" and override["detail"]["differences"] == ["device cuda, not cpu"]
+    (tmp_path / "campaign" / "state.json").unlink()
+    assert _start({}) == 0 and _state(tmp_path)["overrides"] == []
+
+
+def test_a_refused_session_mirrors_nothing(tmp_path: Path) -> None:
+    ok = (sys.executable, "-c", "print(1)")
+    steps = [rar.Step("a_first", "p1", "first", raw_command=ok, estimate_h=0.1),
+             rar.Step("b_second", "p1", "second", raw_command=ok, needs=("a_first",), estimate_h=0.1)]
+    root = tmp_path / "mirror"
+    (root / "outputs").mkdir(parents=True)
+    (root / "outputs" / "remote.txt").write_text("r", encoding="utf-8")
+    (tmp_path / "outputs").mkdir()
+    (tmp_path / "outputs" / "local.txt").write_text("l", encoding="utf-8")
+    argv = ["--output-root", str(root), "--only"]
+    assert _run(tmp_path, [*argv, "b_second"], steps=steps) == rar.EXIT_REFUSED
+    assert (tmp_path / "outputs" / "remote.txt").exists() and not (root / "outputs" / "local.txt").exists()
+    assert _run(tmp_path, [*argv, "a_first"], steps=steps) == 0
+    assert (root / "outputs" / "local.txt").exists() and (root / "outputs" / "remote.txt").exists()
+
+
+def test_the_registered_control_commands_are_unchanged() -> None:
+    steps = {s.id: s for s in rar.default_steps()}
+    for sid, tail in (("p1c_selector_ablated_ufr", ["scripts/run_selector_ablated_ufr.py"]),
+                      ("p1c_exaptation_budget_matched", ["scripts/run_exaptation_bursts.py", "--budget-matched-controls", "--no-resume"])):
+        assert rar.build_command(steps[sid], rar.RunConfig())[1:-2] == tail

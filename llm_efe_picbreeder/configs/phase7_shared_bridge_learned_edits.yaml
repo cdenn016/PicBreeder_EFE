@@ -1,8 +1,10 @@
 # Phase 7 (Track 3) with the corrected edit protocol. Same routers, seeds and budget as
 # phase7_shared_bridge.yaml, except:
 #   - the edited concepts are chosen among the channels that both evolved routers have learned;
-#   - the functional modularity of the dense SGD twin counts all of its hidden units.
-# Configurations without these two audit keys keep the registered protocol. Eight threads, as in the
+#   - the functional modularity of the dense SGD twin counts all of its hidden units;
+#   - the functional modularity of a router leaves out the output nodes that its layered form puts into a
+#     hidden layer.
+# Configurations without these three audit keys keep the registered protocol. Eight threads, as in the
 # stored run phase7_shared_bridge_u1u2_rerun.
 
 experiment:
@@ -81,7 +83,10 @@ audit:
   forgetting_lr_lora_adam: 0.008
   # Edits are made on channels with train R^2 above this value in both evolved routers.
   edit_learned_r2_min: 0.05
+  # Functional modularity counts the hidden units that compute a value of their own and are not outputs:
+  # the evolved hidden nodes of a router, and every hidden unit of a twin trained from scratch.
   count_all_twin_units: true
+  count_output_nodes_as_hidden: false
   bootstrap_resamples: 10000
   # Stage 2 control 1: the seed's port enters novel-map and forgetting comparisons only if every
   # listed twin reaches both thresholds; r2_key names the field of the twin parity record used as R^2.

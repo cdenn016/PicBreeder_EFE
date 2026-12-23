@@ -478,12 +478,12 @@ def reproduce_track1_population(
     num_elites = min(neat_cfg.elitism, len(sorted_parents), pop_size)
     for idx in sorted_parents[:num_elites]:
         parent = population[idx]
-        next_pop.append(
-            parent.clone(
-                new_genome_id=tracker.next_genome_id(),
-                parent_ids=(parent.genome_id,),
-            )
+        elite = parent.clone(
+            new_genome_id=tracker.next_genome_id(),
+            parent_ids=(parent.genome_id,),
         )
+        setattr(elite, "_is_elitism_clone", True)  # an unmutated copy, for the lineage tracker
+        next_pop.append(elite)
 
     by_species: dict[int, list[int]] = {}
     for idx in parent_indices:

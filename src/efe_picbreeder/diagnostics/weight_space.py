@@ -227,7 +227,8 @@ def compute_axis_disentanglement(
 
     Returns:
         Dict with ``axis_effective_rank``, ``axis_effective_rank_norm``,
-        ``mean_off_diag_cosine``, and ``cosine_matrix``.
+        ``mean_off_diag_cosine``, and ``cosine_matrix``. The mean cosine and the normalized rank
+        describe pairs of axes and are NaN when fewer than two tangents are longer than ``eps``.
     """
     if tangent_vecs.ndim != 2:
         raise ValueError(f"Expected 2D tensor (K, d), got {tuple(tangent_vecs.shape)}.")
@@ -241,8 +242,8 @@ def compute_axis_disentanglement(
     if k == 0:
         return {
             "axis_effective_rank": 0.0,
-            "axis_effective_rank_norm": 0.0,
-            "mean_off_diag_cosine": 0.0,
+            "axis_effective_rank_norm": math.nan,
+            "mean_off_diag_cosine": math.nan,
             "cosine_matrix": [],
         }
 
@@ -252,8 +253,8 @@ def compute_axis_disentanglement(
     if k == 1:
         return {
             "axis_effective_rank": 1.0,
-            "axis_effective_rank_norm": 1.0,
-            "mean_off_diag_cosine": 0.0,
+            "axis_effective_rank_norm": math.nan,
+            "mean_off_diag_cosine": math.nan,
             "cosine_matrix": [[1.0]],
         }
 

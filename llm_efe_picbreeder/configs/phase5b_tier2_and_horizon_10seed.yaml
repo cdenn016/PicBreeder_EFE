@@ -140,6 +140,9 @@ exp_b_tier2:
     hook_layer: 20
     hook_site: resid_post
     local_files_only: true
+    # Shared on purpose with phase5b_tier2_and_horizon.yaml: the whitening map and the concept banks do not depend on
+    # the seed or the campaign, and all campaigns use the same ones. The file is rebuilt only if it is missing or its
+    # settings differ.
     shared_prep_pt: llm_efe_picbreeder/outputs/paper2/phase5b_tier2_and_horizon/runs/gemma2_2b_shared_prep.pt
     matryoshka_sae:
       repo_id: chanind/gemma-2-2b-batch-topk-matryoshka-saes-w-32k-l0-40

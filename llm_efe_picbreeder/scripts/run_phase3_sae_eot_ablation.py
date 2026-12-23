@@ -1925,6 +1925,8 @@ def run_single_evolved_regime_seed(
         strict_nll_parent_mask=bool(ev_cfg["strict_nll_parent_mask"]),
         nll_gate_block_penalty=float(ev_cfg["nll_gate_block_penalty"]),
         max_bursts=0,
+        # A configuration without the key is one of the stored runs.
+        rescore_frontier_from_mean=bool(ev_cfg.get("rescore_frontier_from_mean", True)),
         slots_per_niche=int(ev_cfg["slots_per_niche"]),
         margin_threshold=float(ev_cfg["margin_threshold"]),
         max_frontier_size=max_front,
@@ -2156,7 +2158,7 @@ def run_random_madlibs_null_seed(
 
 
 # ---------------------------------------------------------------------------
-# 5-Seed Statistical Aggregation, Publication Figure & Report Generation
+# Statistical Aggregation Over Seeds, Publication Figure & Report Generation
 # ---------------------------------------------------------------------------
 
 PRIMARY_METRICS: tuple[tuple[str, bool], ...] = (
@@ -2194,7 +2196,7 @@ def paired_t_ci95(diffs: Sequence[float]) -> tuple[float, float]:
 
 
 def with_paired_t_ci(ps_d: dict[str, Any], vals_a: Sequence[float], vals_b: Sequence[float]) -> dict[str, Any]:
-    """Replace the percentile-bootstrap ``ci95_diff_lo/hi`` of ``paired_seed_stats`` with the paired t 95% interval on ``a - b``."""
+    """Set ``ci95_diff_lo/hi`` to the paired t 95% interval on ``a - b`` and name the method."""
     if len(vals_a) != len(vals_b):
         raise ValueError(f"arms are not paired: {len(vals_a)} vs {len(vals_b)}")
     lo, hi = paired_t_ci95([float(x) - float(y) for x, y in zip(vals_a, vals_b)])
@@ -2209,7 +2211,7 @@ def compute_5seed_summary(
     runs_by_regime: dict[str, dict[int, dict[str, Any]]],
     seeds: Sequence[int],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Aggregate 5-seed ddof=1 summaries and paired comparisons (Full vs. every control)."""
+    """Aggregate ddof=1 summaries over the seeds and paired comparisons (Full vs. every control)."""
     regime_summaries: dict[str, Any] = {}
     for regime, seed_map in runs_by_regime.items():
         per_metric: dict[str, Any] = {}
@@ -2472,7 +2474,7 @@ def plot_phase3_ablation_figure(
     regime_summaries: dict[str, Any],
     seeds: Sequence[int],
 ) -> None:
-    """Create a publication-grade 2x3 multi-panel figure with 5-seed means ± ddof=1 SDs & dots."""
+    """Create a publication-grade 2x3 multi-panel figure with means over the seeds ± ddof=1 SDs & dots."""
     present = [r for r in regimes if r in regime_summaries]
     if not present:
         return
@@ -2570,7 +2572,7 @@ def plot_phase3_ablation_figure(
         ax.grid(axis="y", linestyle=":", alpha=0.45, zorder=1)
 
     fig.suptitle(
-        "Phase 3 (Table 3 / H2): Broad Curated SAE Calibration, Anti-Mad-Libs & Discrete EoT Ablation (Gemma-3-1B L17, 5 Seeds x 150 Gens)",
+        f"Phase 3 (Table 3 / H2): Broad Curated SAE Calibration, Anti-Mad-Libs & Discrete EoT Ablation (Gemma-3-1B L17, {len(seeds)} Seeds x 150 Gens)",
         fontsize=12.0,
         fontweight="bold",
     )
@@ -2829,6 +2831,7 @@ def render_phase3_markdown_report(
     scr = summary["lexicon_screening"]
     h2v = summary["h2_verdict"]
     naive_trap = summary.get("naive_sae_trap_summary", {})
+    n_s = len(summary["seeds"])
 
     lines: list[str] = []
     lines.append("# Phase 3 Report (Table 3 / Hypothesis H2): Broad SAE Concept Prior Calibration, Anti-Mad-Libs & Discrete EoT Ablation")
@@ -2839,7 +2842,7 @@ def render_phase3_markdown_report(
     lines.append(f"- **Frozen Teacher:** `{summary['teacher_meta']['model_id']}` (`L{summary['teacher_meta']['hook_layer']}` `{summary['teacher_meta']['hook_site']}`, `16k` JumpReLU, `apply_b_dec_to_input={summary['teacher_meta']['apply_b_dec_to_input']}`, BF16, `6` CPU threads, `interop=1`)")
     lines.append(f"- **Frozen Phase-0 Artifacts:** `{summary['whitening_and_concepts_pt']}` (`M={summary['teacher_meta']['num_pos_concepts']}` curated concepts, `A={summary['teacher_meta']['num_neg_controls']}` negative controls, `d_white={summary['teacher_meta']['whitening_d_out']}`)")
     lines.append(f"- **Disjoint Lexicon Screening:** `{scr['total_original']}` -> **`{scr['total_retained']}` retained** (`{scr['total_removed']}` removed: exact `{scr['removed_reason_counts']['exact']}`, stem `{scr['removed_reason_counts']['stem']}`, prefix `{scr['removed_reason_counts']['prefix']}`; `verify_disjoint == {scr['verify_disjoint']}`)")
-    lines.append(f"- **Budget:** `{len(summary['seeds'])}` matched seeds `{summary['seeds']}` x `{summary['outer_gens']}` gens (`pop={summary['outer_pop']}`, `M_par={summary['outer_parents']}`, `{summary['outer_gens'] * summary['outer_pop']:,}` evals/run across 7 evolved regimes + matched Random Mad-Libs Null = `252,000` evolved evals)")
+    lines.append(f"- **Budget:** `{len(summary['seeds'])}` matched seeds `{summary['seeds']}` x `{summary['outer_gens']}` gens (`pop={summary['outer_pop']}`, `M_par={summary['outer_parents']}`, `{summary['outer_gens'] * summary['outer_pop']:,}` evals/run across 7 evolved regimes + matched Random Mad-Libs Null = `{7 * n_s * summary['outer_gens'] * summary['outer_pop']:,}` evolved evals)")
     if summary.get("audited_archive") == "common":
         lines.append("- **Archive:** one common archive per run holds every distinct text that the run evaluated, filed afterwards under the curated bank, both training views, the exact likelihood and the same slots per concept. All archive columns, the niches and `Delta_comp` are computed on it. The null draws as many texts as a search evaluates.")
     if summary.get("words_from_text"):
@@ -2847,8 +2850,8 @@ def render_phase3_markdown_report(
     lines.append(f"- **Cumulative Run Wall Time (shared 6-core CCD):** `{summary['cumulative_run_wall_time_sec']:.1f} s` (`{summary['cumulative_run_wall_time_sec']/60.0:.2f} min`)")
     lines.append("")
 
-    # Table 3: Main 5-Seed Summary Table
-    lines.append("## 1. Table 3 — 5-Seed Uniform Post-Hoc Comparison (`mean ± SD, ddof=1`)")
+    # Table 3: Main Summary Table Over the Seeds
+    lines.append(f"## 1. Table 3 — {n_s}-Seed Uniform Post-Hoc Comparison (`mean ± SD, ddof=1`)")
     lines.append("")
     lines.append(
         "| Regime | Eval Yield V5 (%) | Archive Yield V5 (%) | Valid Niches V5 | Distinct Text Clusters V5 (Jaccard 0.7) | Valid Niches V2 | Top-16 Delta_comp (V2 / V5) | V5 FP Rate (%) | HO-3 FP Rate (%) | Max / Top-8 u_det (V5) | Mean NLL | Dark Matter | Gram eRank | Vendi | KoLeo | Lag-10 Revisit |"
@@ -2890,9 +2893,9 @@ def render_phase3_markdown_report(
 
     # Theorem 1 Live Confirmation Subsection
     if naive_trap:
-        lines.append("### Live Empirical Verification of Both Theorem-1 Naive SAE Traps (5-Seed Summary)")
+        lines.append(f"### Live Empirical Verification of Both Theorem-1 Naive SAE Traps ({n_s}-Seed Summary)")
         lines.append("")
-        lines.append("| Naive Arm | Theorem-1 Failure Mode | Peak Raw Score (5-Seed Mean / Range) | Top-1 Feature Dominance | Overlap w/ 256 Curated Bank | Valid Curated Niches (V5) |")
+        lines.append(f"| Naive Arm | Theorem-1 Failure Mode | Peak Raw Score ({n_s}-Seed Mean / Range) | Top-1 Feature Dominance | Overlap w/ 256 Curated Bank | Valid Curated Niches (V5) |")
         lines.append("| :--- | :--- | :---: | :---: | :---: | :---: |")
         for arm, desc in (
             ("naive_all_sae_lse", "Thm. 1(1)-(4): Unbounded structural/syntax hub LSE hijack"),
@@ -2912,8 +2915,8 @@ def render_phase3_markdown_report(
                 )
         lines.append("")
 
-    # Section 2: Exact Paired 5-Seed Statistics
-    lines.append("## 2. Exact 5-Seed Paired Statistics (`Full` vs. Every Control; `2^5 = 32` Sign-Flip & Paired t 95% CI)")
+    # Section 2: Exact Paired Statistics Over the Seeds
+    lines.append(f"## 2. Exact {n_s}-Seed Paired Statistics (`Full` vs. Every Control; `2^{n_s} = {2**n_s}` Sign-Flip & Paired t 95% CI)")
     lines.append("")
     lines.append("| Control Regime | Metric | Full Mean | Control Mean | Raw Ratio | Paired Diff (Full - Ctrl) | 95% Paired t CI | Wins (k/n) | Sign-Flip p (2-sided / 1-sided) |")
     lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
@@ -3384,7 +3387,7 @@ def main() -> None:
         if reg != "full_curated_sae_eot" and reg in runs_by_regime and blind_seed in runs_by_regime[reg]
     }
 
-    # Aggregate 5-seed Naive SAE Theorem-1 trap telemetry across checkpoints
+    # Aggregate the seeds of the Naive SAE Theorem-1 trap telemetry across checkpoints
     naive_sae_trap_summary: dict[str, Any] = {}
     for arm in ("naive_all_sae_lse", "naive_zscore_sae"):
         if arm in runs_by_regime:

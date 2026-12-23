@@ -263,7 +263,8 @@ def test_rerun_configs_use_the_corrected_protocol_and_a_new_folder(name: str, cf
     args = _parse(name, monkeypatch, ROOT / "configs" / cfg)
     assert Path(args.output_dir).parent == mod.OUT_DIR.parent and Path(args.output_dir) != mod.OUT_DIR
     assert (ROOT.parent / args.b2_keep_arms_from) == mod.OUT_DIR / "runs"
-    assert args.b1_dormancy_cells == [args.headline_dormancy_cell] and set(args.b2_arms) == {"random_sparse_mask", "continual_lora_qv", "continual_olora_qv"}
+    assert args.b1_dormancy_cells == [args.headline_dormancy_cell]
+    assert set(args.b2_arms) - {"static_caa"} == {"random_sparse_mask", "continual_lora_qv", "continual_olora_qv"}
     assert (args.b1_eval_dtype, args.b1_curve_every, args.random_sparse_match, args.t0_lora_selection) == ("float32", 1, "trainable", "val")
     registered = _parse(name, monkeypatch, ROOT / "configs" / cfg.replace("_suite_b_v6", "_full").replace("_suite_b_v5", "_full"))
     same = [k for k in vars(args) if k.startswith(("lr_", "b1_lr", "b2_steps", "b2_t0", "t0_lora_steps", "lambda", "tau", "seeds", "batch", "off_batch", "gen_", "lora_"))]
@@ -363,7 +364,7 @@ def test_gemma3_suite_b1_routes_reported_metrics_through_the_eval_model(separate
             "train_ce_drop": 0.0, "probe_ce_drop": 0.1, "dormancy_margin": {"n_c1_violations": 0}, "coldstart_channels": [], "ste_channels": [],
             "skipped_steps": 0, "skipped_reasons": {},
         }
-        return {**out, "curve_steps": [0, 1], "ce_drop_curve": [0.0, 0.1], "forget_kl_curve": [0.0, curve_fn()]} if curve_fn is not None else out
+        return {**out, "curve_steps": [0, 1], "ce_drop_curve": [0.0, 0.1], "forget_kl_curve": [0.0, curve_fn()[0]]} if curve_fn is not None else out
 
     torch.save({"rho_cal": 0.02, "rho_cap": 0.03, "ufr_efe_graft": {k: {} for k in ("genome", "layerized_state_dict", "diff_dag_state_dict")}, "dense_mlp_1216": {"state_dict": {}}}, tmp_path / "seed_42.pt")
     monkeypatch.setattr(g3, "SUITE_A_CKPT_DIR", tmp_path)
@@ -398,7 +399,7 @@ def test_gemma2_suite_b1_passes_a_curve_function_only_to_the_matched_runs(monkey
 
     def pair(runner: Any, pack: dict[str, Any], mod: Any, guard: Any, **kw: Any) -> dict[str, Any]:
         none = {k: None for k in ("sae_span_orth_leak", "sae_span_orth_leak_bf16_realized", "sae_span_orth_leak_fp32_design")}
-        return {"logits": torch.zeros(4, 2, VOCAB), "mean_logprob_lift": 0.0, "top1_acc": 0.0, "top5_acc": 0.0, "forgetting_kl": 0.25, "forgetting_kl_max": 0.0, "per_sample_forgetting_kl": torch.zeros(4), "orth_leak_status": "n/a", **none}
+        return {"logits": torch.zeros(4, 2, VOCAB), "mean_logprob_lift": 0.0, "graft_nll": 1.0, "top1_acc": 0.0, "top5_acc": 0.0, "forgetting_kl": 0.25, "forgetting_kl_max": 0.0, "per_sample_forgetting_kl": torch.zeros(4), "orth_leak_status": "n/a", **none}
 
     def train(mod: Any, runner: Any, tr: Any, off: Any, *, curve_fn: Any, optimizer_kind: str, **kw: Any) -> dict[str, Any]:
         seen.append((len(kw["primary_skills"]), curve_fn is not None))
@@ -406,7 +407,7 @@ def test_gemma2_suite_b1_passes_a_curve_function_only_to_the_matched_runs(monkey
             "init_ce": 0.0, "final_ce": 0.0, "ce_drop": 0.0, "coldstart_ste_used": False, "coldstart_channels": [], "skipped_steps": 0, "skipped_reasons": {},
             "step1_awakening": {}, "step2_awakening": {}, "wall_time_s": 0.0, "dormancy_margin": {"n_c1_violations": 0}, "ste_channels": [], "probe_ce_drop": 0.1,
         }
-        return {**out, "curve_steps": [0, 1], "ce_drop_curve": [0.0, 0.1], "forget_kl_curve": [0.0, curve_fn()]} if curve_fn is not None else out
+        return {**out, "curve_steps": [0, 1], "ce_drop_curve": [0.0, 0.1], "forget_kl_curve": [0.0, curve_fn()[0]]} if curve_fn is not None else out
 
     monkeypatch.setattr(g2, "eval_pair_pack_guarded", pair)
     monkeypatch.setattr(g2, "eval_off_wikitext_guarded", lambda *a, **k: {"wikitext_kl": 0.0, "wikitext_ppl_ratio": 1.0, "wikitext_exact_zero_frac": 0.0})
@@ -453,7 +454,12 @@ def _stub_main(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tu
     mod = _load_script(name)
     g2 = name.endswith("gemma2")
     b1_name, b2_name = ("run_suite_b1_for_seed", "run_suite_b2_for_seed") if g2 else ("run_suite_b1_seed", "run_suite_b2_seed")
-    calls: dict[str, list[dict[str, Any]]] = {"b1": [], "b2": [], "models": []}
+    calls: dict[str, list[dict[str, Any]]] = {"b1": [], "b2": [], "models": [], "audit": []}
+
+    def audit(generations: dict[int, Any], *_: Any, **k: Any) -> None:
+        calls["audit"].append({"generations": generations, **k})
+        raise _Stop
+
     bank = SimpleNamespace(decoder_atoms=torch.eye(2), num_atoms=2, rho_cal=0.02, mutual_coherence=0.1)
     art = tmp_path / "phase0.pt"
     torch.save({"atom_bank": {}, "whitening_hook_state_dict": {}, "apply_b_dec_to_input": True, "hook_layer": 1, "hook_site": "resid_post", "deeper_layer": 2}, art)
@@ -512,7 +518,7 @@ def _stub_main(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tu
         monkeypatch.setattr(mod, "t0_distill_coords", lambda *a: (None, {}))
         for f in ("_build_pair_pack", "_build_off_pack", "_build_integrity_pack"):
             monkeypatch.setattr(mod, f, pack)
-        monkeypatch.setattr(mod, "run_b2_t6_cross_family_audit", lambda *a, **k: (_ for _ in ()).throw(_Stop()))
+        monkeypatch.setattr(mod, "run_b2_t6_cross_family_audit", audit)
     else:
         monkeypatch.setattr(mod, "SUITE_A_CKPT_DIR", tmp_path)
         monkeypatch.setattr(mod, "_git_commit_full", lambda: "c")
@@ -522,7 +528,7 @@ def _stub_main(name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tu
         monkeypatch.setattr(mod, "_pad_split_to_seq_len", lambda runner, split, n: split)
         monkeypatch.setattr(mod, "_fuse_prefix_batches", lambda a, b, runner: _ToyCache(3, 6))
         monkeypatch.setattr(mod, "evaluate_integrity_probe_base", lambda *a: {"overall_acc": 1.0})
-        monkeypatch.setattr(mod, "run_cross_family_generation_audit", lambda *a, **k: (_ for _ in ()).throw(_Stop()))
+        monkeypatch.setattr(mod, "run_cross_family_generation_audit", audit)
     return mod, calls
 
 
@@ -561,12 +567,21 @@ def test_main_sweeps_with_the_main_runs_protocol_and_keeps_stored_arms(name: str
     n_main = json.loads(before)["suite_b2"]["arms"]["loreft_r4"]["summary"]["call"]
     part = tmp_path / "part.yaml"
     part.write_text(
-        "experiment: {seeds: [42], suite_b_output_dir: part}\nsuite_b2: {arms: [continual_lora_qv], keep_arms_from: full/runs}\n", encoding="utf-8"
+        "experiment: {seeds: [42], suite_b_output_dir: part}\n"
+        "suite_b2: {arms: [continual_lora_qv], keep_arms_from: full/runs, external_ppl_bos: true, val_fp32_head: true}\n",
+        encoding="utf-8",
     )
     _main(mod, monkeypatch, "--config", str(part))
     new = json.loads((tmp_path / "part" / "runs" / "seed_42.json").read_text(encoding="utf-8"))
     arms = {a: r["summary"]["call"] for a, r in new["suite_b2"]["arms"].items()}
     assert set(arms) == set(mod.B2_ALL_ARMS) and {a for a, c in arms.items() if c != n_main} == {"continual_lora_qv"}
+    # how validation data and generations are scored reaches the run, for the kept arms too
+    if name.endswith("gemma2"):
+        assert [c["ppl_bos"] for c in calls["audit"]] == [False, True] and set(calls["audit"][1]["generations"][42]) == {"base", *mod.B2_ALL_ARMS}
+        assert not any(c["static_applied_vector"] for c in calls["b2"])
+    else:
+        assert not main["val_fp32_head"] and calls["b2"][-1]["val_fp32_head"] and new["fingerprint"]["hyperparams"]["val_fp32_head"] is True
+        assert "val_fp32_head" not in json.loads(before)["fingerprint"]["hyperparams"]
     gens = new["generations"] if name.endswith("gemma2") else new["suite_b2"]["generation_samples"]["samples"]
     assert gens["loreft_r4"]["n"] == n_main and gens["continual_lora_qv"]["n"] != n_main
     assert new["suite_b2"]["kept_arms"]["source"] == "full/runs" and stored.read_bytes() == before and not (tmp_path / "registered").exists()

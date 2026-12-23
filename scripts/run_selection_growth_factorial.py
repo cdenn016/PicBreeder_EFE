@@ -21,6 +21,13 @@ dense forgetting probe; no SGD twins).
 is ``rgb``, the default; the design names the HSV configuration, which ``configs/reruns/selection_growth_factorial_hsv.yaml``
 runs into a folder of its own. A finished ``summary.json`` is never replaced.
 
+``--drift-crossover`` acts on ``G-DRIFT`` only. There all scores are equal, and under ``both``, the default and the rule
+of the stored run, a child of two parents gets the genes that only one of them has from both, which the other growth
+cells do only for the rare parents with equal scores. Under ``one_parent`` one of the two, drawn at random, supplies
+them, as the parent with the higher score does in the other growth cells. In ``F-DRIFT`` all genomes share one topology,
+so no gene belongs to only one parent. That cell keeps the stored rule, and with it the same networks for a seed,
+because the two rules assign the draw between the parents differently.
+
 ``--pilot`` runs one seed, computes no comparison, and writes ``pilot.json`` with per-cell wall times,
 the fixed-topology invariance check, render non-constancy and the size match.
 """
@@ -34,7 +41,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -92,6 +99,8 @@ def cell_config(cell: str, base: ExperimentConfig, args: argparse.Namespace, see
     cfg.selection = copy.deepcopy(base.selection)
     if mode is not None:
         cfg.selection.mode = mode
+    if cell == "G-DRIFT":
+        cfg.neat.tie_inherits_both = args.drift_crossover == "both"
     cfg.selection.num_parents = int(args.num_parents)
     cfg.evolution.seed = int(seed)
     cfg.evolution.generations = int(args.generations)
@@ -153,6 +162,21 @@ def select_genomes(
     return picked[cell], report
 
 
+def other_connection_counts(cells: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The R-MATCHED graphs of one seed whose connection count is not that of the genome they are matched to.
+
+    ``cells`` holds the records of a seed by cell. A graph gets more connections than its genome if the genome has
+    fewer than the path construction of ``random_sparse_dag`` may need.
+    """
+    matched = cells.get("R-MATCHED", {"matched_to": [], "audits": []})
+    out = []
+    for src, audit in zip(matched["matched_to"], matched["audits"]):
+        genome = next(a for a in cells[src["cell"]]["audits"] if int(a["genome_id"]) == int(src["genome_id"]))
+        if int(genome["num_enabled_conns"]) != int(audit["num_enabled_conns"]):
+            out.append({**src, "genome_connections": int(genome["num_enabled_conns"]), "graph_connections": int(audit["num_enabled_conns"])})
+    return out
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--seeds", type=int, nargs="+", default=[42])
@@ -170,6 +194,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--forget-steps", type=int, default=150)
     p.add_argument("--forget-lr", type=float, default=3e-3, help="Learning rate of the masked fine-tuning (stored run: 3e-3).")
     p.add_argument("--color-mode", choices=("rgb", "hsv"), default="rgb", help="CPPN color mode of every cell (stored run: rgb).")
+    p.add_argument("--drift-crossover", choices=("both", "one_parent"), default="both",
+                   help="Who supplies the genes that only one parent has in G-DRIFT (stored run: both).")
     p.add_argument("--num-threads", type=int, default=4)
     p.add_argument("--output-dir", type=str, default="outputs/paper1/selection_growth_factorial")
     p.add_argument("--pilot", action="store_true", help="One seed, no comparisons; writes pilot.json.")
@@ -276,6 +302,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             entry["audit_wall_s"] = float(time.perf_counter() - t1)
             entry["audits"] = audits
             rec_seed[cell] = entry
+            if cell == "R-MATCHED":
+                entry["other_connection_count"] = other_connection_counts(rec_seed)
+                print(f"[factorial] {len(entry['other_connection_count'])} of {len(audits)} matched random graphs have another "
+                      "connection count than their genome", flush=True)
             print(f"[factorial] {cell} seed={seed}: evolve {entry['evolution_wall_s']:.0f}s audit {entry['audit_wall_s']:.0f}s", flush=True)
         records[str(seed)] = rec_seed
 
@@ -288,6 +318,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         "records": records,
         "wall_time_s": float(time.perf_counter() - t_all),
     }
+    if "R-MATCHED" in args.cells:
+        payload["matched_graphs"] = {
+            "graphs": sum(len(r["R-MATCHED"]["audits"]) for r in records.values()),
+            "with_other_connection_count": sum(len(r["R-MATCHED"]["other_connection_count"]) for r in records.values()),
+        }
     if args.pilot:
         checks: dict[str, Any] = {}
         for seed, rs in records.items():

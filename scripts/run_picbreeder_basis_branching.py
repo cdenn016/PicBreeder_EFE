@@ -207,14 +207,13 @@ def _analyze_genome_optics_with_raw(
         chromatic_raw_h_span = 0.0
         hue_sectors_covered = 0
 
-    # Spatial gradient of unwrapped raw hue weighted by visibly chromatic pixels
+    # Mean step of the unwrapped raw hue over the neighboring pixel pairs that are both visibly chromatic (0 without any)
     dh_x = (raw_h[:, 1:] - raw_h[:, :-1]).abs()
     dh_y = (raw_h[1:, :] - raw_h[:-1, :]).abs()
     mx = chromatic_mask[:, 1:] & chromatic_mask[:, :-1]
     my = chromatic_mask[1:, :] & chromatic_mask[:-1, :]
-    chromatic_hue_tv = float(
-        0.5 * (dh_x * mx.float()).mean().item() + 0.5 * (dh_y * my.float()).mean().item()
-    )
+    num_pairs = int(mx.sum().item()) + int(my.sum().item())
+    chromatic_hue_tv = float((dh_x[mx].sum() + dh_y[my].sum()).item()) / max(1, num_pairs)
 
     has_hue_wrap = bool(chromatic_raw_h_span >= 1.0)
     rainbow_corona = bool(chromatic_raw_h_span >= 0.85 and hue_sectors_covered >= 4)
