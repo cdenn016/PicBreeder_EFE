@@ -14,7 +14,8 @@ during training), and the SAE geometry. The decisions implemented here are recor
   verdict that depends on the headline refuse;
 * decision 11: one evaluation-guard threshold set (the former Gemma-2 set) and trigger counts;
 * decision 12a: P3-H4 from per-seed forgetting-KL ratios counted against the registered 4/5 bars, with a
-  paired test on log ratios;
+  paired test on log ratios; the ratios to Sparse-DAG are read at a matched target CE drop from the curves
+  that Suite B1 logs during training, and without a match there is no verdict;
 * decision 12b: P3-H5 on the Adam Sparse-DAG arm only, with the registered thresholds;
 * the stage 2 baseline tuning procedure for the Suite B2 trained baselines (three-point learning-rate grid
   selected on each task's ``val`` split with ``ValidationEarlyStopper``).
@@ -27,10 +28,12 @@ it are counted (condition C1 violations), never dropped.
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from dataclasses import dataclass, field
 import argparse
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
@@ -48,7 +51,7 @@ from llm_efe_picbreeder.grafting.sae_span_graft import (
 )
 from llm_efe_picbreeder.grafting.stage2_controls import ValidationEarlyStopper, interpolate_at_lift
 
-PROTOCOL_VERSION = "p3_suite_b_protocol/2026-12-09-v1"
+PROTOCOL_VERSION = "p3_suite_b_protocol/2026-12-23-v2"  # v2: matched-CE-drop scoring, LoRA T0 start selected on val, live-parameter-matched random sparse control
 
 # ---------------------------------------------------------------------------
 # 1. Protocol constants (decision 9 and shared category ii choices)
@@ -74,6 +77,22 @@ B2_LR_GRID_ARMS: tuple[str, ...] = (
     "dense_mlp_1216",
     "dense_mlp_9220",
 )
+
+# Each of these settings names the registered variant, so the stored runs stay reproducible from a config.
+# Dtype of the model that computes the reported Suite B1 metrics; training stays on the BF16 runner. BF16 evaluation
+# adds a rounding floor of the size of the B1 forgetting KLs, so "float32" is the pure path ("bfloat16": registered).
+B1_EVAL_DTYPES: dict[str, torch.dtype] = {"float32": torch.float32, "bfloat16": torch.bfloat16}
+B1_EVAL_DTYPE_DEFAULT = "float32"
+# Forgetting KL and target CE drop are logged every N updates of the B1 runs P3-H4 compares (0: registered, no curves).
+B1_CURVE_EVERY_DEFAULT = 1
+# Random sparse control: "trainable" has the evolved graph's trainable and live parameters, "edges" is the registered arm.
+RANDOM_SPARSE_MATCHES: tuple[str, ...] = ("trainable", "edges")
+RANDOM_SPARSE_MATCH_DEFAULT = "trainable"
+# T0 warm start of LoRA and O-LoRA: step (and learning rate) selected on Suite A's val split, or the registered fixed
+# budget, which overfits to a held-out lift near -1 nat.
+T0_SELECT_VAL = "val"
+T0_SELECT_FIXED = "fixed_budget"
+T0_LORA_SELECTIONS: tuple[str, ...] = (T0_SELECT_VAL, T0_SELECT_FIXED)
 
 # ---------------------------------------------------------------------------
 # 2. Dormancy cells (decision 10)
@@ -155,9 +174,10 @@ def read_protocol_config(cfg: Mapping[str, Any] | None) -> dict[str, Any]:
     """Read the Suite B protocol keys from a P3 YAML dict, falling back to the decision defaults.
 
     Keys read (all optional): ``suite_b1.steps``, ``suite_b1.dormancy_cells``,
-    ``suite_b1.headline_dormancy_cell``, ``suite_b2.steps_per_task``, ``suite_b2.lr_grid``,
-    ``suite_b2.lr_grid_mults``, ``suite_b2.lr_grid_arms``, ``graft.tau_margin``,
-    ``graft.leaky_ste_eps_coldstart``.
+    ``suite_b1.headline_dormancy_cell``, ``suite_b1.eval_dtype``, ``suite_b1.curve_every``,
+    ``suite_b1.random_sparse_match``, ``suite_b2.steps_per_task``, ``suite_b2.lr_grid``,
+    ``suite_b2.lr_grid_mults``, ``suite_b2.lr_grid_arms``, ``suite_b2.t0_lora_selection``, ``suite_b2.arms``,
+    ``suite_b2.keep_arms_from``, ``graft.tau_margin``, ``graft.leaky_ste_eps_coldstart``.
     """
     cfg = cfg or {}
     sb1 = cfg.get("suite_b1", {}) or {}
@@ -175,6 +195,12 @@ def read_protocol_config(cfg: Mapping[str, Any] | None) -> dict[str, Any]:
         "b2_lr_grid": bool(sb2.get("lr_grid", True)),
         "b2_lr_grid_mults": [float(m) for m in sb2.get("lr_grid_mults", LR_GRID_MULTS)],
         "b2_lr_grid_arms": [str(a) for a in sb2.get("lr_grid_arms", B2_LR_GRID_ARMS)],
+        "b1_eval_dtype": str(sb1.get("eval_dtype", B1_EVAL_DTYPE_DEFAULT)),
+        "b1_curve_every": int(sb1.get("curve_every", B1_CURVE_EVERY_DEFAULT)),
+        "random_sparse_match": str(sb1.get("random_sparse_match", RANDOM_SPARSE_MATCH_DEFAULT)),
+        "t0_lora_selection": str(sb2.get("t0_lora_selection", T0_SELECT_VAL)),
+        "b2_arms": [str(a) for a in sb2["arms"]] if sb2.get("arms") else None,
+        "b2_keep_arms_from": str(sb2["keep_arms_from"]) if sb2.get("keep_arms_from") else None,
         "tau_margin": float(gr.get("tau_margin", TAU_MARGIN_DEFAULT)),
         "leaky_ste_eps": float(gr.get("leaky_ste_eps_coldstart", LEAKY_STE_EPS_DEFAULT)),
     }
@@ -531,6 +557,8 @@ def train_sae_span_graft(
     lr_for_awaken: float | None = None,
     stopper: ValidationEarlyStopper | None = None,
     n_probe: int = CE_PROBE_SIZE,
+    curve_fn: Callable[[], float] | None = None,
+    curve_every: int = B1_CURVE_EVERY_DEFAULT,
 ) -> dict[str, Any]:
     r"""Live frozen-tail training of an SAE-span graft: $\mathcal{L} = \mathrm{CE} + \lambda_{\mathrm{dorm}}\mathcal{L}_{\mathrm{dorm}}$.
 
@@ -540,6 +568,10 @@ def train_sae_span_graft(
     except on steps 0 and 1 while awakening is measured; the CE drop is measured on a fixed probe of the
     first ``n_probe`` training items before and after training. Leaky STE is backward-only and is off at
     evaluation (``graft.cap.leaky_ste_eps`` is left at 0).
+
+    ``curve_fn`` returns the untouched-skill forgetting KL of the current parameters against T0. When given, that KL
+    and the CE drop on the probe are logged every ``curve_every`` updates and after the last one (``curve_steps``,
+    ``forget_kl_curve``, ``ce_drop_curve``; update 0 is zero in both). Logging leaves the training run unchanged.
     """
     t0 = time.perf_counter()
     tv = pack_view(train_pack)
@@ -569,6 +601,15 @@ def train_sae_span_graft(
     ce_curve: list[float] = []
     last_dorm = init_dorm
     n_updates = 0
+    curve: dict[str, list[Any]] = (
+        {"curve_steps": [0], "ce_drop_curve": [0.0], "forget_kl_curve": [0.0]} if curve_fn is not None else {}
+    )
+
+    def _log_curve_point(step: int) -> None:
+        curve["curve_steps"].append(int(step))
+        curve["ce_drop_curve"].append(float(init_ce - _probe_ce(graft, runner, tv, probe_idx)))
+        curve["forget_kl_curve"].append(float(curve_fn()))
+
     if stopper is not None:
         stopper.start()
 
@@ -601,8 +642,12 @@ def train_sae_span_graft(
             step_aw[f"step{st + 1}"] = _awakening_record(graft, w0, int(track_awakening_channel), lr_for_awaken, applied)
         if applied:
             n_updates += 1
+            if curve and n_updates % max(1, int(curve_every)) == 0:
+                _log_curve_point(n_updates)
             if stopper is not None and stopper.after_update(n_updates):
                 break
+    if curve and curve["curve_steps"][-1] != n_updates:
+        _log_curve_point(n_updates)
 
     val_info = stopper.finish(n_updates) if stopper is not None else None
     graft.cap.leaky_ste_eps = 0.0
@@ -628,6 +673,7 @@ def train_sae_span_graft(
         "step1_awakening": step_aw.get("step1", {}),
         "step2_awakening": step_aw.get("step2", {}),
         "awakening": step_aw,
+        **curve,
         **skips.as_dict(),
         "wall_time_s": float(time.perf_counter() - t0),
     }
@@ -775,6 +821,21 @@ def lr_grid(base_lr: float, mults: Sequence[float] = LR_GRID_MULTS) -> list[floa
     return [float(base_lr) * float(m) for m in mults]
 
 
+# Learning rates that a ``lr_mult`` sweep point scales (the two scripts name the LoReFT rate differently).
+SWEPT_LR_KEYS: tuple[str, ...] = ("lr_adam", "lr_sgd", "lr_loreft", "lr_loreft_r1", "lr_loreft_r4", "lr_lora")
+
+
+def val_selection_score(record: Mapping[str, Any]) -> float:
+    """Best ``val`` score of a ``ValidationEarlyStopper`` record; only a missing score ranks last (0.0 is a score)."""
+    best = record.get("best_val_score")
+    return -math.inf if best is None else float(best)
+
+
+def lr_grid_record(enabled: bool, mults: Sequence[float], arms: Sequence[str]) -> dict[str, Any]:
+    """The grid settings stored with a Suite B2 run."""
+    return {"enabled": bool(enabled), "mults": [float(m) for m in mults], "arms": list(arms)}
+
+
 def run_lr_grid(
     params: Iterable[nn.Parameter],
     base_lr: float,
@@ -819,6 +880,24 @@ def run_lr_grid(
         "selection_split": "val",
     }
     return info_out
+
+
+def sweep_point_kwargs(main_kwargs: Mapping[str, Any], knob: str, value: float) -> dict[str, Any]:
+    """Arguments of one Suite B2 sweep point: those of the main run with only the swept knob multiplied by ``value``.
+
+    Every other choice (learning-rate grid, validation selection, LoRA T0 start) stays that of the main run, which is
+    the 1.0 point of the sweep. ``lr_lora_t0`` is no swept rate: the T0 start belongs to the stream, not to the knob.
+    """
+    out = {**main_kwargs, "do_generate": False}
+    if knob == "rho_mult":
+        out["rho_mult"] = float(value)
+    elif knob == "steps_mult":
+        out["steps_per_task"] = max(1, int(round(int(main_kwargs["steps_per_task"]) * float(value))))
+    elif knob == "lr_mult":
+        out.update({k: float(v) * float(value) for k, v in main_kwargs.items() if k in SWEPT_LR_KEYS})
+    else:
+        raise ValueError(f"unknown sweep knob {knob!r}")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -876,6 +955,55 @@ def canonical_b2_arm_summary(
     }
 
 
+def _fingerprint_settings(fp: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Settings stored in a run fingerprint, for the layouts of both scripts."""
+    comps = dict((fp or {}).get("components") or {})
+    return {**comps, **dict((fp or {}).get("hyperparams") or comps.get("hyperparams") or {})}
+
+
+def load_kept_b2_run(
+    path: Path,
+    *,
+    current_fingerprint: Mapping[str, Any],
+    same_keys: Sequence[str],
+    dormancy_cell: str,
+    lr_grid_record: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Read the stored seed file whose Suite B2 arms a partial rerun keeps, and check that its settings are the same.
+
+    The arms of one table must share their T0 start and protocol, so a difference in ``same_keys`` (Suite A checkpoint,
+    step counts, learning rates, ...), in the dormancy cell or in the learning-rate grid raises ``ValueError``.
+    """
+    payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    old = _fingerprint_settings(payload.get("run_fingerprint") or payload.get("fingerprint"))
+    now = _fingerprint_settings(current_fingerprint)
+    differ = [k for k in same_keys if old.get(k) != now.get(k)]
+    stored_b2 = payload["suite_b2"]
+    differ += [k for k, v in (("b2_dormancy_cell", dormancy_cell), ("lr_grid", dict(lr_grid_record))) if stored_b2.get(k) != v]
+    if differ:
+        raise ValueError(f"the Suite B2 arms stored in {Path(path).name} ran with other settings than this run: {differ}")
+    return payload
+
+
+def keep_stored_b2_arms(
+    new_arms: Mapping[str, Any], stored_payload: Mapping[str, Any], *, order: Sequence[str], source: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Complete a Suite B2 rerun of some arms with the stored arms of the same seed (``load_kept_b2_run``).
+
+    Returns the arms in ``order`` and a record of what was rerun, what was kept and from which run.
+    """
+    fp = stored_payload.get("run_fingerprint") or stored_payload.get("fingerprint") or {}
+    stored = stored_payload["suite_b2"]["arms"]
+    arms = {a: (new_arms[a] if a in new_arms else stored[a]) for a in order if a in new_arms or a in stored}
+    return arms, {
+        "rerun": [a for a in arms if a in new_arms],
+        "kept": [a for a in arms if a not in new_arms],
+        "source": str(source),
+        "source_script_version": _fingerprint_settings(fp).get("script_version"),
+        "source_fingerprint_sha256": fp.get("sha256"),
+    }
+
+
 def check_suite_a_ckpt_version(ck: Mapping[str, Any], seed: int, *, allow_legacy: bool, suite_a_script: str) -> dict[str, Any]:
     """Refuse a Suite A checkpoint without ``suite_a_ckpt_version >= 2`` unless ``allow_legacy`` (row B19)."""
     ver = int(ck.get("suite_a_ckpt_version", 0) or 0)
@@ -912,6 +1040,21 @@ H4_THRESHOLDS: dict[str, float] = {
 _EPS_KL = 1.0e-12
 
 H4_ARCHS: tuple[str, ...] = ("sparse_dag_ufr", "dense_ufr_x", "random_sparse_mask", "dense_mlp_1216")
+# The registered P3-H4 row compares these with Sparse-DAG "at matched target CE drop", all in the compatible Adam runs.
+H4_MATCHED_ARCHS: tuple[str, ...] = ("dense_ufr_x", "dense_mlp_1216", "random_sparse_mask")
+H4_MATCHED_KILLS: tuple[str, ...] = ("sparse_fails_2x_vs_dense_ufr_adam", "sparse_fails_to_beat_random_sparse_mask")
+
+
+def h4_needs_curve(regime: str, optimizer: str) -> bool:
+    """Whether P3-H4 reads the per-step curves of this Suite B1 run (every architecture, compatible edit, Adam)."""
+    return regime == "compatible" and optimizer == "adam"
+
+
+def refuse_to_replace(paths: Iterable[Path], overwrite: bool) -> None:
+    """Stop before stored seed files are computed again and written over, unless the caller asked for that."""
+    held = sorted({str(p) for p in paths if p.exists()})
+    if held and not overwrite:
+        raise SystemExit("stored seed files would be replaced:\n  " + "\n  ".join(held) + "\nchoose another output folder, or pass --overwrite-stored")
 
 
 def seeds_needed(n: int, fraction: float) -> int:
@@ -923,15 +1066,17 @@ def h4_seed_inputs(cells: Mapping[str, Mapping[str, Any]], *, port_max_diff: flo
     """Per-seed H4 inputs from one dormancy cell's records keyed ``regime__optimizer__arch``.
 
     Each record must carry ``untouched_forgetting_kl`` and ``probe_ce_drop``; the Adam and SGD
-    ``dense_ufr_x`` records must carry ``step1_awakening`` with ``row_j_off_awaken_frac``. Optional
-    ``forget_kl_curve`` and ``ce_drop_curve`` lists enable matching at equal CE drop.
+    ``dense_ufr_x`` records must carry ``step1_awakening`` with ``row_j_off_awaken_frac``. The compatible Adam
+    records need ``forget_kl_curve`` and ``ce_drop_curve`` for a verdict (runs before protocol v2 have none).
     """
     out: dict[str, Any] = {"port_max_diff": float(port_max_diff), "fkl": {}, "ce_drop": {}, "curves": {}}
     for k, rec in cells.items():
         out["fkl"][k] = float(rec["untouched_forgetting_kl"])
         out["ce_drop"][k] = float(rec.get("probe_ce_drop", rec.get("ce_drop", math.nan)))
         if rec.get("forget_kl_curve") is not None and rec.get("ce_drop_curve") is not None:
-            out["curves"][k] = {"forget_kl": list(rec["forget_kl_curve"]), "ce_drop": list(rec["ce_drop_curve"])}
+            out["curves"][k] = {
+                name: [math.nan if v is None else float(v) for v in rec[f"{name}_curve"]] for name in ("forget_kl", "ce_drop")
+            }
     for opt in ("adam", "sgd"):
         aw = (cells.get(b1_cell_key("compatible", opt, "dense_ufr_x"), {}) or {}).get("step1_awakening", {}) or {}
         out[f"step1_row_j_awaken_{opt}"] = float(aw.get("row_j_off_awaken_frac", math.nan))
@@ -954,22 +1099,52 @@ def _log_paired(num: Sequence[float], den: Sequence[float]) -> dict[str, Any]:
     return res
 
 
+def _ce_drop_points(seed_inputs: Mapping[str, Any], key: str) -> list[dict[str, float]]:
+    r"""Target CE drop and $\sqrt{\mathrm{KL}}$ of one run at its logged steps and at its end.
+
+    Interpolation is linear in $\sqrt{\mathrm{KL}}$: for a small edit $\delta$ the KL grows like $\delta^2$ and the CE
+    drop like $\delta$, so a chord in the KL itself would overstate it.
+    """
+    cv = seed_inputs["curves"][key]
+    pairs = [*zip(cv["ce_drop"], cv["forget_kl"]), (float(seed_inputs["ce_drop"][key]), float(seed_inputs["fkl"][key]))]
+    return [{"lift": c, "root_kl": math.sqrt(f)} for c, f in pairs if math.isfinite(c) and f >= 0.0]
+
+
 def _matched_ce(per_seed: Sequence[Mapping[str, Any]], key_cmp: str, key_sp: str) -> dict[str, Any]:
-    """Comparator forgetting KL read at Sparse-DAG's final CE drop from logged per-step curves (if any)."""
-    vals: list[float | None] = []
+    """Comparator over Sparse-DAG forgetting KL per seed, both at the largest target CE drop that both runs reached.
+
+    Both runs are read by one rule, the lowest KL at which a run reaches the drop, so that two equal runs give one
+    whichever of them sets the drop. A seed on which either run ends without a positive drop has no matched ratio
+    (``None``): an edit that did not move its target forgets little by construction.
+    """
+    if any(key not in s.get("curves", {}) for s in per_seed for key in (key_cmp, key_sp)):
+        return {"possible": False, "reason": "per-step forgetting-KL and CE-drop curves were not logged; CE drops are reported beside the ratios"}
+    ratios: list[float | None] = []
+    drops: list[float | None] = []
     for s in per_seed:
-        cv = s.get("curves", {})
-        if key_cmp not in cv or key_sp not in cv:
-            return {"possible": False, "reason": "per-step forgetting-KL and CE-drop curves were not logged; CE drops are reported beside the ratios"}
-        pts = [{"lift": c, "forget_kl": f} for c, f in zip(cv[key_cmp]["ce_drop"], cv[key_cmp]["forget_kl"])]
-        target = float(s["ce_drop"][key_sp])
-        v = interpolate_at_lift(pts, target, metric="forget_kl")
-        vals.append(None if not math.isfinite(v) else _ratio(v, s["fkl"][key_sp]))
-    return {"possible": True, "ratio_at_matched_ce_drop_per_seed": vals}
+        runs = [_ce_drop_points(s, key) for key in (key_cmp, key_sp)]
+        moved = all(float(s["ce_drop"][key]) > 0.0 for key in (key_cmp, key_sp))
+        d = min(max(p["lift"] for p in run) for run in runs) if moved else math.nan
+        r = _ratio(*(interpolate_at_lift(run, d, metric="root_kl") ** 2 for run in runs)) if moved else math.nan
+        ratios.append(r if math.isfinite(r) else None)
+        drops.append(d if math.isfinite(r) else None)
+    return {"possible": True, "ratio_at_matched_ce_drop_per_seed": ratios, "matched_ce_drop_per_seed": drops}
+
+
+def _meets_bar(passes: int, unmatched: int, need: int) -> bool | None:
+    """Whether at least ``need`` seeds pass; ``None`` when the seeds without a matched ratio could decide it."""
+    if passes >= need:
+        return True
+    return False if passes + unmatched < need else None
 
 
 def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Registered P3-H4 checks and kill rules on one dormancy cell; no verdict string (see ``score_p3_h4``)."""
+    """Registered P3-H4 checks and kill rules on one dormancy cell; no verdict string (see ``score_p3_h4``).
+
+    The comparisons of Sparse-DAG with ``H4_MATCHED_ARCHS`` use forgetting at a matched target CE drop
+    (``matched_counts``); such a check or kill is ``None`` when seeds without a matched ratio could decide it.
+    ``counts`` and the ratios under ``per_seed`` compare the ends of training and are descriptive for these arms.
+    """
     n = len(per_seed)
     if n == 0:
         raise ValueError("no seeds")
@@ -1006,18 +1181,34 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "adam_over_sgd_ge_1_5": cnt([r >= th["kill_adam_over_sgd"] for r in r_adam_sgd]),
         "incompat_over_compat_ge_floor": cnt([r >= th["kill_incompat_floor"] for r in r_incompat]),
     }
-    checks = {
+
+    matched = {a: _matched_ce(per_seed, k("compatible", "adam", a), sp) for a in H4_MATCHED_ARCHS}
+    m_ratio = {a: (m["ratio_at_matched_ce_drop_per_seed"] if m["possible"] else [None] * n) for a, m in matched.items()}
+    unmatched = {a: cnt([r is None for r in rs_a]) for a, rs_a in m_ratio.items()}
+
+    def m_cnt(arch: str, ok: Callable[[float], bool]) -> int:
+        return cnt([r is not None and ok(r) for r in m_ratio[arch]])
+
+    matched_counts = {
+        "ratio_vs_dense_ufr_ge_5": m_cnt("dense_ufr_x", lambda r: r >= th["go_ratio_vs_dense"]),
+        "ratio_vs_dense_mlp_ge_5": m_cnt("dense_mlp_1216", lambda r: r >= th["go_ratio_vs_dense"]),
+        "beats_random_sparse": m_cnt("random_sparse_mask", lambda r: r > 1.0),
+        "ratio_vs_dense_ufr_ge_2": m_cnt("dense_ufr_x", lambda r: r >= th["kill_ratio_vs_dense_ufr"]),
+    }
+    beats_2x = _meets_bar(matched_counts["ratio_vs_dense_ufr_ge_2"], unmatched["dense_ufr_x"], need)
+    beats_rs = _meets_bar(matched_counts["beats_random_sparse"], unmatched["random_sparse_mask"], need)
+    checks: dict[str, bool | None] = {
         "lossless_port_le_1e5_all_seeds": counts["port_ok"] == n,
-        "sparse_5x_below_dense_ufr_adam": counts["ratio_vs_dense_ufr_ge_5"] >= need,
-        "sparse_5x_below_dense_mlp_adam": counts["ratio_vs_dense_mlp_ge_5"] >= need,
-        "sparse_beats_random_sparse_mask": counts["beats_random_sparse"] >= need,
+        "sparse_5x_below_dense_ufr_adam": _meets_bar(matched_counts["ratio_vs_dense_ufr_ge_5"], unmatched["dense_ufr_x"], need),
+        "sparse_5x_below_dense_mlp_adam": _meets_bar(matched_counts["ratio_vs_dense_mlp_ge_5"], unmatched["dense_mlp_1216"], need),
+        "sparse_beats_random_sparse_mask": beats_rs,
         "adam_step1_awakens_ge_90pct_dense_ufr": counts["step1_awaken_ge_90pct"] >= need,
         "adam_forgets_3x_sgd_dense_ufr": counts["adam_over_sgd_ge_3"] >= need,
         "incompat_raises_sparse_forgetting_3x": counts["incompat_over_compat_ge_3"] >= need,
     }
-    kills = {
-        "sparse_fails_2x_vs_dense_ufr_adam": counts["ratio_vs_dense_ufr_ge_2"] < need,
-        "sparse_fails_to_beat_random_sparse_mask": counts["beats_random_sparse"] < need,
+    kills: dict[str, bool | None] = {
+        "sparse_fails_2x_vs_dense_ufr_adam": None if beats_2x is None else not beats_2x,
+        "sparse_fails_to_beat_random_sparse_mask": None if beats_rs is None else not beats_rs,
         "adam_fails_1_5x_sgd_dense_ufr": counts["adam_over_sgd_ge_1_5"] < need,
         "sparse_stays_low_on_incompat": counts["incompat_over_compat_ge_floor"] < need,
     }
@@ -1025,10 +1216,12 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "n_seeds": n,
         "seeds_needed": need,
         "counts": counts,
+        "matched_counts": matched_counts,
+        "unmatched_seeds": unmatched,
         "checks": checks,
         "kills": kills,
-        "all_go": bool(all(checks.values())),
-        "any_kill": bool(any(kills.values())),
+        "all_go": all(v is True for v in checks.values()),
+        "any_kill": any(v is True for v in kills.values()),
         "per_seed": {
             "port_max_diff": ports,
             "ratio_dense_ufr_over_sparse_adam": r_du,
@@ -1048,8 +1241,9 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "sparse_incompat_over_compat_adam": _log_paired(col(sp_inc), col(sp)),
         },
         "matched_ce_drop": {
-            "dense_ufr_over_sparse_adam": _matched_ce(per_seed, du, sp),
-            "dense_mlp_1216_over_sparse_adam": _matched_ce(per_seed, dm, sp),
+            "dense_ufr_over_sparse_adam": matched["dense_ufr_x"],
+            "dense_mlp_1216_over_sparse_adam": matched["dense_mlp_1216"],
+            "random_sparse_over_sparse_adam": matched["random_sparse_mask"],
         },
         "thresholds": dict(H4_THRESHOLDS),
     }
@@ -1059,13 +1253,16 @@ VERDICT_GO = "GO"
 VERDICT_PARTIAL = "PARTIAL"
 VERDICT_NOGO = "NO-GO (REFUTED)"
 VERDICT_REFUSED = "NO VERDICT (headline_dormancy_cell undecided)"
+VERDICT_NOT_MATCHED = "NO VERDICT (forgetting not comparable at a matched target CE drop)"
 
 
 def score_p3_h4(per_seed_by_cell: Mapping[str, Sequence[Mapping[str, Any]]], *, headline_cell: Any) -> dict[str, Any]:
     """P3-H4 over all dormancy cells; the verdict comes from the pre-specified headline cell only.
 
     NO-GO when any registered kill rule fires; otherwise GO when every registered check holds; PARTIAL otherwise.
-    With the headline ``"undecided"`` the function scores every cell's checks but refuses a verdict.
+    With the headline ``"undecided"`` the function scores every cell's checks but refuses a verdict. While no kill rule
+    fires it also refuses when the comparisons at matched target CE drop are missing: no logged curves, or no positive
+    drop on seeds that could decide them. A NO-GO names the comparisons that stayed open in ``not_matched``.
     """
     head = resolve_headline_cell(headline_cell)
     cells = {name: score_h4_cell(ps) for name, ps in per_seed_by_cell.items()}
@@ -1083,8 +1280,21 @@ def score_p3_h4(per_seed_by_cell: Mapping[str, Sequence[Mapping[str, Any]]], *, 
     if head not in cells:
         raise ValueError(f"headline cell {head!r} was not run; cells present: {sorted(cells)}")
     hc = cells[head]
+    matched_kills = [hc["kills"][name] for name in H4_MATCHED_KILLS]
+    go_open = None in hc["checks"].values() and False not in hc["checks"].values() and not hc["any_kill"]
+    out.update({"checks": hc["checks"], "kills": hc["kills"], "not_matched": [n for n, v in zip(H4_MATCHED_KILLS, matched_kills) if v is None]})
+    if not hc["any_kill"] and (None in matched_kills or go_open):
+        missing = next((m["reason"] for m in hc["matched_ce_drop"].values() if not m["possible"]), None)
+        out.update(
+            {
+                "verdict": VERDICT_NOT_MATCHED,
+                "verdict_refused": True,
+                "reason": missing or f"no positive target CE drop on seeds that could decide the bar (unmatched seeds {hc['unmatched_seeds']})",
+            }
+        )
+        return out
     verdict = VERDICT_NOGO if hc["any_kill"] else (VERDICT_GO if hc["all_go"] else VERDICT_PARTIAL)
-    out.update({"verdict": verdict, "verdict_refused": False, "checks": hc["checks"], "kills": hc["kills"]})
+    out.update({"verdict": verdict, "verdict_refused": False})
     return out
 
 
@@ -1332,6 +1542,7 @@ def score_h4_from_payloads(b1_payloads: Sequence[Mapping[str, Any]], *, headline
     out["n_c1_violations_by_cell"] = {
         n: [int(p["dormancy_cells"][n].get("n_c1_violations_total", 0)) for p in b1_payloads] for n in names
     }
+    out["random_sparse_control"] = [dict(p.get("random_sparse_distill") or {}) for p in b1_payloads]
     return out
 
 
@@ -1371,9 +1582,11 @@ def score_h5_from_payloads(
     arms = [a for a in b2_payloads[0]["arms"] if all("canonical" in (p["arms"].get(a) or {}) for p in b2_payloads)]
     arms_per_seed = {a: [p["arms"][a]["canonical"] for p in b2_payloads] for a in arms}
     pts = pareto_points_per_seed(pareto_by_arm, seeds) if seeds is not None else None
-    return score_p3_h5(
+    out = score_p3_h5(
         arms_per_seed, me_ppl_max_per_seed=me_ppl_max_per_seed, b2_dormancy_cell=cells.pop(), pareto_points_by_arm=pts
     )
+    out["kept_arms"] = [dict(p["kept_arms"]) for p in b2_payloads if p.get("kept_arms")]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1472,6 +1685,10 @@ def protocol_record(
     lr_grid_enabled: bool,
     lr_grid_mults: Sequence[float],
     lr_grid_arms: Sequence[str],
+    b1_eval_dtype: str = B1_EVAL_DTYPE_DEFAULT,
+    b1_curve_every: int = B1_CURVE_EVERY_DEFAULT,
+    random_sparse_match: str = RANDOM_SPARSE_MATCH_DEFAULT,
+    t0_lora_selection: str = T0_SELECT_VAL,
 ) -> dict[str, Any]:
     """Settings that define the shared Suite B protocol, stored in summaries and run fingerprints."""
     return {
@@ -1492,6 +1709,10 @@ def protocol_record(
         "orth_leak_headline": "realized BF16 (h + dh) - h; FP32 design recomputation reported beside it",
         "intruder_coverage": "every adapted layer at every step",
         "min_suite_a_ckpt_version": MIN_SUITE_A_CKPT_VERSION,
+        "b1_eval_dtype": str(b1_eval_dtype),
+        "b1_curve_every": int(b1_curve_every),
+        "random_sparse_match": str(random_sparse_match),
+        "t0_lora_selection": str(t0_lora_selection),
     }
 
 
@@ -1500,24 +1721,52 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
     lines = ["", "## Shared Suite B protocol: dormancy cells, verdicts and guard triggers", ""]
     lines.append(f"- Protocol: `{PROTOCOL_VERSION}`; headline dormancy cell `{h4.get('headline_dormancy_cell', 'n/a')}`.")
     lines.append(f"- P3-H4 verdict: `{h4.get('verdict')}`. P3-H5 verdict (Adam Sparse-DAG arm, pre-specified): `{h5.get('verdict')}`.")
+    if h4.get("verdict_refused") and h4.get("reason"):
+        lines.append(f"- P3-H4 has no verdict: {h4['reason']}.")
+    elif h4.get("not_matched"):
+        lines.append(f"- The verdict on P3-H4 rests on kill rules that need no matching; not matched and left open: {', '.join(h4['not_matched'])}.")
+    rsc = [r for r in h4.get("random_sparse_control") or [] if "live_params" in r]
+    if rsc:
+        lines.append(
+            "- Random sparse control, trainable parameters nominal (live: on units with a path to an output) against the evolved graph, per seed: "
+            + "; ".join(
+                f"`{r['nominal_params']} ({r['live_params']})` vs `{r.get('evolved_nominal_params', 'n/m')} ({r.get('evolved_live_params', 'n/m')})`"
+                for r in rsc
+            )
+            + f"; `match = {rsc[0].get('match')}`."
+        )
+    lines += dict.fromkeys(  # one line, not one per seed
+        f"- Suite B2 arms kept from `{r['source']}` (`{r['source_script_version']}`): {', '.join(r['kept'])}; rerun: {', '.join(r['rerun'])}."
+        for r in h5.get("kept_arms") or []
+    )
     cells = h4.get("cells", {}) or {}
     if cells:
         lines += [
             "",
-            "| Dormancy cell | Port ok | >=5x vs Dense UFR+X | >=5x vs Dense MLP | beats Random Sparse | Step-1 awaken >=90% | Adam/SGD >=3x | Incompat >=3x | C1 violations (per seed) |",
+            "| Dormancy cell | Port ok | >=5x vs Dense UFR+X (matched CE drop) | >=5x vs Dense MLP (matched) | beats Random Sparse (matched) | Step-1 awaken >=90% | Adam/SGD >=3x | Incompat >=3x | C1 violations (per seed) |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
         c1 = h4.get("n_c1_violations_by_cell", {}) or {}
         for name, c in cells.items():
             k = c["counts"]
             n = c["n_seeds"]
+            mk, un = c["matched_counts"], c["unmatched_seeds"]
+            m_du, m_dm, m_rs = (
+                f"{mk[key]}/{n}" + (f" ({un[arch]} unmatched)" if un[arch] else "")
+                for key, arch in (
+                    ("ratio_vs_dense_ufr_ge_5", "dense_ufr_x"),
+                    ("ratio_vs_dense_mlp_ge_5", "dense_mlp_1216"),
+                    ("beats_random_sparse", "random_sparse_mask"),
+                )
+            )
             lines.append(
-                f"| `{name}` | {k['port_ok']}/{n} | {k['ratio_vs_dense_ufr_ge_5']}/{n} | {k['ratio_vs_dense_mlp_ge_5']}/{n} | "
-                f"{k['beats_random_sparse']}/{n} | {k['step1_awaken_ge_90pct']}/{n} | {k['adam_over_sgd_ge_3']}/{n} | "
+                f"| `{name}` | {k['port_ok']}/{n} | {m_du} | {m_dm} | "
+                f"{m_rs} | {k['step1_awaken_ge_90pct']}/{n} | {k['adam_over_sgd_ge_3']}/{n} | "
                 f"{k['incompat_over_compat_ge_3']}/{n} | {c1.get(name, 'n/a')} |"
             )
         lines.append("")
         lines.append("Counts are seeds meeting each registered threshold; GO needs every column at the 4/5 bar (port 5/5). Only the headline cell carries the verdict.")
+        lines.append("Matched columns compare forgetting at the largest target CE drop that both runs ended with; a seed is unmatched when either run ends without a positive drop or no curves were logged.")
     if guard_triggers:
         lines.append("")
         lines.append(
@@ -1534,13 +1783,18 @@ def add_protocol_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--headline-dormancy-cell", type=str, default=None, help=f"Decision 10: cell Suite B2 runs and P3-H4 is scored on (YAML suite_b1.headline_dormancy_cell, default {HEADLINE_DORMANCY_CELL_DEFAULT})")
     parser.add_argument("--b2-lr-grid", dest="b2_lr_grid", action="store_true", default=None, help="Baseline tuning: x1/3, x1, x3 lr grid on val for the Suite B2 trained baselines (default on)")
     parser.add_argument("--no-b2-lr-grid", dest="b2_lr_grid", action="store_false")
+    parser.add_argument("--b1-eval-dtype", type=str, choices=sorted(B1_EVAL_DTYPES), default=None, help="Suite B1 evaluation model dtype (YAML suite_b1.eval_dtype, default float32; bfloat16 reproduces the registered BF16 evaluation)")
+    parser.add_argument("--b1-curve-every", type=int, default=None, help="Log forgetting KL and target CE drop every N updates of the compatible Adam B1 runs (YAML suite_b1.curve_every, default 1; 0 logs none, as registered, and leaves P3-H4 without a verdict)")
+    parser.add_argument("--random-sparse-match", type=str, choices=RANDOM_SPARSE_MATCHES, default=None, help="Random sparse control: 'trainable' (default) has the evolved graph's trainable and live parameters, 'edges' is the registered arm (YAML suite_b1.random_sparse_match)")
+    parser.add_argument("--t0-lora-selection", type=str, choices=T0_LORA_SELECTIONS, default=None, help="LoRA/O-LoRA T0 warm start: step and learning rate selected on Suite A's val split (default) or the registered fixed budget (YAML suite_b2.t0_lora_selection)")
 
 
 def resolve_protocol_args(args: argparse.Namespace, cfg: Mapping[str, Any] | None, *, leaky_ste_eps: float, fp32_head: bool) -> None:
     """CLI, then YAML, then the decision defaults; sets ``args.protocol_b`` (the same record in both scripts).
 
     Sets ``b1_steps``, ``b2_steps_per_task`` (when unset), ``b1_dormancy_cells``, ``headline_dormancy_cell``,
-    ``b2_lr_grid``, ``b2_lr_grid_mults``, ``b2_lr_grid_arms``. Reads ``args.tau_margin``.
+    ``b2_lr_grid``, ``b2_lr_grid_mults``, ``b2_lr_grid_arms``, ``b1_eval_dtype``, ``b1_curve_every``,
+    ``random_sparse_match``, ``t0_lora_selection``, ``b2_arms`` and ``b2_keep_arms_from``. Reads ``args.tau_margin``.
     """
     pc = read_protocol_config(cfg)
     if getattr(args, "b1_steps", None) is None:
@@ -1556,6 +1810,20 @@ def resolve_protocol_args(args: argparse.Namespace, cfg: Mapping[str, Any] | Non
         args.b2_lr_grid = bool(pc["b2_lr_grid"])
     args.b2_lr_grid_mults = list(pc["b2_lr_grid_mults"])
     args.b2_lr_grid_arms = list(pc["b2_lr_grid_arms"])
+    for name, allowed, yaml_key in (
+        ("b1_eval_dtype", tuple(sorted(B1_EVAL_DTYPES)), "suite_b1.eval_dtype"),
+        ("random_sparse_match", RANDOM_SPARSE_MATCHES, "suite_b1.random_sparse_match"),
+        ("t0_lora_selection", T0_LORA_SELECTIONS, "suite_b2.t0_lora_selection"),
+    ):
+        if getattr(args, name, None) is None:
+            setattr(args, name, pc[name])
+        if getattr(args, name) not in allowed:
+            raise ValueError(f"{yaml_key} must be one of {allowed}, got {getattr(args, name)!r}")
+    if getattr(args, "b1_curve_every", None) is None:
+        args.b1_curve_every = int(pc["b1_curve_every"])
+    args.b2_arms, args.b2_keep_arms_from = pc["b2_arms"], pc["b2_keep_arms_from"]
+    if (args.b2_arms is None) != (args.b2_keep_arms_from is None):
+        raise ValueError("suite_b2.arms (arms to rerun) and suite_b2.keep_arms_from (runs folder of the other arms) must be given together")
     args.protocol_b = protocol_record(
         b1_steps=int(args.b1_steps),
         b2_steps_per_task=int(args.b2_steps_per_task),
@@ -1567,4 +1835,8 @@ def resolve_protocol_args(args: argparse.Namespace, cfg: Mapping[str, Any] | Non
         lr_grid_enabled=bool(args.b2_lr_grid),
         lr_grid_mults=args.b2_lr_grid_mults,
         lr_grid_arms=args.b2_lr_grid_arms,
+        b1_eval_dtype=args.b1_eval_dtype,
+        b1_curve_every=args.b1_curve_every,
+        random_sparse_match=args.random_sparse_match,
+        t0_lora_selection=args.t0_lora_selection,
     )

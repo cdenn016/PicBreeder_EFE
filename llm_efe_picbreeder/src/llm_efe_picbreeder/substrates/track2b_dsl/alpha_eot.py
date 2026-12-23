@@ -227,6 +227,11 @@ class AlphaEoTProgramViews:
     canonical_exec: ExecutionResult
 
 
+def structural_view_seed(ast: ProgramAST) -> int:
+    """Integer that seeds the register names and operand flips of the views of ``ast``."""
+    return int(hashlib.sha256(ast.structural_hash().encode("utf-8")).hexdigest()[:8], 16)
+
+
 def build_alpha_eot_views(
     ast: ProgramAST,
     *,
@@ -237,12 +242,17 @@ def build_alpha_eot_views(
     include_grid: bool = True,
     base_seed: int = 1009,
     canonical_exec: ExecutionResult | None = None,
+    view_seed: int | None = None,
 ) -> AlphaEoTProgramViews:
     """Build ``num_views`` deterministic non-lexical EoT views for ``ast``.
 
     Each view ``v`` applies:
       - Independent bijective AST alpha-renaming + commutative operand reordering;
       - Input-phase / seed jitter ``delta_s = shifts[v]`` on the sandboxed executor.
+
+    Names and flips are seeded by :func:`structural_view_seed` of ``ast``, which changes with every
+    constant. Programs that differ only in a swept constant get the same names and flips when they
+    share an explicit ``view_seed``.
     """
     if num_views < 1:
         raise ValueError(f"num_views must be >= 1, got {num_views}")
@@ -254,8 +264,7 @@ def build_alpha_eot_views(
         shifts = tuple(shifts) + tuple(range(len(shifts), num_views))
 
     # Deterministic per-program structural seed so identical ASTs produce identical views
-    sh = ast.structural_hash()
-    h_int = int(hashlib.sha256(sh.encode("utf-8")).hexdigest()[:8], 16)
+    h_int = structural_view_seed(ast) if view_seed is None else int(view_seed)
 
     canon_ex = canonical_exec or execute_program_ast(
         ast, macro_library=macro_library, delta_s=0
@@ -334,7 +343,8 @@ class Track2BAlphaEoTEvaluator:
         include_grid: bool = True,
         tau: float = 15.0,
         top_q: float = 0.20,
-        max_length: int = 128,
+        max_length: int = 512,
+        length_before_truncation: bool = True,
         exec_validity_config: ExecValidityConfig | None = None,
         macro_library: ASTMacroLibrary | None = None,
         concept_labels: Sequence[str] | None = None,
@@ -350,6 +360,10 @@ class Track2BAlphaEoTEvaluator:
         self.tau = float(tau)
         self.top_q = float(top_q)
         self.max_length = int(max_length)
+        # The length term of R_exec reads the token count before the encoder cuts the text at
+        # max_length. False reproduces the registered count after the cut, which cannot exceed
+        # max_length, so a len_max above max_length never applies.
+        self.length_before_truncation = bool(length_before_truncation)
         self.exec_cfg = exec_validity_config or ExecValidityConfig()
         self.macro_library = macro_library
         self.compute_dark_matter_online = False
@@ -401,6 +415,8 @@ class Track2BAlphaEoTEvaluator:
         self._eval_cache: OrderedDict[tuple[str, str, int, str, bool, bool], dict[str, Any]] = OrderedDict()
         self.cache_hits: int = 0
         self.cache_misses: int = 0
+        # Programs encoded since clear_caches(), how many of them were cut, and the longest text.
+        self.input_stats: dict[str, int] = {"programs_encoded": 0, "programs_truncated": 0, "max_tokens": 0}
 
         # NaturalnessConfig placeholder (zero prose penalty; execution validity is enforced via R_exec!)
         self._noop_nat_cfg = NaturalnessConfig(
@@ -447,6 +463,16 @@ class Track2BAlphaEoTEvaluator:
         self._eval_cache.clear()
         self.cache_hits = 0
         self.cache_misses = 0
+        self.input_stats = {"programs_encoded": 0, "programs_truncated": 0, "max_tokens": 0}
+
+    def _content_token_counts(self, texts: Sequence[str]) -> torch.Tensor:
+        """Token count of each text before the cut at ``max_length``, with shape ``(B,)``.
+
+        Uses the encoder's own formatting after a wrapper prefix: one leading space, no special tokens.
+        """
+        tok = self.encoder.tokenizer
+        counts = [len(tok.encode(" " + str(t).lstrip(), add_special_tokens=False)) for t in texts]
+        return torch.tensor(counts, dtype=torch.long)
 
     def _make_cache_key(
         self,
@@ -495,8 +521,15 @@ class Track2BAlphaEoTEvaluator:
         macro_library: ASTMacroLibrary | None = None,
         compute_dark_matter: bool = True,
         use_cache: bool = True,
+        view_seed: int | None = None,
     ) -> dict[str, Any]:
-        """Evaluate ``asts`` across ``num_views`` AST alpha-renamed + seed-jittered views."""
+        """Evaluate ``asts`` across ``num_views`` AST alpha-renamed + seed-jittered views.
+
+        ``view_seed`` gives every program the same register names and operand flips (see
+        :func:`build_alpha_eot_views`); it is not part of the cache key and needs ``use_cache=False``.
+        """
+        if view_seed is not None and use_cache:
+            raise ValueError("view_seed requires use_cache=False: the cache key does not contain it.")
         mode = render_mode or self.render_mode
         lib = macro_library if macro_library is not None else self.macro_library
         if num_views <= 2:
@@ -549,6 +582,7 @@ class Track2BAlphaEoTEvaluator:
                     seed_shifts=shifts,
                     render_mode=mode,
                     include_grid=self.include_grid,
+                    view_seed=view_seed,
                 )
                 for a in missing_asts
             ]
@@ -559,9 +593,11 @@ class Track2BAlphaEoTEvaluator:
             clens = torch.zeros((len(missing_asts),), dtype=torch.long)
             v0_hidden: torch.Tensor | None = None
             v0_cmask: torch.Tensor | None = None
+            full_lens = torch.zeros((len(missing_asts), num_views), dtype=torch.long)  # (U, V)
 
             for v_idx in range(num_views):
                 v_texts = [vw.view_texts[v_idx] for vw in views_list]
+                full_lens[:, v_idx] = self._content_token_counts(v_texts)
                 vb = self.encoder.encode_batch(
                     v_texts,
                     prefix_kv=pkvs[v_idx],
@@ -575,12 +611,17 @@ class Track2BAlphaEoTEvaluator:
                 per_view_res.append(vb.pooled_residual)
                 per_view_sae.append(vb.sae_pooled)
                 if v_idx == 0:
-                    clens = vb.content_lengths
+                    clens = full_lens[:, 0] if self.length_before_truncation else vb.content_lengths
                     if vb.dark_matter is not None:
                         dm0 = vb.dark_matter
                     if vb.hidden_at_hook is not None:
                         v0_hidden = vb.hidden_at_hook.detach().cpu().float()
                         v0_cmask = vb.content_mask.detach().cpu()
+
+            truncated = (full_lens > self.max_length).any(dim=1)  # (U,)
+            self.input_stats["programs_encoded"] += len(missing_asts)
+            self.input_stats["programs_truncated"] += int(truncated.sum().item())
+            self.input_stats["max_tokens"] = max(self.input_stats["max_tokens"], int(full_lens.max().item()))
 
             pooled = torch.stack(per_view_res, dim=1)  # (U, V, d)
             sae_p = torch.stack(per_view_sae, dim=1)  # (U, V, M+A)
@@ -650,6 +691,8 @@ class Track2BAlphaEoTEvaluator:
                     "u_detail": u_det[u_i],
                     "dark_matter": float(dm0[u_i].item()),
                     "content_length": int(clens[u_i].item()),
+                    "input_tokens": int(full_lens[u_i].max().item()),
+                    "input_truncated": bool(truncated[u_i].item()),
                     "r_exec": float(r_exec_u[u_i].item()),
                 }
                 if use_cache:
@@ -689,6 +732,8 @@ class Track2BAlphaEoTEvaluator:
             "r_nat_pre_nll": r_exec_t,
             "num_views": int(num_views),
             "content_lengths": clens_t,
+            "input_tokens": [it["input_tokens"] for it in items],  # longest view, before the cut
+            "input_truncated": [it["input_truncated"] for it in items],  # any view cut at max_length
             "dark_matter": dm_t,
             "tail_nll_fn": None,
             "naturalness_config": self._noop_nat_cfg,
@@ -759,6 +804,8 @@ class Track2BAlphaEoTEvaluator:
                 "v5_u_eot_sd": [],
                 "best_concept_idx": [],
                 "r_exec": [],
+                "input_tokens": [],
+                "input_truncated": [],
             }
         ev = self.evaluate_asts(
             asts,
@@ -797,6 +844,8 @@ class Track2BAlphaEoTEvaluator:
             "s_pos_mean": ev["s_pos"].mean(dim=1),  # (N, M)
             "texts": ev["texts"],
             "dark_matter": [float(x) for x in ev["dark_matter"].tolist()],
+            "input_tokens": list(ev["input_tokens"]),
+            "input_truncated": list(ev["input_truncated"]),
         }
 
 
@@ -813,4 +862,5 @@ __all__ = [
     "compute_r_exec",
     "make_clean_concept_labels",
     "sample_alpha_renaming",
+    "structural_view_seed",
 ]

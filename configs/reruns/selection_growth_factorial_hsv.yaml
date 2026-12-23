@@ -1,0 +1,7 @@
+# Options of scripts/run_selection_growth_factorial.py (--config): the design's HSV configuration in every cell.
+# The stored run in outputs/paper1/selection_growth_factorial used RGB. The forgetting probe fine-tunes at 1e-4,
+# because at the stored run's 3e-3 it diverged for most of the drift genomes of one seed.
+output_dir: outputs/paper1/selection_growth_factorial_hsv
+color_mode: hsv
+forget_lr: 1.0e-4
+seed_preset: dev5_plus_fresh5

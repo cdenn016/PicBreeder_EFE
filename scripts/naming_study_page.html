@@ -147,6 +147,7 @@ function restore(saved, page) {
   let storage = true;
   let unsaved = false;
   let shownAt = 0;        // when the picture on the screen appeared
+  let known = "[]";       // the stored answers as this tab last read or wrote them
 
   const round = (seconds) => Math.round(seconds * 10) / 10;
   const stored = () => ({ study: page.study, kind: page.kind, rater: page.rater, complete: state.answers.length === total,
@@ -157,10 +158,32 @@ function restore(saved, page) {
     $("no-storage").hidden = works;
   }
 
-  // Tried at every answer, since a write may work again later.
+  // If another tab has stored answers that this one does not know, they stay: this tab stops and offers to go on from them.
+  function changedElsewhere() {
+    let found = null;
+    try { found = restore(JSON.parse(localStorage.getItem(storageKey)), page); } catch (e) { return false; }
+    if (!found || found.answers.length === 0 || JSON.stringify(found.answers) === known) return false;
+    known = JSON.stringify(found.answers);
+    since = draft = null;
+    unsaved = false;
+    offer(found);
+    $("found-text").textContent = `This page was also used in another window or tab, and ${found.answers.length} of ${total} pictures are answered there. ` +
+      "Please use one window only: close the other one, then press Continue to go on here.";
+    showOnly("intro");
+    $("continue").focus();
+    return true;
+  }
+
+  // Tried at every answer, since a write may work again later. False if another tab has gone on in the meantime.
   function keepState() {
+    if (changedElsewhere()) return false;
     unsaved = true;
-    try { localStorage.setItem(storageKey, JSON.stringify(stored())); setStorage(true); } catch (e) { setStorage(false); }
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(stored()));
+      known = JSON.stringify(restore(stored(), page).answers);  // as they will be read again
+      setStorage(true);
+    } catch (e) { setStorage(false); }
+    return true;
   }
 
   function readState() {
@@ -237,8 +260,7 @@ function restore(saved, page) {
     const isNew = view === state.answers.length;
     state.answers[view] = { code: page.pictures[view].code, name, keep: now.keep, seconds: round(spent) };
     if (isNew) state.open = 0;
-    keepState();
-    go();
+    if (keepState()) go();
   }
 
   function go() { if (state.answers.length === total) finish(); else show(state.answers.length); }
@@ -278,13 +300,13 @@ function restore(saved, page) {
       $("agree").focus();
       return;
     }
-    go();
+    if (!changedElsewhere()) go();
   });
-  $("continue").addEventListener("click", () => { keepState(); go(); });
+  $("continue").addEventListener("click", () => { if (keepState()) go(); });
   $("restart").addEventListener("click", () => {
-    if (!window.confirm("Delete the answers that are kept here and start again?")) return;
+    if (changedElsewhere() || !window.confirm("Delete the answers that are kept here and start again?")) return;
     state = { answers: [], open: 0 };
-    if (storage) try { localStorage.removeItem(storageKey); } catch (e) { setStorage(false); }
+    if (storage) try { localStorage.removeItem(storageKey); known = "[]"; } catch (e) { setStorage(false); }
     $("found").hidden = true;
     $("consent").hidden = false;
     $("agree").focus();
@@ -301,6 +323,7 @@ function restore(saved, page) {
       $("file-problem").textContent = `The file holds ${found.answers.length} answers and this browser ${here}. The file was not loaded.`;
       return;
     }
+    known = JSON.stringify(kept ? kept.answers : []);
     offer(found);
     $("continue").focus();
   });
@@ -337,7 +360,7 @@ function restore(saved, page) {
   });
   $("pause").addEventListener("click", () => {
     stopClock();
-    keepState();
+    if (!keepState()) return;
     $("paused-text").textContent = `You have answered ${state.answers.length} of ${total} pictures. ` + (storage
       ? "Your answers are kept in this browser. You may close the page and open the same file again later. In a private window they are lost: if you are not sure, save them to a file first."
       : "This browser does not keep your answers. Please save them to a file before you close the page.");
@@ -345,6 +368,7 @@ function restore(saved, page) {
     $("paused-title").focus();
   });
   $("resume").addEventListener("click", () => {
+    if (changedElsewhere()) return;
     showOnly("task");
     startClock();
     $("name").focus();
@@ -354,12 +378,16 @@ function restore(saved, page) {
 
   document.addEventListener("visibilitychange", () => {
     if ($("task").hidden) return;
-    if (document.hidden) { stopClock(); keepState(); } else startClock();
+    if (document.hidden) { stopClock(); keepState(); } else if (!changedElsewhere()) startClock();
   });
+  window.addEventListener("storage", (e) => { if (e.key === storageKey && $("end").hidden) changedElsewhere(); });
   window.addEventListener("beforeunload", (e) => { if (!storage && unsaved) { e.preventDefault(); e.returnValue = true; } });
 
   const found = readState();
-  if (found && found.answers.length > 0) offer(found);
+  if (found && found.answers.length > 0) {
+    known = JSON.stringify(found.answers);
+    offer(found);
+  }
 })();
 </script>
 </body>

@@ -36,8 +36,12 @@ of the sample the first 60 with at most 35 hidden nodes and a first-tier task, e
 and one neutral growth (``grown``) of its parts. The sweeps stage then only screens, without CLIP; the forget stage
 needs ``--graph-only``, i.e., it trains no dense twin, and renders in the training loop only the rectangle, which is all
 that the loss reads. It needs a folder of its own, since file names do not contain the number of cycles.
-Links of weight zero are no candidates for a task in this group (``HUMAN_TASK_TIERS``).
 ``--dry-run`` checks the inputs and prints the plan. ``scripts/analyze_human_bred_forgetting.py`` reads the result.
+
+A link of weight zero is no candidate for a task in any group (``LIVE_TASK_TIERS``), since fine-tuning keeps it frozen.
+The stored thirty-cycle run had no such condition and holds one task of this kind, that of the rewiring
+``butterfly_r001``; ``--allow-zero-weight-tasks`` gives its rule. The condition changes the task of no other network of
+that run, so that ``configs/reruns/cyclic_forgetting_live_tasks.yaml`` repeats this rewiring alone, in a folder of its own.
 """
 
 from __future__ import annotations
@@ -90,6 +94,7 @@ from efe_picbreeder.diagnostics import cyclic_forgetting as cf  # noqa: E402
 from efe_picbreeder.diagnostics.attribute_sweeps import ATTRIBUTE_PAIRS, PROMPT_TEMPLATE  # noqa: E402
 from efe_picbreeder.diagnostics.factorial_ufr import write_json_atomic  # noqa: E402
 from efe_picbreeder.diagnostics.selection_growth_factorial import random_sparse_dag  # noqa: E402
+from efe_picbreeder.diagnostics.selector_ufr import parse_args_with_config  # noqa: E402
 from efe_picbreeder.diagnostics.twin_parity import (  # noqa: E402
     REGISTERED_PSNR_MIN,
     REGISTERED_R2_MIN,
@@ -115,6 +120,10 @@ TASK_TIERS: tuple[dict[str, float], ...] = (
     {"max_area": 0.25, "min_inside_mse": 0.02, "max_outside_mse": 0.002},
     {"max_area": 0.50, "min_inside_mse": 0.02, "max_outside_mse": 0.002},
 )
+# A link of weight zero stays frozen in fine-tuning, so that its sweep is a task that cannot be learned. A color network
+# can hold such links at its hue and saturation outputs; rewirings and growths move them into the graph. The tiers
+# without the condition are those of the stored thirty-cycle run (``--allow-zero-weight-tasks``).
+LIVE_TASK_TIERS: tuple[dict[str, float], ...] = tuple({**t, "min_weight_abs": 1e-12} for t in TASK_TIERS)
 BOX_KEYS = ("row_lo", "row_hi", "col_lo", "col_hi", "area_fraction", "inside_mse", "outside_mse",
             "inside_energy_fraction", "total_mse")
 
@@ -124,9 +133,6 @@ HUMAN_BRED = "human_bred"
 HUMAN_CHILDREN: tuple[tuple[str, str, str, int], ...] = (  # group, key in the sample, letter in the name, number
     ("rewired", "rewirings", "r", 2), ("grown", "growths", "g", 1))
 NUM_NETWORKS, MAX_HIDDEN = 60, 35
-# A link of weight zero stays frozen in fine-tuning, so that its sweep is a task that cannot be learned. A color network
-# can hold such links at its hue and saturation outputs; rewirings and growths move them into the graph.
-HUMAN_TASK_TIERS: tuple[dict[str, float], ...] = tuple({**t, "min_weight_abs": 1e-12} for t in TASK_TIERS)
 HUMAN_PROTOCOL = {"render_size": 112, "num_gradations": 6, "delta": 1.0, "cycles": 10, "loss_render": "rectangle"}
 MAX_PROCESSES = 8
 # Seconds per graph run of ten cycles beside seven others: mean of the eight stored runs of the skull, the butterfly
@@ -340,7 +346,7 @@ def read_sample(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
 def human_sweep_settings(args: argparse.Namespace, networks: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "group": HUMAN_BRED, "render_size": int(args.render_size), "num_gradations": int(args.num_gradations),
-        "delta": float(args.delta), "box_mass": 0.95, "box_pad": 1, "task_tiers": [dict(t) for t in HUMAN_TASK_TIERS],
+        "delta": float(args.delta), "box_mass": 0.95, "box_pad": 1, "task_tiers": [dict(t) for t in LIVE_TASK_TIERS],
         "num_networks": NUM_NETWORKS, "max_hidden": MAX_HIDDEN, **{key: count for _, key, _, count in HUMAN_CHILDREN},
         "cppn": _cfg_dict(load_config(REPO_ROOT / PICBREEDER_CONFIG).cppn), "sample_sha256": json_sha256(networks),
     }
@@ -352,13 +358,15 @@ def option_problems(args: argparse.Namespace, out_dir: Path) -> list[str]:
     problems = [f"{out_dir} is the default folder with the stored thirty-cycle runs; pass another --output-dir"] if default else []
     if args.group is None:
         misplaced = [f"{flag} belongs to --group {HUMAN_BRED}" for flag, on in (("--dry-run", args.dry_run), ("--full-picture", args.full_picture)) if on]
-        return misplaced + (problems if args.graph_only and args.stage == "forget" else [])
+        return misplaced + (problems if args.stage == "forget" and (args.graph_only or not args.allow_zero_weight_tasks) else [])
     problems += [f"{flag} above {MAX_PROCESSES} is not allowed on this machine"
                 for flag, n in (("--workers", args.workers), ("--num-threads", args.num_threads)) if int(n) > MAX_PROCESSES]
     if args.stage == "forget":
         wanted = HUMAN_CHILDREN[0][3]
         if not args.graph_only:
             problems.append(f"--group {HUMAN_BRED} is run without twins; pass --graph-only")
+        if args.allow_zero_weight_tasks:
+            problems.append("--allow-zero-weight-tasks belongs to the stored groups")
         if int(args.rewired_per_genome) != wanted:
             problems.append(f"--group {HUMAN_BRED} has {wanted} rewirings per network; pass --rewired-per-genome {wanted}")
     return problems
@@ -371,13 +379,13 @@ def _groups_in(out_dir: Path) -> set[str]:
 def folder_problem(args: argparse.Namespace, out_dir: Path, key: str) -> str | None:
     """Reason not to write the units of this stage into ``out_dir``, or ``None``.
 
-    The unit files are read, since an interrupted run leaves no index. The stored groups without a new option are only
+    The unit files are read, since an interrupted run leaves no index. The stored groups in the sweeps stage are only
     kept out of a folder of ``human_bred``.
     """
     groups = _groups_in(out_dir)
     if args.group is None and HUMAN_BRED in groups:
         return f"{out_dir} holds units of another group ({HUMAN_BRED})"
-    if args.group is None and (args.stage == "sweeps" or not args.graph_only):
+    if args.group is None and args.stage == "sweeps":
         return None
     if args.group == HUMAN_BRED and (foreign := groups - {HUMAN_BRED, *(c[0] for c in HUMAN_CHILDREN)}):
         return f"{out_dir} holds units of another group ({', '.join(sorted(foreign))})"
@@ -439,7 +447,7 @@ def stage_sweeps_human_bred(args: argparse.Namespace, out_dir: Path) -> None:
             os.replace(tmp, path)
         entry = {"group": group, "name": name, "parent": parent, "draw": None,
                  "path": str(path.relative_to(out_dir)).replace("\\", "/"), **_genome_meta(genome)}
-        return entry, select_task(unit["records"], HUMAN_TASK_TIERS)[1]
+        return entry, select_task(unit["records"], LIVE_TASK_TIERS)[1]
 
     screened = used = 0
     for net in within:
@@ -547,21 +555,26 @@ def forget_unit(payload: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def task_tiers(args: argparse.Namespace) -> tuple[dict[str, float], ...]:
+    """The screening tiers of a run: those of the stored run only on request."""
+    return TASK_TIERS if args.allow_zero_weight_tasks else LIVE_TASK_TIERS
+
+
 def forget_settings(args: argparse.Namespace, sweeps_index: dict[str, Any]) -> dict[str, Any]:
-    """Settings of the forget stage; without a new option they are those of the stored run, key by key."""
+    """Settings of the forget stage; with ``--allow-zero-weight-tasks`` alone they are those of the stored run, key by key."""
     sweep_settings = sweeps_index["settings"]
     settings = {
         "render_size": int(sweep_settings["render_size"]), "num_gradations": int(sweep_settings["num_gradations"]),
         "delta": float(sweep_settings["delta"]), "cycles": int(args.cycles), "lr": 1e-4, "warmup_iters": 25,
         "max_iters": 300, "loss_threshold": 3e-3, "twin_steps": int(args.twin_steps), "twin_lr": 3e-3,
-        "twin_layers": 8, "twin_width": 64, "task_tiers": list(TASK_TIERS),
+        "twin_layers": 8, "twin_width": 64, "task_tiers": [dict(t) for t in task_tiers(args)],
         "rewired_per_genome": int(args.rewired_per_genome), "random_per_hero": 1,
         "picbreeder_twin_seeds": int(args.picbreeder_twin_seeds), "sweeps_settings_key": sweeps_index["settings_key"],
     }
     if args.graph_only:
         settings["graph_only"] = True
     if args.group is not None:
-        settings.update({"group": args.group, "task_tiers": [dict(t) for t in HUMAN_TASK_TIERS], "loss_render": "full" if args.full_picture else "rectangle"})
+        settings.update({"group": args.group, "loss_render": "full" if args.full_picture else "rectangle"})
     return settings
 
 
@@ -579,7 +592,7 @@ def stage_forget(args: argparse.Namespace, out_dir: Path) -> None:
         raise SystemExit(folder)
     prov = build_provenance(settings, repo_root=REPO_ROOT)
 
-    task_tiers = TASK_TIERS if args.group is None else HUMAN_TASK_TIERS
+    tiers = task_tiers(args)
     units = {(u["group"], u["name"]): u for u in sweeps_index["units"]}
     loaded: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -593,7 +606,7 @@ def stage_forget(args: argparse.Namespace, out_dir: Path) -> None:
 
     def _take(group: str, name: str) -> bool:
         unit = _unit(group, name)
-        task, tier = select_task(unit["records"], task_tiers)
+        task, tier = select_task(unit["records"], tiers)
         if task is None:
             excluded.append({"group": group, "name": name, "reason": "no admissible sweep"})
             return False
@@ -603,8 +616,8 @@ def stage_forget(args: argparse.Namespace, out_dir: Path) -> None:
 
     def _take_children(group: str, parent: str, count: int) -> None:
         children = sorted((u for u in sweeps_index["units"] if u["group"] == group and u["parent"] == parent), key=lambda u: u["name"])
-        tiers = {c["name"]: select_task(_unit(group, c["name"])["records"], task_tiers)[1] for c in children}
-        order = [c["name"] for c in children if tiers[c["name"]] == 1] + [c["name"] for c in children if tiers[c["name"]] == 2]
+        tier_of = {c["name"]: select_task(_unit(group, c["name"])["records"], tiers)[1] for c in children}
+        order = [c["name"] for c in children if tier_of[c["name"]] == 1] + [c["name"] for c in children if tier_of[c["name"]] == 2]
         for child in order[:count]:
             _take(group, child)
         if len(order) < count:
@@ -631,6 +644,8 @@ def stage_forget(args: argparse.Namespace, out_dir: Path) -> None:
             path = out_dir / "units" / "forget" / sel["group"] / f"{stem}.json"
             payloads.append({**sel, "treatment": treatment, "twin_seed": twin_seed, "settings": settings,
                              "settings_key": key, "path": str(path)})
+    if args.only:
+        payloads = [p for p in payloads if p["name"] in args.only]
     if args.limit:
         payloads = payloads[: int(args.limit)]
 
@@ -672,7 +687,7 @@ def stage_forget(args: argparse.Namespace, out_dir: Path) -> None:
                   "twin_seed": p["twin_seed"], "path": str(Path(p["path"]).relative_to(out_dir)).replace("\\", "/")} for p in payloads],
         "wall_time_s": float(time.perf_counter() - t_all),
     }
-    index_path = out_dir / ("forget_index.json" if not args.limit else "forget_index_partial.json")
+    index_path = out_dir / ("forget_index_partial.json" if args.limit or args.only else "forget_index.json")
     index_path.write_text(json.dumps(index, indent=2, default=float), encoding="utf-8")
     write_provenance(index_path, prov)
     print(f"done: {len(pending)} runs in {index['wall_time_s'] / 60.0:.1f} min -> {index_path}", flush=True)
@@ -700,14 +715,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--group", choices=(HUMAN_BRED,), default=None, help="Run networks that people bred in place of the four stored groups.")
     parser.add_argument("--sample", type=str, default="outputs/paper1/human_bred_control/sample.json", help="Networks of --group human_bred.")
     parser.add_argument("--graph-only", action="store_true", help="Train no dense twin.")
+    parser.add_argument("--allow-zero-weight-tasks", action="store_true",
+                        help="Rule of the stored thirty-cycle run: a task may sweep a link of weight zero, which fine-tuning keeps frozen.")
     parser.add_argument("--full-picture", action="store_true", help="With --group: render the full picture in the training loop.")
     parser.add_argument("--dry-run", action="store_true", help="With --group: check the inputs and print the plan; write nothing.")
+    parser.add_argument("--only", type=str, nargs="*", default=[], help="Run only the networks of these names; seeds and file names are those of the full run.")
     parser.add_argument("--limit", type=int, default=0, help="Run only the first runs (smoke test).")
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = build_parser().parse_args(argv)
+    args = parse_args_with_config(build_parser(), argv)
     out_dir = (REPO_ROOT / args.output_dir).resolve()
     if problems := option_problems(args, out_dir):
         raise SystemExit("cannot start:\n  " + "\n  ".join(problems))

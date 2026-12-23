@@ -36,6 +36,7 @@ import hashlib
 import math
 import random
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
@@ -1771,6 +1772,52 @@ def compute_continuation_metrics(
     }
 
 
+def encode_answer(tokenizer: Any, continuation: str, *, max_target_tokens: int = 4) -> list[int]:
+    """Scored tokens of one answer: the first ``max_target_tokens`` of the continuation behind one space."""
+    ids = tokenizer.encode(" " + continuation.lstrip(), add_special_tokens=False)
+    if not ids:
+        ids = tokenizer.encode(continuation, add_special_tokens=False)
+    return list(ids[: int(max_target_tokens)])
+
+
+def constant_answer_accuracy(train_answers: Sequence[Sequence[int]], eval_answers: Sequence[Sequence[int]]) -> float:
+    r"""Top-1 accuracy of the best answer that ignores the prompt.
+
+    At every scored position $j$ the answer is the most frequent token of the training answers there; if $m$
+    tokens are equally frequent, each counts with weight $1/m$. Hits are pooled over the scored tokens, as
+    ``top1_acc`` of :func:`compute_continuation_metrics` pools them.
+    """
+    hits, total = 0.0, 0
+    for j in range(max((len(a) for a in eval_answers), default=0)):
+        counts = Counter(a[j] for a in train_answers if len(a) > j)
+        top = max(counts.values(), default=0)
+        modes = {tok for tok, c in counts.items() if c == top}
+        scored = [a[j] for a in eval_answers if len(a) > j]
+        total += len(scored)
+        if modes:
+            hits += sum(tok in modes for tok in scored) / len(modes)
+    return hits / max(1, total)
+
+
+def constant_answer_floor(
+    tasks: Sequence[Any],
+    tokenizer: Any,
+    *,
+    splits: Sequence[str] = ("test",),
+    max_target_tokens: int = 4,
+) -> dict[str, list[float]]:
+    """``constant_answer_accuracy`` of every task on every named split (attributes of the task), learned on ``train``.
+
+    An arm that only learned the shared opening of a task's answers scores this much, so an accuracy table needs
+    it beside the unedited model.
+    """
+    def _answers(items: Sequence[PromptContinuationItem]) -> list[list[int]]:
+        return [encode_answer(tokenizer, it.continuation, max_target_tokens=max_target_tokens) for it in items]
+
+    train = [_answers(t.train) for t in tasks]
+    return {s: [constant_answer_accuracy(tr, _answers(getattr(t, s))) for tr, t in zip(train, tasks)] for s in splits}
+
+
 def compute_bwt_and_forgetting(
     acc_matrix: Sequence[Sequence[float]],
     kl_matrix: Sequence[Sequence[float]] | None = None,
@@ -1905,5 +1952,8 @@ __all__ = [
     "compute_intruder_dimension_svd",
     "compute_kl_divergence",
     "compute_me_ppl_and_repetition",
+    "constant_answer_accuracy",
+    "constant_answer_floor",
+    "encode_answer",
     "verify_zero_leakage",
 ]

@@ -635,6 +635,7 @@ def build_concept_dag_hooks(
             max_depth=dag_cfg.max_depth,
             salience_threshold=dag_cfg.salience_threshold,
             elitism=min(int(elitism), rem),
+            legacy_operators=dag_cfg.legacy_operators,
         )
         offspring = (
             reproduce_population(
@@ -2893,6 +2894,8 @@ def main() -> None:
                 max_depth=int(dag_d["max_depth"]),
                 salience_threshold=float(dag_d["salience_threshold"]),
                 elitism=int(dag_d["elitism"]),
+                # A configuration without the key is one of the stored runs and keeps their operators.
+                legacy_operators=bool(dag_d.get("legacy_operators", True)),
             )
             lex_raw = screen_lexicon_against_targets(
                 AtomicLexicon.default(),
@@ -2999,6 +3002,8 @@ def main() -> None:
                         burst_inject_exact=bool(evo["burst_inject_exact"]),
                         burst_inject_children=int(evo["burst_inject_children"]),
                         burst_inject_crossovers=int(evo["burst_inject_crossovers"]),
+                        # As for the operators, a configuration without the key is one of the stored runs.
+                        rebase_unimproved_bursts=bool(evo.get("rebase_unimproved_bursts", True)),
                         slots_per_niche=int(evo["slots_per_niche"]),
                         margin_threshold=float(evo["margin_threshold"]),
                         max_frontier_size=int(evo["max_frontier_size"]),

@@ -1,6 +1,7 @@
 """Track 3: Shared-Weight Modular UFR Neural Concept Router Bridge (Phase 7)."""
 
 from llm_efe_picbreeder.substrates.track3_shared_bridge.shared_concept_router import (
+    LEARNED_R2_MIN,
     RouterModularityReport,
     SharedDenseMLPTwin,
     SharedEditResult,
@@ -16,14 +17,17 @@ from llm_efe_picbreeder.substrates.track3_shared_bridge.shared_concept_router im
     compute_per_concept_r2,
     create_initial_shared_router_genome,
     extract_or_load_track3_corpus_cache,
+    learned_channel_slots,
     make_synthetic_bridge_dataset,
     mutate_shared_router_genome,
     run_shared_bridge_adaptation_sweep,
     run_shared_bridge_forgetting_suite,
     run_shared_router_evolution,
+    select_edit_slots,
 )
 
 __all__ = [
+    "LEARNED_R2_MIN",
     "RouterModularityReport",
     "SharedDenseMLPTwin",
     "SharedEditResult",
@@ -39,9 +43,11 @@ __all__ = [
     "compute_per_concept_r2",
     "create_initial_shared_router_genome",
     "extract_or_load_track3_corpus_cache",
+    "learned_channel_slots",
     "make_synthetic_bridge_dataset",
     "mutate_shared_router_genome",
     "run_shared_bridge_adaptation_sweep",
     "run_shared_bridge_forgetting_suite",
     "run_shared_router_evolution",
+    "select_edit_slots",
 ]

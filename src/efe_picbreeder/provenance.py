@@ -98,20 +98,26 @@ def file_sha256(path: str | Path, *, chunk_bytes: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def _git(repo_root: str | Path, *args: str) -> str | None:
+def _git(repo_root: str | Path, *args: str) -> bytes | None:
+    """Output of a git command without surrounding whitespace, or ``None`` if it failed.
+
+    Bytes and not text, because a diff holds the bytes of the changed files: decoding them with the
+    codec of the locale fails under cp1252 (a Greek rho, a curly quote) or gives a text that depends
+    on the locale. Line ends are normalized to LF, as they were in the hashes stored so far.
+    """
     try:
-        r = subprocess.run(
-            ["git", *args], cwd=str(repo_root), capture_output=True, text=True, timeout=15, check=False
-        )
+        r = subprocess.run(["git", *args], cwd=str(repo_root), capture_output=True, timeout=15, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
-    return r.stdout.strip() if r.returncode == 0 else None
+    if r.returncode != 0:
+        return None
+    return r.stdout.replace(b"\r\n", b"\n").replace(b"\r", b"\n").strip()
 
 
 def git_commit(repo_root: str | Path) -> str:
     """Full commit hash of ``HEAD``, or ``"unknown"`` outside a git checkout."""
     out = _git(repo_root, "rev-parse", "HEAD")
-    return out if out and len(out) >= 7 else "unknown"
+    return out.decode("ascii", errors="replace") if out and len(out) >= 7 else "unknown"
 
 
 def git_is_dirty(repo_root: str | Path) -> bool | None:
@@ -133,7 +139,7 @@ def code_diff_sha256(repo_root: str | Path) -> str | None:
     out = _git(repo_root, "diff", "HEAD", "--no-color", "--", ".", *excludes)
     if out is None:
         return "unknown"
-    return hashlib.sha256(out.encode("utf-8")).hexdigest() if out else None
+    return hashlib.sha256(out).hexdigest() if out else None
 
 
 def build_provenance(

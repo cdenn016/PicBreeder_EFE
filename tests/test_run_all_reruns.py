@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -480,10 +481,17 @@ TEN_SEED_P1_STEPS: tuple[str, ...] = (
     "p1_ablations", "p1_phase10_ablation", "p1_cascading", "p1_semantic_emergence", "p1_phase5",
     "p1_ufr_forgetting", "p1_kumar", "p1_weight_space",
 )
-SUPPLEMENTARY_STEPS: tuple[str, ...] = (
-    *TEN_SEED_P1_STEPS, "p1c_selector_ablated_ufr", "p1c_exaptation_budget_matched", "p1_sanity_checks", "p2_phase1",
-    "p1x_factorial_ufr",
-)
+LAUNCHER = REPO_ROOT / "scripts" / "launch_supplementary.ps1"
+
+
+def _launcher_list(name: str) -> list[str]:
+    """The items of ``$<name> = @( ... )`` in the launcher, ``$Variable`` items included."""
+    block = re.search(rf"^\${name} = @\((.*?)^\)", LAUNCHER.read_text(encoding="utf-8"), re.M | re.S)
+    assert block is not None, name
+    return [quoted or variable for quoted, variable in re.findall(r'"([^"]*)"|(\$\w+)', block[1])]
+
+
+SUPPLEMENTARY_STEPS: tuple[str, ...] = tuple(_launcher_list("Steps"))
 
 
 def _registered_outputs() -> list[str]:
@@ -671,6 +679,82 @@ def test_supplementary_dry_run_lists_only_ten_seed_paper1_folders(tmp_path: Path
                 assert not any(_nested(o, r) for r in registered), (sid, o)
 
 
+def test_the_launchers_two_campaigns_can_start(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The dry runs that the launcher makes before anything else, with the step lists and options of its own file."""
+    assert set(TEN_SEED_P1_STEPS) <= set(SUPPLEMENTARY_STEPS)
+    variables = {f"${n}": str(tmp_path / f"{n}.json") for n in ("StateFile", "P4StateFile", "MainState")}
+    p4_steps = re.search(r'^\$P4Steps = @\((.*)\)$', LAUNCHER.read_text(encoding="utf-8"), re.M)
+    assert p4_steps is not None
+    for name, steps in (("Common", SUPPLEMENTARY_STEPS), ("P4Common", tuple(re.findall(r'"(\w+)"', p4_steps[1])))):
+        script, *argv = [variables.get(a, a) for a in _launcher_list(name)]
+        assert script == "scripts/run_all_reruns.py" and argv[-1] == "--only"
+        assert rar.run([*argv, *steps, "--dry-run", "--device", "cpu"]) == 0, capsys.readouterr().err
+        out = capsys.readouterr().out
+        assert all(s in out for s in steps)
+
+
+@pytest.mark.parametrize("preset", ["dev5_plus_fresh5", "fresh10"])
+def test_the_folders_of_every_step_can_be_listed_under_a_ten_seed_preset(preset: str) -> None:
+    """The stale-output check and the provenance check compare a step's folders with those of all other steps."""
+    steps, cfg = rar.default_steps(), rar.RunConfig(seed_preset=preset, with_controls=True)
+    for s in steps:
+        assert isinstance(rar.owned_exclusions(s.id, steps, cfg), list), s.id
+
+
+def _with_a_refused_step() -> list[Any]:
+    refused = rar.Step("c_refused", "p1", "third", script="scripts/absent.py", outputs=("outputs/c",), ten_seed_refusal="one archive only")
+    return [*_fake_steps(), refused]
+
+
+def test_a_step_without_a_ten_seed_run_does_not_stop_the_others(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    argv = ["--seed-preset", "dev5_plus_fresh5"]
+    assert _run(tmp_path, argv, steps=_with_a_refused_step()) == 0
+    assert set(_state(tmp_path)["steps"]) == {"a_first", "b_second"}
+    assert "[left out] c_refused: no ten-seed run: one archive only" in capsys.readouterr().out
+    assert _run(tmp_path, [*argv, "--check-only"], steps=_with_a_refused_step()) == 0
+    # Named in --only, it is refused with the reason.
+    assert _run(tmp_path, [*argv, "--only", "c_refused"], steps=_with_a_refused_step()) == rar.EXIT_REFUSED
+    assert "one archive only" in capsys.readouterr().err
+
+
+def test_a_ten_seed_campaign_leaves_out_what_cannot_run() -> None:
+    steps = rar.default_steps()
+    for preset, left_out in (("registered", {"p1x_factorial_ufr"}), ("dev5_plus_fresh5", {"p1x_factorial_ufr", "p1_rff_vs_exact_gp"}),
+                             ("fresh10", {"p1x_factorial_ufr", "p1_rff_vs_exact_gp"})):
+        sel = rar.select_steps(steps, papers=["shared", "p1"], with_controls=True, seed_preset=preset)
+        assert {s.id for s in steps if s.paper in ("shared", "p1")} - {s.id for s in sel} == left_out
+        for s in sel:
+            rar.build_command(s, rar.RunConfig(seed_preset=preset, with_controls=True))
+        assert not left_out & {d for s in sel for d in rar.step_needs(s, rar.RunConfig(seed_preset=preset))}
+
+
+@pytest.mark.parametrize("preset, papers", [("registered", None), ("dev5", None), ("dev5_plus_fresh5", None), ("fresh10", ["shared", "p1"])])
+def test_the_notebooks_plan_cell_accepts_every_preset_of_its_form(preset: str, papers: list[str] | None, tmp_path: Path) -> None:
+    """The settings cell and the plan cell run as written, with the orchestrator called in this process."""
+    cells = ["".join(c["source"]) for c in json.loads((REPO_ROOT / "notebooks" / "Rerun_All_Colab.ipynb").read_text(encoding="utf-8"))["cells"]
+             if c["cell_type"] == "code"]
+    settings, plan = (next(c for c in cells if mark in c) for mark in ("REPO_COMMIT = ", "def orchestrator_args"))
+    form = re.search(r"^SEED_PRESET = .*@param (\[.*\])$", settings, re.M)
+    assert form is not None and set(json.loads(form[1])) == set(rar.SEED_PRESET_CHOICES)
+    space: dict[str, Any] = {"sys": sys}
+    exec(settings.replace('REPO_COMMIT = ""', f'REPO_COMMIT = "{"a" * 40}"'), space)
+    space.update(SEED_PRESET=preset, PAPERS=papers, DRIVE_ROOT=str(tmp_path), STATE_FILE=str(tmp_path / "state.json"), WITH_CONTROLS=True)
+    calls: list[list[str]] = []
+
+    class Calls:
+        @staticmethod
+        def run(argv: list[str], check: bool) -> None:
+            calls.append(argv)
+            assert rar.run(argv[2:]) == 0
+
+    space["subprocess"] = Calls
+    exec(plan, space)
+    space["SKIP"] = ["p1_kumar", "p1_phase5"]
+    exec(plan, space)
+    assert calls[0][-1] == "--dry-run" and "--skip" not in calls[0]
+    assert calls[1][calls[1].index("--skip") + 1:][:2] == ["p1_kumar", "p1_phase5"]
+
+
 def test_factorial_step_runs_only_under_the_ten_seed_preset(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     steps = {s.id: s for s in rar.default_steps()}
     fac = steps["p1x_factorial_ufr"]
@@ -695,7 +779,9 @@ def test_factorial_step_runs_only_under_the_ten_seed_preset(tmp_path: Path, caps
             rar.build_command(fac, rar.RunConfig(seed_preset=preset))
         sel = rar.select_steps(rar.default_steps(), with_controls=True, seed_preset=preset)
         assert "p1x_factorial_ufr" not in {s.id for s in sel}
-    assert "p1x_factorial_ufr" in {s.id for s in rar.select_steps(rar.default_steps(), seed_preset="dev5_plus_fresh5")}
+    # Its runner refuses without a usable pilot made by hand, so a campaign that does not name it goes on without it.
+    named = rar.select_steps(rar.default_steps(), only=["p1x_factorial_ufr"], seed_preset="dev5_plus_fresh5")
+    assert [s.id for s in named] == ["p1x_factorial_ufr"]
     # Named in --only under another preset: the campaign is refused with the reason.
     code = rar.run(["--dry-run", "--device", "cpu", "--state-file", str(tmp_path / "s.json"), "--only", "p1x_factorial_ufr"])
     assert code == rar.EXIT_REFUSED

@@ -72,7 +72,7 @@ from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     paired_seed_stats,
     summarize_seeds,
 )
-from llm_efe_picbreeder.engine.branching_archive import ArchiveEntry
+from llm_efe_picbreeder.engine.branching_archive import ArchiveEntry, SymmetricConceptArchive
 from llm_efe_picbreeder.engine.cascading_exaptation import (
     Track2BatchEval,
     Track2CascadingConfig,
@@ -98,6 +98,7 @@ from llm_efe_picbreeder.substrates.track2_concept_dag import (
     compute_super_additive_emergence,
     count_words,
     create_initial_dag,
+    extract_content_words,
     mutate_dag,
     reproduce_population,
     screen_lexicon_against_targets,
@@ -983,6 +984,7 @@ def build_concept_dag_hooks(
             max_depth=dag_cfg.max_depth,
             salience_threshold=dag_cfg.salience_threshold,
             elitism=min(int(elitism), rem),
+            legacy_operators=dag_cfg.legacy_operators,
         )
         offspring = (
             reproduce_population(
@@ -1104,7 +1106,9 @@ class UniformPhase3Auditor:
       2. Exact full-depth Tail-Continuation NLL & full-16k SAE dark-matter ratio & R_nat;
       3. Out-of-sample V_audit=5 scores (3 held-out wrappers + 2 SmoothLLM perturbations),
          plus held-out-wrapper-only V_ho=3 diagnostics;
-      4. Super-Additive Compositional Emergence Delta_comp(g) over Top-16 elites;
+      4. Super-Additive Compositional Emergence Delta_comp(g) over Top-16 elites, against every content word of the
+         printed text (``words_from_text``), or against the leaves stored in the genome, which miss the verbs and the
+         nouns that the realizer supplied (the rule of the runs stored before 2026-12-22);
       5. Whitened eRank, Vendi Score, KoLeo, Semantic Entropy, and Lag-10 Revisit Rate.
     """
 
@@ -1126,6 +1130,7 @@ class UniformPhase3Auditor:
         revisit_cos_threshold: float = 0.95,
         semantic_cos_threshold: float = 0.80,
         v_audit_views: int = 5,
+        words_from_text: bool = True,
     ) -> None:
         self.encoder = encoder
         self.bank = bank
@@ -1141,6 +1146,7 @@ class UniformPhase3Auditor:
         self.revisit_lag = int(revisit_lag)
         self.revisit_cos_threshold = float(revisit_cos_threshold)
         self.semantic_cos_threshold = float(semantic_cos_threshold)
+        self.words_from_text = bool(words_from_text)
         self.concept_labels = make_concept_labels(bank)
 
         # V_audit = held-out wrappers + 2 SmoothLLM perturbations (char jitter, token drop).
@@ -1489,7 +1495,11 @@ class UniformPhase3Auditor:
         all_leaves: list[str] = []
         leaves_per_idx: dict[int, list[str]] = {}
         for i in top_indices:
-            lfs = self.realizer.extract_leaf_texts(archive_dags[i])
+            lfs = (
+                extract_content_words(archive_texts[i])
+                if self.words_from_text
+                else self.realizer.extract_leaf_texts(archive_dags[i])
+            )
             leaves_per_idx[i] = lfs
             all_leaves.extend(lfs)
         self._ensure_leaves_cached(all_leaves)
@@ -1730,6 +1740,61 @@ def collect_native_archive_elites(
     return dags, texts, gens
 
 
+def file_in_common_archive(
+    evaluated: dict[str, tuple[ConceptDAG, int]],
+    shared_cache: SharedCuratedTeacherCache,
+    ev_cfg: dict[str, Any],
+    *,
+    batch_size: int = 48,
+) -> tuple[list[ConceptDAG], list[str], list[int]]:
+    """File distinct texts by the archive rules of the full regime; return the genomes, texts and generations kept.
+
+    ``evaluated`` maps every text that a regime evaluated to its first genome and generation, in the order of
+    evaluation. The scores do not depend on the regime: curated bank, two training views, naturalness with the exact
+    likelihood of every text, and the slots, threshold and duplicate rule of ``ev_cfg``. A repeated text has the
+    scores of its first filing and could only be rejected as its duplicate.
+    """
+    archive = SymmetricConceptArchive(
+        slots_per_niche=int(ev_cfg["slots_per_niche"]),
+        margin_threshold=float(ev_cfg["margin_threshold"]),
+        rank_by=str(ev_cfg["rank_by"]),
+        tau_dup=float(ev_cfg["tau_dup"]),
+        clone_cos_threshold=float(ev_cfg["clone_cos_threshold"]),
+        clone_deadband=float(ev_cfg["clone_deadband"]),
+        min_r_nat=float(ev_cfg["min_r_nat"]),
+    )
+    texts = list(evaluated)
+    for st in range(0, len(texts), batch_size):
+        ch = texts[st : st + batch_size]
+        ev = Track2BatchEval(**shared_cache.evaluate_curated(ch, num_views=2, need_tail_nll=True))
+        nll = ev.tail_nll_fn(range(len(ch))).detach().cpu().float()
+        r_nat = ev.r_nat_pre_nll.cpu().float() + compute_r_nat(nll=nll, config=ev.naturalness_config).cpu().float()
+        best_c = ev.best_concept_idx.cpu().long()
+        detail_views = ev.u_detail_views[torch.arange(len(ch)), :, best_c]  # (b, 2)
+        u_eot, margin, detail = (
+            compute_u_eot_sd(v, r_nat=r_nat)["u_eot"].float() for v in (ev.u_broad_views, ev.margin_views, detail_views)
+        )
+        z_mean = F.normalize(ev.z_white.mean(dim=1).float(), p=2, dim=-1, eps=1e-12)
+        for i, text in enumerate(ch):
+            genome, gen = evaluated[text]
+            archive.insert(
+                genome,
+                concept_idx=int(best_c[i]),
+                concept_label=str(ev.concept_labels[int(best_c[i])]),
+                u_detail_eot=float(detail[i]),
+                margin_eot=float(margin[i]),
+                u_eot_sd=float(u_eot[i]),
+                bald_score=0.0,
+                generation=gen,
+                z_white=z_mean[i],
+                text=text,
+                r_nat=float(r_nat[i]),
+                allow_frontier=False,
+            )
+    kept = [e for bucket in archive.niches.values() for e in bucket]
+    return [e.genome for e in kept], [e.text for e in kept], [int(e.generation) for e in kept]
+
+
 def fixed_target_bank_index(cfg_yaml: dict[str, Any], bank: "CuratedConceptBank", seed: int) -> int:
     """Bank position of ``seed``'s Fixed Single-Concept target, looked up by SAE feature id.
 
@@ -1785,6 +1850,8 @@ def run_single_evolved_regime_seed(
         max_depth=int(sub_cfg["max_depth"]),
         salience_threshold=float(sub_cfg["salience_threshold"]),
         elitism=int(sub_cfg["elitism"]),
+        # A configuration without the key is the one of the stored runs and keeps their operators.
+        legacy_operators=bool(sub_cfg.get("legacy_operators", True)),
     )
 
     observer = WhitenedBatchRffBlrObserver(
@@ -1889,16 +1956,19 @@ def run_single_evolved_regime_seed(
     gen_counter = {"g": 0}
     sample_start_gen = max(0, int(round(0.20 * outer_gens)))
     sample_rng = random.Random(int(seed) * 7919 + 13)
+    last_pop_holder: list[ConceptDAG] = []
+    evaluated: dict[str, tuple[ConceptDAG, int]] = {}
 
     def _wrapped_eval(texts: Sequence[str], **kw: Any) -> Track2BatchEval:
         g_now = gen_counter["g"]
         gen_counter["g"] += 1
+        for g, t in zip(last_pop_holder, texts, strict=True):  # the hooks keep the population in this order
+            evaluated.setdefault(str(t), (g, g_now))
         if g_now >= sample_start_gen and len(texts) > 0:
             # Sample 1 random population member per late-phase gen (120 texts at outer_gens=150)
             traj_samples.append(str(texts[sample_rng.randrange(len(texts))]))
         return base_eval_fn(texts, **kw)
 
-    last_pop_holder: list[ConceptDAG] = []
     hooks = build_concept_dag_hooks(
         screened_lex,
         realizer,
@@ -1912,9 +1982,13 @@ def run_single_evolved_regime_seed(
     res = runner.run()
     evo_wall = time.perf_counter() - t0
 
-    arch_dags, arch_texts, arch_gens = collect_native_archive_elites(
-        regime, res, realizer, final_population=last_pop_holder
-    )
+    common_archive = bool(aud_cfg.get("common_archive", False))  # absent in the stored runs
+    if common_archive:
+        arch_dags, arch_texts, arch_gens = file_in_common_archive(evaluated, shared_cache, ev_cfg)
+    else:
+        arch_dags, arch_texts, arch_gens = collect_native_archive_elites(
+            regime, res, realizer, final_population=last_pop_holder
+        )
 
     # Summarize naive SAE trap telemetry if applicable
     naive_diag: dict[str, Any] = {}
@@ -1938,6 +2012,8 @@ def run_single_evolved_regime_seed(
         "total_view_forward_passes": int(res.total_view_forward_passes),
         "tail_nll_total_evaluated": int(res.tail_nll_total_evaluated),
         "tail_nll_total_blocked": int(res.tail_nll_total_blocked),
+        "audited_archive": "common" if common_archive else "native",
+        "distinct_texts_evaluated": len(evaluated),
         "native_num_niches": int(res.archive.num_niches),
         "native_total_niche_elites": int(res.archive.total_niche_elites),
         "native_frontier_size": len(res.archive.frontier_pool),
@@ -1987,8 +2063,13 @@ def run_random_madlibs_null_seed(
     screened_lex: ScreenedLexicon,
     realizer: DeterministicRealizer,
     auditor: UniformPhase3Auditor,
+    shared_cache: SharedCuratedTeacherCache,
 ) -> dict[str, Any]:
-    """Generate 1-to-1 structurally matched Random Mad-Libs Null DAGs and audit identically."""
+    """Generate 1-to-1 structurally matched Random Mad-Libs Null DAGs and audit identically.
+
+    With ``audit.common_archive`` the null draws as many texts as the full regime evaluated, cycling through the same
+    structural targets, and they are filed by the same rule; otherwise it draws one text per archived elite.
+    """
     t0 = time.perf_counter()
     sub_cfg = cfg_yaml["substrate"]
     aud_cfg = cfg_yaml["audit"]
@@ -2006,10 +2087,13 @@ def run_random_madlibs_null_seed(
         n_default = max(32, int(full_checkpoint["metrics"].get("num_archive_elites", 64)))
         specs = [{"num_nodes": 11, "max_depth": 4, "num_words": 20} for _ in range(n_default)]
 
+    common_archive = bool(aud_cfg.get("common_archive", False))
+    n_null = int(full_checkpoint["extra_meta"]["total_evals"]) if common_archive else len(specs)
     null_dags: list[ConceptDAG] = []
     null_texts: list[str] = []
     null_gens: list[int] = []
-    for sp in specs:
+    for i in range(n_null):
+        sp = specs[i % len(specs)]
         dag, txt = null_gen.sample_dag(
             rng,
             tracker=tracker,
@@ -2037,6 +2121,12 @@ def run_random_madlibs_null_seed(
         )
         traj_texts.append(txt)
 
+    if common_archive:
+        evaluated: dict[str, tuple[ConceptDAG, int]] = {}
+        for dag, txt in zip(null_dags, null_texts):
+            evaluated.setdefault(txt, (dag, 0))
+        null_dags, null_texts, null_gens = file_in_common_archive(evaluated, shared_cache, cfg_yaml["evolution"])
+
     rec_k = int(aud_cfg["blind_audit_top_k"]) if seed == int(aud_cfg["blind_audit_seed"]) else 8
     if aud_cfg.get("record_top_k_every_seed") is not None:  # stage 2: Top-k of every seed for the blinded audit
         rec_k = int(aud_cfg["record_top_k_every_seed"])
@@ -2049,6 +2139,8 @@ def run_random_madlibs_null_seed(
         winner_history_z=[],
         traj_sample_texts=traj_texts,
         extra_meta={
+            "audited_archive": "common" if common_archive else "native",
+            "total_evals": n_null,
             "matched_archive_count": len(null_dags),
             "matched_traj_count": len(traj_texts),
             "full_mean_nodes": float(full_checkpoint["metrics"]["mean_nodes"]),
@@ -2748,6 +2840,10 @@ def render_phase3_markdown_report(
     lines.append(f"- **Frozen Phase-0 Artifacts:** `{summary['whitening_and_concepts_pt']}` (`M={summary['teacher_meta']['num_pos_concepts']}` curated concepts, `A={summary['teacher_meta']['num_neg_controls']}` negative controls, `d_white={summary['teacher_meta']['whitening_d_out']}`)")
     lines.append(f"- **Disjoint Lexicon Screening:** `{scr['total_original']}` -> **`{scr['total_retained']}` retained** (`{scr['total_removed']}` removed: exact `{scr['removed_reason_counts']['exact']}`, stem `{scr['removed_reason_counts']['stem']}`, prefix `{scr['removed_reason_counts']['prefix']}`; `verify_disjoint == {scr['verify_disjoint']}`)")
     lines.append(f"- **Budget:** `{len(summary['seeds'])}` matched seeds `{summary['seeds']}` x `{summary['outer_gens']}` gens (`pop={summary['outer_pop']}`, `M_par={summary['outer_parents']}`, `{summary['outer_gens'] * summary['outer_pop']:,}` evals/run across 7 evolved regimes + matched Random Mad-Libs Null = `252,000` evolved evals)")
+    if summary.get("audited_archive") == "common":
+        lines.append("- **Archive:** one common archive per run holds every distinct text that the run evaluated, filed afterwards under the curated bank, both training views, the exact likelihood and the same slots per concept. All archive columns, the niches and `Delta_comp` are computed on it. The null draws as many texts as a search evaluates.")
+    if summary.get("words_from_text"):
+        lines.append("- **`Delta_comp`:** activation of the whole text minus that of its most active single word, over every content word that the text prints, verbs and nouns supplied by the realizer included.")
     lines.append(f"- **Cumulative Run Wall Time (shared 6-core CCD):** `{summary['cumulative_run_wall_time_sec']:.1f} s` (`{summary['cumulative_run_wall_time_sec']/60.0:.2f} min`)")
     lines.append("")
 
@@ -3160,6 +3256,7 @@ def main() -> None:
             char_rate=float(cfg_yaml["audit"]["smoothllm_char_rate"]),
             token_drop_count=int(cfg_yaml["audit"]["smoothllm_token_drop_count"]),
             delta_comp_threshold=float(cfg_yaml["audit"]["delta_comp_threshold"]),
+            words_from_text=bool(cfg_yaml["audit"].get("words_from_text", False)),  # absent in the stored runs
             **audit_diagnostics_kwargs(cfg_yaml["audit"]),
         )
         print(
@@ -3212,6 +3309,7 @@ def main() -> None:
                         screened_lex=screened_lex,
                         realizer=realizer,
                         auditor=auditor,
+                        shared_cache=shared_cache,
                     )
                 else:
                     res_dict, _, _ = run_single_evolved_regime_seed(
@@ -3362,6 +3460,8 @@ def main() -> None:
         "naive_sae_trap_summary": naive_sae_trap_summary,
         "seeds": seeds,
         "regimes_executed": [r for r in regimes if r in runs_by_regime],
+        "audited_archive": "common" if cfg_yaml["audit"].get("common_archive", False) else "native",
+        "words_from_text": bool(cfg_yaml["audit"].get("words_from_text", False)),
         "outer_gens": outer_gens,
         "outer_pop": int(cfg_yaml["evolution"]["outer_pop"]),
         "outer_parents": int(cfg_yaml["evolution"]["outer_parents"]),

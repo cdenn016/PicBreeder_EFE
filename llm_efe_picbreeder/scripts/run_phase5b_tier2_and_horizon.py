@@ -327,6 +327,33 @@ def load_reference_corpus(n_ref: int = 1024, n_val: int = 512, seed: int = 42) -
     return chosen[:n_ref], chosen[n_ref : n_ref + n_val], "Salesforce/wikitext:wikitext-2-raw-v1 (cached)"
 
 
+def load_cross_family_corpus(
+    n_ref: int, n_null: int, *, n_val: int = 512, seed: int = 42
+) -> tuple[list[str], list[str], list[str]]:
+    """Reference, validation and reserved null passages as ``(ref, val, null)``.
+
+    The ``n_null`` null passages are drawn after the reference and validation passages, which stay the
+    same for every ``n_null``. Probe positives are chosen from ``ref`` only, so the null set does not
+    depend on how many concepts, seeds or arms are audited.
+    """
+    ref_texts, rest, _ = load_reference_corpus(n_ref=int(n_ref), n_val=int(n_val) + int(n_null), seed=seed)
+    return ref_texts, rest[: int(n_val)], rest[int(n_val) :]
+
+
+def select_null_passages(
+    ref_texts: Sequence[str], used_pos: set[int], concept_refs: dict[str, list[str]], reserved: Sequence[str]
+) -> list[str]:
+    """Null passages of the cross-family audit: the reserved ones, or else what the positives left over."""
+    if reserved:
+        return list(reserved)
+    null_ref = [ref_texts[i] for i in range(len(ref_texts)) if i not in used_pos][:512]
+    if not null_ref:
+        # Guard against extreme edge cases where all ref texts were selected as positives
+        pos_text_set = {t for ts in concept_refs.values() for t in ts}
+        null_ref = [t for t in ref_texts if t not in pos_text_set][:512]
+    return null_ref
+
+
 def _normalize_for_dedup(text: str) -> str:
     return " ".join(_WORD_RE.findall(text.lower()))
 
@@ -872,7 +899,13 @@ class SharedBankTeacherCache:
 
 
 def _pairwise_cofiring_stats(active_mat: torch.Tensor) -> dict[str, float]:
-    """Compute off-diagonal pairwise Jaccard overlap & asymmetric containment P(b|a) on ``(N, K)`` bool."""
+    r"""Compute off-diagonal pairwise Jaccard overlap & asymmetric containment P(b|a) on ``(N, K)`` bool.
+
+    ``asym_containment_independence`` is the exact expectation of the mean containment when features
+    fire independently with the observed counts. A pair has $\mathbb{E}[n_{ij}] = n_i n_j / N$, so its
+    containment $n_{ij} / \min(n_i, n_j)$ has expectation $\max(n_i, n_j) / N$, or 0 when a feature
+    never fires. This exceeds the mean firing rate unless all features fire equally often.
+    """
     k = int(active_mat.shape[1]) if active_mat.ndim == 2 else 0
     if k < 2 or int(active_mat.shape[0]) == 0:
         return {
@@ -880,6 +913,7 @@ def _pairwise_cofiring_stats(active_mat: torch.Tensor) -> dict[str, float]:
             "jaccard_max": 0.0,
             "asym_containment_mean": 0.0,
             "asym_containment_max": 0.0,
+            "asym_containment_independence": 0.0,
             "frac_pairs_jacc_gt025": 0.0,
         }
     af = active_mat.float()  # (N, K)
@@ -898,14 +932,22 @@ def _pairwise_cofiring_stats(active_mat: torch.Tensor) -> dict[str, float]:
     p_j_given_i = torch.where(c_i > 0, inter_u / c_i.clamp_min(1.0), torch.zeros_like(inter_u))
     p_i_given_j = torch.where(c_j > 0, inter_u / c_j.clamp_min(1.0), torch.zeros_like(inter_u))
     asym = torch.maximum(p_j_given_i, p_i_given_j)
+    indep = torch.where(torch.minimum(c_i, c_j) > 0, torch.maximum(c_i, c_j) / float(af.shape[0]), torch.zeros_like(c_i))
 
     return {
         "jaccard_mean": float(jacc.mean().item()),
         "jaccard_max": float(jacc.max().item()),
         "asym_containment_mean": float(asym.mean().item()),
         "asym_containment_max": float(asym.max().item()),
+        "asym_containment_independence": float(indep.mean().item()),
         "frac_pairs_jacc_gt025": float((jacc > 0.25).float().mean().item()),
     }
+
+
+def _containment_over_independence(stats: dict[str, float]) -> float | None:
+    """Mean containment divided by its expectation under independence; ``None`` when no pair fires."""
+    expected = stats["asym_containment_independence"]
+    return stats["asym_containment_mean"] / expected if expected > 0.0 else None
 
 
 def compute_absorption_and_redundancy_metrics(
@@ -917,11 +959,15 @@ def compute_absorption_and_redundancy_metrics(
     niche_top1_z_white: torch.Tensor,  # (K_niches, d_white)
     val_s_pos: torch.Tensor | None = None,  # (N_val, M_clean)
     fire_threshold: float = 0.25,
-) -> dict[str, float]:
-    """Quantify live-evolution feature absorption, splitting, and niche redundancy."""
+) -> dict[str, Any]:
+    """Quantify live-evolution feature absorption, splitting, and niche redundancy.
+
+    ``firing_counts`` holds the number of elites (and WikiText-2 passages) on which each discovered
+    concept fires above ``fire_threshold``, so that co-firing can be compared with independence.
+    """
     c_list = sorted({int(c) for c in discovered_cidxs})
     k = len(c_list)
-    out: dict[str, float] = {
+    out: dict[str, Any] = {
         "discovered_wdec_mean_abs_cos": 0.0,
         "discovered_wdec_max_abs_cos": 0.0,
         "discovered_wdec_frac_gt025": 0.0,
@@ -930,12 +976,17 @@ def compute_absorption_and_redundancy_metrics(
         "evolved_cofiring_jaccard_any_mean": 0.0,
         "evolved_asym_containment_mean": 0.0,
         "evolved_asym_containment_max": 0.0,
+        "evolved_asym_containment_independence": 0.0,
+        "evolved_containment_over_independence": None,
         "evolved_active_niches_per_elite": 0.0,
         "val_cofiring_jaccard_mean": 0.0,
         "val_cofiring_jaccard_max": 0.0,
         "val_asym_containment_mean": 0.0,
+        "val_asym_containment_independence": 0.0,
+        "val_containment_over_independence": None,
         "discovered_niche_zwhite_mean_cos": 0.0,
         "discovered_niche_zwhite_max_cos": 0.0,
+        "firing_counts": {"fire_threshold": float(fire_threshold), "concept_indices": c_list},
     }
     if k < 2:
         return out
@@ -965,15 +1016,24 @@ def compute_absorption_and_redundancy_metrics(
         out["evolved_cofiring_jaccard_any_mean"] = st_any["jaccard_mean"]
         out["evolved_asym_containment_mean"] = st_strong["asym_containment_mean"]
         out["evolved_asym_containment_max"] = st_strong["asym_containment_max"]
+        out["evolved_asym_containment_independence"] = st_strong["asym_containment_independence"]
+        out["evolved_containment_over_independence"] = _containment_over_independence(st_strong)
         out["evolved_active_niches_per_elite"] = float(act_strong.float().sum(dim=1).mean().item())
+        out["firing_counts"]["num_elites"] = int(act_strong.shape[0])
+        out["firing_counts"]["evolved"] = [int(v) for v in act_strong.sum(dim=0).tolist()]
 
     # 3. Held-out WikiText-2 co-firing Jaccard & asymmetric containment over same discovered niches
     if val_s_pos is not None and int(val_s_pos.shape[0]) > 0:
         sub_val = val_s_pos[:, c_t]
-        st_val = _pairwise_cofiring_stats(sub_val > float(fire_threshold))
+        act_val = sub_val > float(fire_threshold)
+        st_val = _pairwise_cofiring_stats(act_val)
         out["val_cofiring_jaccard_mean"] = st_val["jaccard_mean"]
         out["val_cofiring_jaccard_max"] = st_val["jaccard_max"]
         out["val_asym_containment_mean"] = st_val["asym_containment_mean"]
+        out["val_asym_containment_independence"] = st_val["asym_containment_independence"]
+        out["val_containment_over_independence"] = _containment_over_independence(st_val)
+        out["firing_counts"]["num_val_passages"] = int(act_val.shape[0])
+        out["firing_counts"]["val"] = [int(v) for v in act_val.sum(dim=0).tolist()]
 
     # 4. Pairwise whitened embedding cosine across distinct discovered niches' top-1 elites
     if int(niche_top1_z_white.shape[0]) >= 2:
@@ -1425,7 +1485,7 @@ class UniformPhase5BAuditor:
         )
 
         # Feature absorption & niche redundancy metrics across discovered valid V5 niches
-        abs_metrics: dict[str, float] = {}
+        abs_metrics: dict[str, Any] = {}
         if compute_absorption and self.encoder.sae is not None:
             valid_top1_z_rows = [
                 z_arch[best_per_c[ci]] for ci in niches_v5_t if ci in best_per_c
@@ -1446,6 +1506,7 @@ class UniformPhase5BAuditor:
                 val_s_pos=self.val_s_pos,
                 fire_threshold=self.absorption_fire_threshold,
             )
+        firing_counts = abs_metrics.pop("firing_counts", None)
 
         # Top-k u_detail summaries over distinct valid niches (Max, Top-8, Top-16!)
         valid_niche_top_v2_t = sorted(
@@ -1568,6 +1629,7 @@ class UniformPhase5BAuditor:
             "discovered_v5_concept_indices": niches_v5_t,
             "discovered_v5_sae_ids": discovered_fids,
             "discovered_sae_tier_hist": tier_hist,
+            "absorption_firing_counts": firing_counts,
             "top_elites": top_elites,
             "burst_records": [b.to_dict() for b in run_res.burst_records],
             "cascade_summary": casc,
@@ -2019,9 +2081,9 @@ def evaluate_cross_family_models(
 
         # Fit on the same half of the null texts the probes are fit on (audit L8 amendment).
         null_raw = _enc_fn(split_null_reference_texts(null_list)[0])
-        ext_white = FrozenWhiteningProjection(
-            r_rogue=4, d_out=min(128, int(null_raw.shape[-1]) // 2), eta_shrinkage=0.10
-        ).fit(null_raw)
+        # n passages determine at most n - 1 directions, 4 of which are dropped as rogue.
+        d_white = min(128, int(null_raw.shape[-1]) // 2, int(null_raw.shape[0]) - 1 - 4)
+        ext_white = FrozenWhiteningProjection(r_rogue=4, d_out=d_white, eta_shrinkage=0.10).fit(null_raw)
 
         auditor = CrossFamilyTransferAuditor(
             external_model_name=m_id,
@@ -2100,6 +2162,8 @@ def execute_single_evolution_run(
         outer_pop=int(evo["outer_pop"]),
         outer_parents=int(evo["outer_parents"]),
         outer_elitism=int(evo["outer_elitism"]),
+        # A configuration without the key is one of the stored runs.
+        rebase_unimproved_bursts=bool(evo.get("rebase_unimproved_bursts", True)),
         lambda_epi=float(evo["lambda_epi"]),
         lambda_prag=float(evo["lambda_prag"]),
         boltzmann_beta=float(evo["boltzmann_beta"]),
@@ -2242,6 +2306,11 @@ METRICS_SPEC_ALL: list[tuple[str, bool]] = [
     ("discovered_niche_zwhite_mean_cos", False),
     ("discovered_niche_zwhite_max_cos", False),
 ]
+# Summarized only for arms whose runs all store a value (runs written before these metrics do not).
+METRICS_SPEC_OPTIONAL: list[tuple[str, bool]] = [
+    ("evolved_containment_over_independence", False),
+    ("val_containment_over_independence", False),
+]
 
 
 def compute_5seed_statistics(
@@ -2258,6 +2327,10 @@ def compute_5seed_statistics(
             m_sum = summarize_seeds(vals)
             m_sum["values"] = vals
             m_dict[m_key] = m_sum
+        for m_key, _ in METRICS_SPEC_OPTIONAL:
+            opt = [smap[s]["metrics"].get(m_key) for s in avail_seeds]
+            if opt and all(v is not None for v in opt):
+                m_dict[m_key] = {**summarize_seeds([float(v) for v in opt]), "values": [float(v) for v in opt]}
         arm_summaries[arm] = m_dict
 
     paired: dict[str, Any] = {}
@@ -2269,7 +2342,10 @@ def compute_5seed_statistics(
             continue
         comp_key = f"{arm_a}__vs__{arm_b}"
         comp_dict: dict[str, Any] = {}
-        for m_key, hib in METRICS_SPEC_ALL:
+        shared_optional = [
+            (k, h) for k, h in METRICS_SPEC_OPTIONAL if k in arm_summaries[arm_a] and k in arm_summaries[arm_b]
+        ]
+        for m_key, hib in [*METRICS_SPEC_ALL, *shared_optional]:
             va = [float(runs_by_arm[arm_a][s]["metrics"].get(m_key, 0.0)) for s in common]
             vb = [float(runs_by_arm[arm_b][s]["metrics"].get(m_key, 0.0)) for s in common]
             ps = with_paired_t_ci(paired_seed_stats(va, vb, higher_is_better=hib, seed=42).to_dict(), va, vb)
@@ -2877,11 +2953,15 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             ("evolved_cofiring_jaccard_mean", "**Absorption Proxy: Evolved Co-Firing Jaccard Mean** (lower better)", 4),
             ("evolved_cofiring_jaccard_max", "**Absorption Proxy: Evolved Co-Firing Jaccard Max** (lower better)", 4),
             ("evolved_asym_containment_mean", "**Absorption Proxy: Evolved Asym. Containment `P(b|a)`** (lower better)", 4),
+            ("evolved_containment_over_independence", "Evolved Containment / Expectation Under Independence (1 = independent)", 3),
             ("evolved_active_niches_per_elite", "Active Discovered Niches / Elite (lower = crisper)", 2),
             ("val_cofiring_jaccard_mean", "**WikiText-2 Val Co-Firing Jaccard Mean** (lower better)", 4),
             ("val_asym_containment_mean", "**WikiText-2 Val Asym. Containment** (lower better)", 4),
+            ("val_containment_over_independence", "WikiText-2 Val Containment / Expectation Under Independence (1 = independent)", 3),
             ("discovered_niche_zwhite_mean_cos", "Discovered Niche Top-1 `z_white` Mean Cos (lower = broader)", 4),
         ]:
+            if mk not in paired[c_key_b]:  # runs written before the metric was stored
+                continue
             p = paired[c_key_b][mk]
             rv = p["raw_ratio_a_over_b"] if p["higher_is_better"] else p["raw_ratio_b_over_a"]
             if p["a_mean"] < 0 or p["b_mean"] < 0:
@@ -3286,9 +3366,11 @@ def main() -> None:
 
     ref_texts: list[str] = []
     val_texts: list[str] = []
+    reserved_null: list[str] = []
     if pending_b or need_cf:
-        ref_texts, val_texts, _ = load_reference_corpus(
-            n_ref=int(cfg["audit"]["cross_family_ref_n"]), n_val=512, seed=42
+        # Without audit.cross_family_null_n the null passages are those the positives leave over (registered).
+        ref_texts, val_texts, reserved_null = load_cross_family_corpus(
+            int(cfg["audit"]["cross_family_ref_n"]), int(cfg["audit"].get("cross_family_null_n", 0)), n_val=512, seed=42
         )
 
     cf_concept_refs: dict[str, list[str]] = {}
@@ -3664,11 +3746,7 @@ def main() -> None:
             cross_family_audits = json.load(f)
     elif need_cf and cf_concept_refs and cf_arm_elites:
         # Exclude ALL positive probe passages from null_ref (zero positive-to-null leakage)
-        null_ref = [ref_texts[i] for i in range(len(ref_texts)) if i not in cf_used_pos][:512]
-        if not null_ref:
-            # Guard against extreme edge cases where all ref texts were selected as positives
-            pos_text_set = {t for ts in cf_concept_refs.values() for t in ts}
-            null_ref = [t for t in ref_texts if t not in pos_text_set][:512]
+        null_ref = select_null_passages(ref_texts, cf_used_pos, cf_concept_refs, reserved_null)
         cross_family_audits = evaluate_cross_family_models(
             cf_concept_refs,
             cf_arm_elites,
@@ -3676,6 +3754,7 @@ def main() -> None:
             cfg["audit"]["cross_family_models"],
             dtype=torch.bfloat16 if bool(cfg["experiment"].get("cpu_bf16", True)) else torch.float32,
         )
+        cross_family_audits["null_passages_reserved"] = bool(reserved_null)
         cross_family_audits["config_fingerprint"] = cf_fp
         atomic_write_json(cf_ckpt, cross_family_audits)
 

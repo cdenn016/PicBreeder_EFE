@@ -1014,7 +1014,10 @@ def train_relu_sgd_twin(
 
 @dataclass
 class LayerColumnSweepMetrics:
-    """Quantitative metrics for one random-column weight sweep in a dense layer."""
+    """Quantitative metrics for one random-column weight sweep in a dense layer.
+
+    ``path_straightness`` is NaN for a sweep that moves no pixel (``is_active`` false): it has no path.
+    """
 
     sweep_idx: int
     layer_idx: int
@@ -1060,7 +1063,12 @@ class LayerColumnSweepMetrics:
 
 @dataclass
 class LayerColumnSweepReport:
-    """Aggregated basis-agnostic layer-wise random-column sweep report (Kumar App. F)."""
+    """Aggregated basis-agnostic layer-wise random-column sweep report (Kumar App. F).
+
+    ``mean_*`` and ``std_*`` run over all sweeps, as in every stored run. An inactive sweep enters them with
+    full identity retention and with the straightness that the encoder's rounding gives it, zero if its frames
+    are bit-identical. ``active_mean_*`` run over the ``num_active_sweeps`` sweeps that move the picture.
+    """
 
     num_sweeps: int
     num_active_sweeps: int
@@ -1277,6 +1285,23 @@ def sweep_layer_column(
     return torch.cat(frame_chunks, dim=0)
 
 
+def sweep_activity(
+    frames: torch.Tensor,
+    base_img: torch.Tensor,
+    active_pixel_eps: float = 1e-5,
+) -> tuple[float, bool]:
+    """Mean pixel change between the end frames of a sweep, and whether any frame moves the picture.
+
+    ``frames`` is ``(S, 3, H, W)`` and ``base_img`` the unswept picture ``(3, H, W)``. A sweep is inactive when
+    its end frames differ, and every frame differs from the unswept picture, by at most ``active_pixel_eps`` in
+    the mean. This holds for a column that carries an output fixed at zero or a unit without influence.
+    """
+    pixel_range = float((frames[-1] - frames[0]).abs().mean().item())
+    # Also detect non-monotonic pixel excursions relative to base frame
+    max_pix_diff = float((frames - base_img.unsqueeze(0)).abs().mean(dim=(1, 2, 3)).max().item())
+    return pixel_range, bool(max(pixel_range, max_pix_diff) > active_pixel_eps)
+
+
 @torch.no_grad()
 def run_layer_column_sweeps(
     model: LayerizedCPPN | ReLUCPPN,
@@ -1381,6 +1406,7 @@ def run_layer_column_sweeps(
         nz_jits_all = None
 
     per_sweep: list[LayerColumnSweepMetrics] = []
+    raw_straightness: list[float] = []  # with the ratios of inactive sweeps, for the mean over all sweeps
     for s_idx, ((layer_idx, col_idx, u), frames) in enumerate(zip(sampled, all_frames)):
         if has_zero:
             assert base_emb_cpu is not None
@@ -1414,10 +1440,8 @@ def run_layer_column_sweeps(
         cos_to_base = (z_unit @ z0).clamp(-1.0, 1.0)
         min_id_ret = float(cos_to_base.min().item())
         mean_id_ret = float(cos_to_base.mean().item())
-        pixel_range = float((frames[-1] - frames[0]).abs().mean().item())
-        # Also detect non-monotonic pixel excursions relative to base frame
-        max_pix_diff = float((frames - base_img_cpu.unsqueeze(0)).abs().mean(dim=(1, 2, 3)).max().item())
-        is_active = bool(max(pixel_range, max_pix_diff) > active_pixel_eps)
+        pixel_range, is_active = sweep_activity(frames, base_img_cpu, active_pixel_eps)
+        raw_straightness.append(m["path_straightness"])
 
         frame_syms = [
             base_sym_energy if bool(zero_mask[k].item()) else _rgb_bilateral_symmetry_energy(frames[k])[0]
@@ -1438,7 +1462,8 @@ def run_layer_column_sweeps(
                 out_dim=int(u.numel()),
                 semantic_range=m["semantic_range"],
                 path_length=m["path_length"],
-                path_straightness=m["path_straightness"],
+                # The steps of an inactive sweep are rounding errors of the encoder, and so is their ratio.
+                path_straightness=m["path_straightness"] if is_active else float("nan"),
                 mid_sweep_jitter=m["mid_sweep_jitter"],
                 min_identity_retention=min_id_ret,
                 mean_identity_retention=mean_id_ret,
@@ -1454,7 +1479,7 @@ def run_layer_column_sweeps(
         )
 
     m_range, s_range = _mean_std([x.semantic_range for x in per_sweep])
-    m_str, s_str = _mean_std([x.path_straightness for x in per_sweep])
+    m_str, s_str = _mean_std(raw_straightness)
     m_jit, s_jit = _mean_std([x.mid_sweep_jitter for x in per_sweep])
     m_min_id, s_min_id = _mean_std([x.min_identity_retention for x in per_sweep])
     m_avg_id, _ = _mean_std([x.mean_identity_retention for x in per_sweep])
@@ -1543,7 +1568,9 @@ class LayerMapsAndPCAReport:
     all_slot_raw_hidden_sym_energy: float = float("nan")
     # Novel maps per live (non-constant) audited unit. Dead units are constant and never novel, so a
     # fraction over all units falls as a network gains dead width; this one compares across widths.
+    # Both parts count the units with variance above ``active_var_eps``; NaN when there is none.
     novel_map_fraction_active: float = float("nan")
+    num_novel_live_maps: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1556,6 +1583,7 @@ class LayerMapsAndPCAReport:
             "num_novel_maps": self.num_novel_maps,
             "novel_map_fraction": self.novel_map_fraction,
             "novel_map_fraction_active": self.novel_map_fraction_active,
+            "num_novel_live_maps": self.num_novel_live_maps,
             "num_novel_pca_maps": self.num_novel_pca_maps,
             "corr_threshold": self.corr_threshold,
             "raw_hidden_sym_energy": self.raw_hidden_sym_energy,
@@ -1711,6 +1739,7 @@ def extract_layer_maps_and_pca(
 
     raw_all_syms: list[float] = []
     raw_active_syms: list[float] = []
+    live_layer_maps: list[torch.Tensor] = []
     pca_active_syms: list[float] = []
     pca_layer_weighted_syms: list[float] = []
 
@@ -1726,6 +1755,7 @@ def extract_layer_maps_and_pca(
 
         # Raw neuron bilateral symmetry
         l_raw_syms: list[float] = []
+        live_mask = torch.zeros(w_l, dtype=torch.bool)
         for j in range(w_l):
             hmap = lmap[j]
             var_h = float(hmap.var(unbiased=False).item())
@@ -1734,6 +1764,8 @@ def extract_layer_maps_and_pca(
             l_raw_syms.append(es)
             if var_h > active_var_eps:
                 raw_active_syms.append(es)
+                live_mask[j] = True
+        live_layer_maps.append(lmap[live_mask])
         per_layer_raw_sym.append(_finite_mean(l_raw_syms))
 
         # Orthonormal PCA on centered (P, w_l) activations (VE-09: handle w_l > num_pixels)
@@ -1785,6 +1817,14 @@ def extract_layer_maps_and_pca(
         corr_threshold=corr_threshold,
         const_std_eps=const_std_eps,
     )
+    # The live-unit fraction needs one liveness rule: ``const_std_eps`` also admits units whose variance lies
+    # below ``active_var_eps``, which its denominator leaves out, so its numerator is counted among live units.
+    num_novel_live_maps, _, _ = _deduplicate_novel_maps(
+        layer_maps=live_layer_maps,
+        seed_input_maps=input_maps,
+        corr_threshold=corr_threshold,
+        const_std_eps=const_std_eps,
+    )
     # Scatter empirical novel masks back to raw_layer_maps shape for alignment with structural_novel_masks
     emp_novel_masks: list[torch.Tensor] = []
     for smask, s_nmask in zip(struct_masks, struct_emp_novel_masks):
@@ -1818,7 +1858,8 @@ def extract_layer_maps_and_pca(
         num_structural_novel=num_structural_novel,
         num_novel_maps=num_novel_maps,
         novel_map_fraction=float(num_novel_maps / max(1, total_hidden)),
-        novel_map_fraction_active=float(num_novel_maps / max(1, len(raw_active_syms))),
+        novel_map_fraction_active=float(num_novel_live_maps / len(raw_active_syms)) if raw_active_syms else float("nan"),
+        num_novel_live_maps=num_novel_live_maps,
         num_novel_pca_maps=num_novel_pca_maps,
         corr_threshold=float(corr_threshold),
         raw_hidden_sym_energy=_finite_mean(raw_all_syms),

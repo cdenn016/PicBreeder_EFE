@@ -491,7 +491,7 @@ class ContinualMethodSummary:
     mean_delta_target: float
     mean_delta_unrel: float
     max_delta_unrel: float
-    mean_prev_edited_forgetting: float
+    mean_prev_edited_forgetting: float  # over the edits that follow an edit of another concept; NaN if there is none
     mean_held_out_nll_after: float
     mean_held_out_nll_drift: float
     selectivity_ratio: float  # mean_delta_target / (mean_delta_unrel + 1e-4); NaN if the drift cannot be nonzero
@@ -545,7 +545,9 @@ def _aggregate_method_summary(
     mean_tgt = sum(s.delta_target for s in steps) / n
     mean_unrel = sum(s.delta_unrel_mean for s in steps) / n
     max_unrel = max(s.delta_unrel_max for s in steps)
-    mean_prev = sum(s.prev_edited_forgetting_mean for s in steps) / n
+    # The first edit has no earlier edits, so its 0.0 is not a measurement and stays out of the mean.
+    later = [s for i, s in enumerate(steps) if any(p.target_concept_idx != s.target_concept_idx for p in steps[:i])]
+    mean_prev = sum(s.prev_edited_forgetting_mean for s in later) / len(later) if later else float("nan")
     mean_nll = sum(s.held_out_nll_after for s in steps) / n
     mean_nll_drift = sum(s.held_out_nll_drift for s in steps) / n
     by_construction = all(bool(s.extra.get("drift_zero_by_construction", False)) for s in steps)

@@ -1,0 +1,49 @@
+# Suite B rerun on google/gemma-3-1b-pt under script version v5 (run_p3_suite_b_gemma3.py --config <this file>).
+#
+# Corrected protocol: the LoRA and O-LoRA T0 start is selected on Suite A's val split, the random sparse control has the
+# trainable and live parameter counts of the evolved graph, Suite B1 is evaluated in float32, and it logs forgetting KL
+# and target CE drop at every update, so that P3-H4 is scored at a matched CE drop. The registered values are given
+# beside the new keys.
+#
+# Smallest rerun: Suite B1 runs the headline dormancy cell only (the cell P3-H4 is scored on), and Suite B2 reruns the
+# three arms the corrections touch and keeps the other arms of the registered run. For a complete rerun delete
+# suite_b1.dormancy_cells, suite_b2.arms and suite_b2.keep_arms_from.
+# Only the keys Suite B reads are listed; Suite A checkpoints and the Phase 0 artifact come from their registered folders.
+
+experiment:
+  name: p3_suite_b_gemma3_1b_v5
+  seeds: [42, 137, 256, 512, 1024]
+  suite_b_output_dir: llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma3_1b_v5
+  num_threads: 6
+
+graft:
+  tau_gate: 0.15
+  delta_dz: 0.05
+  tau_margin: 0.10
+  leaky_ste_eps_coldstart: 0.05
+
+suite_b1:
+  headline_dormancy_cell: margin_per_channel__ste_selective
+  dormancy_cells: [margin_per_channel__ste_selective]
+  eval_dtype: float32  # registered: bfloat16
+  curve_every: 1  # registered: 0 (no curves)
+  random_sparse_match: trainable  # registered: edges; Suite B2 uses the same control
+  steps: 60
+  lr_adam: 0.005
+  lr_sgd: 0.05
+  twin_distill_steps: 1800
+
+suite_b2:
+  arms: [random_sparse_mask, continual_lora_qv, continual_olora_qv]
+  keep_arms_from: llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma3_1b/runs
+  t0_lora_selection: val  # registered: fixed_budget
+  t0_warmstart_steps: 120
+  steps_per_task: 50
+  lr_adam: 0.005
+  lr_sgd: 0.05
+  lr_loreft: 0.002
+  lr_lora: 0.001
+  lambda_dorm: 1.0
+  lambda_off_kl: 1.0
+  lambda_olora_orth: 0.5
+  gen_max_new_tokens: 48

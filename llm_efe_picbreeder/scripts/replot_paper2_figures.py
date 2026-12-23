@@ -522,6 +522,20 @@ def _interpolated_niches(run: dict[str, Any], grid: Sequence[float]) -> list[flo
     return out
 
 
+def containment_ratios(runs: dict[str, Sequence[dict[str, Any]]]) -> tuple[dict[str, list[float]], bool]:
+    """Mean containment of co-firing features per seed, relative to chance.
+
+    The divisor is the expectation under independent firing when every run stores it. Older runs do not;
+    their containment is divided by the mean firing rate of the features, which independent features of
+    unequal rates exceed as well, so 1 is no reference value there. The flag tells which one was used.
+    """
+    exact = {key: [run["metrics"].get("evolved_containment_over_independence") for run in runs[key]] for key in runs}
+    if all(v is not None for values in exact.values() for v in values):
+        return exact, True
+    rate = {key: [run["metrics"]["evolved_active_niches_per_elite"] / len(run["discovered_v5_concept_indices"]) for run in runs[key]] for key in runs}
+    return {key: [run["metrics"]["evolved_asym_containment_mean"] / r for run, r in zip(runs[key], rate[key])] for key in runs}, False
+
+
 def plot_scaleup(short: Path, long: Path, out: Path) -> Path:
     """The longer run and the comparison of two dictionaries."""
     _style()
@@ -558,8 +572,7 @@ def plot_scaleup(short: Path, long: Path, out: Path) -> Path:
     axes[0, 1].legend(handles=[_handle(c, n, marker=m, filled=f) for _, n, c, m, f in arms], loc="lower right", handletextpad=0.2)
     dictionaries = (("gemma2_2b_matryoshka_32k", "Matryoshka", BLUE), ("gemma2_2b_jumprelu_16k", "JumpReLU", ORANGE))
     runs = {key: load_seeds(long, key) for key, _, _ in dictionaries}
-    active = {key: [run["metrics"]["evolved_active_niches_per_elite"] / len(run["discovered_v5_concept_indices"]) for run in runs[key]] for key in runs}
-    contain = {key: [run["metrics"]["evolved_asym_containment_mean"] for run in runs[key]] for key in runs}
+    ratios, over_independence = containment_ratios(runs)
     ax = axes[1, 0]
     for i, (key, _, color) in enumerate(dictionaries):
         _column(ax, i, [run["metrics"]["valid_niches_v5_tight"] for run in runs[key]], color, half=0.26)
@@ -568,12 +581,11 @@ def plot_scaleup(short: Path, long: Path, out: Path) -> Path:
     ax.set_ylim(0, 70)
     ax = axes[1, 1]
     for i, (key, _, color) in enumerate(dictionaries):
-        _column(ax, i, [c / a for c, a in zip(contain[key], active[key])], color, half=0.26)
-    ax.axhline(1.0, color=INK, lw=0.9, ls=(0, (3, 2)), zorder=2)
-    ax.text(1.55, 1.015, "independent features", ha="right", va="bottom", fontsize=6.6, color=MUTED)
-    ax.set_title("E. Containment over base rate")
+        _column(ax, i, ratios[key], color, half=0.26)
+    ax.set_title("E. Containment over chance" if over_independence else "E. Containment over base rate")
     ax.set_ylabel("ratio")
-    ax.set_ylim(0.9, 1.5)
+    if not over_independence:
+        ax.set_ylim(1.0, 1.5)
     for ax in axes[1, :2]:
         ax.set_xticks([0, 1], [name for _, name, _ in dictionaries])
         ax.set_xlim(-0.6, 1.6)

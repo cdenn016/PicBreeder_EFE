@@ -991,9 +991,9 @@ class DeterministicRealizer:
     ) -> list[str]:
         """Extract deduplicated atomic leaf surface texts reachable from ``ROOT``.
 
-        Recursively expands active ``MACRO_CALL`` nodes so Phase 3 can compute
-        Super-Additive Compositional Emergence:
-            Delta_comp(g) = s_tilde(R(g)) - max_{v in leaves(g)} s_tilde(v).
+        Recursively expands active ``MACRO_CALL`` nodes. These are the leaves stored in the genome, not the words that
+        ``realize`` prints: verbs, the adjective of a ``MOD_OP`` and nouns that the realizer supplies or substitutes
+        are missing. The words of a printed text are ``extract_content_words(realize(dag))``.
         """
         lib = self.macro_library if macro_library is None else macro_library
         return extract_leaf_texts(
@@ -1120,7 +1120,7 @@ def compute_super_additive_emergence(
 ) -> float:
     """Compute Phase-3 Super-Additive Compositional Emergence:
 
-        Delta_comp(g) = s_tilde(R(g)) - max_{v in leaves(g)} s_tilde(v).
+        Delta_comp(g) = s_tilde(R(g)) - max_{v in words of R(g)} s_tilde(v).
     """
     best_leaf = max((float(s) for s in leaf_scores), default=0.0)
     return float(composed_score) - best_leaf

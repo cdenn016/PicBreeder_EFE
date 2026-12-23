@@ -97,6 +97,7 @@ from llm_efe_picbreeder.substrates.track2b_dsl import (
     render_program_phenotype,
     reproduce_program_population,
     rewrite_ast_with_macros,
+    structural_view_seed,
     validate_program_ast,
 )
 from llm_efe_picbreeder.teacher.concept_curator import (
@@ -460,6 +461,7 @@ def build_program_ast_hooks(
             toggle_or_prune_rate=ast_cfg.toggle_or_prune_rate,
             crossover_rate=ast_cfg.crossover_rate,
             elitism=min(int(elitism), rem),
+            crossover_keeps_fitter_inputs=ast_cfg.crossover_keeps_fitter_inputs,
         )
         offspring = (
             reproduce_program_population(
@@ -604,6 +606,7 @@ def build_program_ast_hooks(
                     elitism=0,
                     crossover_rate=0.90,
                     insert_macro_rate=0.35 if enable_stitch else 0.0,
+                    crossover_keeps_fitter_inputs=ast_cfg.crossover_keeps_fitter_inputs,
                 ),
                 generation=generation,
                 reset_tracker=False,
@@ -683,11 +686,16 @@ def run_theta_const_sweeps(
     num_steps: int = 11,
     delta_radius: float = 1.5,
     capture_example_trajectory: bool = False,
+    fixed_view_names: bool = True,
 ) -> dict[str, Any]:
     """Sweep active continuous parameters ``theta_j in theta_const`` across ``S=11`` steps.
 
     Computes active-only Eq. (M9) ``Fact(r)``, Hoyer sparsity, monotonicity, valid
     sweep fraction, whitened path straightness, local curvature, and V=2 RKHS jitter.
+
+    With ``fixed_view_names`` all steps of a sweep use the register names and operand order of the
+    unswept program, so that only the swept constant and the trace change between steps. ``False``
+    draws new names and flips at every step (registered behavior).
     """
     deltas = np.linspace(-float(delta_radius), float(delta_radius), int(num_steps))
 
@@ -717,6 +725,7 @@ def run_theta_const_sweeps(
         const_first = [p for p in params if p.kind == "const_node"]
         weight_rest = [p for p in params if p.kind != "const_node"]
         chosen_params = (const_first + weight_rest)[: int(max_params_per_elite)]
+        view_seed = structural_view_seed(ast) if fixed_view_names else None
 
         for p_ref in chosen_params:
             total_sweeps += 1
@@ -745,6 +754,7 @@ def run_theta_const_sweeps(
                 macro_library=macro_library,
                 compute_dark_matter=False,
                 use_cache=False,
+                view_seed=view_seed,
             )
             sae_traj = ev["s_pos"].mean(dim=1).cpu()  # (S, M)
             r_exec_traj = ev["r_nat_pre_nll"].cpu()  # (S,)
@@ -955,6 +965,7 @@ def audit_single_run(
         num_steps=int(cfg["audits"]["sweep_steps"]),
         delta_radius=float(cfg["audits"]["sweep_delta_radius"]),
         capture_example_trajectory=(seed == int(cfg["experiment"]["seeds"][0])),
+        fixed_view_names=bool(cfg["audits"].get("sweep_fixed_view_names", False)),
     )
 
     # 7. 5-Step ISTA Sparse-Coding Admission Check on #1 elites' peak concept-activating token
@@ -1010,6 +1021,8 @@ def audit_single_run(
                 "v5_r_exec": float(v5_full["r_exec"][i]),
                 "dark_matter": float(v5_full["dark_matter"][i]),
                 "is_degenerate": bool(v5_full["is_degenerate"][i]),
+                "input_tokens": int(v5_full["input_tokens"][i]),
+                "input_truncated": bool(v5_full["input_truncated"][i]),
                 "text_compact": str(entry.text),
                 "text_full": str(full_text),
                 "seq_quant_16": list(ex_full.seq_quant),
@@ -1077,6 +1090,13 @@ def audit_single_run(
         "mdl_live": mdl_live,
         "mdl_compressed": mdl_compressed,
         "macro_library": lib_use.to_dict(),
+        "input_lengths": {
+            "max_length": int(evaluator.max_length),
+            "len_max": int(evaluator.exec_cfg.len_max),
+            "length_before_truncation": bool(evaluator.length_before_truncation),
+            "elites_truncated": sum(1 for e in serialized_elites if e["input_truncated"]),
+            **evaluator.input_stats,
+        },
         "top1_elites": serialized_elites,
         **extra_meta,
     }
@@ -1235,6 +1255,7 @@ def run_cross_family_transfer_audits(
                 hook_layer=h_layer,
                 hook_site=h_site,
                 local_files_only=bool(cfg["experiment"].get("local_files_only", True)),
+                max_length=int(cfg["teacher"]["max_length"]),
             )
             # Fit consistent frozen whitening on disjoint null_ref_texts (matching Phases 3B & 5B)
             # Fit on the same half of the null texts the probes are fit on (audit L8 amendment).
@@ -1374,6 +1395,7 @@ def aggregate_benchmark(
             "total_view_forward_passes_per_seed": [int(r.get("total_view_forward_passes", 0)) for r in runs],
             "mean_wall_time_s": summarize_seeds([float(r.get("wall_time_s", 0.0)) for r in runs]),
             "zero_english_all_seeds_pass": all(bool(r["metrics"]["zero_english_and_literals_pass"]) for r in runs),
+            "input_lengths_per_seed": [r.get("input_lengths") for r in runs],
             "metrics": stats_map,
             "cascading_telemetry": casc_extra,
         }
@@ -1785,6 +1807,22 @@ def generate_publication_figure(
     plt.close(fig)
 
 
+def input_length_report_lines(summary: dict[str, Any]) -> list[str]:
+    """Report lines on programs cut at the teacher's input limit; empty for runs that did not record it."""
+    out: list[str] = []
+    for arm in ALL_ARMS:
+        recs = [x for x in summary["arms"][arm].get("input_lengths_per_seed", []) if x]
+        if recs:
+            out.append(
+                f"- `{arm}`: programs cut `{sum(x['programs_truncated'] for x in recs)}/{sum(x['programs_encoded'] for x in recs)}`, "
+                f"elites cut `{sum(x['elites_truncated'] for x in recs)}`, longest `{max(x['max_tokens'] for x in recs)}` tokens "
+                f"(`max_length={recs[0]['max_length']}`, `len_max={recs[0]['len_max']}`)"
+            )
+    if not out:
+        return []
+    return ["**Teacher input length** (tokens of the longest view, before the cut at `max_length`):", "", *out, ""]
+
+
 def write_phase6_report(
     summary: dict[str, Any],
     all_runs: dict[str, list[dict[str, Any]]],
@@ -1852,6 +1890,7 @@ def write_phase6_report(
         f"| **5-Step ISTA Verified Concept Rate** | {_pm('cascading_ast_stitch', 'ista_verified_rate')} | {_pm('flat_ast_branching', 'ista_verified_rate')} | {_pm('direct_goal_ast', 'ista_verified_rate')} | {_pm('random_ast_null', 'ista_verified_rate')} |",
         f"| **5-Step ISTA Code Cosine Agreement** | {_pm('cascading_ast_stitch', 'ista_code_cosine')} | {_pm('flat_ast_branching', 'ista_code_cosine')} | {_pm('direct_goal_ast', 'ista_code_cosine')} | {_pm('random_ast_null', 'ista_code_cosine')} |",
         "",
+        *input_length_report_lines(summary),
         "### Paired 5-Seed Statistical Comparisons (Exact $2^5$ Sign-Flip & 10k Paired Bootstrap 95% CI)",
         "",
         "| Comparison | Metric | Mean Diff (`A - B`) | Paired Wins | Exact $p_{\\text{two}}$ | Exact $p_{\\text{one}}$ | 95% Bootstrap CI |",
@@ -2075,7 +2114,10 @@ def main() -> None:
         tau=float(cfg["teacher"]["tau"]),
         top_q=float(cfg["teacher"]["top_q"]),
         max_length=int(cfg["teacher"]["max_length"]),
-        exec_validity_config=ExecValidityConfig(),
+        # Configurations without the next two entries keep the registered protocol: length counted
+        # after the cut at max_length, and the default execution-validity limits.
+        length_before_truncation=bool(cfg["teacher"].get("length_before_truncation", False)),
+        exec_validity_config=ExecValidityConfig(**(cfg.get("exec_validity") or {})),
         concept_labels=concept_labels,
         use_neg_diffmean=bool(cfg["teacher"].get("use_neg_diffmean", False)),
     )
@@ -2095,6 +2137,7 @@ def main() -> None:
         toggle_or_prune_rate=float(sub_c["toggle_or_prune_rate"]),
         crossover_rate=float(sub_c["crossover_rate"]),
         target_species=int(sub_c["target_species"]),
+        crossover_keeps_fitter_inputs=bool(sub_c.get("crossover_keeps_fitter_inputs", False)),
     )
 
     ev_c = cfg["evolution"]
@@ -2265,6 +2308,8 @@ def main() -> None:
                 if arm == "cascading_ast_stitch":
                     run_cfg = Track2CascadingConfig(
                         mode="cascading_efe",
+                        # A configuration without the key is one of the stored runs.
+                        rebase_unimproved_bursts=bool(ev_c.get("rebase_unimproved_bursts", True)),
                         seed=seed,
                         outer_gens=int(ev_c["cascading_outer_gens"]),
                         outer_pop=int(ev_c["outer_pop"]),

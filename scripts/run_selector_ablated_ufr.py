@@ -19,6 +19,10 @@ Twin fit: a genome is excluded from the novel-map and forgetting comparisons if 
 and twin family and the R^2 and PSNR of every twin under ``statistics.parity``. The
 ``--*twin-target-psnr`` flags only steer twin training restarts.
 
+Fine-tuning that did not lower the error inside the mask measures no forgetting. ``statistics.edit_learned`` lists
+those runs and repeats the forgetting comparisons without them. At the default ``--forget-lr`` of 3e-3, the rate of
+the stored runs, most uniform-random genomes diverge; ``configs/reruns/selector_ablated_ufr_lr1e-4.yaml`` sets 1e-4.
+
 Only the observer, encoder and (for the uniform arm) selection mode differ between arms; NEAT, CPPN,
 Boltzmann temperature, population, parents and generations are copied from the EFE config.
 
@@ -69,6 +73,7 @@ from efe_picbreeder.diagnostics.selector_ufr import (  # noqa: E402
     audit_genome_against_twins,
     genome_signature,
     match_genomes_by_size,
+    parse_args_with_config,
 )
 from efe_picbreeder.encoder import BaseEncoder, PixelEncoder  # noqa: E402
 from efe_picbreeder.engine import EvolutionRunner  # noqa: E402
@@ -175,6 +180,12 @@ def _audit_kwargs(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _refuse_to_replace(path: Path, reused: bool, reason: str) -> None:
+    """Stop before a stored file is computed again and written over."""
+    if path.exists() and not reused:
+        raise SystemExit(f"{path} exists and is not reused ({reason}); pass --resume, choose another --output-dir, or --reaggregate for new statistics")
+
+
 def run_selector_ablated_ufr(
     args: argparse.Namespace,
     *,
@@ -193,6 +204,13 @@ def run_selector_ablated_ufr(
     if not out_dir.is_absolute():
         out_dir = REPO_ROOT / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+    audit_kw = _audit_kwargs(args)
+    summary_path = out_dir / "summary.json"
+    if summary_path.exists():
+        if json.loads(summary_path.read_text(encoding="utf-8"))["protocol"]["audit"] != audit_kw:
+            raise SystemExit(f"{out_dir} holds a run with other audit settings; choose another --output-dir")
+        if not args.resume:
+            raise SystemExit(f"{summary_path} exists; pass --resume or choose another --output-dir")
     base_cfg = load_config(REPO_ROOT / BASE_CONFIG)
 
     if evolution_encoders is None:
@@ -206,7 +224,6 @@ def run_selector_ablated_ufr(
     audit_cppn = copy.deepcopy(base_cfg.cppn)
     audit_cppn.render_size = int(args.render_size)
     renderer = CPPNRenderer(audit_cppn, device=device)
-    audit_kw = _audit_kwargs(args)
 
     records_by_arm: dict[str, list[dict[str, Any]]] = {a.name: [] for a in arms}
     match_reports: dict[str, Any] = {}
@@ -252,6 +269,7 @@ def run_selector_ablated_ufr(
                         "stored_code_diff_sha256": stored.get("code_diff_sha256"),
                         "current_git_commit": prov.get("git_commit"),
                     }
+            _refuse_to_replace(pool_path, args.resume and reusable, reason)
             if args.resume and reusable:
                 payload = json.loads(pool_path.read_text(encoding="utf-8"))
                 pools[arm.name] = [(Genome.from_dict(e["genome"]), float(e["score"])) for e in payload["pool"]]
@@ -291,7 +309,8 @@ def run_selector_ablated_ufr(
                     repo_root=REPO_ROOT,
                     upstream={"evolution": evo_shas[f"{arm.name}_seed{seed}"]},
                 )
-                reusable, _ = run_is_reusable(audit_path, prov) if audit_path.exists() else (False, "")
+                reusable, reason = run_is_reusable(audit_path, prov) if audit_path.exists() else (False, "missing")
+                _refuse_to_replace(audit_path, args.resume and reusable, reason)
                 if args.resume and reusable:
                     audit = json.loads(audit_path.read_text(encoding="utf-8"))
                 else:
@@ -337,7 +356,6 @@ def run_selector_ablated_ufr(
         "records": records_by_arm,
         "wall_time_s": float(time.perf_counter() - t0),
     }
-    summary_path = out_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
     write_provenance(
         summary_path,
@@ -351,6 +369,12 @@ def run_selector_ablated_ufr(
         for fam, fs in fams.items():
             print(
                 f"[selector-ufr] parity {arm_name} {fam} twins: excluded {fs['num_excluded']}/{fs['num_genomes']} genomes",
+                flush=True,
+            )
+    for arm_name, fams in stats["edit_learned"]["per_arm"].items():
+        for fam, fs in fams.items():
+            print(
+                f"[selector-ufr] edit {arm_name} {fam} fine-tuning: not learned in {fs['num_not_learned']}/{fs['num_runs']} runs",
                 flush=True,
             )
     print(f"[selector-ufr] wrote {summary_path}", flush=True)
@@ -377,7 +401,9 @@ def reaggregate_summary(out_dir: Path) -> dict[str, Any]:
     records_by_arm = summary["records"]
     seeds = [int(s) for s in summary["seeds"]]
     reference = REFERENCE_ARM if REFERENCE_ARM in records_by_arm else next(iter(records_by_arm))
-    summary["statistics"] = aggregate_selector_ufr(records_by_arm, seeds, reference_arm=reference)
+    # The stored table keeps the fit rule it was made with; without a stored rule the present one applies.
+    rule = summary["protocol"].get("twin_parity") or parity_criterion()
+    summary["statistics"] = aggregate_selector_ufr(records_by_arm, seeds, reference_arm=reference, r2_min=rule["r2_min"], psnr_min=rule["psnr_min_db"])
     summary_path.write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
     write_provenance(
         summary_path,
@@ -428,7 +454,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sparse-twin-target-psnr", type=float, default=40.0)
     p.add_argument("--num-sweeps", type=int, default=16)
     p.add_argument("--forget-steps", type=int, default=150)
-    p.add_argument("--forget-lr", type=float, default=3e-3)
+    p.add_argument("--forget-lr", type=float, default=3e-3, help="Learning rate of the masked fine-tuning (stored runs: 3e-3).")
     p.add_argument("--rank-fidelity-interval", type=int, default=0)
     p.add_argument("--output-dir", type=str, default="outputs/paper1/selector_ablated_ufr")
     p.add_argument("--device", type=str, default="cpu")
@@ -451,7 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    args = build_parser().parse_args(argv)
+    args = parse_args_with_config(build_parser(), argv)
     torch.set_num_threads(int(args.num_threads))
     try:
         torch.set_num_interop_threads(1)

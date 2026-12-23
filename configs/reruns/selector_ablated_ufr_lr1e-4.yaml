@@ -1,0 +1,9 @@
+# Options of scripts/run_selector_ablated_ufr.py (--config): the audit of outputs/paper1/selector_ablated_ufr_dense_v2
+# with masked fine-tuning at 1e-4. At 3e-3 it diverged for most uniform-random genomes and for some twins.
+# Copy the folder runs/ of that run into output_dir first, so that the audit reads the same winners.
+output_dir: outputs/paper1/selector_ablated_ufr_dense_lr1e-4
+forget_lr: 1.0e-4
+seed_preset: dev5_plus_fresh5
+no_sparse: true
+resume: true
+reuse_evolution_across_commits: true

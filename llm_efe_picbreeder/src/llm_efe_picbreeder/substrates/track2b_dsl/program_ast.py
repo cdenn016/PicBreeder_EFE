@@ -2046,6 +2046,9 @@ class ProgramASTConfig:
     compat_threshold_min: float = 0.4
     compat_threshold_max: float = 6.0
     target_species: int = 5
+    # False reproduces the registered crossover, which disables an input of the fitter parent
+    # whenever the other parent has disabled the same gene.
+    crossover_keeps_fitter_inputs: bool = True
 
 
 def mutate_program_ast(
@@ -2127,8 +2130,14 @@ def crossover_program_ast(
     generation: int | None = None,
     max_nodes: int = 24,
     max_depth: int = 6,
+    keep_fitter_inputs: bool = True,
 ) -> ProgramAST:
-    """NEAT innovation-aligned crossover preserving strict DAG acyclicity & bounds."""
+    """NEAT innovation-aligned crossover preserving strict DAG acyclicity & bounds.
+
+    With ``keep_fitter_inputs`` a matching gene that is enabled in the fitter parent stays enabled and
+    keeps that parent's argument role, so no argument slot of the fitter parent loses its input. With
+    ``False`` such a gene is disabled when the other parent has disabled it (registered behavior).
+    """
     if score_b > score_a:
         p1, p2 = parent_b, parent_a
         tie = False
@@ -2154,6 +2163,10 @@ def crossover_program_ast(
     p2_occupied = {(e.out_id, e.role) for e in p2.edges.values() if e.enabled}
 
     all_innovs = sorted(set(p1.edges.keys()) | set(p2.edges.keys()))
+    if keep_fitter_inputs:
+        # Active genes of the fitter parent come first, so that a re-enabled old gene or, on a tie, a gene
+        # of the other parent cannot take their argument slot or the last free node.
+        all_innovs.sort(key=lambda i: (2 if i not in p1.edges else 0 if p1.edges[i].enabled else 1, i))
     for innov in all_innovs:
         e1 = p1.edges.get(innov)
         e2 = p2.edges.get(innov)
@@ -2167,7 +2180,12 @@ def crossover_program_ast(
             else:
                 chosen = e2.clone()
                 pref = p2
-            if not e1.enabled or not e2.enabled:
+            if keep_fitter_inputs and e1.enabled:
+                # This gene is what feeds the slot in the fitter parent; the edges by which the other
+                # parent replaced it are its own disjoint genes and are not inherited here.
+                chosen.enabled = True
+                chosen.role = e1.role
+            elif not e1.enabled or not e2.enabled:
                 slot = (chosen.out_id, chosen.role)
                 if slot in p1_occupied or slot in p2_occupied:
                     chosen.enabled = False
@@ -2404,6 +2422,7 @@ def reproduce_program_population(
                 generation=next_gen,
                 max_nodes=cfg.max_nodes,
                 max_depth=cfg.max_depth,
+                keep_fitter_inputs=cfg.crossover_keeps_fitter_inputs,
             )
         else:
             child = p1.clone(

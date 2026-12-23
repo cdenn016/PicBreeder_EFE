@@ -17,6 +17,10 @@ The last-``--winner-window`` selection is recorded beside it as the secondary, b
 Every audited genome gets the twin-free selector audit (novel maps, symmetry energies, column sweeps,
 dense forgetting probe; no SGD twins).
 
+``--color-mode`` sets the CPPN color mode of every cell. The stored run in ``outputs/paper1/selection_growth_factorial``
+is ``rgb``, the default; the design names the HSV configuration, which ``configs/reruns/selection_growth_factorial_hsv.yaml``
+runs into a folder of its own. A finished ``summary.json`` is never replaced.
+
 ``--pilot`` runs one seed, computes no comparison, and writes ``pilot.json`` with per-cell wall times,
 the fixed-topology invariance check, render non-constancy and the size match.
 """
@@ -50,6 +54,7 @@ from efe_picbreeder.diagnostics.selection_growth_factorial import (  # noqa: E40
 from efe_picbreeder.diagnostics.selector_ufr import (  # noqa: E402
     audit_genome_against_twins,
     match_genomes_by_size,
+    parse_args_with_config,
 )
 from efe_picbreeder.engine.runner import EvolutionRunner  # noqa: E402
 from efe_picbreeder.provenance import build_provenance, write_provenance  # noqa: E402
@@ -68,6 +73,13 @@ DEFAULT_N_HIDDEN = 23
 DEFAULT_N_CONNS = 74
 CLIP_MODEL = "openai/clip-vit-base-patch32"
 CONSTANT_RENDER_STD = 1e-3
+
+
+def base_config(color_mode: str) -> ExperimentConfig:
+    """The configuration that every cell shares, in the given CPPN color mode."""
+    base = load_config(REPO_ROOT / BASE_CONFIG)
+    base.cppn.color_mode = color_mode
+    return base
 
 
 def cell_config(cell: str, base: ExperimentConfig, args: argparse.Namespace, seed: int) -> ExperimentConfig:
@@ -141,7 +153,7 @@ def select_genomes(
     return picked[cell], report
 
 
-def main(argv: Sequence[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--seeds", type=int, nargs="+", default=[42])
     add_seed_preset_argument(p)
@@ -156,11 +168,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--n-conns", type=int, default=DEFAULT_N_CONNS)
     p.add_argument("--num-sweeps", type=int, default=16)
     p.add_argument("--forget-steps", type=int, default=150)
-    p.add_argument("--forget-lr", type=float, default=3e-3)
+    p.add_argument("--forget-lr", type=float, default=3e-3, help="Learning rate of the masked fine-tuning (stored run: 3e-3).")
+    p.add_argument("--color-mode", choices=("rgb", "hsv"), default="rgb", help="CPPN color mode of every cell (stored run: rgb).")
     p.add_argument("--num-threads", type=int, default=4)
     p.add_argument("--output-dir", type=str, default="outputs/paper1/selection_growth_factorial")
     p.add_argument("--pilot", action="store_true", help="One seed, no comparisons; writes pilot.json.")
-    args = p.parse_args(argv)
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    args = parse_args_with_config(build_parser(), argv)
     torch.set_num_threads(int(args.num_threads))
     try:
         torch.set_num_interop_threads(1)
@@ -172,6 +189,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         seeds = seeds[:1]
     out_dir = Path(args.output_dir)
     out_dir = out_dir if out_dir.is_absolute() else REPO_ROOT / out_dir
+    path = out_dir / ("pilot.json" if args.pilot else "summary.json")
+    if path.exists():
+        raise SystemExit(f"{path} holds a finished run; choose another --output-dir")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder
@@ -181,7 +201,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     dino = DINOv2Encoder(model_name="facebook/dinov2-small", device="cpu", pooling="cls", cpu_bf16=True)
     clip = CLIPEncoder(model_name=CLIP_MODEL, device="cpu", cpu_bf16=True) if any("FG" in c for c in args.cells) else None
     text_cache = CLIPTextEncoderCache(model_name=CLIP_MODEL, device="cpu") if clip is not None else None
-    base = load_config(REPO_ROOT / BASE_CONFIG)
+    base = base_config(args.color_mode)
     audit_cppn = copy.deepcopy(base.cppn)
     audit_cppn.render_size = int(args.render_size)
     renderer = CPPNRenderer(audit_cppn, device="cpu")
@@ -284,7 +304,6 @@ def main(argv: Sequence[str] | None = None) -> None:
                 }
         payload["pilot_checks"] = checks
         payload["note"] = "Pilot: no comparison is computed."
-    path = out_dir / ("pilot.json" if args.pilot else "summary.json")
     path.write_text(json.dumps(payload, indent=2, default=float), encoding="utf-8")
     write_provenance(path, build_provenance({"protocol": protocol}, repo_root=REPO_ROOT))
     print(f"[factorial] wrote {path} ({payload['wall_time_s'] / 60:.1f} min)", flush=True)

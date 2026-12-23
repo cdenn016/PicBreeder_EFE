@@ -134,8 +134,11 @@ class Step:
     ``estimate_10seed_h`` is the ten-seed wall-time estimate shown in the plan. ``needs_10seed``, when
     set, replaces ``needs`` in a Paper 1 ten-seed run (:func:`step_needs`), for a step whose ten-seed run
     reads other steps' ten-seed outputs. ``required_seed_preset``, when set, is the only seed preset the
-    step can run under: :func:`select_steps` leaves it out under any other preset unless ``--only`` names
-    it, and :func:`build_command` then refuses it with a message.
+    step can run under. ``named_only``, when set, says why the step waits for something done by hand.
+
+    :func:`select_steps` leaves out a step that cannot run under the seed preset, or that is
+    ``named_only``, unless ``--only`` names it (:func:`left_out_reason`); :func:`build_command` then
+    refuses the former with a message.
     """
 
     id: str
@@ -168,6 +171,7 @@ class Step:
     estimate_10seed_h: float | None = None
     needs_10seed: tuple[str, ...] | None = None
     required_seed_preset: str | None = None
+    named_only: str | None = None
 
 
 def default_steps() -> list[Step]:
@@ -298,9 +302,11 @@ def default_steps() -> list[Step]:
              args=("--stage", "block3", "--ablation-runs-dir", "outputs/paper1/ablations_5seed/runs",
                    "--output-dir", "outputs/paper1/rff_vs_exact_gp", "--num-threads", "6"),
              needs=("p1_ablations",), outputs=("outputs/paper1/rff_vs_exact_gp",), estimate_h=0.1, thread_flag="--num-threads",
-             ten_seed_refusal="block 3 analyses the single seed-42 archive against four fixed held-out seeds, so a "
+             ten_seed_refusal="block 3 analyzes the single seed-42 archive against four fixed held-out seeds, so a "
                               "ten-seed preset only repeats the registered result (the 2026-12-12 supplementary "
                               "output rff_vs_exact_gp_10seed equals it except for the source path and wall time)",
+             # Written by that campaign, whose state file can still be checked; no new run writes it.
+             outputs_10seed=("outputs/paper1/rff_vs_exact_gp_10seed",),
              notes="block 3 of run_r2_verify_p1.py on the Table 1 full_rff_blr runs (seed 42 archive, seeds 137 256 512 "
                    "1024 held out); the manuscript's N = 200 to 2,400 RFF-to-GP variance ratios; estimate is a guess",
              cuda_capable=False, paper="p1"),
@@ -323,6 +329,7 @@ def default_steps() -> list[Step]:
              needs=("p1_hero_run", "p1_ufr_forgetting", "p1_kumar"), outputs=("outputs/paper1/factorial_ufr",),
              estimate_h=FACTORIAL_ESTIMATE_H, estimate_upper_h=FACTORIAL_ESTIMATE_UPPER_H, resume_args=("--resume",),
              required_seed_preset="dev5_plus_fresh5",
+             named_only="needs a tuning run and a pilot with verdict use_bar, both made by hand; the script refuses without them",
              notes="targets are the ten-seed heroes of outputs/paper1/ufr_forgetting_10seed (docs/prereg-factored-"
                    "representation-factorial_2026-12-11.md); H4 reads kumar_alignment_10seed, kumar_alignment and "
                    "phase12_object_ufr when present; the NEAT tuning run (Amendment 2) into outputs/paper1/factorial_ufr_tuning "
@@ -395,12 +402,14 @@ def default_steps() -> list[Step]:
              needs=("s0_p3_phase0", "s0_p4_preflight", "p3_suite_b_gemma3"), outputs=(f"{LLM_OUT}/paper4/p4_gemma3_1b",),
              estimate_h=10.2, thread_flag="--num-threads", seed_mode="config10",
              config_10seed=f"{LLM_CFG}/p4_gemma3_1b_10seed.yaml", outputs_10seed=(f"{LLM_OUT}/paper4/p4_gemma3_1b_10seed",),
-             control_args=("--controls",), notes="config reads p3_suite_b_runs_dir, p3_phase0_artifacts and preflight_dir"),
+             control_args=("--controls",), resume_args=("--resume",),
+             notes="config reads p3_suite_b_runs_dir, p3_phase0_artifacts and preflight_dir; stops before a stored seed file is replaced"),
         Step("p4_gemma2", "p4", "Suites C1 to C3, Gemma-2-2B", f"{LLM}/run_p4_all_gemma2.py",
              needs=("s0_p3_phase0", "s0_p4_preflight", "p3_suite_b_gemma2"), outputs=(f"{LLM_OUT}/paper4/p4_gemma2_2b",),
              estimate_h=11.0, thread_flag="--num-threads", seed_mode="config10",
              config_10seed=f"{LLM_CFG}/p4_gemma2_2b_10seed.yaml", outputs_10seed=(f"{LLM_OUT}/paper4/p4_gemma2_2b_10seed",),
-             control_args=("--controls",), notes="config reads p3_suite_b_runs_dir, p3_phase0_artifacts and preflight_dir"),
+             control_args=("--controls",), resume_args=("--resume",),
+             notes="config reads p3_suite_b_runs_dir, p3_phase0_artifacts and preflight_dir; stops before a stored seed file is replaced"),
     ]
     return [dataclasses.replace(s, threads_pin=KNOWN_THREAD_PINS[s.id]) if s.id in KNOWN_THREAD_PINS else s for s in steps]
 
@@ -472,6 +481,15 @@ def validate_dag(steps: Sequence[Step]) -> None:
         seen.add(s.id)
 
 
+def left_out_reason(step: Step, seed_preset: str) -> str | None:
+    """Why ``step`` runs only when ``--only`` names it under ``seed_preset``; ``None`` for a step selected like any other."""
+    if step.required_seed_preset and step.required_seed_preset != seed_preset:
+        return f"runs only under --seed-preset {step.required_seed_preset}"
+    if step.ten_seed_refusal and seed_preset in TEN_SEED_SUFFIX_FOR_P1:
+        return f"no ten-seed run: {step.ten_seed_refusal}"
+    return step.named_only
+
+
 def select_steps(
     steps: Sequence[Step],
     *,
@@ -483,8 +501,8 @@ def select_steps(
 ) -> list[Step]:
     """Filter the step list, keeping manifest order.
 
-    A step with ``required_seed_preset`` other than ``seed_preset`` is kept only when ``--only`` names it
-    (and :func:`build_command` then refuses the campaign with the reason).
+    A step with a :func:`left_out_reason` under ``seed_preset`` is kept only when ``--only`` names it (and
+    :func:`build_command` then refuses the campaign if the step cannot run under that preset).
     """
     known = {s.id for s in steps}
     for name, ids in (("--only", only), ("--skip", skip)):
@@ -498,7 +516,7 @@ def select_steps(
     for s in steps:
         if s.control_only and not with_controls and not (only_set and s.id in only_set):
             continue
-        if s.required_seed_preset and s.required_seed_preset != seed_preset and not (only_set and s.id in only_set):
+        if left_out_reason(s, seed_preset) and not (only_set and s.id in only_set):
             continue
         if paper_set is not None and s.paper not in paper_set:
             continue
@@ -533,21 +551,25 @@ def _drop_flag_with_values(args: list[str], flag: str) -> list[str]:
 def p1_ten_seed_suffix(step: Step, cfg: RunConfig) -> str | None:
     """Folder suffix of a Paper 1 ten-seed run of ``step`` under ``cfg``, or ``None`` when not ten-seed.
 
-    Raises ``ValueError`` when the preset is a ten-seed preset and the step cannot run it without
-    writing into its registered folders (``ten_seed_refusal``, or a preset seed mode with no
-    ``outputs_10seed``).
+    Never refuses: the folders of all steps are listed while one of them runs (:func:`owned_exclusions`).
+    :func:`check_ten_seed` refuses the step that is to run.
     """
-    suffix = TEN_SEED_SUFFIX_FOR_P1.get(cfg.seed_preset)
-    if suffix is None or step.paper != "p1" or step.seed_mode == "config10" or step.raw_command is not None:
+    if step.paper != "p1" or step.seed_mode == "config10" or step.raw_command is not None or not step.outputs_10seed:
         return None
+    return TEN_SEED_SUFFIX_FOR_P1.get(cfg.seed_preset)
+
+
+def check_ten_seed(step: Step, cfg: RunConfig) -> None:
+    """Raise ``ValueError`` when the preset is a ten-seed preset and the Paper 1 step cannot run it without
+    writing into its registered folders (``ten_seed_refusal``, or a preset seed mode with no ``outputs_10seed``).
+    """
+    if cfg.seed_preset not in TEN_SEED_SUFFIX_FOR_P1 or step.paper != "p1" or step.seed_mode == "config10":
+        return
     if step.ten_seed_refusal:
         raise ValueError(f"{step.id}: no ten-seed run: {step.ten_seed_refusal}")
-    if step.outputs_10seed:
-        return suffix
-    if step.seed_mode in PRESET_SEED_MODES and not step.control_only:
+    if step.seed_mode in PRESET_SEED_MODES and not step.control_only and not step.outputs_10seed:
         raise ValueError(f"{step.id}: no ten-seed output folder, so a {cfg.seed_preset!r} run would write into "
                          f"the registered folders {step.outputs}")
-    return None
 
 
 def step_needs(step: Step, cfg: RunConfig) -> tuple[str, ...]:
@@ -578,6 +600,7 @@ def build_command(step: Step, cfg: RunConfig, *, resume: bool = False) -> list[s
     if step.required_seed_preset and cfg.seed_preset != step.required_seed_preset:
         raise ValueError(f"{step.id}: runs only under --seed-preset {step.required_seed_preset}, not "
                          f"{cfg.seed_preset!r}: {step.notes}")
+    check_ten_seed(step, cfg)
     args = list(step.args)
     preset = cfg.seed_preset
     ten_suffix = p1_ten_seed_suffix(step, cfg)
@@ -1257,6 +1280,11 @@ def run(
     except ValueError as exc:
         print(f"REFUSED: {exc}", file=sys.stderr, flush=True)
         return EXIT_REFUSED
+    if not (args.only or args.status or args.check_only):
+        for s in all_steps:
+            why = left_out_reason(s, cfg.seed_preset)
+            if why and s.paper in (args.papers or PAPERS) and s.id not in (args.skip or ()):
+                print(f"[left out] {s.id}: {why}", flush=True)
 
     state_path: Path = args.state_file or ((args.output_root / "rerun_campaign" / "state.json") if args.output_root
                                            else repo_root / "outputs" / "rerun_campaign" / "state.json")

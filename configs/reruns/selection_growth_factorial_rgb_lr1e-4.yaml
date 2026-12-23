@@ -1,0 +1,6 @@
+# Options of scripts/run_selection_growth_factorial.py (--config): the stored RGB run with the forgetting probe at 1e-4
+# and with the live-unit fraction counted by one liveness rule.
+output_dir: outputs/paper1/selection_growth_factorial_rgb_lr1e-4
+color_mode: rgb
+forget_lr: 1.0e-4
+seed_preset: dev5_plus_fresh5

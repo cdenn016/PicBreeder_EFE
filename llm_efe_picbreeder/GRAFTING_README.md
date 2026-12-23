@@ -41,11 +41,11 @@ python llm_efe_picbreeder/scripts/run_p3_suite_a_gemma3.py --num-threads 6
 python llm_efe_picbreeder/scripts/run_p3_suite_a_gemma2.py --num-threads 6
 
 # Suite B1 and B2 (P3-H4, P3-H5), warm-started from the Suite A checkpoints of the same model
-python llm_efe_picbreeder/scripts/run_p3_suite_b_gemma3.py --num-threads 6
-python llm_efe_picbreeder/scripts/run_p3_suite_b_gemma2.py --num-threads 6
+python llm_efe_picbreeder/scripts/run_p3_suite_b_gemma3.py --num-threads 6 --config llm_efe_picbreeder/configs/p3_gemma3_1b_suite_b_v5.yaml
+python llm_efe_picbreeder/scripts/run_p3_suite_b_gemma2.py --num-threads 6 --config llm_efe_picbreeder/configs/p3_gemma2_2b_suite_b_v6.yaml
 ```
 
-`--resume` reuses a per-seed result only when its stored config, commit and hyperparameter fingerprint match (`--resume-force` and `--resume-allow-commit-mismatch` relax this). Both Suite B scripts take `--stage` to run part of the suite (the Gemma-2 script also has `--finalize` and `--reaggregate-only`), `--b1-dormancy-cells` and `--headline-dormancy-cell` for the dormancy ablation, and `--no-eval-fp32-lm-head` to turn off the default FP32 output head in evaluation. Stage 2 controls, all off by default: `--pareto-sweep` (one training run per grid point and arm), `--val-early-stop-all` and `--dataset-seed-follows-run-seed`. The no-adapter arm and the beyond-hash leakage report are always on. See each script's `--help` for the remaining options.
+`--resume` reuses a per-seed result only when its stored config, commit and hyperparameter fingerprint match (`--resume-force` and `--resume-allow-commit-mismatch` relax this). The Suite B scripts stop before a stored seed file is replaced, unless `--overwrite-stored` is given. Both Suite B scripts take `--stage` to run part of the suite (the Gemma-2 script also has `--finalize` and `--reaggregate-only`), `--b1-dormancy-cells` and `--headline-dormancy-cell` for the dormancy ablation, and `--no-eval-fp32-lm-head` to turn off the default FP32 output head in evaluation. Stage 2 controls, all off by default: `--pareto-sweep` (one training run per grid point and arm), `--val-early-stop-all` and `--dataset-seed-follows-run-seed`. The no-adapter arm and the beyond-hash leakage report are always on. See each script's `--help` for the remaining options.
 
 ## 3. Reproduction through the orchestrator
 

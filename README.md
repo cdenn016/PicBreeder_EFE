@@ -101,7 +101,7 @@ python scripts/run_all_reruns.py --device cpu
 python scripts/run_all_reruns.py --status --state-file runs/rerun_campaign/state.json
 ```
 
-Useful options: `--papers p1` or `--only STEP ...` restrict the steps, `--seed-preset {registered,dev5,fresh10,dev5_plus_fresh5}` selects the seeds, `--with-controls` turns on the stage 2 controls, `--jobs N --thread-budget T` runs up to N steps at once within T threads, `--threads K` overrides each script's own thread pin, and `--keep-going` continues past a failed step with the steps that do not depend on it. Under a ten-seed preset every Paper 1 step writes to its own `*_10seed` folder (`*_fresh10` for `fresh10`) and never into the registered five-seed folders.
+Useful options: `--papers p1` or `--only STEP ...` restrict the steps, `--seed-preset {registered,dev5,fresh10,dev5_plus_fresh5}` selects the seeds, `--with-controls` turns on the stage 2 controls, `--jobs N --thread-budget T` runs up to N steps at once within T threads, `--threads K` overrides each script's own thread pin, and `--keep-going` continues past a failed step with the steps that do not depend on it. Under a ten-seed preset every Paper 1 step that has a ten-seed run writes to its own `*_10seed` folder (`*_fresh10` for `fresh10`) and never into the registered five-seed folders. A step that cannot run under the selected preset, or that needs files made by hand (`p1x_factorial_ufr`), is left out and named in the output, unless `--only` names it. The preset `fresh10` exists for Paper 1 only (`--papers shared p1`).
 
 [`scripts/launch_supplementary.ps1`](scripts/launch_supplementary.ps1) starts the two campaigns that follow the main one (the Paper 4 campaign at the registered seeds on `runs/p4_campaign/state.json`, then the supplementary ten-seed campaign on `runs/supplementary_campaign/state.json`). It prints the dry-run plans of both, waits while the main campaign on `runs/rerun_campaign/state.json` is alive, and then runs them:
 
@@ -109,7 +109,7 @@ Useful options: `--papers p1` or `--only STEP ...` restrict the steps, `--seed-p
 powershell -ExecutionPolicy Bypass -File scripts\launch_supplementary.ps1
 ```
 
-Its exact orchestrator commands are listed in the manifest, section "Supplementary campaign (2026-12-10)".
+The manifest, section "Supplementary campaign (2026-12-10)", records the orchestrator commands planned then; the lists `$Steps` and `$P4Steps` in the launcher are the current ones.
 
 ### 5.1 Paper 1 steps and their outputs
 
@@ -136,7 +136,7 @@ The table lists the orchestrator step for each Paper 1 item, the folder it write
 | Table A3, weight space | `p1_weight_space` | `run_weight_space_experiment.py` | `outputs/paper1/weight_space` | `outputs/paper1/weight_space_10seed` | `summary.json` | [WEIGHT_SPACE_REPORT](docs/archive/reports_pre_rerun/WEIGHT_SPACE_REPORT.md) |
 | Lens and jitter ablation | `p1_phase5` | `run_phase5_experiments.py` | `outputs/paper1/phase5` | `outputs/paper1/phase5_10seed` | `summary.json` (`summary_multiseed.json` with a seed preset) | [PHASE5_REPORT](docs/archive/reports_pre_rerun/PHASE5_REPORT.md) |
 | Table A1, observer sanity checks | `p1_sanity_checks` | `run_sanity_checks.py` | `outputs/paper1/sanity_checks` | | `sanity_report.json` | |
-| RFF-BLR vs. exact-GP posterior variance | `p1_rff_vs_exact_gp` | `run_r2_verify_p1.py --stage block3` | `outputs/paper1/rff_vs_exact_gp` | `outputs/paper1/rff_vs_exact_gp_10seed` | `summary.json` | |
+| RFF-BLR vs. exact-GP posterior variance | `p1_rff_vs_exact_gp` | `run_r2_verify_p1.py --stage block3` | `outputs/paper1/rff_vs_exact_gp` | none: it uses one archive (the `rff_vs_exact_gp_10seed` of 2026-12-12 repeats the registered values) | `summary.json` | |
 | Stage 2 control: selector-ablated UFR | `p1c_selector_ablated_ufr` | `run_selector_ablated_ufr.py` | `outputs/paper1/selector_ablated_ufr` | | `summary.json` | |
 | Stage 2 control: budget-matched exaptation | `p1c_exaptation_budget_matched` | `run_exaptation_bursts.py --budget-matched-controls` | `outputs/paper1/phase11_exaptation/budget_matched` | | | |
 

@@ -404,6 +404,12 @@ class WISEAdapter(nn.Module):
       - **Activation-Magnitude + Prototype Router:** Routes token ``h`` to Side Memory
         iff the activation indicator ``alpha_act(h) = ||Side(h)||_2 + w_cos * cos_max(h)``
         exceeds threshold ``tau_wise`` calibrated strictly on ``off_dorm`` vs. ``T_t.train``!
+
+    Two parts of the training are settings of the runs. ``forward_train_shard`` edits every content token (the
+    registered runs) or, given ``shard_router``, only the tokens that the router would send to Side Memory and the
+    task's own prediction tokens. ``routing_loss`` keeps the edited task above the router's threshold; without it,
+    as in the registered runs, nothing holds the off-topic activations down, and the threshold, which lies above
+    the largest of them, can rise past the activations of the edited task.
     """
 
     def __init__(
@@ -507,24 +513,97 @@ class WISEAdapter(nn.Module):
         h_mid = F.silu(F.linear(xn, w_up, b_up))
         return F.linear(h_mid, w_down)
 
+    def _active_deltas(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Masked parameter changes ``(W_up, b_up, W_down)`` of the shard in training."""
+        dev = self.delta_W_up.device
+        return (
+            self.delta_W_up * self.mask_up.to(dev),
+            self.delta_b_up * self.mask_b_up.to(dev),
+            self.delta_W_down * self.mask_down.to(dev),
+        )
+
+    def _task_prototype(self, h_task_pos: torch.Tensor) -> torch.Tensor:
+        """Unit mean direction ``(1, d)`` of a task's centered prediction tokens."""
+        xn_pos = unit_norm_h(h_task_pos.reshape(-1, self.d_model)).cpu() - self.mu_off.cpu()
+        return F.normalize(xn_pos.mean(dim=0), p=2, dim=0, eps=1e-12).view(1, -1)
+
+    def shard_router(self, h_task_pos: torch.Tensor, bg: LayerBackgroundStats) -> tuple[torch.Tensor, torch.Tensor]:
+        """What the router will use right after the merge: prototypes with this task's ``(N + 1, d)``, calibration tokens."""
+        dev = self.delta_W_up.device
+        protos = torch.cat([self.router_protos.to(dev), self._task_prototype(h_task_pos).to(dev)], dim=0)
+        return protos, unit_norm_h(bg.h_cal_raw.to(dev)) - self.mu_off.to(dev)
+
+    def _side_weights_after_merge(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Side Memory as ``commit_and_merge_shard`` would leave it now, differentiable in the active shard."""
+        d_up, d_b, d_down = self._active_deltas()
+
+        def _merge(finished: Sequence[torch.Tensor], active: torch.Tensor) -> torch.Tensor:
+            return self._merge_deltas([*(d.to(active.device) for d in finished), active], self.merge_mode)
+
+        return (
+            self.W_up_base.to(d_up.device) + _merge(self._shard_deltas_up, d_up),
+            _merge(self._shard_deltas_b, d_b),
+            _merge(self._shard_deltas_down, d_down),
+        )
+
+    def routing_loss(self, h_on: torch.Tensor, h_off: torch.Tensor, margin: float) -> torch.Tensor:
+        r"""Margin loss that keeps a task's prediction tokens ``h_on`` ``(N, d)`` above the router's threshold.
+
+        $\mathcal{L} = \langle [\tau(h_{\mathrm{off}}) + \gamma - \mathrm{ind}(h_{\mathrm{on}})]_+ \rangle$ over the tokens that violate
+        the margin $\gamma$ (in units of ``rho_cap``), with the indicator and the threshold $\tau$, the largest off-topic
+        indicator plus ``router_off_std_margin`` standard deviations, that the router will have after the merge.
+        WISE (Wang et al., NeurIPS 2024) puts margins on the off-topic activation, the on-topic one and their
+        difference; what the router here needs is this one difference, taken at the largest off-topic token.
+        """
+        dev = self.delta_W_up.device
+        weights = self._side_weights_after_merge()
+        protos = torch.cat([self.router_protos.to(dev), self._task_prototype(h_on).to(dev)], dim=0)
+
+        def _ind(h: torch.Tensor) -> torch.Tensor:
+            xn = unit_norm_h(h.reshape(-1, self.d_model).to(dev)) - self.mu_off.to(dev)
+            return self._indicator(xn, self._side_ffn_raw(xn, *weights), protos)
+
+        ind_off = _ind(h_off)
+        tau = ind_off.max() + self.router_off_std_margin * ind_off.detach().std(unbiased=False)
+        gap = F.relu(tau + float(margin) * self.rho_cap - _ind(h_on))  # (N,)
+        return gap.sum() / (gap > 0.0).sum().clamp_min(1)
+
     def forward_train_shard(
         self,
         h_at_hook: torch.Tensor,
         content_mask: torch.Tensor | None = None,
+        *,
+        router: tuple[torch.Tensor, torch.Tensor] | None = None,
+        held_open: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Differentiable forward through sparse Side Memory shard from common frozen origin ``(W_up_base, 0, 0)``."""
+        """Differentiable forward through sparse Side Memory shard from common frozen origin ``(W_up_base, 0, 0)``.
+
+        Without ``router`` every content token is edited. With it (see ``shard_router``) only those are that the
+        router would send to Side Memory if the shard were merged now, and those of the mask ``held_open`` ``(B, S)``.
+        The task's own prediction tokens must be held open: the indicator depends on the weights in training, and
+        a token that the untrained shard does not route would otherwise never give a gradient that could change
+        this. The edit itself is that of the shard alone, as in the published method, so on routed tokens it equals
+        the evaluated edit for the first shard only; from the second on the merge changes it.
+        """
         orig_dtype = h_at_hook.dtype
         orig_dev = h_at_hook.device
         param_dev = self.delta_W_up.device
         h_p = h_at_hook.to(device=param_dev)
         xn = unit_norm_h(h_p) - self.mu_off.to(param_dev)
         # Wang et al. (NeurIPS 2024): every task's sparse shard trains from the SAME frozen base origin!
-        w_up = self.W_up_base.to(param_dev) + self.delta_W_up * self.mask_up.to(param_dev)
-        b_up = self.delta_b_up * self.mask_b_up.to(param_dev)
-        w_down = self.delta_W_down * self.mask_down.to(param_dev)
-        v_tilde = self._side_ffn_raw(xn, w_up, b_up, w_down)
+        d_up, d_b, d_down = self._active_deltas()
+        v_tilde = self._side_ffn_raw(xn, self.W_up_base.to(param_dev) + d_up, d_b, d_down)
         hn = torch.linalg.vector_norm(h_p.detach().float(), dim=-1, keepdim=True)
         dh = self.cap.apply_radial_cap(v_tilde, hn)
+        if router is not None:
+            protos, xn_cal = router
+            with torch.no_grad():
+                merged = self._side_weights_after_merge()
+                tau = self._off_topic_threshold(self._indicator(xn_cal, self._side_ffn_raw(xn_cal, *merged), protos))
+                active = self._indicator(xn, self._side_ffn_raw(xn, *merged), protos) > tau
+                if held_open is not None:
+                    active = active | held_open.to(param_dev)
+            dh = torch.where(active.unsqueeze(-1), dh, torch.zeros_like(dh))
         if content_mask is not None:
             dh = dh * content_mask.to(device=param_dev, dtype=torch.float32).unsqueeze(-1)
         return h_at_hook + dh.to(device=orig_dev, dtype=orig_dtype)
@@ -546,6 +625,19 @@ class WISEAdapter(nn.Module):
         denom = agree.sum(dim=0).clamp_min(1.0)
         return (stacked * agree).sum(dim=0) / denom
 
+    def _indicator(self, xn: torch.Tensor, v_tilde: torch.Tensor, protos: torch.Tensor) -> torch.Tensor:
+        """Activation indicator ``||Side(h)|| + w_cos * cos_max(h)`` of centered unit residuals ``xn``."""
+        act_mag = torch.linalg.vector_norm(v_tilde, dim=-1)  # (...) dimensionless ||Delta_side||/||h||
+        if int(protos.shape[0]) == 0 or self.router_cos_weight <= 0.0:
+            return act_mag
+        x_u = F.normalize(xn, p=2, dim=-1, eps=1e-12)
+        cos_max = torch.matmul(x_u, protos.to(xn.device).T).max(dim=-1).values
+        return act_mag + self.router_cos_weight * cos_max
+
+    def _off_topic_threshold(self, ind_off: torch.Tensor) -> float:
+        off_std = max(1e-5, float(ind_off.std(unbiased=False).item()))
+        return float(ind_off.max().item()) + self.router_off_std_margin * off_std
+
     @torch.no_grad()
     def _router_indicator(self, h_at_hook: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Return ``(indicator [...], v_tilde [..., d])`` for Main vs. Side routing."""
@@ -557,14 +649,7 @@ class WISEAdapter(nn.Module):
             self.b_up_merged.to(dev),
             self.W_down_merged.to(dev),
         )
-        act_mag = torch.linalg.vector_norm(v_tilde, dim=-1)  # (...) dimensionless ||Delta_side||/||h||
-        if int(self.router_protos.shape[0]) > 0 and self.router_cos_weight > 0.0:
-            x_u = F.normalize(xn, p=2, dim=-1, eps=1e-12)
-            cos_max = torch.matmul(x_u, self.router_protos.to(dev).T).max(dim=-1).values
-            ind = act_mag + self.router_cos_weight * cos_max
-        else:
-            ind = act_mag
-        return ind, v_tilde
+        return self._indicator(xn, v_tilde, self.router_protos), v_tilde
 
     @torch.no_grad()
     def commit_and_merge_shard(
@@ -573,10 +658,7 @@ class WISEAdapter(nn.Module):
         bg: LayerBackgroundStats,
     ) -> dict[str, float]:
         """Commit active sparse shard, merge into consolidated Side Memory, & calibrate router."""
-        d_up = (self.delta_W_up.detach() * self.mask_up.detach()).cpu().clone()
-        d_b = (self.delta_b_up.detach() * self.mask_b_up.detach()).cpu().clone()
-        d_down = (self.delta_W_down.detach() * self.mask_down.detach()).cpu().clone()
-
+        d_up, d_b, d_down = (d.cpu().clone() for d in self._active_deltas())
         self._shard_deltas_up.append(d_up)
         self._shard_deltas_b.append(d_b)
         self._shard_deltas_down.append(d_down)
@@ -592,15 +674,12 @@ class WISEAdapter(nn.Module):
         self._has_merged = True
 
         # Add normalized centered task prototype to WISE router bank
-        xn_pos = unit_norm_h(h_task_pos.reshape(-1, self.d_model)).cpu() - self.mu_off.cpu()
-        proto = F.normalize(xn_pos.mean(dim=0), p=2, dim=0, eps=1e-12)
-        self.router_protos = torch.cat([self.router_protos, proto.view(1, -1).to(dev)], dim=0)
+        self.router_protos = torch.cat([self.router_protos, self._task_prototype(h_task_pos).to(dev)], dim=0)
 
         # Calibrate activation-indicator threshold strictly on held-out off_dorm calibration half
         ind_off, _ = self._router_indicator(bg.h_cal_raw.to(dev))
         ind_pos, _ = self._router_indicator(h_task_pos.reshape(-1, self.d_model).to(dev))
-        off_std = max(1e-5, float(ind_off.std(unbiased=False).item()))
-        tau_new = float(ind_off.max().item()) + self.router_off_std_margin * off_std
+        tau_new = self._off_topic_threshold(ind_off)
         self.tau_wise.fill_(tau_new)
 
         return {

@@ -580,6 +580,8 @@ class SymmetricConceptArchive:
           1. the exact burst elite (``top.genome_id == refined_gid``), OR
           2. an improved descendant carrying burst ``c*`` (or ``burst_id``) in its ancestry
              with ``top.u_detail_eot >= after_u_detail - 1e-9``.
+        The refined elite of a burst without improvement is its source, which carries no burst tag; its descendants
+        are found by the recorded parent links.
         """
         per_burst: list[dict[str, Any]] = []
         num_retained = 0
@@ -619,8 +621,10 @@ class SymmetricConceptArchive:
                 if lineage_tracker is not None:
                     tags = lineage_tracker.get_burst_tags(top.genome_id)
                     bids = lineage_tracker.get_burst_ids(top.genome_id)
-                    is_descendant = (target in tags) or (
-                        burst_id is not None and int(burst_id) in bids
+                    is_descendant = (
+                        (target in tags)
+                        or (burst_id is not None and int(burst_id) in bids)
+                        or lineage_tracker.descends_from(top.genome_id, refined_gid)
                     )
                 else:
                     is_descendant = refined_gid in top.parent_ids

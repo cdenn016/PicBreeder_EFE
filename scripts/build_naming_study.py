@@ -145,24 +145,30 @@ def singular(word: str) -> str:
 
     1. ``IRREGULAR`` and ``UNCHANGED``. 2. Words of up to three letters and words in -ss, -us and -is stay.
     3. -ies becomes -y in words of five letters or more. 4. -sses, -shes, -ches, -xes, -zzes, -oes and -uses lose -es, except
-    -ouses. 5. Any other -s is dropped. What this gets wrong is put right by the person who merges the names.
+    -ouses. 5. Any other -s is dropped. What rules 3 to 5 leave is looked up in ``IRREGULAR`` once more (womens, women, woman).
+    What this gets wrong is put right by the person who merges the names.
     """
     if word in IRREGULAR:
         return IRREGULAR[word]
     if word in UNCHANGED or len(word) <= 3 or word.endswith(("ss", "us", "is")) or not word.endswith("s"):
         return word
     if word.endswith("ies") and len(word) >= 5:
-        return word[:-3] + "y"
-    if word.endswith(("sses", "shes", "ches", "xes", "zzes", "oes", "uses")) and not word.endswith("ouses"):
-        return word[:-2]
-    return word[:-1]
+        word = word[:-3] + "y"
+    elif word.endswith(("sses", "shes", "ches", "xes", "zzes", "oes", "uses")) and not word.endswith("ouses"):
+        word = word[:-2]
+    else:
+        word = word[:-1]
+    return IRREGULAR.get(word, word)
 
 
 def clean_name(text: str) -> str:
-    """Lower case, no possessive 's, punctuation or articles, every word in the singular. An article at the end stays (letter A)."""
+    """Lower case, no possessive 's, punctuation or articles, every word in the singular. An article at the end stays (letter A).
+
+    A clean name stays as it is when cleaned again, since the exported names are when the list of synonyms is read.
+    """
     text = re.sub(r"['\u2019]s\b", "", unicodedata.normalize("NFKC", text).lower())
-    words = re.sub(r"[^\w\s]|_", " ", re.sub(r"['\u2019]", "", text)).split()
-    return " ".join(singular(w) for i, w in enumerate(words) if w not in ARTICLES or i == len(words) - 1)
+    words = [singular(w) for w in re.sub(r"[^\w\s]|_", " ", re.sub(r"['\u2019]", "", text)).split()]
+    return " ".join(w for i, w in enumerate(words) if w not in ARTICLES or i == len(words) - 1)
 
 
 def read_groups(text: str) -> dict[str, str | None]:
@@ -291,19 +297,23 @@ def analyze(rows: Sequence[Mapping[str, Any]], answers: Sequence[Mapping[str, An
     primary, second = _outcome(main_groups, passed)
     pilot_primary, pilot_second = _outcome(pilot_groups, passed)
     as_nothing = sorted(n for n, g in main_groups.items() if g is None and n not in NO_NAME)
-    unmerged, _ = _outcome({n: None for n in as_nothing}, passed)
+    unmerged, _ = _outcome({}, passed)
+    unmerged_but_nothing, _ = _outcome({n: None for n in as_nothing}, passed)
+    departs = [] if len(answers) == RATERS["rater"] else [f"{len(answers)} raters instead of {RATERS['rater']}"]
+    mark = f" [NOT THE PROTOCOL: {'; '.join(departs)}]" if departs else ""
     verdict = decide(primary["ci_low"], primary["ci_high"]) if passed else "void"
     how = "" if passed else " (described, not tested)"
     lines = [
-        f"CHECK 1 [PASS] {len(answers)} raters answered all {len(rows)} pictures" + ("" if len(answers) == RATERS["rater"] else f"; NOT THE PROTOCOL, which has {RATERS['rater']} raters"),
+        f"CHECK 1 [PASS] {len(answers)} raters answered all {len(rows)} pictures{mark}",
         f"CHECK 2 [{'PASS' if passed else 'FAIL'}] a common name from {MAJORITY} raters: {human:.0%} of the human-bred pictures (at least {GATE_HUMAN:.0%} needed), "
         f"{rewired:.0%} of the rewired ones (at most {REWIRED_OF_HUMAN * human:.0%} allowed, {REWIRED_OF_HUMAN} times the human-bred share)",
-        f"PRIMARY{how} share of pictures with a common name from {MAJORITY} raters: {_text(primary)}",
-        f"VERDICT {verdict}" + (f" (refuted below {REFUTE_BELOW} at the upper limit, supported above zero at the lower one)" if passed else ": the gate failed"),
-        f"SECOND{how} share of rater pairs that agree on a name: {_text(second)}",
+        f"PRIMARY{how} share of pictures with a common name from {MAJORITY} raters: {_text(primary)}{mark}",
+        f"VERDICT {verdict}" + (f" (refuted below {REFUTE_BELOW} at the upper limit, supported above zero at the lower one)" if passed else ": the gate failed") + mark,
+        f"SECOND{how} share of rater pairs that agree on a name: {_text(second)}{mark}",
         f"WITH THE PILOT'S LIST ALONE{how} pictures with a common name: {_text(pilot_primary)}",
         f"WITH THE PILOT'S LIST ALONE{how} rater pairs: {_text(pilot_second)}",
         f"WITHOUT ANY MERGING{how} pictures with a common name, only the clean-up applied: {_text(unmerged)}",
+        f"WITHOUT ANY MERGING{how} pictures with a common name, but the names that the main list files under nothing still count as nothing: {_text(unmerged_but_nothing)}",
         f"COUNTED AS NOTHING: {', '.join(as_nothing) or 'no name of the list'}",
         "LIMIT every picture is drawn with the color mapping of its origin, so that human-bred and evolved pictures differ in color by construction; the rewired ones share the mapping of the human-bred ones",
         *_described_lines(described),
@@ -317,8 +327,9 @@ def analyze(rows: Sequence[Mapping[str, Any]], answers: Sequence[Mapping[str, An
     split = sorted(str(g) for g, now in members.items() if len(now) > 1)
     if split:
         lines.append(f"NOTE groups of the pilot's list that the main list divides: {', '.join(split)}")
-    result = {"experiment": EXPERIMENT, "verdict": verdict, "raters": len(answers), "gate": {"human": human, "rewired": rewired, "pass": passed},
-              "primary": primary, "second": second, "pilot_list": {"primary": pilot_primary, "second": pilot_second}, "without_merging": unmerged, "counted_as_nothing": as_nothing,
+    result = {"experiment": EXPERIMENT, "verdict": verdict, "raters": len(answers), "departures": departs, "gate": {"human": human, "rewired": rewired, "pass": passed},
+              "primary": primary, "second": second, "pilot_list": {"primary": pilot_primary, "second": pilot_second}, "without_merging": unmerged,
+              "without_merging_but_nothing": unmerged_but_nothing, "counted_as_nothing": as_nothing,
               "described": described, "pilot_groups_divided": split}
     return result, lines
 

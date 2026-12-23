@@ -1716,8 +1716,14 @@ def build_behavioral_parity_twins(
     lora_min_hidden_width: int = 16,
     seed: int = 42,
     device: str = "cpu",
+    count_all_twin_units: bool = True,
 ) -> dict[str, Any]:
-    """Port evolved genome losslessly into ``LayerizedDAG`` and train Twins A, B, C to parity."""
+    """Port evolved genome losslessly into ``LayerizedDAG`` and train Twins A, B, C to parity.
+
+    With ``count_all_twin_units`` every hidden unit of Twin B enters its functional modularity, as for
+    Twin C. ``False`` keeps the unit mask of the evolved port (registered behavior), which counts only
+    the units in the positions of evolved nodes.
+    """
     evaluator = Track1CircuitEvaluator(
         num_inputs=dataset.num_inputs,
         num_outputs=dataset.num_concepts,
@@ -1754,6 +1760,10 @@ def build_behavioral_parity_twins(
     def _make_sgd_twin(run_seed: int) -> LayerizedDAG:
         m = lay_evolved.clone_model()
         m.reinitialize_lecun(seed=run_seed)
+        if count_all_twin_units:
+            # Trained from scratch, no hidden unit of the twin is a mere relay of an earlier value.
+            for novel in m.hidden_is_novel_masks:
+                novel.fill_(True)
         return m
 
     dense_sgd_twin, sgd_parity = _train_multioutput_parity_model(
@@ -2147,6 +2157,13 @@ class SharedEditResult:
     step1_wL_row_grad_support_frac: float = 0.0
     step1_active_grad_support_frac: float = 0.0
     step2_cascade_grad_support_frac: float = 0.0
+    # Drift over the channels that both evolved routers have learned, beside the means over all
+    # channels above. A channel the router never learned has a near-constant output that hardly
+    # drifts. None when no learned channel is left outside the edit.
+    other_learned_forgetting_mse: float | None = None
+    other_learned_val_forgetting_mse: float | None = None
+    cumulative_untouched_learned_mse: float | None = None  # Populated on compat_seq3
+    cumulative_untouched_learned_val_mse: float | None = None  # Populated on compat_seq3 (unseen val)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -2169,6 +2186,10 @@ class SharedEditResult:
             "step1_wL_row_grad_support_frac": float(self.step1_wL_row_grad_support_frac),
             "step1_active_grad_support_frac": float(self.step1_active_grad_support_frac),
             "step2_cascade_grad_support_frac": float(self.step2_cascade_grad_support_frac),
+            "other_learned_forgetting_mse": self.other_learned_forgetting_mse,
+            "other_learned_val_forgetting_mse": self.other_learned_val_forgetting_mse,
+            "cumulative_untouched_learned_mse": self.cumulative_untouched_learned_mse,
+            "cumulative_untouched_learned_val_mse": self.cumulative_untouched_learned_val_mse,
         }
 
 
@@ -2181,6 +2202,40 @@ def _grad_support_frac(grads: Sequence[torch.Tensor], masks: Sequence[torch.Tens
     if not parts:
         return 0.0
     return float(torch.cat(parts).mean().item())
+
+
+#: A concept channel counts as learned when the router's train ``R^2`` on it exceeds this value.
+LEARNED_R2_MIN = 0.05
+
+
+def learned_channel_slots(
+    base_preds: Sequence[torch.Tensor], y_train: torch.Tensor, r2_min: float = LEARNED_R2_MIN
+) -> list[int]:
+    """Channels whose train ``R^2`` exceeds ``r2_min`` in every prediction ``(N, C)`` of ``base_preds``."""
+    r2 = torch.stack([compute_per_concept_r2(p, y_train) for p in base_preds]).min(dim=0).values  # (C,)
+    return [c for c in range(int(r2.numel())) if float(r2[c].item()) > float(r2_min)]
+
+
+def select_edit_slots(dataset: Track3SeedDataset, learned: Sequence[int] | None, n_slots: int = 3) -> list[int]:
+    """Concept channels to edit: burst-refined concepts first, then slot order.
+
+    With ``learned`` given, those channels come before all others, so an unlearned channel is edited
+    only when fewer than ``n_slots`` channels are learned. ``None`` ignores what the routers learned.
+    """
+    burst = [c.slot for c in dataset.concepts if c.is_burst_refined]
+    order = list(dict.fromkeys(burst + [c.slot for c in dataset.concepts]))
+    if learned is not None:
+        known = {int(s) for s in learned}
+        order.sort(key=lambda s: s not in known)  # stable: keeps the order within each group
+    return order[:n_slots]
+
+
+def _channel_drift(after: torch.Tensor, before: torch.Tensor, cols: Sequence[int]) -> float | None:
+    """Mean squared change over the output channels ``cols``; ``None`` for an empty list."""
+    if not cols:
+        return None
+    idx = torch.tensor(list(cols), dtype=torch.long, device=after.device)
+    return float((after.index_select(1, idx) - before.index_select(1, idx)).pow(2).mean().item())
 
 
 def _build_concept_edit_mask_and_target(
@@ -2221,6 +2276,7 @@ def _run_compat_single_edit(
     steps: int,
     lr: float,
     grad_clip_norm: float = 5.0,
+    learned_slots: Sequence[int] = (),
 ) -> SharedEditResult:
     """Execute single-step localized edit on ONE concept channel c1, measuring drift on OTHER 7."""
     dev = trainable_params[0].device
@@ -2340,6 +2396,9 @@ def _run_compat_single_edit(
         same_out_mse = float(
             (((pred_tr_1[:, c] - pred_tr_0[:, c]) ** 2) * inv_m).sum().item() / max(1.0, inv_sum)
         )
+        other_learned = [j for j in learned_slots if int(j) != c]
+        other_learned_tr = _channel_drift(pred_tr_1, pred_tr_0, other_learned)
+        other_learned_va = _channel_drift(pred_va_1, pred_va_0, other_learned)
 
     return SharedEditResult(
         model_kind=model_kind,
@@ -2358,6 +2417,8 @@ def _run_compat_single_edit(
         step1_wL_row_grad_support_frac=step1_row_gs,
         step1_active_grad_support_frac=step1_act_gs,
         step2_cascade_grad_support_frac=step2_casc_gs,
+        other_learned_forgetting_mse=other_learned_tr,
+        other_learned_val_forgetting_mse=other_learned_va,
     )
 
 
@@ -2375,6 +2436,7 @@ def _run_compat_seq3_edit(
     steps_per_edit: int,
     lr: float,
     grad_clip_norm: float = 5.0,
+    learned_slots: Sequence[int] = (),
 ) -> SharedEditResult:
     """Sequential 3-step localized concept edits (c1 -> c2 -> c3) inside ONE shared network."""
     dev = trainable_params[0].device
@@ -2396,6 +2458,8 @@ def _run_compat_seq3_edit(
     step_other_tr: list[float] = []
     step_other_va: list[float] = []
     step_same_out: list[float] = []
+    step_learned_tr: list[float] = []
+    step_learned_va: list[float] = []
     prev_edit_drifts: list[float] = []
     prev_snapshots: dict[int, torch.Tensor] = {}
 
@@ -2443,6 +2507,10 @@ def _run_compat_seq3_edit(
             step_same_out.append(
                 float((((pred_tr_after[:, c] - pred_tr_before[:, c]) ** 2) * inv_m).sum().item() / max(1.0, inv_sum))
             )
+            other_learned = [j for j in learned_slots if int(j) != c]
+            if other_learned:
+                step_learned_tr.append(_channel_drift(pred_tr_after, pred_tr_before, other_learned))
+                step_learned_va.append(_channel_drift(pred_va_after, pred_va_before, other_learned))
             # Measure forgetting on all previously-edited channels!
             for prev_c, prev_vec in prev_snapshots.items():
                 prev_edit_drifts.append(float((pred_tr_after[:, prev_c] - prev_vec).pow(2).mean().item()))
@@ -2461,6 +2529,9 @@ def _run_compat_seq3_edit(
             if len(untouched) > 0
             else 0.0
         )
+        untouched_learned = [j for j in untouched if j in {int(s) for s in learned_slots}]
+        cum_learned_tr = _channel_drift(pred_tr_end, pred_tr_orig, untouched_learned)
+        cum_learned_va = _channel_drift(pred_va_end, pred_va_orig, untouched_learned)
 
     def _avg(xs: list[float]) -> float:
         return float(sum(xs) / len(xs)) if xs else 0.0
@@ -2479,6 +2550,10 @@ def _run_compat_seq3_edit(
         prev_edited_forgetting_mse=_avg(prev_edit_drifts),
         cumulative_untouched5_mse=cum_untouched_tr,
         cumulative_untouched5_val_mse=cum_untouched_va,
+        other_learned_forgetting_mse=_avg(step_learned_tr) if step_learned_tr else None,
+        other_learned_val_forgetting_mse=_avg(step_learned_va) if step_learned_va else None,
+        cumulative_untouched_learned_mse=cum_learned_tr,
+        cumulative_untouched_learned_val_mse=cum_learned_va,
     )
 
 
@@ -2497,6 +2572,7 @@ def _run_incompat_entangled_edit(
     steps: int,
     lr: float,
     grad_clip_norm: float = 5.0,
+    learned_slots: Sequence[int] = (),
 ) -> SharedEditResult:
     """Incompatible entangled 4-concept random orthogonal + XOR control edit."""
     dev = trainable_params[0].device
@@ -2558,6 +2634,9 @@ def _run_incompat_entangled_edit(
         else:
             untouched_tr = 0.0
             untouched_va = 0.0
+        untouched_learned = [j for j in learned_slots if j not in {int(s) for s in edit4_slots}]
+        learned_tr = _channel_drift(pred_tr_1, pred_tr_0, untouched_learned)
+        learned_va = _channel_drift(pred_va_1, pred_va_0, untouched_learned)
 
     return SharedEditResult(
         model_kind=model_kind,
@@ -2570,6 +2649,8 @@ def _run_incompat_entangled_edit(
         other_channels_forgetting_mse=untouched_tr,
         other_channels_val_forgetting_mse=untouched_va,
         same_channel_outside_mse=outside_4,
+        other_learned_forgetting_mse=learned_tr,
+        other_learned_val_forgetting_mse=learned_va,
     )
 
 
@@ -2589,8 +2670,15 @@ def run_shared_bridge_forgetting_suite(
     lora_rank: int = 4,
     lora_alpha: float = 8.0,
     seed: int = 42,
+    edit_learned_r2_min: float | None = LEARNED_R2_MIN,
 ) -> dict[str, Any]:
-    """Run full 5-model x 2-optimizer x 3-protocol true shared-weight UFR+X suite."""
+    """Run full 5-model x 2-optimizer x 3-protocol true shared-weight UFR+X suite.
+
+    The edited concepts of ``compat_single`` and ``compat_seq3`` are chosen among the channels with
+    train ``R^2`` above ``edit_learned_r2_min`` in both evolved routers. ``None`` chooses them without
+    looking at the fit (registered behavior); learned channels are then only reported, at
+    ``LEARNED_R2_MIN``. ``incompat_entangled`` always uses channels 0 to 3.
+    """
     dev = lay_efe.device
     x_tr = dataset.x_train.to(dev)
     x_va = dataset.x_val.to(dev)
@@ -2601,14 +2689,9 @@ def run_shared_bridge_forgetting_suite(
         base_dir_tr = dir_ref_model(x_tr).detach().cpu()
 
     # Choose 3 distinct concept channels (preferring Track-2A burst-refined concepts first!)
-    burst_slots = [c.slot for c in dataset.concepts if c.is_burst_refined]
-    all_slots = [c.slot for c in dataset.concepts]
-    edit3_slots: list[int] = []
-    for s in burst_slots + all_slots:
-        if s not in edit3_slots:
-            edit3_slots.append(s)
-        if len(edit3_slots) >= 3:
-            break
+    learned_r2_min = LEARNED_R2_MIN if edit_learned_r2_min is None else float(edit_learned_r2_min)
+    learned = learned_channel_slots([base_efe_tr, base_dir_tr], dataset.y_train.cpu(), learned_r2_min)
+    edit3_slots = select_edit_slots(dataset, None if edit_learned_r2_min is None else learned)
 
     c1 = edit3_slots[0]
     masks3: list[torch.Tensor] = []
@@ -2688,6 +2771,7 @@ def run_shared_bridge_forgetting_suite(
                 optimizer_kind=opt_kind,
                 steps=steps_single,
                 lr=lr,
+                learned_slots=learned,
             )
             results[f"compat_single_{opt_kind}_{m_kind}"] = res.to_dict()
 
@@ -2706,6 +2790,7 @@ def run_shared_bridge_forgetting_suite(
                 optimizer_kind=opt_kind,
                 steps_per_edit=steps_seq3,
                 lr=lr,
+                learned_slots=learned,
             )
             results[f"compat_seq3_{opt_kind}_{m_kind}"] = res3.to_dict()
 
@@ -2725,6 +2810,7 @@ def run_shared_bridge_forgetting_suite(
                 optimizer_kind=opt_kind,
                 steps=steps_single,
                 lr=lr,
+                learned_slots=learned,
             )
             results[f"incompat_entangled_{opt_kind}_{m_kind}"] = res_inc.to_dict()
 
@@ -2734,6 +2820,10 @@ def run_shared_bridge_forgetting_suite(
         "seq3_slots": [int(s) for s in edit3_slots],
         "seq3_concepts": [dataset.concepts[s].concept_label for s in edit3_slots],
         "incompat4_slots": edit4_slots,
+        "learned_r2_min": learned_r2_min,
+        "learned_slots_both_arms": learned,
+        "edit_slots_chosen_among_learned": edit_learned_r2_min is not None,
+        "unlearned_edit_slots": [int(s) for s in edit3_slots if s not in learned],
         "lora_rank": int(lora_rank),
         "lora_alpha": float(lora_alpha),
         "lora_init_max_diff": float(lora_init_diff),
@@ -2758,6 +2848,7 @@ def run_shared_bridge_adaptation_sweep(
     lora_alpha: float = 8.0,
     seed: int = 42,
     grad_clip_norm: float = 5.0,
+    edit_learned_r2_min: float | None = LEARNED_R2_MIN,
 ) -> dict[str, Any]:
     r"""Learning-rate by step-count sweep of the single-concept shared-weight edit for all five models.
 
@@ -2776,9 +2867,13 @@ def run_shared_bridge_adaptation_sweep(
     with torch.no_grad():
         base_efe_tr = lay_efe(x_tr).detach().cpu()
         base_dir_tr = DifferentiableDAG(direct_genome, output_mode="sigmoid", device=dev)(x_tr).detach().cpu()
-    # Same first edit slot as run_shared_bridge_forgetting_suite: burst-refined concepts first.
-    burst_slots = [c.slot for c in dataset.concepts if c.is_burst_refined]
-    c1 = int((burst_slots + [c.slot for c in dataset.concepts])[0])
+    # Same first edit slot as run_shared_bridge_forgetting_suite.
+    learned = (
+        None
+        if edit_learned_r2_min is None
+        else learned_channel_slots([base_efe_tr, base_dir_tr], dataset.y_train.cpu(), float(edit_learned_r2_min))
+    )
+    c1 = int(select_edit_slots(dataset, learned, 1)[0])
     mask, y_efe = _build_concept_edit_mask_and_target(
         dataset.x_train, dataset.y_train, base_efe_tr, dataset.is_evolved_train, c1
     )
@@ -2852,6 +2947,7 @@ def run_shared_bridge_adaptation_sweep(
 
 
 __all__ = [
+    "LEARNED_R2_MIN",
     "RouterModularityReport",
     "SharedDenseMLPTwin",
     "SharedEditResult",
@@ -2867,9 +2963,11 @@ __all__ = [
     "compute_per_concept_r2",
     "create_initial_shared_router_genome",
     "extract_or_load_track3_corpus_cache",
+    "learned_channel_slots",
     "make_synthetic_bridge_dataset",
     "mutate_shared_router_genome",
     "run_shared_bridge_adaptation_sweep",
     "run_shared_bridge_forgetting_suite",
     "run_shared_router_evolution",
+    "select_edit_slots",
 ]

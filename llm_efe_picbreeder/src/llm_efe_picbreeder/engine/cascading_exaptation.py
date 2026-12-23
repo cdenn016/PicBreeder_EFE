@@ -135,6 +135,9 @@ class Track2CascadingConfig:
     burst_inject_children: int = 5
     burst_inject_crossovers: int = 2
     reset_niche_branch_count_on_burst: bool = True
+    # True repeats the runs stored before 2026-12-22: a burst that improved nothing gave its source a new id and a
+    # burst tag, and was then counted as lost because the source itself still led the niche.
+    rebase_unimproved_bursts: bool = False
 
     # Symmetric archive hyperparameters (Proposition 5)
     slots_per_niche: int = 3
@@ -206,6 +209,7 @@ class Track2CascadingConfig:
             "burst_inject_children": int(self.burst_inject_children),
             "burst_inject_crossovers": int(self.burst_inject_crossovers),
             "reset_niche_branch_count_on_burst": bool(self.reset_niche_branch_count_on_burst),
+            "rebase_unimproved_bursts": bool(self.rebase_unimproved_bursts),
             "slots_per_niche": int(self.slots_per_niche),
             "margin_threshold": float(self.margin_threshold),
             "max_frontier_size": int(self.max_frontier_size),
@@ -480,6 +484,20 @@ class Track2CascadeLineageTracker:
     def is_burst_refined(self, genome_id: int) -> bool:
         rec = self.records.get(int(genome_id))
         return bool(rec.is_burst_refined) if rec is not None else False
+
+    def descends_from(self, genome_id: int, ancestor_id: int) -> bool:
+        """True iff ``ancestor_id`` is a proper ancestor of ``genome_id`` in the recorded parent links."""
+        seen: set[int] = set()
+        stack = [int(genome_id)]
+        while stack:
+            rec = self.records.get(stack.pop())
+            for pid in rec.parent_ids if rec is not None else ():
+                if pid == int(ancestor_id):
+                    return True
+                if pid not in seen:
+                    seen.add(pid)
+                    stack.append(pid)
+        return False
 
     def register_initial(self, population: Sequence[Any], generation: int = 0) -> None:
         for g in population:
@@ -1390,6 +1408,7 @@ class Track2CascadingRunner:
 
         best_genome = clone_genome(source_entry.genome)
         best_detail = float(source_entry.u_detail_eot)
+        improved = False
         best_eval_snapshot: dict[str, Any] = {
             "concept_idx": target_idx,
             "concept_label": target_concept,
@@ -1449,6 +1468,7 @@ class Track2CascadingRunner:
                     continue
                 d_i = float(det_t[i].item())
                 if d_i > best_detail:
+                    improved = True
                     best_detail = d_i
                     best_genome = clone_genome(clade_pop[i])
                     b_cidx = int(scored["best_concept_idx"][i].item())
@@ -1528,8 +1548,9 @@ class Track2CascadingRunner:
         self.burst_evals += local_evals
         self.burst_view_forward_passes += local_fwd_passes
 
-        # Rebase burst elite onto outer ID namespace cleanly
-        if self.hooks.rebase_burst_elite is not None:
+        # Rebase burst elite onto outer ID namespace cleanly. A burst that improved nothing returns its source, which
+        # keeps its id, so that it is not registered below and its descendants carry no tag of this burst.
+        if self.hooks.rebase_burst_elite is not None and (improved or self.cfg.rebase_unimproved_bursts):
             rebased_elite = self.hooks.rebase_burst_elite(
                 best_genome,
                 source_entry.genome,

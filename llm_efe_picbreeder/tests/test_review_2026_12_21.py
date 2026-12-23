@@ -10,7 +10,7 @@ import torch.nn as nn
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import ContinualEditStepResult, _aggregate_method_summary
 from llm_efe_picbreeder.diagnostics.layerize_dag import LayerizedDAG
-from llm_efe_picbreeder.grafting.baselines_graft import _RandomSparseRouter, _RewiredGraphRouter
+from llm_efe_picbreeder.grafting.baselines_graft import _parameter_counts, _RandomSparseRouter, _RewiredGraphRouter
 from llm_efe_picbreeder.plasticity.p4_runner_core import TriggerGatedRadiusOnlyK8
 from llm_efe_picbreeder.substrates.track1_circuit.concept_routing_dag import TRACK1_ACTIVATION_NAME_TO_ID
 
@@ -59,6 +59,65 @@ def test_registered_edge_matched_router_has_more_trainable_parameters() -> None:
     ref = _reference()
     legacy = _RandomSparseRouter(ref.layer_widths, [int(m.sum()) for m in ref.support_masks], seed=3)
     assert legacy.num_active_parameters() > _RewiredGraphRouter(ref, seed=3).num_active_parameters()
+
+
+def _deep_reference(seed: int, widths: tuple[int, ...] = (4, 6, 6, 6, 6, 3)) -> LayerizedDAG:
+    """Sparse graph of single-digit widths in which nearly every unit is read; each hidden layer ends in a carrier of unit 0."""
+    gen = torch.Generator().manual_seed(seed)
+    tanh = TRACK1_ACTIVATION_NAME_TO_ID["tanh"]
+    support, novel = [], []
+    for w_in, w_out in zip(widths, widths[1:]):
+        mask = torch.zeros(w_out, w_in, dtype=torch.bool)
+        for row in range(w_out):
+            mask[row, 1 if len(support) == 2 and row == 2 else row % w_in] = True  # unit 2 of the second hidden layer loses its reader
+            if w_out == widths[-1]:
+                mask[row, row + w_out] = True
+            elif float(torch.rand(1, generator=gen)) < 0.3:
+                mask[row, int(torch.randint(0, w_in, (1,), generator=gen))] = True
+        evolved = torch.ones(w_out, dtype=torch.bool)
+        if w_out != widths[-1]:
+            evolved[-1] = False
+            mask[-1] = False
+            mask[-1, 0] = True
+        support.append(mask)
+        novel.append(evolved)
+    acts = [torch.full((w,), tanh) for w in widths[1:]]
+    return LayerizedDAG(None, num_inputs=widths[0], num_outputs=widths[-1], output_mode="identity", _layer_widths=list(widths), _layer_act_ids=acts, _is_novel_mask=novel, _support_masks=support, _layer_specs=[[] for _ in widths])
+
+
+def _independently_redrawn_counts(ref: LayerizedDAG, seed: int) -> dict[str, int]:
+    """The construction this replaced: every evolved unit draws its sources without regard to other units."""
+    gen = torch.Generator().manual_seed(seed)
+    support = []
+    for mask, evolved in zip(ref.support_masks, ref.is_novel_mask):
+        new = mask.clone()
+        for row in torch.nonzero(evolved).reshape(-1).tolist():
+            new[row] = False
+            new[row, torch.randperm(mask.shape[1], generator=gen)[: int(mask[row].sum())]] = True
+        support.append(new)
+    return _parameter_counts(support, ref.is_novel_mask)
+
+
+def test_rewired_control_has_as_many_live_parameters_as_the_evolved_graph() -> None:
+    old_live, ref_live, rewired = 0, 0, []
+    for seed in range(8):
+        ref = _deep_reference(seed)
+        want = _parameter_counts(ref.support_masks, ref.is_novel_mask)
+        router = _RewiredGraphRouter(ref, seed=seed)
+        assert router.parameter_counts() == want  # nominal and live
+        for layer, support, evolved in zip(router.layers, ref.support_masks, ref.is_novel_mask):
+            edges = (layer.mask > 0.5) | (layer.carrier_weight != 0.0)
+            assert torch.equal(edges.sum(1), support.sum(1)) and torch.equal(edges.sum(0), support.sum(0))
+            assert torch.equal(layer.carrier_weight != 0.0, support & ~evolved[:, None])
+        # the count agrees with autograd: exactly the live parameters receive a gradient
+        router(torch.randn(64, ref.num_inputs)).pow(2).sum().backward()
+        moved = sum(int((p.grad != 0.0).sum()) for p in router.parameters())
+        assert moved == want["live_params"]
+        old_live += _independently_redrawn_counts(ref, seed)["live_params"]
+        ref_live += want["live_params"]
+        rewired.append(router.rewired_edge_frac)
+    assert old_live < 0.9 * ref_live  # drawing each source independently leaves units without a consumer
+    assert max(rewired) > 0.3 and min(rewired) >= 0.0
 
 
 class _Cap:

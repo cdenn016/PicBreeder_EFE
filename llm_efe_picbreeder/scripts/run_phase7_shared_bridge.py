@@ -85,6 +85,7 @@ from llm_efe_picbreeder.substrates.track1_circuit.concept_routing_dag import (
     Track1CircuitEvaluator,
 )
 from llm_efe_picbreeder.substrates.track3_shared_bridge import (
+    LEARNED_R2_MIN,
     Track3EvolutionConfig,
     analyze_router_modularity_and_maps,
     build_behavioral_parity_twins,
@@ -275,6 +276,7 @@ def run_single_seed(
         lora_min_hidden_width=int(a_cfg.get("lora_min_hidden_width", 16)),
         seed=seed,
         device="cpu",
+        count_all_twin_units=bool(a_cfg.get("count_all_twin_units", False)),
     )
     tw_time = time.perf_counter() - t_tw
 
@@ -319,6 +321,11 @@ def run_single_seed(
         "dense_lora_twin", lora_twin, ds.x_train, genome=None
     )
 
+    # Configurations without this key choose the edited concepts as registered, without checking that
+    # the evolved routers have learned them.
+    r2_min_cfg = a_cfg.get("edit_learned_r2_min")
+    edit_learned_r2_min = None if r2_min_cfg is None else float(r2_min_cfg)
+
     # Full 5-model x 2-optimizer x 3-protocol TRUE shared-weight UFR+X forgetting suite
     t_fg = time.perf_counter()
     forgetting = run_shared_bridge_forgetting_suite(
@@ -336,6 +343,7 @@ def run_single_seed(
         lora_rank=int(a_cfg.get("lora_rank", 4)),
         lora_alpha=float(a_cfg.get("lora_alpha", 8.0)),
         seed=seed,
+        edit_learned_r2_min=edit_learned_r2_min,
     )
     fg_time = time.perf_counter() - t_fg
 
@@ -367,6 +375,7 @@ def run_single_seed(
             lora_rank=int(a_cfg.get("lora_rank", 4)),
             lora_alpha=float(a_cfg.get("lora_alpha", 8.0)),
             seed=seed,
+            edit_learned_r2_min=edit_learned_r2_min,
         )
 
     fg_r = forgetting["results"]
@@ -591,6 +600,25 @@ def render_stage2_track3_markdown(s2: dict[str, Any]) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def summarize_learned_channels(seed_runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Number of concept channels each evolved router has learned, per seed and in total.
+
+    Reads the stored train ``R^2`` per concept, so runs written before the learned channels were
+    recorded are covered too; the threshold is the run's own, or ``LEARNED_R2_MIN`` without one.
+    """
+    out: dict[str, Any] = {}
+    for arm in ("efe_modular_router", "direct_multitask_neat"):
+        counts: list[int] = []
+        totals: list[int] = []
+        for r in seed_runs:
+            r2s = r["evolution"][arm]["train_r2_per_concept"]
+            thr = float(r["forgetting"].get("learned_r2_min", LEARNED_R2_MIN))
+            counts.append(sum(1 for v in r2s if float(v) > thr))
+            totals.append(len(r2s))
+        out[arm] = {"learned_per_seed": counts, "learned_total": sum(counts), "channels_total": sum(totals)}
+    return out
+
+
 def aggregate_5seed_results(
     seed_runs: list[dict[str, Any]],
     *,
@@ -682,6 +710,16 @@ def aggregate_5seed_results(
                         _collect(lambda r, k=key: r["forgetting"]["results"][k]["step2_cascade_awaken_frac"])
                     ),
                 }
+                # Means over learned channels: absent in older runs, undefined in a seed without any.
+                for fld in (
+                    "other_learned_forgetting_mse",
+                    "other_learned_val_forgetting_mse",
+                    "cumulative_untouched_learned_mse",
+                ):
+                    known = [r["forgetting"]["results"][key].get(fld) for r in seed_runs]
+                    known = [float(v) for v in known if v is not None]
+                    if known:
+                        fg_summary[key][fld] = _desc(known)
 
     # Exact paired comparisons (2^n sign-flip + 10k bootstrap CI)
     paired_specs: list[tuple[str, list[float], list[float], bool]] = [
@@ -783,6 +821,20 @@ def aggregate_5seed_results(
         ),
     ]
 
+    # The same drift over learned channels only, on the seeds where it is defined.
+    for proto, fld, tag in (
+        ("compat_single_adam", "other_learned_forgetting_mse", "compat_adam_other_learned"),
+        ("compat_seq3_adam", "cumulative_untouched_learned_mse", "seq3_adam_untouched_learned"),
+    ):
+        for ctrl in fg_models[1:]:
+            both = [
+                (r["forgetting"]["results"][f"{proto}_efe_sparse_dag"].get(fld), r["forgetting"]["results"][f"{proto}_{ctrl}"].get(fld))
+                for r in seed_runs
+            ]
+            both = [(float(a), float(b)) for a, b in both if a is not None and b is not None]
+            if both:
+                paired_specs.append((f"{tag}_efe_sparse_vs_{ctrl}", [a for a, _ in both], [b for _, b in both], False))
+
     paired: dict[str, dict[str, Any]] = {}
     for name, va, vb, hib in paired_specs:
         paired[name] = paired_seed_stats(va, vb, higher_is_better=hib, n_bootstrap=n_bootstrap, seed=42).to_dict()
@@ -854,6 +906,7 @@ def aggregate_5seed_results(
             "lora_twin_mean_r2": _desc(lora_par_r2),
             "lora_twin_min_concept_r2": _desc(lora_par_min),
         },
+        "learned_channels": summarize_learned_channels(seed_runs),
         "modularity_and_generalization": mod_summary,
         "forgetting_summary": fg_summary,
         "paired_stats": paired,
@@ -1261,6 +1314,33 @@ def write_markdown_report(
         f"Step-2 Upstream Cascade Awakening **`{p6_s2_adam:.1f}%` (Adam)** vs **`{p6_s2_sgd:.1f}%` (SGD)**."
     )
 
+    lc = agg["learned_channels"]
+    lc_efe, lc_dir = lc["efe_modular_router"], lc["direct_multitask_neat"]
+    lines.append(
+        f"\n- **Learned channels (train `R²` above the threshold):** EFE router `{lc_efe['learned_total']}/{lc_efe['channels_total']}` "
+        f"(per seed `{lc_efe['learned_per_seed']}`), Direct NEAT `{lc_dir['learned_total']}/{lc_dir['channels_total']}` "
+        f"(per seed `{lc_dir['learned_per_seed']}`). A channel that was never learned has a near-constant output, so it "
+        "lowers the means over all other channels in the table above."
+    )
+    lrows = [
+        (label, fg[f"compat_single_adam_{mk}"].get("other_learned_forgetting_mse"), fg[f"compat_seq3_adam_{mk}"].get("cumulative_untouched_learned_mse"))
+        for mk, label in fg_display
+    ]
+    if any(a is not None for _, a, _ in lrows):
+        lines.extend(
+            [
+                "",
+                "Drift over the channels that both evolved routers have learned:",
+                "",
+                "| Shared-Weight Architecture | Single edit, Adam: other learned channels, MSE (↓) | Seq-3, Adam: untouched learned channels, MSE (↓) |",
+                "| :--- | :---: | :---: |",
+                *[
+                    f"| {label} | {_fmt_sci(a) + ' (n=' + str(int(a['n'])) + ')' if a else '—'} | {_fmt_sci(b) + ' (n=' + str(int(b['n'])) + ')' if b else '—'} |"
+                    for label, a, b in lrows
+                ],
+            ]
+        )
+
     lines.extend(
         [
             "",
@@ -1343,7 +1423,7 @@ def write_markdown_report(
         [
             "",
             "### Honest Scientific Interpretation & Caveats",
-            "- **True Shared-Weight Bridge (Zero Separate-String Trickery):** Unlike Track 2A's Phase 5B library of separate proposition strings (which achieved `0.0000` drift by string isolation), Track 3 embeds all 8 autonomously discovered Gemma-3-1B concepts inside ONE unified `LayerizedDAG` / `DifferentiableDAG` weight network (`R^8 -> (0, 1)^8`). Every cross-concept forgetting measurement directly tests weight-space interference inside the same network.",
+            "- **True Shared-Weight Bridge (Zero Separate-String Trickery):** Unlike Track 2A's Phase 5B library of separate proposition strings (which achieved `0.0000` drift by string isolation), Track 3 trains ONE unified `LayerizedDAG` / `DifferentiableDAG` weight network (`R^8 -> (0, 1)^8`) on 8 autonomously discovered Gemma-3-1B concepts; the number each router has learned is given in Section 3A. Every cross-concept forgetting measurement directly tests weight-space interference inside the same network.",
             "- **Input Subspace Transparency:** Frozen `Gemma-3-1B L17` mean-pooled residuals (`d=1152`) are linearly projected onto the 8 frozen Gemma Scope 2 encoder directions and ZCA-whitened strictly on the training corpus (`Cov(X_train) = I_8`) to obtain compact isotropic inputs `X in R^{N x 8}` without exposing token-level JumpReLU thresholds, biases, or top-q span pooling. Because all architectures (EFE Router, Direct NEAT, Dense UFR+X, Dense SGD Twin, Rank-4 LoRA Twin) receive the exact same `X -> Y` dataset and match behavioral parity (`R² >= 0.95`), any difference in modularity or continual-edit forgetting is strictly attributable to evolutionary inductive bias vs. dense gradient optimization.",
             "- **Modularity-vs-Accuracy Pareto Tradeoff (Candid Observation):** Comparing Arm 1 (`efe_modular_router`, with incremental concept recruitment + BALD + connection-cost parsimony) vs. Arm 2 (`direct_multitask_neat`, unconstrained joint MSE from Gen 0) directly measures the Clune-Mouret-Lipson modularity-accuracy Pareto frontier: "
             f"`efe_modular_router` achieves held-out unseen WikiText `R² = {ms['efe_modular_router']['val_r2_mean']['mean']:.3f}` (vs. `direct_multitask_neat` `{ms['direct_multitask_neat']['val_r2_mean']['mean']:.3f}`) with `{ms['efe_modular_router']['enabled_conns']['mean']:.1f}` vs `{ms['direct_multitask_neat']['enabled_conns']['mean']:.1f}` edges, structural `Q_reach = {ms['efe_modular_router']['q_reach']['mean']:.3f}` vs `{ms['direct_multitask_neat']['q_reach']['mean']:.3f}` (`{ps['q_reach_efe_vs_direct_neat']['a_wins']}/{agg['n_seeds']}` wins), and single-step Adam Other-7 forgetting `{fg['compat_single_adam_efe_sparse_dag']['other_channels_forgetting_mse']['mean']:.2e}` vs `{fg['compat_single_adam_direct_neat_sparse']['other_channels_forgetting_mse']['mean']:.2e}` (`{ps['compat_adam_other7_efe_sparse_vs_direct_neat']['a_wins']}/{agg['n_seeds']}` wins).",

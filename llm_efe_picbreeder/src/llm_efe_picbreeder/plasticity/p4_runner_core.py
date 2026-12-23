@@ -46,7 +46,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
-from efe_picbreeder.provenance import json_sha256
+from efe_picbreeder.provenance import file_sha256, json_sha256
 from efe_picbreeder.stats import lift_over_base, paired_comparison
 from llm_efe_picbreeder.grafting.atom_curator import CuratedAtomBank
 from llm_efe_picbreeder.grafting.benchmark_suites import (
@@ -58,6 +58,8 @@ from llm_efe_picbreeder.grafting.benchmark_suites import (
     compute_bwt_and_forgetting,
     compute_continuation_metrics,
     compute_kl_divergence,
+    constant_answer_floor,
+    encode_answer,
 )
 from llm_efe_picbreeder.grafting.baselines_graft import OLoRAAdapterLayer
 from llm_efe_picbreeder.grafting.sae_span_graft import (
@@ -276,33 +278,70 @@ def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 # AUDIT F7: SHA-256 config + seed fingerprints for resume caches
 # ---------------------------------------------------------------------------
 
-P4_FINGERPRINT_SCHEMA = 2
+P4_FINGERPRINT_SCHEMA = 3
+# Settings that cannot change a per-seed result, the names of the run and of all folders among them. What a C1 seed
+# reads from the two Paper 3 folders enters by content instead (``_p3_input_ids``).
 _VOLATILE_EXPERIMENT_KEYS = frozenset(
-    {"output_root", "preflight_dir", "num_threads", "num_interop_threads", "seeds", "local_files_only"}
+    {
+        "output_root",
+        "preflight_dir",
+        "num_threads",
+        "num_interop_threads",
+        "seeds",
+        "local_files_only",
+        "name",
+        "p3_phase0_artifacts",
+        "p3_suite_a_ckpt_dir",
+        "p3_suite_b_runs_dir",
+        "unchanged_from",
+    }
 )
+# Schema of the registered runs of December 2026, and of their blind audits, which still carry it.
+_REGISTERED_SCHEMA = 2
+# These runs did hash three names. The values of that time are written out here, so that the registered seed files
+# stay current wherever the folders are moved.
+_REGISTERED_NAMES: dict[str, dict[str, str]] = {
+    model_id: {
+        "name": f"p4_{tag}",
+        "p3_phase0_artifacts": f"llm_efe_picbreeder/outputs/p3_phase0_sanity/{tag}_artifacts.pt",
+        "p3_suite_b_runs_dir": f"llm_efe_picbreeder/outputs/p3_suite_b_{tag}/runs",
+    }
+    for model_id, tag in (("google/gemma-3-1b-pt", "gemma3_1b"), ("google/gemma-2-2b", "gemma2_2b"))
+}
+
+
+def _config_seed_sha256(
+    cfg: dict[str, Any], seed: int, *, suite: str, upstream: str, schema: int, names: dict[str, str] | None = None
+) -> str:
+    cfg_eff = {k: v for k, v in dict(cfg).items() if k != "stats"}
+    if isinstance(cfg_eff.get("experiment"), dict):
+        kept = {k: v for k, v in cfg_eff["experiment"].items() if k not in _VOLATILE_EXPERIMENT_KEYS}
+        cfg_eff["experiment"] = {**kept, **(names or {})}
+    return json_sha256(
+        {"schema": schema, "suite": str(suite), "seed": int(seed), "upstream": str(upstream), "config": cfg_eff},
+        default=str,
+    )
 
 
 def p4_config_seed_fingerprint(cfg: dict[str, Any], seed: int, *, suite: str = "", upstream: str = "") -> str:
     """SHA-256 over the compute-relevant config, the seed, the suite tag and any upstream artifact id.
 
-    ``stats`` (post-hoc aggregation knobs) and volatile ``experiment`` keys (paths, thread counts, the
+    ``stats`` (post-hoc aggregation knobs) and volatile ``experiment`` keys (names, paths, thread counts, the
     seed LIST) are excluded so that only changes that can alter a per-seed result invalidate a cache.
     """
-    cfg_eff = {k: v for k, v in dict(cfg).items() if k != "stats"}
-    if isinstance(cfg_eff.get("experiment"), dict):
-        cfg_eff["experiment"] = {
-            k: v for k, v in cfg_eff["experiment"].items() if k not in _VOLATILE_EXPERIMENT_KEYS
-        }
-    return json_sha256(
-        {
-            "schema": P4_FINGERPRINT_SCHEMA,
-            "suite": str(suite),
-            "seed": int(seed),
-            "upstream": str(upstream),
-            "config": cfg_eff,
-        },
-        default=str,
-    )
+    return _config_seed_sha256(cfg, seed, suite=suite, upstream=upstream, schema=P4_FINGERPRINT_SCHEMA)
+
+
+def _registered_fingerprint(cfg: dict[str, Any], seed: int, *, suite: str, upstream: str) -> str | None:
+    """Fingerprint that the registered run of this model gave a seed file made under the settings ``cfg``.
+
+    It hashed the name of the run and the folders of its Paper 3 inputs besides the settings. ``None`` for a model
+    without a registered run.
+    """
+    names = _REGISTERED_NAMES.get(str((cfg.get("model") or {}).get("model_id")))
+    if names is None:
+        return None
+    return _config_seed_sha256(cfg, seed, suite=suite, upstream=upstream, schema=_REGISTERED_SCHEMA, names=names)
 
 
 def attach_fingerprint(payload: dict[str, Any], fp: str, *, seed: int | None = None) -> dict[str, Any]:
@@ -321,8 +360,11 @@ def _read_json_or_none(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def seed_json_status(path: Path, expected_fp: str) -> str:
-    """Return ``"missing"``, ``"current"``, ``"stale"`` (fingerprint mismatch) or ``"legacy"`` (no fingerprint)."""
+def seed_json_status(path: Path, expected_fp: str | Sequence[str]) -> str:
+    """Return ``"missing"``, ``"current"``, ``"stale"`` (fingerprint mismatch) or ``"legacy"`` (no fingerprint).
+
+    ``expected_fp`` is one fingerprint or several that are all accepted (see :func:`_expected_seed_fps`).
+    """
     if not path.exists():
         return "missing"
     data = _read_json_or_none(path)
@@ -331,7 +373,8 @@ def seed_json_status(path: Path, expected_fp: str) -> str:
     fp = (data.get("fingerprint") or {}).get("sha256")
     if fp is None:
         return "legacy"
-    return "current" if str(fp) == str(expected_fp) else "stale"
+    accepted = (expected_fp,) if isinstance(expected_fp, str) else tuple(expected_fp)
+    return "current" if str(fp) in accepted else "stale"
 
 
 def _upstream_id(payload: dict[str, Any] | None) -> str:
@@ -346,10 +389,144 @@ def _c3_expected_fp(cfg: dict[str, Any], seed: int, runs_dir: Path) -> str:
     return p4_config_seed_fingerprint(cfg, seed, suite="C3", upstream=_upstream_id(c1_payload))
 
 
-def _expected_seed_fp(cfg: dict[str, Any], suite: str, seed: int, runs_dir: Path) -> str:
-    if suite.upper() == "C3":
-        return _c3_expected_fp(cfg, seed, runs_dir)
-    return p4_config_seed_fingerprint(cfg, seed, suite=suite.upper())
+def _p3_suite_a_ckpt_dir(exp_cfg: dict[str, Any]) -> Path | None:
+    """Folder of the Paper 3 Suite A checkpoints ``seed_<s>.pt`` that Suite C1 starts from."""
+    if exp_cfg.get("p3_suite_a_ckpt_dir"):
+        return _resolve_repo_path(exp_cfg["p3_suite_a_ckpt_dir"])
+    if exp_cfg.get("p3_suite_b_runs_dir"):
+        # Legacy YAML key used strictly to derive sibling Suite A T_0 UFR checkpoint dir;
+        # ZERO pre-fix outputs/paper3/p3_suite_b_*/runs/seed_*.json files are ever checked or read!
+        legacy_b = _resolve_repo_path(exp_cfg["p3_suite_b_runs_dir"])
+        return legacy_b.parent.parent / legacy_b.parent.name.replace("suite_b", "suite_a") / "checkpoints"
+    return None
+
+
+def _p3_input_ids(cfg: dict[str, Any], seed: int) -> dict[str, str | None]:
+    """Content hash of each Paper 3 file that a C1 seed reads; ``None`` for a file that is not on disk."""
+    exp = cfg.get("experiment") or {}
+    ckpt_dir = _p3_suite_a_ckpt_dir(exp)
+    paths = {
+        "p3_phase0_artifacts": _resolve_repo_path(exp["p3_phase0_artifacts"]) if exp.get("p3_phase0_artifacts") else None,
+        "p3_suite_a_checkpoint": None if ckpt_dir is None else ckpt_dir / f"seed_{int(seed)}.pt",
+    }
+    return {k: file_sha256(p) if p is not None and p.exists() else None for k, p in paths.items()}
+
+
+def _c1_fingerprint(cfg: dict[str, Any], seed: int, input_ids: dict[str, str | None]) -> str:
+    return p4_config_seed_fingerprint(cfg, seed, suite="C1", upstream=json.dumps(input_ids, sort_keys=True))
+
+
+def _expected_seed_fps(cfg: dict[str, Any], suite: str, seed: int, runs_dir: Path) -> tuple[str, ...]:
+    """The fingerprints under which a stored seed file is current: the present one and the registered run's.
+
+    For a Paper 3 input that is no longer on disk the hash recorded in the stored file is used, so that
+    ``--suite aggregate`` works without the checkpoints.
+    """
+    suite, upstream = suite.upper(), ""
+    if suite == "C1":
+        stored = _read_json_or_none(runs_dir / f"c1_seed_{int(seed)}.json") or {}
+        recorded = (stored.get("fingerprint") or {}).get("p3_inputs") or {}
+        present = _c1_fingerprint(cfg, seed, {k: v or recorded.get(k) for k, v in _p3_input_ids(cfg, seed).items()})
+    elif suite == "C3":
+        upstream = _upstream_id(_read_json_or_none(runs_dir / f"c1_seed_{int(seed)}.json"))
+        present = _c3_expected_fp(cfg, seed, runs_dir)
+    else:
+        present = p4_config_seed_fingerprint(cfg, seed, suite=suite)
+    registered = _registered_fingerprint(cfg, seed, suite=suite, upstream=upstream)
+    return (present,) if registered is None else (present, registered)
+
+
+# Arms that are trained through the forward they are evaluated with, so that no setting of the routed arms acts on them.
+_UNROUTED_ARMS: dict[str, tuple[str, ...]] = {
+    "C1": (*FRESH_P3_BASELINE_ARMS, "l1_radius_only_k8_rho100"),
+    "C2": ("loreft_r4", "continual_olora_qv", "continual_lora_qv"),
+}
+# Settings that act on the routed arms, GRACE and WISE only. A config may differ in them, and in nothing else that
+# enters the fingerprint, from the run whose other arms it takes over.
+_ROUTED_ARM_KEYS: dict[str, frozenset[str]] = {
+    "routing": frozenset({"train_gate"}),
+    "suite_c1": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms"}),
+    "suite_c2": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms"}),
+    "suite_c3": frozenset({"unchanged"}),
+}
+
+
+def _unchanged_source(cfg: dict[str, Any]) -> tuple[dict[str, Any], Path] | None:
+    """Config and ``runs`` folder of the stored run named by ``experiment.unchanged_from``, or ``None``.
+
+    With ``suite_c1.unchanged_arms``, ``suite_c2.unchanged_arms`` and ``suite_c3.unchanged`` a config that alters
+    the routed arms only takes the other arms from that run instead of training them again.
+    """
+    raw = (cfg.get("experiment") or {}).get("unchanged_from")
+    if not raw:
+        return None
+    with open(_resolve_repo_path(raw), "r", encoding="utf-8") as f:
+        src = yaml.safe_load(f)
+
+    def _comparable(c: dict[str, Any]) -> dict[str, Any]:
+        out = {b: v for b, v in c.items() if b not in ("stats", "experiment")}
+        for block, keys in _ROUTED_ARM_KEYS.items():
+            out[block] = {k: v for k, v in (c.get(block) or {}).items() if k not in keys}
+        out["experiment"] = {k: v for k, v in c["experiment"].items() if k not in _VOLATILE_EXPERIMENT_KEYS}
+        return out
+
+    here, there = _comparable(cfg), _comparable(src)
+    differ = [b for b in sorted({*here, *there}) if here.get(b) != there.get(b)]
+    if differ:
+        raise ValueError(f"arms cannot be taken over from {raw}: the blocks {differ} differ in more than the routed arms' settings")
+    return src, _resolve_repo_path(src["experiment"]["output_root"]) / "runs"
+
+
+def _taken_over(cfg: dict[str, Any]) -> dict[str, list[str]]:
+    """Per suite, the arms that a run takes from the stored run ``experiment.unchanged_from``."""
+    out = {b: [str(a) for a in (cfg.get(b) or {}).get("unchanged_arms") or []] for b in ("suite_c1", "suite_c2")}
+    out["suite_c3"] = ["all"] if (cfg.get("suite_c3") or {}).get("unchanged", False) else []
+    return {b: arms for b, arms in out.items() if arms}
+
+
+def _suite_source(cfg: dict[str, Any], suite: str, runs_dir: Path) -> tuple[dict[str, Any], Path]:
+    """Config and folder of a suite's seed files: the run's own, except for a Suite C3 that is taken over whole."""
+    if suite.upper() == "C3" and "suite_c3" in _taken_over(cfg):
+        src = _unchanged_source(cfg)
+        if src is None:
+            raise ValueError("suite_c3.unchanged needs experiment.unchanged_from")
+        return src
+    return cfg, runs_dir
+
+
+def _load_unchanged_arms(cfg: dict[str, Any], suite: str, seed: int) -> dict[str, dict[str, Any]]:
+    """``{arm: {"result": ..., "samples": ...}}`` for the arms that a seed of Suite C1 or C2 takes from the stored run."""
+    names = _taken_over(cfg).get(f"suite_{suite.lower()}")
+    if names is None:
+        return {}
+    other = sorted(set(names) - set(_UNROUTED_ARMS[suite.upper()]))
+    if other:
+        raise ValueError(f"suite_{suite.lower()}.unchanged_arms may only name {_UNROUTED_ARMS[suite.upper()]}, got {other}")
+    src = _unchanged_source(cfg)
+    if src is None:
+        raise ValueError(f"suite_{suite.lower()}.unchanged_arms needs experiment.unchanged_from")
+    src_cfg, src_runs = src
+    path = src_runs / f"{suite.lower()}_seed_{int(seed)}.json"
+    status = seed_json_status(path, _expected_seed_fps(src_cfg, suite, seed, src_runs))
+    if status != "current":
+        raise RuntimeError(f"cannot take arms from {_repo_rel_posix(path)}: it is {status} under its own config")
+    stored = _read_json_or_none(path) or {}
+    out: dict[str, dict[str, Any]] = {}
+    for name in names:
+        result = dict(stored["arms"][name])
+        result["summary"] = {**result["summary"], "taken_from_run": _repo_rel_posix(path)}
+        out[name] = {"result": result, "samples": stored["generation_samples"]["samples"].get(name)}
+    out["base_ungrafted"] = {"result": stored["base_ungrafted"], "samples": None}
+    return out
+
+
+def _check_same_base(unchanged: dict[str, dict[str, Any]], base_row: dict[str, Any]) -> None:
+    """Refuse to mix arms of two runs unless the unedited model scores the same on every task in both."""
+    if unchanged and unchanged["base_ungrafted"]["result"]["per_task_top1"] != base_row["per_task_top1"]:
+        raise RuntimeError(
+            "the unedited model scores differently than in the run whose arms are taken over; use the thread count of "
+            "that run, or empty the unchanged_arms lists to train these arms again"
+        )
 
 
 def _deserialize_genome(data: dict[str, Any]) -> Genome:
@@ -675,10 +852,7 @@ def cache_prompt_continuation_split(
 
     for it in items:
         p_ids = tok.encode(it.prompt, add_special_tokens=False)
-        c_ids = tok.encode(" " + it.continuation.lstrip(), add_special_tokens=False)
-        if not c_ids:
-            c_ids = tok.encode(it.continuation, add_special_tokens=False)
-        c_ids = c_ids[: int(max_target_tokens)]
+        c_ids = encode_answer(tok, it.continuation, max_target_tokens=int(max_target_tokens))
         if bos_id is not None:
             p_ids = [int(bos_id)] + p_ids
         max_p = max(4, int(max_length) - len(c_ids))
@@ -1547,6 +1721,50 @@ def train_sae_span_k8_task(
     }
 
 
+TRAIN_GATES: tuple[str, ...] = ("floored", "deployed")
+
+
+def p4_train_gate(cfg: dict[str, Any]) -> str:
+    """``routing.train_gate``: the forward through which the routed grafts, GRACE and WISE are trained.
+
+    ``"floored"`` is the protocol of the registered runs and the meaning of an absent key: a routed graft edits
+    every content token with a gate of at least 0.25, and GRACE and WISE edit every content token. At evaluation
+    tokens outside the trigger are not edited, so what is trained is not what is scored. ``"deployed"`` trains
+    through the evaluation forward: a token that the router leaves alone is not edited in training either. Only
+    WISE, whose router reads the weights in training, keeps the edit on at the task's own prediction tokens
+    (``WISEAdapter.forward_train_shard``), and its shards are merged after training, which changes the edit.
+    ``train_ce_trained_forward`` and ``train_ce_deployed_forward`` in the log of every task show what is left.
+    """
+    gate = str((cfg.get("routing") or {}).get("train_gate", "floored"))
+    if gate not in TRAIN_GATES:
+        raise ValueError(f"routing.train_gate must be one of {TRAIN_GATES}, got {gate!r}.")
+    return gate
+
+
+@torch.no_grad()
+def _train_prompt_ce(
+    logits_of: Callable[[torch.Tensor], torch.Tensor], train_pack: dict[str, Any], batch_size: int
+) -> float:
+    """Mean cross-entropy over all scored tokens of a task's training prompts; ``logits_of`` maps row indices to ``(b, k, V)``."""
+    tgt, pv = train_pack["tgt"], train_pack["pv"].float()
+    total = 0.0
+    for idx in torch.arange(int(tgt.shape[0])).split(int(batch_size)):
+        lg = logits_of(idx).float()
+        ce = F.cross_entropy(lg.reshape(-1, lg.shape[-1]), tgt[idx].reshape(-1), reduction="none").reshape_as(tgt[idx])
+        total += float((ce * pv[idx]).sum().item())
+    return total / max(1.0, float(pv.sum().item()))
+
+
+def _both_forwards_ce(
+    logits_of: Callable[[torch.Tensor, str], torch.Tensor], train_pack: dict[str, Any], batch_size: int, train_gate: str
+) -> dict[str, float]:
+    """Loss on all training prompts after training, in the forward that was trained and in the one that is evaluated."""
+    trained = _train_prompt_ce(lambda idx: logits_of(idx, train_gate), train_pack, batch_size)
+    same = train_gate == "deployed"
+    deployed = trained if same else _train_prompt_ce(lambda idx: logits_of(idx, "deployed"), train_pack, batch_size)
+    return {"train_ce_trained_forward": trained, "train_ce_deployed_forward": deployed}
+
+
 def train_modular_single_task(
     runner: CachedTailRunner,
     mod: DynamicModularSAEGraft | KVFreeResidualGraft,
@@ -1557,6 +1775,7 @@ def train_modular_single_task(
     batch_size: int = 12,
     lr: float = 0.010,
     seed: int = 42,
+    train_gate: str = "floored",
 ) -> dict[str, float]:
     c_tr: CachedPrefixBatch = train_pack["cache"]
     pp_tr, pv_tr, tgt_tr = train_pack["pp"], train_pack["pv"], train_pack["tgt"]
@@ -1565,25 +1784,36 @@ def train_modular_single_task(
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     first_ce, last_ce = 0.0, 0.0
 
+    def _logits(idx: torch.Tensor, gate: str) -> torch.Tensor:
+        sub = c_tr.slice_batch(idx)
+        if gate == "deployed":
+            h_g = mod(sub.hidden_at_hook, sub.content_mask)
+        else:
+            h_g = mod.forward_active_task_train(sub.hidden_at_hook, sub.content_mask, int(task_idx))
+        return runner.forward_tail(h_g, sub, position_indices=pp_tr.index_select(0, idx)).logits.float()
+
     for st in range(int(steps)):
         opt.zero_grad(set_to_none=True)
         idx = torch.randperm(c_tr.batch_size, generator=gen)[: min(int(batch_size), c_tr.batch_size)]
-        sub = c_tr.slice_batch(idx)
-        h_g = mod.forward_active_task_train(sub.hidden_at_hook, sub.content_mask, int(task_idx))
-        out = runner.forward_tail(h_g, sub, position_indices=pp_tr.index_select(0, idx))
-        lg = out.logits.float()
+        lg = _logits(idx, train_gate)
         t_sub = tgt_tr.index_select(0, idx)
         pv_sub = pv_tr.index_select(0, idx).float()
         ce = F.cross_entropy(lg.reshape(-1, lg.shape[-1]), t_sub.reshape(-1), reduction="none").reshape_as(t_sub)
         loss_ce = (ce * pv_sub).sum() / pv_sub.sum().clamp_min(1.0)
-        loss_ce.backward()
-        torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
-        opt.step()
+        if loss_ce.requires_grad:  # no gradient if the router leaves the whole minibatch alone
+            loss_ce.backward()
+            torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
+            opt.step()
         v = float(loss_ce.item())
         if st == 0:
             first_ce = v
         last_ce = v
-    return {"train_ce_start": first_ce, "train_ce_end": last_ce, "train_ce_drop": float(first_ce - last_ce)}
+    return {
+        "train_ce_start": first_ce,
+        "train_ce_end": last_ce,
+        "train_ce_drop": float(first_ce - last_ce),
+        **_both_forwards_ce(_logits, train_pack, batch_size, train_gate),
+    }
 
 
 def train_multilayer_ensemble_task(
@@ -1596,6 +1826,7 @@ def train_multilayer_ensemble_task(
     batch_size: int = 12,
     lr: float = 0.008,
     seed: int = 42,
+    train_gate: str = "floored",
 ) -> dict[str, float]:
     c_tr: CachedPrefixBatch = train_pack["cache"]
     pp_tr, pv_tr, tgt_tr = train_pack["pp"], train_pack["pv"], train_pack["tgt"]
@@ -1609,31 +1840,39 @@ def train_multilayer_ensemble_task(
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     first_ce, last_ce = 0.0, 0.0
 
-    for st in range(int(steps)):
-        opt.zero_grad(set_to_none=True)
-        idx = torch.randperm(c_tr.batch_size, generator=gen)[: min(int(batch_size), c_tr.batch_size)]
-        sub = c_tr.slice_batch(idx)
+    def _logits(idx: torch.Tensor, gate: str) -> torch.Tensor:
         tail_h = ensemble.forward_piecewise_tail(
             runner,
             h_min_all.index_select(0, idx),
-            sub,
-            task_slot_train=int(task_idx),
+            c_tr.slice_batch(idx),
+            task_slot_train=None if gate == "deployed" else int(task_idx),
         )
         pp_sub = pp_tr.index_select(0, idx).to(device=tail_h.device)
         h_sel = torch.gather(tail_h, 1, pp_sub.unsqueeze(-1).expand(-1, -1, tail_h.shape[-1]))
-        lg = runner.project_logits(h_sel).float()
+        return runner.project_logits(h_sel).float()
+
+    for st in range(int(steps)):
+        opt.zero_grad(set_to_none=True)
+        idx = torch.randperm(c_tr.batch_size, generator=gen)[: min(int(batch_size), c_tr.batch_size)]
+        lg = _logits(idx, train_gate)
         t_sub = tgt_tr.index_select(0, idx)
         pv_sub = pv_tr.index_select(0, idx).float()
         ce = F.cross_entropy(lg.reshape(-1, lg.shape[-1]), t_sub.reshape(-1), reduction="none").reshape_as(t_sub)
         loss_ce = (ce * pv_sub).sum() / pv_sub.sum().clamp_min(1.0)
-        loss_ce.backward()
-        torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
-        opt.step()
+        if loss_ce.requires_grad:  # no gradient if the router leaves the whole minibatch alone
+            loss_ce.backward()
+            torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
+            opt.step()
         v = float(loss_ce.item())
         if st == 0:
             first_ce = v
         last_ce = v
-    return {"train_ce_start": first_ce, "train_ce_end": last_ce, "train_ce_drop": float(first_ce - last_ce)}
+    return {
+        "train_ce_start": first_ce,
+        "train_ce_end": last_ce,
+        "train_ce_drop": float(first_ce - last_ce),
+        **_both_forwards_ce(_logits, train_pack, batch_size, train_gate),
+    }
 
 
 def train_grace_task(
@@ -1646,6 +1885,7 @@ def train_grace_task(
     batch_size: int = 12,
     lr: float = 0.015,
     seed: int = 42,
+    train_gate: str = "floored",
 ) -> dict[str, float]:
     c_tr: CachedPrefixBatch = train_pack["cache"]
     pp_tr, pv_tr, tgt_tr = train_pack["pp"], train_pack["pv"], train_pack["tgt"]
@@ -1654,25 +1894,36 @@ def train_grace_task(
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
     first_ce, last_ce = 0.0, 0.0
 
+    def _logits(idx: torch.Tensor, gate: str) -> torch.Tensor:
+        sub = c_tr.slice_batch(idx)
+        if gate == "deployed":
+            h_g = grace(sub.hidden_at_hook, sub.content_mask)
+        else:
+            h_g = grace.forward_active_entries_train(sub.hidden_at_hook, sub.content_mask, entry_indices)
+        return runner.forward_tail(h_g, sub, position_indices=pp_tr.index_select(0, idx)).logits.float()
+
     for st in range(int(steps)):
         opt.zero_grad(set_to_none=True)
         idx = torch.randperm(c_tr.batch_size, generator=gen)[: min(int(batch_size), c_tr.batch_size)]
-        sub = c_tr.slice_batch(idx)
-        h_g = grace.forward_active_entries_train(sub.hidden_at_hook, sub.content_mask, entry_indices)
-        out = runner.forward_tail(h_g, sub, position_indices=pp_tr.index_select(0, idx))
-        lg = out.logits.float()
+        lg = _logits(idx, train_gate)
         t_sub = tgt_tr.index_select(0, idx)
         pv_sub = pv_tr.index_select(0, idx).float()
         ce = F.cross_entropy(lg.reshape(-1, lg.shape[-1]), t_sub.reshape(-1), reduction="none").reshape_as(t_sub)
         loss_ce = (ce * pv_sub).sum() / pv_sub.sum().clamp_min(1.0)
-        loss_ce.backward()
-        torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
-        opt.step()
+        if loss_ce.requires_grad:  # no gradient if the router leaves the whole minibatch alone
+            loss_ce.backward()
+            torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
+            opt.step()
         v = float(loss_ce.item())
         if st == 0:
             first_ce = v
         last_ce = v
-    return {"train_ce_start": first_ce, "train_ce_end": last_ce, "train_ce_drop": float(first_ce - last_ce)}
+    return {
+        "train_ce_start": first_ce,
+        "train_ce_end": last_ce,
+        "train_ce_drop": float(first_ce - last_ce),
+        **_both_forwards_ce(_logits, train_pack, batch_size, train_gate),
+    }
 
 
 def train_wise_task(
@@ -1684,33 +1935,106 @@ def train_wise_task(
     batch_size: int = 12,
     lr: float = 0.008,
     seed: int = 42,
+    router: tuple[torch.Tensor, torch.Tensor] | None = None,
+    routing_tokens: tuple[torch.Tensor, torch.Tensor] | None = None,
+    routing_loss: float = 0.0,
+    routing_margin: float = 0.1,
 ) -> dict[str, float]:
+    """Train the active shard. ``router`` (``WISEAdapter.shard_router``) restricts the edit to routed tokens and the
+    prediction tokens; ``routing_loss`` weights the margin loss on ``routing_tokens``, the task's and off-topic
+    hook residuals."""
     c_tr: CachedPrefixBatch = train_pack["cache"]
     pp_tr, pv_tr, tgt_tr = train_pack["pp"], train_pack["pv"], train_pack["tgt"]
     params = [wise.delta_W_up, wise.delta_b_up, wise.delta_W_down]
     opt = torch.optim.Adam(params, lr=float(lr))
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
-    first_ce, last_ce = 0.0, 0.0
+    first_ce, last_ce, last_rt = 0.0, 0.0, 0.0
+
+    def _logits(idx: torch.Tensor) -> torch.Tensor:
+        sub = c_tr.slice_batch(idx)
+        row, col = torch.nonzero(pv_tr.index_select(0, idx), as_tuple=True)
+        predicts = torch.zeros(sub.hidden_at_hook.shape[:2], dtype=torch.bool)  # (b, S)
+        predicts[row, pp_tr.index_select(0, idx)[row, col]] = True
+        h_g = wise.forward_train_shard(sub.hidden_at_hook, sub.content_mask, router=router, held_open=predicts)
+        return runner.forward_tail(h_g, sub, position_indices=pp_tr.index_select(0, idx)).logits.float()
 
     for st in range(int(steps)):
         opt.zero_grad(set_to_none=True)
         idx = torch.randperm(c_tr.batch_size, generator=gen)[: min(int(batch_size), c_tr.batch_size)]
-        sub = c_tr.slice_batch(idx)
-        h_g = wise.forward_train_shard(sub.hidden_at_hook, sub.content_mask)
-        out = runner.forward_tail(h_g, sub, position_indices=pp_tr.index_select(0, idx))
-        lg = out.logits.float()
+        lg = _logits(idx)
         t_sub = tgt_tr.index_select(0, idx)
         pv_sub = pv_tr.index_select(0, idx).float()
         ce = F.cross_entropy(lg.reshape(-1, lg.shape[-1]), t_sub.reshape(-1), reduction="none").reshape_as(t_sub)
         loss_ce = (ce * pv_sub).sum() / pv_sub.sum().clamp_min(1.0)
-        loss_ce.backward()
-        torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
-        opt.step()
+        loss = loss_ce
+        if float(routing_loss) > 0.0:
+            assert routing_tokens is not None, "routing_loss needs routing_tokens"
+            l_rt = wise.routing_loss(*routing_tokens, routing_margin)
+            loss = loss_ce + float(routing_loss) * l_rt
+            last_rt = float(l_rt.item())
+        if loss.requires_grad:  # no gradient if the router leaves the whole minibatch alone
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
+            opt.step()
         v = float(loss_ce.item())
         if st == 0:
             first_ce = v
         last_ce = v
-    return {"train_ce_start": first_ce, "train_ce_end": last_ce, "train_ce_drop": float(first_ce - last_ce)}
+    return {
+        "train_ce_start": first_ce,
+        "train_ce_end": last_ce,
+        "train_ce_drop": float(first_ce - last_ce),
+        "train_ce_trained_forward": _train_prompt_ce(_logits, train_pack, batch_size),
+        **({"train_routing_loss_end": last_rt} if float(routing_loss) > 0.0 else {}),
+    }
+
+
+def run_wise_task(
+    runner: CachedTailRunner,
+    wise: WISEAdapter,
+    train_pack: dict[str, Any],
+    off_dorm_pack: dict[str, Any],
+    bg: LayerBackgroundStats,
+    suite_cfg: dict[str, Any],
+    *,
+    train_gate: str,
+    shard_seed: int,
+    seed: int,
+) -> dict[str, float]:
+    """One WISE task: sample a shard, train it, merge it and calibrate the router; returns the log of all parts.
+
+    ``wise_routing_loss`` (weight) and ``wise_routing_margin`` are keys of the suite block; without them the arm
+    trains without a routing loss, as registered. The off-topic tokens of the loss come from the passages that the
+    background statistics are fitted on, so that the threshold is still calibrated on passages no loss has seen.
+    """
+    c_tr: CachedPrefixBatch = train_pack["cache"]
+    h_pos = _gather_pred_h(train_pack, wise.layer_idx)
+    h_off, cm_off = off_dorm_pack["h_layers"][wise.layer_idx], off_dorm_pack["cache"].content_mask
+    fit_rows = max(1, int(h_off.shape[0]) // 2)  # the split of fit_layer_background_stats
+    batch_size = int(suite_cfg["batch_size"])
+    wise.start_task_shard(seed=shard_seed)
+    info = train_wise_task(
+        runner,
+        wise,
+        train_pack,
+        steps=int(suite_cfg["steps_per_task"]),
+        batch_size=batch_size,
+        lr=float(suite_cfg["lr_wise"]),
+        seed=seed,
+        router=wise.shard_router(h_pos, bg) if train_gate == "deployed" else None,
+        routing_tokens=(h_pos, h_off[:fit_rows][cm_off[:fit_rows]]),
+        routing_loss=float(suite_cfg.get("wise_routing_loss", 0.0)),
+        routing_margin=float(suite_cfg.get("wise_routing_margin", 0.1)),
+    )
+    info.update(wise.commit_and_merge_shard(h_pos, bg))
+
+    def _deployed_logits(idx: torch.Tensor) -> torch.Tensor:
+        sub = c_tr.slice_batch(idx)
+        h_g = wise(sub.hidden_at_hook, sub.content_mask)
+        return runner.forward_tail(h_g, sub, position_indices=train_pack["pp"].index_select(0, idx)).logits.float()
+
+    info["train_ce_deployed_forward"] = _train_prompt_ce(_deployed_logits, train_pack, batch_size)
+    return info
 
 
 def train_peft_task(
@@ -2244,6 +2568,7 @@ def run_suite_c1_seed(
     c2_cfg = cfg.get("suite_c2", {})
     rcfg = cfg["routing"]
     td_cfg = cfg["token_decay"]
+    train_gate = p4_train_gate(cfg)
     steps = int(c1_cfg["steps_per_task"])
     bs = int(c1_cfg["batch_size"])
     rho_cap = float(c1_cfg["rho_cap"])
@@ -2291,6 +2616,12 @@ def run_suite_c1_seed(
 
     gen_samples: dict[str, dict[str, list[str]]] = {}
     t_gen_tot = 0.0
+    unchanged = _load_unchanged_arms(cfg, "C1", seed)
+    base_row = _base_ungrafted_row(t1_t6_test_packs)
+    _check_same_base(unchanged, base_row)
+
+    def _run_or_take(name: str, **kw: Any) -> dict[str, Any]:
+        return unchanged[name]["result"] if name in unchanged else run_six_task_continual_arm(name, **kw)
 
     def _gen_arm(
         name: str,
@@ -2299,6 +2630,9 @@ def run_suite_c1_seed(
         g_dec: TokenDecayGate | None = None,
     ) -> None:
         nonlocal t_gen_tot
+        if name in unchanged:
+            gen_samples[name] = unchanged[name]["samples"]
+            return
         tg = time.perf_counter()
         on_c: list[str] = []
         for st in range(0, len(gen_on_prompts), gen_bs):
@@ -2396,7 +2730,7 @@ def run_suite_c1_seed(
             seed=seed * 100 + step_t * 17,
         )
 
-    arms["p3_ufr_adam"] = run_six_task_continual_arm(
+    arms["p3_ufr_adam"] = _run_or_take(
         "p3_ufr_adam",
         safe_eval=safe_eval,
         task_ids=task_ids,
@@ -2428,7 +2762,7 @@ def run_suite_c1_seed(
             seed=seed * 100 + step_t * 17,
         )
 
-    arms["p3_loreft_r4"] = run_six_task_continual_arm(
+    arms["p3_loreft_r4"] = _run_or_take(
         "p3_loreft_r4",
         safe_eval=safe_eval,
         task_ids=task_ids,
@@ -2479,7 +2813,7 @@ def run_suite_c1_seed(
                 "olora_frozen_delta_abs_max": float(frozen_max),
             }
 
-        arms["p3_continual_olora_qv"] = run_six_task_continual_arm(
+        arms["p3_continual_olora_qv"] = _run_or_take(
             "p3_continual_olora_qv",
             safe_eval=safe_eval,
             task_ids=task_ids,
@@ -2516,7 +2850,7 @@ def run_suite_c1_seed(
                 seed=seed * 100 + step_t * 17,
             )
 
-        arms["p3_continual_lora_qv"] = run_six_task_continual_arm(
+        arms["p3_continual_lora_qv"] = _run_or_take(
             "p3_continual_lora_qv",
             safe_eval=safe_eval,
             task_ids=task_ids,
@@ -2558,7 +2892,7 @@ def run_suite_c1_seed(
             runner, mod_l1, splits[f"t{step_t}_train"], splits["off_dorm"], steps=steps, batch_size=bs, lr=0.015, seed=seed * 100 + step_t * 17
         )
 
-    arms["l1_radius_only_k8_rho100"] = run_six_task_continual_arm(
+    arms["l1_radius_only_k8_rho100"] = _run_or_take(
         "l1_radius_only_k8_rho100",
         safe_eval=safe_eval,
         task_ids=task_ids,
@@ -2587,7 +2921,7 @@ def run_suite_c1_seed(
             _r.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
             _g.add_task_module(recruited_atoms[hook_layer][t_idx][_m], seed=seed * 100 + step_t * 31 + _m)
             return train_modular_single_task(
-                runner, _g, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17
+                runner, _g, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
 
         def _extras_m(summ: dict[str, Any], _g=graft_m, _m=m_val) -> dict[str, Any]:
@@ -2630,7 +2964,7 @@ def run_suite_c1_seed(
             rtr_c.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_controls[first_ctrl_name])
             graft_c.add_task_module(recruited_atoms_controls[first_ctrl_name][t_idx][256], seed=seed * 100 + step_t * 37 + 256)
             return train_modular_single_task(
-                runner, graft_c, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17
+                runner, graft_c, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
 
         arms[ctrl_arm_name] = run_six_task_continual_arm(
@@ -2676,6 +3010,7 @@ def run_suite_c1_seed(
                 batch_size=bs,
                 lr=float(c1_cfg.get("lr_multilayer", c1_cfg["lr_modular"])),
                 seed=seed * 100 + step_t * 17,
+                train_gate=train_gate,
             )
 
         arms["multilayer_sae_m64"] = run_six_task_continual_arm(
@@ -2704,7 +3039,7 @@ def run_suite_c1_seed(
             _r.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
             _g.add_task_module(seed=seed * 100 + step_t * 43 + _rv)
             return train_modular_single_task(
-                runner, _g, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17
+                runner, _g, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
 
         def _extras_kv(summ: dict[str, Any], _g=kv_mod, _rv=rank_v) -> dict[str, Any]:
@@ -2762,7 +3097,7 @@ def run_suite_c1_seed(
             _r.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
             _g.add_task_module(_b[t_idx], seed=seed * 100 + step_t * 31 + _m)
             return train_modular_single_task(
-                runner, _g, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17
+                runner, _g, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
 
         def _extras_rs(summ: dict[str, Any], _g=graft_rs) -> dict[str, Any]:
@@ -2811,7 +3146,7 @@ def run_suite_c1_seed(
             rtr_nm.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
             nm_mod.add_task_module(seed=seed * 100 + step_t * 43 + nm_rank)
             return train_modular_single_task(
-                runner, nm_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17
+                runner, nm_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
 
         def _extras_nm(summ: dict[str, Any]) -> dict[str, Any]:
@@ -2891,7 +3226,7 @@ def run_suite_c1_seed(
             t_idx, _gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer], num_subkeys=1, seed=seed * 100 + step_t
         )
         return train_grace_task(
-            runner, grace_mod, e_ids, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_grace"]), seed=seed * 100 + step_t * 17
+            runner, grace_mod, e_ids, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_grace"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
         )
 
     arms["grace_codebook"] = run_six_task_continual_arm(
@@ -2917,12 +3252,17 @@ def run_suite_c1_seed(
     )
 
     def _train_wise(step_t: int) -> dict[str, float]:
-        wise_mod.start_task_shard(seed=seed * 100 + step_t * 23)
-        tr_info = train_wise_task(
-            runner, wise_mod, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c1_cfg["lr_wise"]), seed=seed * 100 + step_t * 17
+        return run_wise_task(
+            runner,
+            wise_mod,
+            splits[f"t{step_t}_train"],
+            splits["off_dorm"],
+            bg_by_layer[hook_layer],
+            c1_cfg,
+            train_gate=train_gate,
+            shard_seed=seed * 100 + step_t * 23,
+            seed=seed * 100 + step_t * 17,
         )
-        m_info = wise_mod.commit_and_merge_shard(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
-        return {**tr_info, **m_info}
 
     arms["wise_dual_memory"] = run_six_task_continual_arm(
         "wise_dual_memory",
@@ -2948,7 +3288,7 @@ def run_suite_c1_seed(
             rtr_rlf.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
             rlf_mod.add_task_module(seed=seed * 100 + step_t * 47 + rp_rank)
             return train_modular_single_task(
-                runner, rlf_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_loreft"]), seed=seed * 100 + step_t * 17
+                runner, rlf_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_loreft"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
 
         arm_rlf = f"routed_loreft_r{rp_rank}"
@@ -2976,7 +3316,7 @@ def run_suite_c1_seed(
                 rtr_rl.register_task(_gather_pred_h(splits[f"t{step_t}_train"], hook_layer), bg_by_layer[hook_layer])
                 rl_mod.add_task_module(seed=seed * 100 + step_t * 53 + rp_rank)
                 return train_modular_single_task(
-                    runner, rl_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_lora"]), seed=seed * 100 + step_t * 17
+                    runner, rl_mod, t_idx, splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_lora"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
                 )
 
             arms[arm_rl] = run_six_task_continual_arm(
@@ -3062,7 +3402,7 @@ def run_suite_c1_seed(
         "coherence": coherence,
         "token_decay_4tok_parity": {"dyn_sae_m256": sae_parity, kv_r4_name: kv_parity},
         "base_ungrafted": {
-            **_base_ungrafted_row(t1_t6_test_packs),
+            **base_row,
             "t0_top1": float(base_step0_cache["t0_metrics"]["top1_acc"]),
         },
         "controls": ctl,
@@ -3539,6 +3879,7 @@ def run_suite_c2_seed(
     c2_cfg = cfg["suite_c2"]
     rcfg = cfg["routing"]
     td_cfg = cfg["token_decay"]
+    train_gate = p4_train_gate(cfg)
     steps = int(c2_cfg["steps_per_task"])
     bs = int(c2_cfg["batch_size"])
     rho_cap = float(c2_cfg["rho_cap"])
@@ -3566,9 +3907,19 @@ def run_suite_c2_seed(
 
     gen_samples: dict[str, dict[str, list[str]]] = {}
     t_gen_tot = 0.0
+    t1_t12_test_packs = [c2_splits[f"t{i}_test"] for i in range(1, 13)]
+    unchanged = _load_unchanged_arms(cfg, "C2", seed)
+    base_row = _base_ungrafted_row(t1_t12_test_packs)
+    _check_same_base(unchanged, base_row)
+
+    def _run_or_take(name: str, **kw: Any) -> tuple[dict[str, Any], dict[int, torch.Tensor]]:
+        return (unchanged[name]["result"], {}) if name in unchanged else _run_c2_twelve_task_arm(name, **kw)
 
     def _gen_arm(name: str, g_mod: nn.Module | None, g_dec: TokenDecayGate | None = None) -> None:
         nonlocal t_gen_tot
+        if name in unchanged:
+            gen_samples[name] = unchanged[name]["samples"]
+            return
         tg = time.perf_counter()
         on_c: list[str] = []
         for st in range(0, len(gen_on_prompts), 8):
@@ -3586,7 +3937,6 @@ def run_suite_c2_seed(
     _gen_arm("base", None)
 
     arms: dict[str, Any] = {}
-    t1_t12_test_packs = [c2_splits[f"t{i}_test"] for i in range(1, 13)]
 
     # 1. dyn_sae_m256_hybrid + zero-retrain decay + 4 zero-retrain routing ablations
     rtr_hyb_sae = _build_hybrid_router(bg_primary, sae_primary, rcfg)
@@ -3600,7 +3950,7 @@ def run_suite_c2_seed(
         rtr_hyb_sae.register_task(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
         sae_hyb_mod.add_task_module(c2_atoms_256[t_idx], seed=seed * 100 + step_t * 31)
         return train_modular_single_task(
-            runner, sae_hyb_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c2_cfg["lr_modular"]), seed=seed * 100 + step_t * 17
+            runner, sae_hyb_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c2_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
         )
 
     arms["dyn_sae_m256_hybrid"], sae_ref_logits = _run_c2_twelve_task_arm(
@@ -3691,7 +4041,7 @@ def run_suite_c2_seed(
         rtr_hyb_kv.register_task(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
         kv_hyb_mod.add_task_module(seed=seed * 100 + step_t * 43)
         return train_modular_single_task(
-            runner, kv_hyb_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c2_cfg["lr_modular"]), seed=seed * 100 + step_t * 17
+            runner, kv_hyb_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c2_cfg["lr_modular"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
         )
 
     arms["kv_free_r4_hybrid"], _ = _run_c2_twelve_task_arm(
@@ -3739,7 +4089,7 @@ def run_suite_c2_seed(
             seed=seed * 100 + step_t,
         )
         return train_grace_task(
-            runner, grace_c2, e_ids, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c2_cfg["lr_grace"]), seed=seed * 100 + step_t * 17
+            runner, grace_c2, e_ids, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c2_cfg["lr_grace"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
         )
 
     arms["grace_codebook"], grace_ref_logits = _run_c2_twelve_task_arm(
@@ -3782,12 +4132,17 @@ def run_suite_c2_seed(
     )
 
     def _train_c2_wise(step_t: int) -> dict[str, float]:
-        wise_c2.start_task_shard(seed=seed * 100 + step_t * 23)
-        tr_i = train_wise_task(
-            runner, wise_c2, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(c2_cfg["lr_wise"]), seed=seed * 100 + step_t * 17
+        return run_wise_task(
+            runner,
+            wise_c2,
+            c2_splits[f"t{step_t}_train"],
+            c2_splits["off_dorm"],
+            bg_primary,
+            c2_cfg,
+            train_gate=train_gate,
+            shard_seed=seed * 100 + step_t * 23,
+            seed=seed * 100 + step_t * 17,
         )
-        m_i = wise_c2.commit_and_merge_shard(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
-        return {**tr_i, **m_i}
 
     arms["wise_dual_memory"], _ = _run_c2_twelve_task_arm(
         "wise_dual_memory",
@@ -3818,7 +4173,7 @@ def run_suite_c2_seed(
             seed=seed * 100 + step_t * 17,
         )
 
-    arms["loreft_r4"], _ = _run_c2_twelve_task_arm(
+    arms["loreft_r4"], _ = _run_or_take(
         "loreft_r4",
         safe_eval=safe_eval,
         c2=c2,
@@ -3856,7 +4211,7 @@ def run_suite_c2_seed(
             olora_ctl.on_task_complete()
             return tr_i
 
-        arms["continual_olora_qv"], _ = _run_c2_twelve_task_arm(
+        arms["continual_olora_qv"], _ = _run_or_take(
             "continual_olora_qv",
             safe_eval=safe_eval,
             c2=c2,
@@ -3891,7 +4246,7 @@ def run_suite_c2_seed(
                 seed=seed * 100 + step_t * 17,
             )
 
-        arms["continual_lora_qv"], _ = _run_c2_twelve_task_arm(
+        arms["continual_lora_qv"], _ = _run_or_take(
             "continual_lora_qv",
             safe_eval=safe_eval,
             c2=c2,
@@ -3918,7 +4273,7 @@ def run_suite_c2_seed(
             rtr_rlf.register_task(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
             rlf_mod.add_task_module(seed=seed * 100 + step_t * 47 + rp_rank)
             return train_modular_single_task(
-                runner, rlf_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_loreft"]), seed=seed * 100 + step_t * 17
+                runner, rlf_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_loreft"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
             )
 
         arm_rlf = f"routed_loreft_r{rp_rank}_hybrid"
@@ -3947,7 +4302,7 @@ def run_suite_c2_seed(
                 rtr_rl.register_task(_gather_pred_h(c2_splits[f"t{step_t}_train"], hook_layer), bg_primary)
                 rl_mod.add_task_module(seed=seed * 100 + step_t * 53 + rp_rank)
                 return train_modular_single_task(
-                    runner, rl_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_lora"]), seed=seed * 100 + step_t * 17
+                    runner, rl_mod, t_idx, c2_splits[f"t{step_t}_train"], steps=steps, batch_size=bs, lr=float(ctl["routed_lr_lora"]), seed=seed * 100 + step_t * 17, train_gate=train_gate
                 )
 
             arms[arm_rl], _ = _run_c2_twelve_task_arm(
@@ -3971,7 +4326,7 @@ def run_suite_c2_seed(
         "base_integrity": base_integrity,
         "arms": arms,
         "n16_scaling_probe": n16_probe_cache,
-        "base_ungrafted": _base_ungrafted_row(t1_t12_test_packs),
+        "base_ungrafted": base_row,
         "token_decay_4tok_parity": {"dyn_sae_m256_hybrid": c2_sae_parity, "kv_free_r4_hybrid": c2_kv_parity},
         "generation_samples": {
             "seed": int(seed),
@@ -4254,6 +4609,23 @@ def run_suite_c3_seed(
 # ---------------------------------------------------------------------------
 
 
+def _blind_audit_fingerprint(suite_tag: str, seeds: Sequence[int], runs_dir: Path) -> str:
+    """Hash of the seed files (fingerprints and write times) that a blind audit of ``seeds`` is computed from."""
+    seed_ids = [
+        [int(s), _upstream_id(_read_json_or_none(runs_dir / f"{suite_tag.lower()}_seed_{int(s)}.json"))] for s in seeds
+    ]
+    return hashlib.sha256(
+        json.dumps({"schema": _REGISTERED_SCHEMA, "suite": suite_tag, "seeds": seed_ids}, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def blind_audit_status(suite_tag: str, seeds: Sequence[int], runs_dir: Path) -> str:
+    """``seed_json_status`` of the stored blind audit of one suite: ``"current"`` only for exactly these seed files."""
+    return seed_json_status(
+        runs_dir / f"{suite_tag.lower()}_blind_audit.json", _blind_audit_fingerprint(suite_tag, seeds, runs_dir)
+    )
+
+
 def run_blind_generation_audit_suite(
     suite_tag: str,
     seeds: Sequence[int],
@@ -4267,18 +4639,11 @@ def run_blind_generation_audit_suite(
     out_path = runs_dir / f"{suite_tag.lower()}_blind_audit.json"
     # AUDIT F7: the cached audit is only valid for the exact per-seed generation files it was computed
     # from (their fingerprints + write timestamps), so re-running ONE seed invalidates it.
-    seed_ids = []
-    for _s in seeds:
-        _pl = _read_json_or_none(runs_dir / f"{suite_tag.lower()}_seed_{int(_s)}.json")
-        seed_ids.append([int(_s), _upstream_id(_pl)])
-    audit_fp = hashlib.sha256(
-        json.dumps({"schema": P4_FINGERPRINT_SCHEMA, "suite": suite_tag, "seeds": seed_ids}, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+    audit_fp = _blind_audit_fingerprint(suite_tag, seeds, runs_dir)
     if resume and out_path.exists():
-        with open(out_path, "r", encoding="utf-8") as f:
-            cached = json.load(f)
-        if cached.get("seeds") == [int(s) for s in seeds] and (cached.get("fingerprint") or {}).get("sha256") == audit_fp:
-            return cached
+        if blind_audit_status(suite_tag, seeds, runs_dir) == "current":
+            with open(out_path, "r", encoding="utf-8") as f:
+                return json.load(f)
         print(f"[{suite_tag}] blind audit cache is stale or unfingerprinted; recomputing.", flush=True)
 
     t0 = time.perf_counter()
@@ -4350,7 +4715,7 @@ def run_blind_generation_audit_suite(
         "seeds": [int(s) for s in seeds],
         "fluency_pass_rule": BLIND_FLUENCY_PASS_RULE,
         "persistence_aggregated": persistence_agg,
-        "fingerprint": {"sha256": audit_fp, "schema": P4_FINGERPRINT_SCHEMA},
+        "fingerprint": {"sha256": audit_fp, "schema": _REGISTERED_SCHEMA},
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "by_seed": by_seed,
         "aggregated": agg,
@@ -5018,6 +5383,39 @@ FORGET_KL_COLUMN_DEFINITIONS: dict[str, str] = {
 }
 
 
+def deviations_of_config(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Rows, in the form of ``deviations_from_registered_plan``, for settings that change how a run trains its arms."""
+    rows: list[dict[str, Any]] = []
+    if p4_train_gate(cfg) != "floored":
+        rows.append(
+            {
+                "id": "T1",
+                "hypotheses": ["P4-H1", "P4-H2", "P4-H3", "P4-H5"],
+                "item": "training forward of the routed grafts, GRACE and WISE",
+                "registered": "edit on every content token (gate at least 0.25)",
+                "scorer": "unchanged; the arms are trained through the gate they are evaluated with",
+                "direction": "neither (protocol of the runs)",
+                "post_hoc": True,
+                "date": "2026-12-23",
+            }
+        )
+    weights = {k: float((cfg.get(k) or {}).get("wise_routing_loss", 0.0)) for k in ("suite_c1", "suite_c2")}
+    if any(weights.values()):
+        rows.append(
+            {
+                "id": "T2",
+                "hypotheses": ["P4-H3"],
+                "item": "routing loss of the WISE-style arm",
+                "registered": "none",
+                "scorer": f"unchanged; margin loss with weights {weights}",
+                "direction": "neither (stronger baseline)",
+                "post_hoc": True,
+                "date": "2026-12-23",
+            }
+        )
+    return rows
+
+
 def deviations_from_registered_plan() -> list[dict[str, Any]]:
     """Machine-readable record of every place the scorer differs from the registered plan.
 
@@ -5308,6 +5706,61 @@ def summarize_dark_matter_with_nulls(c1_runs: Sequence[dict[str, Any]]) -> dict[
     return out
 
 
+def _train_info_summary(runs: Sequence[dict[str, Any]], arm: str, key: str) -> dict[str, Any] | None:
+    """Seed summary of a value logged at every task of ``arm`` (mean over tasks per seed), with the extremes over all tasks."""
+    per_seed = [
+        [float(st["train_info"][key]) for st in r["arms"][arm].get("steps") or [] if key in (st.get("train_info") or {})]
+        for r in runs
+    ]
+    if not per_seed or not all(per_seed):
+        return None
+    steps = [v for row in per_seed for v in row]
+    return {
+        **summarize_seeds([sum(row) / len(row) for row in per_seed]),
+        "n_steps": len(steps),
+        "lowest_step": min(steps),
+        **({"steps_below_0.3": sum(v < 0.3 for v in steps)} if key == "pos_route_recall" else {}),
+    }
+
+
+# Values of ``train_info`` that belong beside the accuracy of an arm: the share of a task's own training prediction
+# tokens that the WISE router sends to side memory right after the merge, and the loss on the training prompts in the
+# forward that was trained and in the one that is evaluated.
+_TRAIN_INFO_METRICS: dict[str, str] = {
+    "pos_route_recall": "own_token_route_recall",
+    "train_ce_trained_forward": "train_ce_trained_forward",
+    "train_ce_deployed_forward": "train_ce_deployed_forward",
+}
+
+
+def answer_floors(cfg: dict[str, Any], suite_a: SuiteADataset) -> dict[str, dict[str, list[float]]]:
+    """Constant-answer accuracy of every task on every scored split, with the tokenizer of the edited model.
+
+    Loads the tokenizer only. Suite C3 runs on the tasks of Suite C1.
+    """
+    from transformers import AutoTokenizer
+
+    tok = AutoTokenizer.from_pretrained(
+        str(cfg["model"]["model_id"]), local_files_only=bool(cfg["experiment"].get("local_files_only", True))
+    )
+    six = constant_answer_floor(build_suite_c1_stream(suite_a).tasks, tok, splits=("test",))
+    twelve = constant_answer_floor(build_suite_c2_stream(suite_a).tasks, tok, splits=("test", "paraphrase_test"))
+    return {"suite_c1": six, "suite_c2": twelve, "suite_c3": six}
+
+
+def _reference_accuracy(floor: dict[str, list[float]], runs: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Mean test accuracy that needs no learning of the tasks' content: the constant answer, and per task the better
+    of it and the unedited model (``None`` for runs without the per-task accuracy of the unedited model)."""
+    test = floor["test"]
+    base = (runs[0].get("base_ungrafted") or {}).get("per_task_top1") if runs else None
+    better = [max(f, float(b)) for f, b in zip(test, base)] if base and len(base) == len(test) else None
+    return {
+        "per_task": floor,
+        "constant_answer": sum(test) / len(test),
+        "better_of_constant_and_base": None if better is None else sum(better) / len(better),
+    }
+
+
 def _agg_arm_metrics(
     runs: Sequence[dict[str, Any]],
     arm_names: Sequence[str],
@@ -5323,6 +5776,10 @@ def _agg_arm_metrics(
                 out[arm][k] = summarize_seeds(_extract_seed_vals(runs, arm, k))
             elif k in _METRIC_ALIASES and _all_runs_have(runs, arm, _METRIC_ALIASES[k]):
                 out[arm][k] = summarize_seeds(_extract_seed_vals(runs, arm, _METRIC_ALIASES[k]))
+        for key, name in _TRAIN_INFO_METRICS.items():
+            logged = _train_info_summary(runs, arm, key)
+            if logged is not None:
+                out[arm][name] = logged
     return out
 
 
@@ -5365,7 +5822,8 @@ def _make_summary_figures(
         p = fig_dir / f"fig_p4_{model_tag}_{key}.png"
         fig.savefig(p, dpi=300)
         plt.close(fig)
-        paths[key] = _repo_rel_posix(p)
+        rel = _repo_rel_posix(p)
+        paths[key] = p.name if Path(rel).is_absolute() else rel  # the summary must not carry a local path
     return paths
 
 
@@ -5411,6 +5869,10 @@ def _write_markdown_report(summary: dict[str, Any], out_path: Path) -> None:
         f"- **Timestamp (UTC):** {summary['timestamp_utc']}",
         f"- **Seeds:** {summary['seeds']}",
         f"- **Zero-Leakage Overlap:** {summary['zero_leakage']['total_overlap']}",
+        *(
+            f"- **{block.replace('_', ' ').title()}, taken from the run of `{summary['taken_over']['from']}`:** {', '.join(arms)}"
+            for block, arms in (summary.get("taken_over") or {}).get("arms", {}).items()
+        ),
         "",
         "## Pre-Registered Hypothesis Scorecards",
         "",
@@ -5477,12 +5939,29 @@ def _write_markdown_report(summary: dict[str, Any], out_path: Path) -> None:
         if isinstance(base_row, dict):
             b = _fmt_cell(base_row.get("avg_top1"))
             lines.append("| base_ungrafted | " + " | ".join([b, b] + ["0"] * (len(cols) - 2)) + " | 0 |")
+        ref = sd.get("reference_accuracy") or {}
+        for key, label in (
+            ("constant_answer", "constant answer (most frequent training token at each scored position)"),
+            ("better_of_constant_and_base", "better of constant answer and base_ungrafted, per task"),
+        ):
+            if ref.get(key) is not None:
+                r = f"{ref[key]:.4f}"
+                lines.append(f"| {label} | " + " | ".join([r, r] + ["n/a"] * (len(cols) - 2)) + " | n/a |")
         for arm, md in sd["arms"].items():
             cells = [_fmt_cell(md.get(k)) for _, k in cols]
             lf = (lifts.get(arm) or {}).get(lift_key)
             lf_txt = f"{lf['mean_lift']:+.4f} ({lf['seeds_above_base']}/{lf['n']})" if isinstance(lf, dict) else "n/a"
+            rec = md.get("own_token_route_recall")
+            if isinstance(rec, dict):
+                arm = (
+                    f"{arm} (router recall on the task's own training tokens: mean {rec['mean']:.2f}, "
+                    f"lowest {rec['lowest_step']:.2f}, below 0.30 at {rec['steps_below_0.3']} of {rec['n_steps']} tasks)"
+                )
             lines.append(f"| {arm} | " + " | ".join(cells) + f" | {lf_txt} |")
         lines.append("")
+        for split, per_task in (ref.get("per_task") or {}).items():
+            vals = ", ".join(f"T{i} {v:.3f}" for i, v in enumerate(per_task, start=1))
+            lines.extend([f"Constant-answer accuracy per task, split `{split}`: {vals}.", ""])
     vs = (summary.get("suite_c1") or {}).get("validation_selection")
     if isinstance(vs, dict) and vs.get("available"):
         lines.extend(
@@ -5516,42 +5995,58 @@ def run_aggregation(
     *,
     out_dir: Path,
     num_threads: int = 6,
-    resume: bool = True,
+    overwrite: bool = False,
+    summary_dir: Path | None = None,
 ) -> dict[str, Any]:
+    """Aggregate the seed files under ``out_dir/runs``; summary, table, report and figures go to ``summary_dir`` (default ``out_dir``).
+
+    A stored blind audit is used if it was computed from these seed files. If not, it stops the aggregation, unless
+    ``overwrite`` asks for a new one in its place.
+    """
     runs_dir = out_dir / "runs"
-    fig_dir = out_dir / "figures"
+    summary_dir = out_dir if summary_dir is None else summary_dir
+    fig_dir = summary_dir / "figures"
     c1_runs, c2_runs, c3_runs = [], [], []
     fp_status: dict[str, dict[str, str]] = {}
     for s in seeds:
         for _suite in ("C1", "C2", "C3"):
+            s_cfg, s_dir = _suite_source(cfg, _suite, runs_dir)
             st = seed_json_status(
-                runs_dir / f"{_suite.lower()}_seed_{int(s)}.json", _expected_seed_fp(cfg, _suite, int(s), runs_dir)
+                s_dir / f"{_suite.lower()}_seed_{int(s)}.json", _expected_seed_fps(s_cfg, _suite, int(s), s_dir)
             )
             fp_status.setdefault(_suite, {})[str(int(s))] = st
             if st == "stale":
                 raise RuntimeError(
-                    f"{_suite} seed {int(s)} JSON fingerprint does not match the current config/upstream "
-                    f"artifacts (stale cache); re-run that seed before aggregating."
+                    f"{_suite} seed {int(s)} JSON fingerprint does not match the current config/upstream artifacts "
+                    f"(stale). The file is left as it is: aggregate it with the config it was made with, or compute "
+                    f"the seed under another experiment.output_root."
                 )
             if st == "legacy":
                 print(
                     f"WARNING: {_suite} seed {int(s)} JSON has no config fingerprint (pre-F7 artifact).",
                     flush=True,
                 )
+    for _suite in ("C1", "C2"):
+        st = blind_audit_status(_suite, seeds, runs_dir)
+        if st in ("stale", "legacy") and not overwrite:
+            raise RuntimeError(
+                f"{_repo_rel_posix(runs_dir)}/{_suite.lower()}_blind_audit.json was computed from other seed files than "
+                f"those of the seeds {[int(s) for s in seeds]}. It is left as it is; --suite aggregate --overwrite replaces it."
+            )
     for s in seeds:
         with open(runs_dir / f"c1_seed_{int(s)}.json", "r", encoding="utf-8") as f:
             c1_runs.append(json.load(f))
         with open(runs_dir / f"c2_seed_{int(s)}.json", "r", encoding="utf-8") as f:
             c2_runs.append(json.load(f))
-        with open(runs_dir / f"c3_seed_{int(s)}.json", "r", encoding="utf-8") as f:
+        with open(_suite_source(cfg, "C3", runs_dir)[1] / f"c3_seed_{int(s)}.json", "r", encoding="utf-8") as f:
             c3_runs.append(json.load(f))
 
     local_only = bool(cfg["experiment"].get("local_files_only", True))
     c1_blind = run_blind_generation_audit_suite(
-        "C1", seeds, suite_a, runs_dir=runs_dir, num_threads=num_threads, resume=resume, local_files_only=local_only
+        "C1", seeds, suite_a, runs_dir=runs_dir, num_threads=num_threads, resume=not overwrite, local_files_only=local_only
     )
     c2_blind = run_blind_generation_audit_suite(
-        "C2", seeds, suite_a, runs_dir=runs_dir, num_threads=num_threads, resume=resume, local_files_only=local_only
+        "C2", seeds, suite_a, runs_dir=runs_dir, num_threads=num_threads, resume=not overwrite, local_files_only=local_only
     )
 
     c1_arm_names = list(c1_runs[0]["arms"].keys())
@@ -5659,6 +6154,7 @@ def run_aggregation(
         d_model=_KNOWN_D_MODEL.get(str(cfg["model"]["model_id"])),
     )
 
+    floors = answer_floors(cfg, suite_a)
     guard_all = _merge_guard_stats(
         [r["bf16_sanity_guard"] for r in c1_runs]
         + [r["bf16_sanity_guard"] for r in c2_runs]
@@ -5680,12 +6176,14 @@ def run_aggregation(
         "figures": figs,
         "hypotheses": hypotheses,
         "controls": p4_controls(cfg),
-        "deviations_from_registered_plan": deviations_from_registered_plan(),
+        "taken_over": {"from": cfg["experiment"].get("unchanged_from"), "arms": _taken_over(cfg)},
+        "deviations_from_registered_plan": deviations_from_registered_plan() + deviations_of_config(cfg),
         "forget_kl_column_definitions": FORGET_KL_COLUMN_DEFINITIONS,
         "blind_fluency_pass_rule": BLIND_FLUENCY_PASS_RULE,
         "suite_c1": {
             "arms": c1_agg,
             "base_ungrafted": c1_base,
+            "reference_accuracy": _reference_accuracy(floors["suite_c1"], c1_runs),
             "lift_over_base": c1_lift,
             "validation_selection": c1_val_sel,
             "dark_matter": summarize_dark_matter_with_nulls(c1_runs),
@@ -5697,6 +6195,7 @@ def run_aggregation(
         "suite_c2": {
             "arms": c2_agg,
             "base_ungrafted": c2_base,
+            "reference_accuracy": _reference_accuracy(floors["suite_c2"], c2_runs),
             "lift_over_base": c2_lift,
             "n16_scaling_probe": c2_runs[0]["n16_scaling_probe"],
             "blind_generation": {"aggregated": c2_blind["aggregated"]},
@@ -5704,16 +6203,17 @@ def run_aggregation(
         "suite_c3": {
             "arms": c3_agg,
             "base_ungrafted": c3_base,
+            "reference_accuracy": _reference_accuracy(floors["suite_c3"], c3_runs),
             "lift_over_base": c3_lift,
             "lr_sweep": summarize_c3_lr_sweep(c3_runs),
             "validation_selection": c3_val_sel,
         },
     }
 
-    summary_json_path = out_dir / "summary.json"
-    summary_csv_path = out_dir / "summary.csv"
+    summary_json_path = summary_dir / "summary.json"
+    summary_csv_path = summary_dir / "summary.csv"
     report_name = f"{exp_tag.upper()}_REPORT.md"
-    report_md_path = out_dir / report_name
+    report_md_path = summary_dir / report_name
     atomic_write_json(summary_json_path, summary_payload)
     _write_summary_csv(c1_agg, c2_agg, c3_agg, summary_csv_path)
     _write_markdown_report(summary_payload, report_md_path)
@@ -5732,7 +6232,24 @@ def build_p4_arg_parser(default_config: str, description: str) -> argparse.Argum
     ap.add_argument("--suite", choices=("c1", "c2", "c3", "aggregate", "all"), default="all")
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="Override seed list from config")
     ap.add_argument("--num-threads", type=int, default=None, help="Override CPU thread count from config")
-    ap.add_argument("--resume", action="store_true", help="Skip seeds with existing checkpoint JSONs")
+    ap.add_argument("--resume", action="store_true", help="Keep stored seed files made under the current settings")
+    ap.add_argument(
+        "--overwrite",
+        action="store_true",
+        help=(
+            "Compute stored seed files and blind audits again and replace them; with --resume only those that do not "
+            "match the current settings. Without this flag a stored file in the way stops the run."
+        ),
+    )
+    ap.add_argument(
+        "--summary-dir",
+        type=str,
+        default=None,
+        help=(
+            "Folder for summary.json, summary.csv, the report and the figures instead of experiment.output_root. "
+            "With --suite aggregate it scores a stored run again without writing into its folder."
+        ),
+    )
     ap.add_argument(
         "--force-consensus-evals",
         action="store_true",
@@ -5886,14 +6403,7 @@ def run_p4_cli(
         )
 
     p3_phase0_path = _resolve_repo_path(exp_cfg["p3_phase0_artifacts"])
-    p3_a_ckpt_dir: Path | None = None
-    if exp_cfg.get("p3_suite_a_ckpt_dir"):
-        p3_a_ckpt_dir = _resolve_repo_path(exp_cfg["p3_suite_a_ckpt_dir"])
-    elif exp_cfg.get("p3_suite_b_runs_dir"):
-        # Legacy YAML key used strictly to derive sibling Suite A T_0 UFR checkpoint dir;
-        # ZERO pre-fix outputs/paper3/p3_suite_b_*/runs/seed_*.json files are ever checked or read!
-        _legacy_b = _resolve_repo_path(exp_cfg["p3_suite_b_runs_dir"])
-        p3_a_ckpt_dir = _legacy_b.parent.parent / _legacy_b.parent.name.replace("suite_b", "suite_a") / "checkpoints"
+    p3_a_ckpt_dir = _p3_suite_a_ckpt_dir(exp_cfg)
 
     suite_a = build_suite_a_dataset(seed=42, use_wikitext=bool(exp_cfg.get("use_wikitext", True)))
     c1 = build_suite_c1_stream(suite_a)
@@ -5906,23 +6416,57 @@ def run_p4_cli(
         flush=True,
     )
 
+    status: dict[tuple[str, int], str] = {}
+    for suite in ("C1", "C2", "C3"):
+        s_cfg, s_dir = _suite_source(cfg, suite, runs_dir)
+        for s in seeds:
+            path = s_dir / f"{suite.lower()}_seed_{s}.json"
+            status[suite, s] = seed_json_status(path, _expected_seed_fps(s_cfg, suite, s, s_dir))
+
     # AUDIT F7: --resume only reuses a per-seed JSON whose SHA-256 config+seed fingerprint is current.
     def _resume_ok(suite: str, s: int) -> bool:
-        if not args.resume:
-            return False
-        status = seed_json_status(runs_dir / f"{suite.lower()}_seed_{s}.json", _expected_seed_fp(cfg, suite, s, runs_dir))
-        if status in ("stale", "legacy"):
-            print(f"[{exp_cfg['name']}] {suite} seed {s}: cached JSON is {status} (fingerprint); recomputing.", flush=True)
-        return status == "current"
+        return bool(args.resume) and status[suite, s] == "current"
 
     need_c1 = [s for s in seeds if args.suite in ("c1", "all") and not _resume_ok("C1", s)]
     need_c2 = [s for s in seeds if args.suite in ("c2", "all") and not _resume_ok("C2", s)]
     # C3 consumes the C1 anchor of the same seed: a re-run C1 seed forces its C3 to be recomputed.
     need_c3 = [s for s in seeds if args.suite in ("c3", "all") and (s in need_c1 or not _resume_ok("C3", s))]
+    if "suite_c3" in _taken_over(cfg):
+        need_c3 = []
+        missing = [s for s in seeds if args.suite in ("c3", "all") and status["C3", s] != "current"]
+        if missing:
+            raise RuntimeError(f"Suite C3 cannot be taken over: no current seed files for the seeds {missing}")
+    # The arms that are taken over must be there before hours of training begin.
+    for suite, need in (("C1", need_c1), ("C2", need_c2)):
+        for s in need:
+            _load_unchanged_arms(cfg, suite, s)
+    # A seed file holds hours of work and can be the only copy of a published result.
+    in_the_way = [
+        f"{suite.lower()}_seed_{s}.json ({status[suite, s]})"
+        for suite, need in (("C1", need_c1), ("C2", need_c2), ("C3", need_c3))
+        for s in need
+        if status[suite, s] != "missing"
+    ]
+    if args.suite == "all":  # the aggregation at the end would stop on these
+        for suite, need in (("C1", need_c1), ("C2", need_c2)):
+            audit = blind_audit_status(suite, seeds, runs_dir)
+            if audit != "missing" and (need or audit != "current"):
+                in_the_way.append(f"{suite.lower()}_blind_audit.json ({audit})")
+    if in_the_way and not args.overwrite:
+        stop = (
+            f"{_repo_rel_posix(runs_dir)} already holds {', '.join(in_the_way)}, and stored results are not overwritten. "
+            "--resume keeps the files that are current, that is, made under the present settings; a run under other "
+            "settings needs its own experiment.output_root; --overwrite replaces the files."
+        )
+        if not args.dry_run:
+            raise SystemExit(stop)
+        print(f"[{exp_cfg['name']}] without --dry-run this command stops: {stop}", flush=True)
 
     verify_seed = args.verify_consensus_seed
     if verify_seed is not None and int(verify_seed) not in seeds:
         raise ValueError(f"--verify-consensus-seed {verify_seed} is not in the seed list {seeds}")
+    if verify_seed is not None and _taken_over(cfg):
+        raise ValueError("--verify-consensus-seed needs every arm computed; empty the unchanged_arms lists first")
     ver_c1 = [int(verify_seed)] if (verify_seed is not None and args.suite in ("c1", "all")) else []
     ver_c2 = [int(verify_seed)] if (verify_seed is not None and args.suite in ("c2", "all")) else []
     ver_c3 = [int(verify_seed)] if (verify_seed is not None and args.suite in ("c3", "all")) else []
@@ -6116,7 +6660,9 @@ def run_p4_cli(
                     base_step0_cache,
                     p3_a_ckpt_dir=p3_a_ckpt_dir,
                 )
-                attach_fingerprint(res_c1, p4_config_seed_fingerprint(cfg, s, suite="C1"), seed=s)
+                c1_inputs = _p3_input_ids(cfg, s)
+                attach_fingerprint(res_c1, _c1_fingerprint(cfg, s, c1_inputs), seed=s)
+                res_c1["fingerprint"]["p3_inputs"] = c1_inputs
                 if is_ver:
                     _exit_strict_policy(safe_eval, strict_default=bool(args.force_consensus_evals))
                     sync_continuation_base_precision(safe_eval, c1_splits, base_step0_cache)
@@ -6217,7 +6763,8 @@ def run_p4_cli(
             zl_report,
             out_dir=out_dir,
             num_threads=num_threads,
-            resume=bool(args.resume),
+            overwrite=bool(args.overwrite),
+            summary_dir=_resolve_repo_path(args.summary_dir) if args.summary_dir else None,
         )
         print(f"[{exp_cfg['name']}] Done in {(time.perf_counter() - t_grand)/60.0:.2f} min.", flush=True)
         return summary
@@ -6236,7 +6783,9 @@ __all__ = [
     "TriggerGatedRadiusOnlyK8",
     "atomic_write_json",
     "build_p4_arg_parser",
+    "answer_floors",
     "deviations_from_registered_plan",
+    "deviations_of_config",
     "enable_all_controls",
     "p4_controls",
     "summarize_c3_lr_sweep",
@@ -6261,6 +6810,8 @@ __all__ = [
     "run_suite_c2_seed",
     "run_suite_c3_seed",
     "score_pre_registered_hypotheses",
+    "p4_train_gate",
+    "run_wise_task",
     "train_grace_task",
     "train_modular_single_task",
     "train_multilayer_ensemble_task",

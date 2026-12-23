@@ -128,12 +128,12 @@ def _digest(runner: Track2CascadingRunner, populations: list[Any]) -> str:
 CASCADING = dict(mode="cascading_efe", max_bursts=2, min_burst_gen=3, burst_cooldown=4, burst_gens=4, burst_pop=8, burst_parents=3)
 ARM_B = dict(lambda_epi=0.0, lambda_prag=0.0, branch_inject_count=0, strict_nll_parent_mask=False, nll_gate_block_penalty=0.0, random_parent_scores=True)
 
-# Computed on 22 December 2026 with the engine of commit 3783349, before the flags existed.
+# Computed on 22 December 2026 with the engine of commit 3783349, before the flags existed. That engine rebased every burst.
 BEFORE = {"flat": "948c206c1d2b9918e48e820cce268c02047d7a85758109a18d85039af8631bed",
           "cascading": "87692aeb8cbb4529517eab53f7aa7e16b7cdf60881ce3ecae22daac46cdef773"}
 
 
-@pytest.mark.parametrize("name, settings", [("flat", {}), ("cascading", CASCADING)])
+@pytest.mark.parametrize("name, settings", [("flat", {}), ("cascading", {**CASCADING, "rebase_unimproved_bursts": True})])
 def test_the_engine_is_unchanged_with_the_flags_off(name: str, settings: dict[str, Any]) -> None:
     runner, _, populations = _build(**settings)
     assert _digest(runner, populations) == BEFORE[name]

@@ -130,7 +130,8 @@ def stored_group_digests(out: Path) -> dict[str, str]:
         torch.save(unit, path)
         units.append({"group": group, "name": name, "parent": parent, "path": f"units/sweeps/{group}/{name}.pt"})
     (out / "sweeps_index.json").write_text(json.dumps({"settings": settings, "settings_key": "toy", "units": units}), encoding="utf-8")
-    args = run.build_parser().parse_args(["--stage", "forget", "--cycles", "1", "--twin-steps", "20", "--rewired-per-genome", "2", "--picbreeder-twin-seeds", "1"])
+    args = run.build_parser().parse_args(["--stage", "forget", "--cycles", "1", "--twin-steps", "20", "--rewired-per-genome", "2", "--picbreeder-twin-seeds", "1",
+                                          "--allow-zero-weight-tasks"])
     run.stage_forget(args, out)
     for p in sorted([*(out / "units" / "forget").rglob("*.json"), out / "forget_index.json"]):
         digests[p.stem] = hashlib.sha256(json.dumps(_strip(json.loads(p.read_text(encoding="utf-8")))).encode()).hexdigest()[:16]
@@ -144,11 +145,17 @@ def test_stored_groups_give_the_values_computed_before_the_new_options(tmp_path:
     assert stored_group_digests(tmp_path) == GOLDEN
 
 
-def test_default_settings_keep_the_key_of_the_stored_run(tmp_path: Path) -> None:
+def test_the_rule_of_the_stored_run_keeps_its_key_and_new_runs_have_another(tmp_path: Path) -> None:
     settings = {"render_size": 112, "num_gradations": 6, "delta": 1.0}
-    (tmp_path / "sweeps_index.json").write_text(json.dumps({"settings": settings, "settings_key": "e4c0a38dcff03e99", "units": []}))
-    run.main(["--stage", "forget", "--output-dir", str(tmp_path)])
-    assert json.loads((tmp_path / "forget_index.json").read_text())["settings_key"] == "22e339401db5dac8"
+    for folder, more in (("stored", ["--allow-zero-weight-tasks"]), ("new", [])):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "sweeps_index.json").write_text(json.dumps({"settings": settings, "settings_key": "e4c0a38dcff03e99", "units": []}))
+        run.main(["--stage", "forget", "--output-dir", str(tmp_path / folder), *more])
+    stored, new = (json.loads((tmp_path / f / "forget_index.json").read_text()) for f in ("stored", "new"))
+    assert stored["settings_key"] == "22e339401db5dac8" != new["settings_key"]
+    assert [t["min_weight_abs"] for t in new["settings"]["task_tiers"]] == [1e-12, 1e-12]
+    with pytest.raises(SystemExit, match="default folder"):  # the folder of the stored run
+        run.main(["--stage", "forget"])
 
 
 # --- rendering only the rectangle -------------------------------------------------------------------------------------
@@ -502,12 +509,12 @@ def test_a_run_that_missed_its_targets_is_counted_and_left_out_of_a_sensitivity_
     assert report["primary"]["n"] == 6 and report["sensitivity"]["targets_reached"]["n"] == 5
 
 
-def test_a_link_of_weight_zero_is_no_task_for_the_new_group() -> None:
+def test_a_link_of_weight_zero_is_no_task_in_a_new_run() -> None:
     base = {"area_fraction": 0.1, "outside_mse": 0.0, "sign": 1}
     records = [{**base, "conn_idx": 0, "weight": 0.0, "inside_mse": 0.2}, {**base, "conn_idx": 1, "weight": -0.5, "inside_mse": 0.1}]
     assert run.select_task(records)[0]["conn_idx"] == 0  # the stored rule
-    assert run.select_task(records, run.HUMAN_TASK_TIERS)[0]["conn_idx"] == 1
-    assert run.select_task(records[:1], run.HUMAN_TASK_TIERS) == (None, None)
+    assert run.select_task(records, run.LIVE_TASK_TIERS)[0]["conn_idx"] == 1
+    assert run.select_task(records[:1], run.LIVE_TASK_TIERS) == (None, None)
 
 
 def toy_with_a_frozen_link(seed: int) -> Genome:
@@ -534,6 +541,37 @@ def test_no_run_of_the_new_group_has_a_frozen_link_as_its_task(tmp_path: Path, t
     run.main(_args("forget", out, sample))
     weights = {p.stem: json.loads(p.read_text())["task"]["weight"] for p in (out / "units" / "forget").rglob("*.json")}
     assert {"img_000002__graph", "img_000002_r0__graph", "img_000003_g0__graph"} <= set(weights) and all(w != 0.0 for w in weights.values())
+
+
+def test_no_new_run_of_the_stored_groups_has_a_frozen_link_as_its_task(tmp_path: Path) -> None:
+    settings = {"render_size": SIZE, "num_gradations": 2, "delta": 1.0, "max_conns": 1, "box_mass": 0.95, "box_pad": 1}
+    units = []
+    for group, name, parent, genome in (("picbreeder", "toy", None, toy(11)), ("rewired", "toy_r000", "toy", toy_with_a_frozen_link(6)),
+                                        ("rewired", "toy_r001", "toy", toy(46))):
+        path = f"units/sweeps/{group}/{name}.pt"
+        for folder in ("stored", "new"):
+            (tmp_path / folder / path).parent.mkdir(parents=True, exist_ok=True)
+            torch.save(run.sweep_unit(genome, _cfg(), group, name, settings, None), tmp_path / folder / path)
+        units.append({"group": group, "name": name, "parent": parent, "path": path})
+    common = ["--stage", "forget", "--cycles", "1", "--twin-steps", "2", "--rewired-per-genome", "2", "--picbreeder-twin-seeds", "1"]
+
+    def _run(folder: str, *more: str) -> dict[str, dict[str, Any]]:
+        out = tmp_path / folder
+        (out / "sweeps_index.json").write_text(json.dumps({"settings": settings, "settings_key": "toy", "units": units}), encoding="utf-8")
+        run.main([*common, "--output-dir", str(out), *more])
+        return {p.stem: json.loads(p.read_text()) for p in (out / "units" / "forget").rglob("*.json")}
+
+    stored = _run("stored", "--allow-zero-weight-tasks")
+    assert stored["toy_r000__graph"]["task"]["weight"] == 0.0
+    # The rewiring alone, with the seeds and file names of the full run, under the present rule.
+    new = _run("new", "--only", "toy_r000")
+    assert set(new) == {k for k in stored if k.startswith("toy_r000__")} and len(new) == 2
+    assert all(u["task"]["weight"] != 0.0 for u in new.values())
+    assert (tmp_path / "new" / "forget_index_partial.json").exists() and not (tmp_path / "new" / "forget_index.json").exists()
+    # A run under the present rule stays out of a folder of the stored rule, and does not replace units of its own.
+    for folder, reason in (("stored", "other settings"), ("new", "--resume")):
+        with pytest.raises(SystemExit, match=reason):
+            _run(folder)
 
 
 def test_a_small_lead_is_refuted_with_its_size_and_departures_are_marked(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
