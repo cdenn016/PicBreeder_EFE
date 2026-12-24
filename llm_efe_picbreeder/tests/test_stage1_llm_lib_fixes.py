@@ -38,6 +38,7 @@ def test_e7_judge_context_tokens_reflects_post_update_history() -> None:
     obs.rubric_header = "Rubric header."
     obs.max_history_items = 8
     obs.max_history_tokens = 4096
+    obs.whole_history_items = False
     obs.history_texts = []
     obs._cached_history_key = None
     obs._cached_prefix_kv = None

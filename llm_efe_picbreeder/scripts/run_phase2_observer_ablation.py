@@ -60,8 +60,10 @@ from efe_picbreeder.observer.base import ObserverScores
 from efe_picbreeder.observer.semantic_efe import zscore_1d
 
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
+    compare_archives_at_equal_size,
     compute_diversity_suite,
     effective_rank,
+    equal_size_markdown,
     koleo_entropy,
     lag_revisit_rate,
     paired_seed_stats,
@@ -69,6 +71,13 @@ from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     semantic_entropy_details,
     summarize_seeds,
     vendi_score,
+)
+from llm_efe_picbreeder.diagnostics.run_records import (
+    code_line,
+    code_record,
+    group_by_code,
+    load_archive_vectors,
+    save_archive_vectors,
 )
 from llm_efe_picbreeder.engine.cascading_exaptation import (
     FrozenTeacherEoTAdapter,
@@ -340,6 +349,7 @@ def build_teacher_stack(
         cpu_bf16=cpu_bf16,
         num_threads=num_threads,
     )
+    encoder.tail_nll_block_rows = t_cfg.get("tail_nll_block_rows")  # absent in the stored runs
 
     nat_cfg = NaturalnessConfig(
         nu_lo=float(n_cfg["nu_lo"]),
@@ -368,6 +378,7 @@ def build_teacher_stack(
         top_q=float(t_cfg["top_q"]),
         max_length=int(t_cfg["max_length"]),
         naturalness_config=nat_cfg,
+        encode_distinct_texts=bool(t_cfg.get("encode_distinct_texts", False)),  # absent in the stored runs
     )
     return encoder, eot, adapter
 
@@ -940,6 +951,9 @@ def build_observer_for_regime(
             max_history_tokens=int(obs_cfg["llm_judge_max_history_tokens"]),
             max_candidate_tokens=int(obs_cfg["llm_judge_max_candidate_tokens"]),
             device="cpu",
+            # A configuration without the next two keys is one of the stored runs.
+            whole_history_items=bool(obs_cfg.get("llm_judge_whole_history_items", False)),
+            project_last_position=bool(obs_cfg.get("llm_judge_project_last_position", False)),
         )
     raise ValueError(f"Unknown Phase-2 regime: {regime!r}")
 
@@ -1211,6 +1225,7 @@ def run_single_regime_seed(
         regime_diag["judge_total_batches"] = int(inner_observer.total_judge_batches)
         regime_diag["judge_last_mean_margin"] = float(inner_observer.last_mean_margin)
         regime_diag["judge_cached_prefix_tokens"] = int(inner_observer._cached_prefix_len)
+        regime_diag["judge_prompt_contents"] = inner_observer.prompt_contents()
     elif isinstance(inner_observer, WhitenedAsalKnnObserver):
         regime_diag["knn_archive_size"] = int(inner_observer.archive_size)
     elif isinstance(inner_observer, (WhitenedBatchRffBlrObserver, RawUnwhitenedRffObserver)):
@@ -1303,6 +1318,13 @@ def run_single_regime_seed(
         "regime_diagnostics": regime_diag,
         "trajectory": run_state["trajectory"],
         "top_elites": top_elites_out,
+        # The caller stores these beside the run file.
+        "archive_vectors": {
+            "z_white": z_arch,
+            "concept_idx": torch.tensor([int(e.concept_idx) for e in arch_entries], dtype=torch.long),
+            "generation": torch.tensor([int(e.generation) for e in arch_entries], dtype=torch.long),
+            "texts": [str(e.text) for e in arch_entries],
+        },
     }
     gc.collect()
     return payload
@@ -1322,8 +1344,14 @@ def aggregate_phase2_results(
     artifact_meta: dict[str, Any],
     lexicon_summary: dict[str, Any],
     out_dir: Path,
+    config_path: Path | None = None,
+    archives: dict[str, dict[int, torch.Tensor]] | None = None,
 ) -> dict[str, Any]:
-    """Aggregate ddof=1 means/SDs over the seeds, exact paired stats, Seed-42 elites, and H1 Go/No-Go."""
+    """Aggregate ddof=1 means/SDs over the seeds, exact paired stats, Seed-42 elites, and H1 Go/No-Go.
+
+    ``config_path`` is the configuration that was given to the script. ``archives[regime][seed]`` holds the vectors of
+    the archived texts where they were stored; they serve the comparison at equal archive size.
+    """
     n_boot = int(cfg["diagnostics"]["bootstrap_resamples"])
     boot_seed = int(cfg["diagnostics"]["bootstrap_seed"])
     all_metric_specs = METRIC_SPECS + COMPANION_METRIC_SPECS
@@ -1381,6 +1409,7 @@ def aggregate_phase2_results(
             ctx_toks = [int(r["regime_diagnostics"].get("judge_cached_prefix_tokens", 0)) for r in seed_runs]
             extra_agg["judge_last_mean_margin_stats"] = summarize_seeds(margins)
             extra_agg["judge_cached_prefix_tokens_per_seed"] = ctx_toks
+            extra_agg["judge_prompt_contents_per_seed"] = [r["regime_diagnostics"].get("judge_prompt_contents") for r in seed_runs]
 
         regime_summary[reg] = {
             "label": REGIME_LABELS[reg],
@@ -1456,6 +1485,8 @@ def aggregate_phase2_results(
         "config": cfg,
         "regime_summary": regime_summary,
         "paired_comparisons": paired_comparisons,
+        "archives_at_equal_size": compare_archives_at_equal_size(archives or {}, primary, lengthscales=artifact_meta["chordal_quantiles"]),
+        "code_of_runs": group_by_code(runs_by_regime),
         "seed42_sample_elites": {
             "seed": int(sample_seed),
             "top_k": int(top_k_samples),
@@ -1463,7 +1494,7 @@ def aggregate_phase2_results(
         },
         "h1_verdict": verdict,
         "artifacts": {
-            "config_yaml": _repo_rel_posix(DEFAULT_CONFIG_PATH),
+            "config_yaml": _repo_rel_posix(config_path) if config_path is not None else None,
             "summary_json": _repo_rel_posix(out_dir / "summary.json"),
             "summary_csv": _repo_rel_posix(out_dir / "summary.csv"),
             "report_md": _repo_rel_posix(out_dir / "PHASE2_OBSERVER_REPORT.md"),
@@ -1474,6 +1505,15 @@ def aggregate_phase2_results(
     }
 
 
+H1_GATES: tuple[str, ...] = (
+    "g1_lag10_revisit_lt_001_all_seeds",
+    "g2_beats_raw_unwhitened_koleo_and_gram_erank",
+    "g3_beats_online_whitened_koleo_and_gram_erank",
+    "g4_beats_asal_knn_koleo_and_jitter",
+    "g5_beats_llm_as_judge_anti_stalling",
+)
+
+
 def _evaluate_h1_verdict(
     *,
     regime_summary: dict[str, dict[str, Any]],
@@ -1481,7 +1521,11 @@ def _evaluate_h1_verdict(
     runs_by_regime: dict[str, dict[int, dict[str, Any]]],
     seeds: Sequence[int],
 ) -> dict[str, Any]:
-    """Evaluate exact Hypothesis H1 / Phase 2 Go/No-Go criteria from 00_MASTER_RESEARCH_PLAN.md §5.2–5.3."""
+    """Evaluate exact Hypothesis H1 / Phase 2 Go/No-Go criteria from 00_MASTER_RESEARCH_PLAN.md §5.2–5.3.
+
+    A gate whose baseline was not run is missing. The hypothesis can then be refuted by the gates that were evaluated,
+    but not confirmed.
+    """
     n_s = len(seeds)
     req_maj = max(1, int(math.ceil(0.8 * n_s)))  # 4/5 at n=5
     primary = "full_frozen_batchbald"
@@ -1624,7 +1668,8 @@ def _evaluate_h1_verdict(
 
     passed_count = sum(1 for g in gates.values() if g["passed"])
     total_gates = len(gates)
-    all_pass = bool(passed_count == total_gates and len(kill_triggers) == 0)
+    missing_gates = [g for g in H1_GATES if g not in gates]
+    all_pass = bool(passed_count == total_gates and not missing_gates and len(kill_triggers) == 0)
 
     if all_pass:
         status = "GO (HYPOTHESIS H1 CONFIRMED)"
@@ -1637,6 +1682,9 @@ def _evaluate_h1_verdict(
             f"{passed_count}/{total_gates} Phase 2 gates passed, but {len(kill_triggers)} hard H1 kill criterion(a) fired "
             "(strictly per 00_MASTER_RESEARCH_PLAN.md §5.3; report all raw numbers and mechanistic divergence candidly)."
         )
+    elif missing_gates:
+        status = f"INCOMPLETE ({total_gates} OF {len(H1_GATES)} GATES EVALUATED)"
+        headline = f"{passed_count}/{total_gates} evaluated gates passed; not evaluated, because the baseline was not run: {', '.join(missing_gates)}."
     else:
         status = "PARTIAL / CONDITIONAL GO (MIXED SUB-GATES — INSPECT DIAGNOSTICS)"
         headline = (
@@ -1649,6 +1697,7 @@ def _evaluate_h1_verdict(
         "headline": headline,
         "passed_gates": int(passed_count),
         "total_gates": int(total_gates),
+        "missing_gates": missing_gates,
         "all_gates_passed": bool(all_pass),
         "kill_triggers": kill_triggers,
         "gates": gates,
@@ -1928,19 +1977,23 @@ def write_phase2_report(summary: dict[str, Any], report_path: Path) -> None:
         f"- **Track-2 Substrate & Disjoint Lexicon:** `ConceptDAG` (`max_nodes={summary['config']['substrate']['max_nodes']}`, `max_depth={summary['config']['substrate']['max_depth']}`); `AtomicLexicon.default()` screened strictly disjoint against `{lex['num_target_triggers']}` target SAE trigger tokens -> **`{lex['total_retained']}/{lex['total_original']}` retained** (`{lex['total_removed']}` removed: exact=`{lex['removed_reason_counts']['exact']}`, stem=`{lex['removed_reason_counts']['stem']}`, prefix=`{lex['removed_reason_counts']['prefix']}`; `verify_disjoint() == {summary['lexicon_verify_disjoint']}`)",
         f"- **Protocol:** `{n_s}` matched seeds `{seeds}` × `{summary['outer_gens']}` gens (`pop={summary['outer_pop']}`, `M_par={summary['outer_parents']}`, `mode=flat_branching`, `rank_by=u_detail_eot`, `tau_dup=0.995`) = **`{summary['total_evals_grand']:,}` total evals** across `{len(regimes) * n_s}` runs (`{summary['total_wall_time_s_grand'] / 60.0:.2f} min` cumulative CPU wall time on 6 pinned threads).",
         f"- **Hypothesis H1 / Phase 2 Verdict:** **`{verdict['status']}`**",
+        code_line(summary["code_of_runs"]),
         "",
         "---",
         "",
         f"## 1. Table 2 — {n_s}-Seed Epistemic Observer & Anisotropy Ablation (`Mean ± 1 SD`, `ddof=1`)",
         "",
-        "| Epistemic Regime | Archive `eRank` (↑) | RBF Gram `eRank` (↑) | `Vendi (q=1)` (↑) | `KoLeo` (↑) | `Sem. Entropy` (↑) | Lag-10 Revisit (↓) | Mean `V_EoT` (↓) | Valid Niches (↑) | Max `u_detail` (↑) | Top-8 `u_detail` (↑) | DAG Nodes / Depth | Wall / Run (s) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "`eRank`, `Vendi`, `KoLeo` and `Sem. Entropy` are taken over the archived texts and depend on their number, given in the first column; Section 1b compares the archives at equal size.",
+        "",
+        "| Epistemic Regime | Archive Texts | Archive `eRank` (↑) | RBF Gram `eRank` (↑) | `Vendi (q=1)` (↑) | `KoLeo` (↑) | `Sem. Entropy` (↑) | Lag-10 Revisit (↓) | Mean `V_EoT` (↓) | Valid Niches (↑) | Max `u_detail` (↑) | Top-8 `u_detail` (↑) | DAG Nodes / Depth | Wall / Run (s) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
     for reg in regimes:
         ms = summary["regime_summary"][reg]["metrics"]
         lines.append(
             f"| **{REGIME_LABELS[reg]}** (`{reg}`) "
+            f"| `{_pm(ms['total_niche_elites'], 1)}` "
             f"| `{_pm(ms['archive_cov_erank'], 2)}` "
             f"| `{_pm(ms['archive_rbf_gram_erank'], 2)}` "
             f"| `{_pm(ms['archive_vendi_score'], 2)}` "
@@ -1979,6 +2032,9 @@ def write_phase2_report(summary: dict[str, Any], report_path: Path) -> None:
             f"| `{_pm(ms['mean_pairwise_cos_selected'], 4)}` "
             f"| `{_pm(ms['total_niche_elites'], 1)}` |"
         )
+
+    lines.extend(["", "## 1b. Archives at Equal Size", ""])
+    lines.extend(equal_size_markdown(summary["archives_at_equal_size"], REGIME_LABELS))
 
     # Section 2: Paired comparisons
     lines.extend(
@@ -2071,6 +2127,11 @@ def write_phase2_report(summary: dict[str, Any], report_path: Path) -> None:
         lines.append(
             f"- **LLM-as-Judge (`llm_as_judge`):** Final rolling-window log-prob rubric margin `mean ± SD = {m_st.get('mean', 0.0):.4f} ± {m_st.get('sd_ddof1', 0.0):.4f}`, final cached prompt prefix tokens per seed: `{llm_extra.get('judge_cached_prefix_tokens_per_seed', [])}`."
         )
+        contents = llm_extra.get("judge_prompt_contents_per_seed", [])
+        if contents and all(contents):
+            lines.append(
+                f"- **Judge prompt at the end of the run:** whole history items `{[c['whole_items_in_prompt'] for c in contents]}` of `{[c['history_items'] for c in contents]}`; rubric still in the prompt: `{[c['rubric_in_prompt'] for c in contents]}`."
+            )
     lines.append(
         f"- **Lexicon Disjointness Screening:** Removed `{lex['total_removed']}` overlapping primitives (`{', '.join(lex['removed_symbol_ids'][:12])}`"
         + (f", ... +{len(lex['removed_symbol_ids']) - 12} more" if len(lex["removed_symbol_ids"]) > 12 else "")
@@ -2214,6 +2275,7 @@ def main() -> None:
     # 1. Load verified Phase-0 Tier-1 whitening & curated concept bank (strictly read-only!)
     artifact_path = REPO_ROOT / str(cfg["teacher"]["artifact_pt"])
     whitening, concept_bank, artifact_meta = load_frozen_whitening_and_bank(artifact_path)
+    record = code_record(REPO_ROOT, artifact_path)
 
     # 2. Screen AtomicLexicon.default() strictly disjoint from target SAE trigger lemmas
     triggers = collect_trigger_tokens_from_bank(concept_bank.pos_top_tokens)
@@ -2309,6 +2371,8 @@ def main() -> None:
                 outer_gens_override=target_gens,
             )
             payload["config_fingerprint"] = _p2_run_fp(reg, int(s))
+            payload["code_record"] = record
+            payload["archive_vectors_file"] = save_archive_vectors(ckpt_p, payload.pop("archive_vectors"))
             _atomic_write_json(ckpt_p, payload)
             runs_by_regime[reg][int(s)] = payload
 
@@ -2325,7 +2389,11 @@ def main() -> None:
         artifact_meta=artifact_meta,
         lexicon_summary=lex_summary,
         out_dir=out_dir,
+        config_path=cfg_path,
+        archives=load_archive_vectors(runs_dir, runs_by_regime),
     )
+    if len(summary["code_of_runs"]) > 1:
+        print(f"[Phase 2] {code_line(summary['code_of_runs'])}", flush=True)
     summary["artifacts"]["runs_dir"] = _repo_rel_posix(runs_dir)  # with --report-dir not below out_dir
 
     if not args.skip_figure:

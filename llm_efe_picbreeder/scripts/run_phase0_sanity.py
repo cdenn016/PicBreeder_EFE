@@ -174,82 +174,37 @@ def _make_random_token_noise(tokenizer: Any, count: int, seq_len: int, seed: int
     return out
 
 
-def _perturb_char_jitter(text: str, seed: int, rate: float = 0.06) -> str:
-    """SmoothLLM-style mild character perturbation used for discrete EoT audit stability."""
-    rng = random.Random(seed)
-    chars = list(text)
-    alphabet = "abcdefghijklmnopqrstuvwxyz"
-    n = len(chars)
-    n_edit = max(1, int(round(n * rate)))
-    positions = [i for i, c in enumerate(chars) if c.isalpha()]
-    if not positions:
-        return text
-    for idx in rng.sample(positions, min(n_edit, len(positions))):
-        chars[idx] = rng.choice(alphabet)
-    return "".join(chars)
-
-
 def _load_reference_corpus(n_ref: int = 1024, n_val: int = 512, seed: int = 42) -> tuple[list[str], list[str], str]:
     """Load clean, deterministic, multi-domain reference & held-out validation corpora."""
     clean_re = re.compile(r"\s+")
-    try:
-        from datasets import load_dataset
+    from datasets import load_dataset
 
-        ds = load_dataset(
-            "Salesforce/wikitext",
-            "wikitext-2-raw-v1",
-            split="train",
-            download_mode="reuse_dataset_if_exists",
-        )
-        candidates: list[str] = []
-        seen: set[str] = set()
-        for row in ds:
-            txt = row["text"].strip()
-            if not txt or txt.startswith("="):
-                continue
-            txt = txt.replace(" @-@ ", "-").replace(" @,@ ", ",").replace(" @.@ ", ".")
-            txt = clean_re.sub(" ", txt).strip()
-            # Keep clean English prose paragraphs in a crisp length window
-            if 90 <= len(txt) <= 340 and sum(c.isalpha() for c in txt) / max(1, len(txt)) > 0.72:
-                # Avoid exact duplicates
-                key = txt[:60].lower()
-                if key not in seen:
-                    seen.add(key)
-                    candidates.append(txt)
-        if len(candidates) >= n_ref + n_val:
-            rng = random.Random(seed)
-            chosen = rng.sample(candidates, n_ref + n_val)
-            return chosen[:n_ref], chosen[n_ref : n_ref + n_val], "Salesforce/wikitext:wikitext-2-raw-v1 (cached)"
-    except Exception:
-        pass
-
-    # Deterministic fallback corpus if wikitext cache is absent
-    domains = [
-        "Astronomy", "Biology", "Chemistry", "Economics", "Geology", "History",
-        "Literature", "Mathematics", "Medicine", "Music", "Physics", "Architecture",
-    ]
-    verbs = [
-        "investigates", "demonstrates", "explains", "quantifies", "reveals",
-        "characterizes", "connects", "compares", "transforms", "illuminates",
-    ]
-    objects = [
-        "coupled feedback oscillations across multiscale networks",
-        "long-term structural adaptation under environmental constraints",
-        "emergent symmetry breaking in dissipative open systems",
-        "historical divergence between competing institutional designs",
-        "spatial resource allocation across heterogeneous landscapes",
-        "compositional hierarchies linking elementary units to global patterns",
-        "stochastic equilibrium shifts triggered by boundary perturbations",
-        "information flow across modular interacting subsystems",
-    ]
-    rng = random.Random(seed)
-    synth: list[str] = []
-    for i in range(n_ref + n_val):
-        d = domains[i % len(domains)]
-        v = verbs[(i // len(domains)) % len(verbs)]
-        o = objects[rng.randrange(len(objects))]
-        synth.append(f"Research in {d} {v} {o}, providing testable predictions for experiment {i + 1}.")
-    return synth[:n_ref], synth[n_ref : n_ref + n_val], "deterministic_multidomain_fallback"
+    ds = load_dataset(
+        "Salesforce/wikitext",
+        "wikitext-2-raw-v1",
+        split="train",
+        download_mode="reuse_dataset_if_exists",
+    )
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for row in ds:
+        txt = row["text"].strip()
+        if not txt or txt.startswith("="):
+            continue
+        txt = txt.replace(" @-@ ", "-").replace(" @,@ ", ",").replace(" @.@ ", ".")
+        txt = clean_re.sub(" ", txt).strip()
+        # Keep clean English prose paragraphs in a crisp length window
+        if 90 <= len(txt) <= 340 and sum(c.isalpha() for c in txt) / max(1, len(txt)) > 0.72:
+            # Avoid exact duplicates
+            key = txt[:60].lower()
+            if key not in seen:
+                seen.add(key)
+                candidates.append(txt)
+    if len(candidates) >= n_ref + n_val:
+        rng = random.Random(seed)
+        chosen = rng.sample(candidates, n_ref + n_val)
+        return chosen[:n_ref], chosen[n_ref : n_ref + n_val], "Salesforce/wikitext:wikitext-2-raw-v1 (cached)"
+    raise RuntimeError(f"WikiText-2 gives {len(candidates)} passages, but {n_ref + n_val} are needed")
 
 
 # ---------------------------------------------------------------------------

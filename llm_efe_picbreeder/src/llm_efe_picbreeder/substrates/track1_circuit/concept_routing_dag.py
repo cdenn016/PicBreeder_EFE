@@ -44,6 +44,7 @@ import math
 import random
 import re
 import time
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Sequence
 
@@ -905,8 +906,9 @@ class TeacherConceptDataset:
             ``(pc0, pc1, pc2, pc3, radial_d, 1.0)``.
         concept_fields: ``(N, M)`` float32 calibrated Teacher SAE concept fields
             ``tilde_s_k^+(x_i) = tanh(a_k(x_i) / s_k^+) in [0, 1)``.
-        neg_fields: ``(N, A_neg)`` float32 negative degeneracy control fields
-            (Stage-7 syntax/punctuation SAE latents + global density + fixed noise).
+        neg_fields: ``(N, A_neg)`` float32 negative degeneracy control fields: the mean activation of
+            all concepts, fixed noise fields, and syntax/punctuation SAE latents if the curator finds any.
+            Both language-model teachers of the stored runs have none, i.e. seven fields.
         concept_labels: Length-``M`` list of human-readable labels (from logit-lens).
         concept_sae_indices: ``(M,)`` int64 original SAE feature IDs.
         func_basis: ``(N, d_epi)`` float32 frozen semantic projection basis derived
@@ -1054,12 +1056,19 @@ def _build_neg_control_fields(
     num_random_controls: int = 6,
     seed: int = 42,
 ) -> torch.Tensor:
-    """Assemble ``D_-`` negative degeneracy fields (Stage-7 syntax SAE + global density + noise)."""
+    """Assemble ``D_-`` negative degeneracy fields: syntax SAE latents if given, global density, noise.
+
+    A tensor without columns means that the curator was asked for syntax latents and returned none, which is
+    reported. Without degeneracy examples it wants latents that fire on more than ``f_max`` of all tokens and in at
+    most a quarter of the documents, and hardly any latent does both.
+    """
     n = int(pos_fields.shape[0])
     parts: list[torch.Tensor] = []
 
     if sae_neg_fields is not None and int(sae_neg_fields.shape[1]) > 0:
         parts.append(sae_neg_fields.detach().cpu().float())
+    elif sae_neg_fields is not None:
+        warnings.warn("no syntax latent passed the curator: the control fields are the mean activation and noise", stacklevel=2)
 
     # Global concept-density "everything-on" control blocks generic activity gaming
     global_density = pos_fields.mean(dim=1, keepdim=True).float()
@@ -1240,11 +1249,8 @@ def extract_teacher_corpus_dataset(
     a_pos_raw = sae_all[:, :m_keep].clamp_min(0.0)
     pos_fields = torch.tanh(a_pos_raw / pos_scales.unsqueeze(0))
 
-    if int(neg_idx.numel()) > 0:
-        a_neg_raw = sae_all[:, m_keep : m_keep + int(neg_idx.numel())].clamp_min(0.0)
-        sae_neg_fields: torch.Tensor | None = torch.tanh(a_neg_raw / neg_scales.unsqueeze(0))
-    else:
-        sae_neg_fields = None
+    a_neg_raw = sae_all[:, m_keep : m_keep + int(neg_idx.numel())].clamp_min(0.0)
+    sae_neg_fields = torch.tanh(a_neg_raw / neg_scales.unsqueeze(0))  # (N, A_sae), A_sae = 0 if the curator found none
 
     neg_fields = _build_neg_control_fields(pos_fields, sae_neg_fields, seed=seed)
 
@@ -1290,6 +1296,7 @@ def extract_teacher_corpus_dataset(
         "apply_b_dec_to_input": bool(encoder.sae.apply_b_dec_to_input),
         "m_concepts": m_keep,
         "num_neg_controls": int(neg_fields.shape[1]),
+        "num_syntax_controls": int(neg_idx.numel()),
         "d_epi": eff_d_epi,
         "extraction_wall_s": round(elapsed_s, 2),
         "mean_concept_active_frac": float(active_fracs.mean().item()),
@@ -1780,6 +1787,9 @@ class Track1EvolutionResult:
     max_u_detail_eot: float
     top8_mean_u_detail_eot: float
     max_eot_margin: float
+    # Share of bursts whose niche ends with at least the score of the burst elite. The archive never lowers the head
+    # of a niche, so this is 1 whoever holds the niche; ``burst_descent_retention_rate`` asks for the elite itself or
+    # a descendant of it.
     burst_retention_rate: float
     outer_only_cascades: int
     in_burst_shifts: int
@@ -1788,6 +1798,7 @@ class Track1EvolutionResult:
     archive_summary: dict[str, Any] = field(default_factory=dict)
     burst_records: list[Track1BurstRecord] = field(default_factory=list)
     cascade_analysis: dict[str, Any] = field(default_factory=dict)
+    burst_descent_retention_rate: float = 0.0
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -1802,6 +1813,7 @@ class Track1EvolutionResult:
             "top8_mean_u_detail_eot": self.top8_mean_u_detail_eot,
             "max_eot_margin": self.max_eot_margin,
             "burst_retention_rate": self.burst_retention_rate,
+            "burst_descent_retention_rate": self.burst_descent_retention_rate,
             "outer_only_cascades": self.outer_only_cascades,
             "in_burst_shifts": self.in_burst_shifts,
             "wall_time_s": self.wall_time_s,
@@ -2424,12 +2436,16 @@ def run_track1_evolution(
         top8_mean = float(sum(float(e.u_detail_eot or 0.0) for e in diverse_top[:8]) / max(1, len(diverse_top[:8])))
         max_margin = max((float(e.eot_margin) for e in diverse_top), default=0.0)
 
-    # Burst #1 retention rate (top niche elite has >= burst elite u_detail_eot or is burst descendant)
+    # Burst #1 retention: by the score of the final niche head, and by descent from the burst elite.
     retained = 0
+    kept_by_descent = 0
     for rec in burst_records:
         bucket = archive.niches.get(rec.target_concept_label, [])
         if bucket and float(bucket[0].u_detail_eot or -1e9) >= rec.after_u_detail_eot - 1e-5:
             retained += 1
+        if bucket:
+            head = int(bucket[0].genome.genome_id)
+            kept_by_descent += head == rec.refined_genome_id or rec.burst_id in lineage.get_burst_ids(head)
     retention_rate = float(retained / len(burst_records)) if burst_records else 0.0
 
     burst_concepts_list = [r.target_concept_label for r in burst_records]
@@ -2462,4 +2478,5 @@ def run_track1_evolution(
         archive_summary=archive.summary(),
         burst_records=burst_records,
         cascade_analysis=cascade_info,
+        burst_descent_retention_rate=float(kept_by_descent / len(burst_records)) if burst_records else 0.0,
     )

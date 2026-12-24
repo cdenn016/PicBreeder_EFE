@@ -24,7 +24,7 @@ import json
 import math
 import random
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 
@@ -259,21 +259,42 @@ def pareto_lower_frontier(points: Sequence[Sequence[float]], *, include_origin: 
     return frontier
 
 
+InterpolationRule = Literal["linear", "power"]
+
+
 def interference_at_adaptation(
     points: Sequence[Sequence[float]],
     level: float,
     *,
     include_origin: bool = True,
+    rule: InterpolationRule = "linear",
 ) -> float:
-    r"""Smallest interference an arm reaches at adaptation ``level``, linearly interpolated.
+    r"""Smallest interference an arm reaches at adaptation ``level``, interpolated on its frontier.
 
     Uses the frontier of :func:`pareto_lower_frontier`. For frontier points
-    $(a_j, i_j) \le (a_{j+1}, i_{j+1})$ bracketing the level $a^*$, returns
-    $i_j + (i_{j+1} - i_j)(a^* - a_j)/(a_{j+1} - a_j)$. Returns NaN when the arm never reaches
-    $a^*$ (no extrapolation) or when $a^*$ lies below the smallest frontier adaptation.
+    $(a_j, i_j) \le (a_{j+1}, i_{j+1})$ bracketing the level $a^*$, ``"linear"`` returns
+    $i_j + (i_{j+1} - i_j)(a^* - a_j)/(a_{j+1} - a_j)$. Interference grows at least like the square of a small
+    adaptation, so this chord overstates it, and the more so the farther the two points lie apart.
+    ``"power"`` interpolates $\ln i$ linearly in $\ln a$ and reads a level below the first measured point
+    $(a_1, i_1)$ as $i_1 (a^*/a_1)^2$; between two points of which one has no interference it is linear.
+    Returns NaN when the arm never reaches $a^*$ (no extrapolation) or, without the origin, when $a^*$
+    lies below the smallest frontier adaptation.
     """
+    if rule not in ("linear", "power"):
+        raise ValueError(f"unknown interpolation rule {rule!r}")
     fr = pareto_lower_frontier(points, include_origin=include_origin)
     lv = float(level)
+    if rule == "power":
+        measured = [(a, i) for a, i in fr if a > 0.0]
+        if not measured or lv <= 0.0 or lv > measured[-1][0] + 1e-12:
+            return 0.0 if include_origin and lv == 0.0 else float("nan")
+        a1, i1 = measured[0]
+        if lv < a1:
+            return float(i1 * (lv / a1) ** 2) if include_origin else float("nan")
+        for (a0, i0), (a1, i1) in zip(measured[:-1], measured[1:]):
+            if a0 <= lv <= a1 and i0 > 0.0 and a1 - a0 > 1e-15:
+                return float(i0 * (i1 / i0) ** (math.log(lv / a0) / math.log(a1 / a0)))
+        fr = measured
     if not fr or lv > fr[-1][0] + 1e-12 or lv < fr[0][0] - 1e-12:
         return float("nan")
     for (a0, i0), (a1, i1) in zip(fr[:-1], fr[1:]):
@@ -282,6 +303,12 @@ def interference_at_adaptation(
                 return float(min(i0, i1))
             return float(i0 + (i1 - i0) * (lv - a0) / (a1 - a0))
     return float(fr[-1][1]) if abs(lv - fr[-1][0]) <= 1e-12 else float(fr[0][1])
+
+
+def read_below_first_point(points: Sequence[Sequence[float]], level: float) -> bool:
+    """The curve reaches ``level``, but only beyond its first measured point, so that the reading rests on the origin."""
+    measured = [a for a, _ in pareto_lower_frontier(points, include_origin=False) if a > 0.0]
+    return bool(measured) and 0.0 < float(level) < measured[0]
 
 
 def max_adaptation(points: Sequence[Sequence[float]]) -> float:
@@ -307,6 +334,8 @@ def matched_adaptation_comparison(
     levels: Sequence[float],
     seeds: Sequence[int] | None = None,
     include_origin: bool = True,
+    rule: InterpolationRule = "linear",
+    same_port_controls: Sequence[str] = (),
 ) -> dict[str, Any]:
     r"""Interference at common adaptation levels, compared across arms with paired seeds.
 
@@ -319,24 +348,45 @@ def matched_adaptation_comparison(
         levels: adaptation levels $a^*$ (absolute, see :func:`adaptation_fraction`).
         seeds: seed order (default: sorted seeds of the reference arm).
         include_origin: anchor every curve at the unedited $(0, 0)$.
+        rule: interpolation between the points of a curve, see :func:`interference_at_adaptation`.
+        same_port_controls: controls whose curves belong, port by port, to the networks of the
+            reference. They are also compared over the ports on which both reach the level
+            (``vs_common_ports``, with the number of ports per seed), since a port that only one of the
+            two brings to the level otherwise enters the mean of that one alone.
 
     Lower interference is better. A seed is dropped from a comparison when either arm does not
-    reach the level there; the dropped seeds are listed.
+    reach the level there; the dropped seeds are listed. ``read_below_first_point`` counts, per arm, the
+    curves whose reading at a level lies below their first measured point.
     """
     sd = [int(s) for s in (seeds if seeds is not None else sorted(curves[reference]))]
-    out: dict[str, Any] = {"reference": reference, "controls": list(controls), "seeds": sd, "levels": {}}
+    out: dict[str, Any] = {"reference": reference, "controls": list(controls), "seeds": sd, "rule": rule, "levels": {}}
+
+    def _ports(arm: str, s: int) -> Sequence[Sequence[Sequence[float]]]:
+        by_seed = curves.get(arm, {})
+        return by_seed.get(s, by_seed.get(str(s), []))  # type: ignore[call-overload]
+
     pvals: dict[str, float] = {}
     for lv in levels:
         lv_key = f"{float(lv):.4g}"
         per_arm: dict[str, list[float]] = {}
+        per_port: dict[str, list[list[float]]] = {}
         for arm in [reference, *controls]:
-            by_seed = curves.get(arm, {})
-            vals: list[float] = []
-            for s in sd:
-                ports = by_seed.get(s, by_seed.get(str(s), []))  # type: ignore[call-overload]
-                vals.append(finite_mean([interference_at_adaptation(c, lv, include_origin=include_origin) for c in ports]))
-            per_arm[arm] = vals
-        lv_out: dict[str, Any] = {"level": float(lv), "interference_per_seed": per_arm, "vs": {}}
+            per_port[arm] = [
+                [interference_at_adaptation(c, lv, include_origin=include_origin, rule=rule) for c in _ports(arm, s)] for s in sd
+            ]
+            per_arm[arm] = [finite_mean(v) for v in per_port[arm]]
+        lv_out: dict[str, Any] = {
+            "level": float(lv),
+            "interference_per_seed": per_arm,
+            "read_below_first_point": {
+                arm: [
+                    sum(read_below_first_point(c, lv) for s in sd for c in _ports(arm, s)),
+                    sum(math.isfinite(v) for vals in per_port[arm] for v in vals),
+                ]
+                for arm in per_port
+            },
+            "vs": {},
+        }
         for ctrl in controls:
             if ctrl == reference or ctrl not in curves:
                 continue
@@ -344,6 +394,17 @@ def matched_adaptation_comparison(
             lv_out["vs"][ctrl] = cmp
             if cmp["status"] == "ok":
                 pvals[f"{lv_key}||{ctrl}"] = float(cmp["p_two_sided"])
+        for ctrl in same_port_controls:
+            if ctrl not in per_port or ctrl == reference:
+                continue
+            pairs = [
+                [(a, b) for a, b in zip(ref_p, ctrl_p, strict=True) if math.isfinite(a) and math.isfinite(b)]
+                for ref_p, ctrl_p in zip(per_port[reference], per_port[ctrl])
+            ]
+            cmp = paired_vs_control(
+                [finite_mean([a for a, _ in p]) for p in pairs], [finite_mean([b for _, b in p]) for p in pairs], higher_is_better=False, seeds=sd
+            )
+            lv_out.setdefault("vs_common_ports", {})[ctrl] = {**cmp, "ports_per_seed": [len(p) for p in pairs]}
         out["levels"][lv_key] = lv_out
     for key, p_adj in holm_adjust(pvals).items():
         lv_key, ctrl = key.split("||", 1)
@@ -369,17 +430,31 @@ def curves_from_sweep_points(
 
 def render_matched_adaptation_markdown(result: Mapping[str, Any], *, title: str) -> list[str]:
     """Markdown table of a :func:`matched_adaptation_comparison` result."""
-    lines = [f"### {title}", "", f"Reference `{result['reference']}`; interference at matched target adaptation (lower is better); Holm over `{result.get('holm_family_size', 0)}` tests.", ""]
-    lines.append("| Adaptation level | Control | Ref interference | Control interference | Ref better (k/n) | p two-sided | p Holm | Seeds dropped |")
-    lines.append("| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+    rule = {
+        "linear": "read by linear interpolation on the lower envelope of a curve, the unedited network included",
+        "power": "read by interpolation in the logarithms of both quantities, and below the first measured point as proportional to the square of the adaptation",
+    }[result.get("rule", "linear")]
+    lines = [
+        f"### {title}",
+        "",
+        f"Reference `{result['reference']}`; interference at matched target adaptation (lower is better), {rule}; Holm over `{result.get('holm_family_size', 0)}` tests. "
+        "The last column counts the curves (reference / control) that are read below their first measured point, of those read at all.",
+        "",
+    ]
+    lines.append("| Adaptation level | Control | Ref interference | Control interference | Control / ref | Ref better (k/n) | p two-sided | p Holm | Seeds dropped | Below first point |")
+    lines.append("| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for lv_key, lv in result["levels"].items():
-        for ctrl, c in lv["vs"].items():
+        below = {arm: f"{k}/{n}" for arm, (k, n) in lv.get("read_below_first_point", {}).items()}
+        rows = [(ctrl, c, "") for ctrl, c in lv["vs"].items()] + [(ctrl, c, ", common ports only") for ctrl, c in lv.get("vs_common_ports", {}).items()]
+        for ctrl, c, note in rows:
             if c.get("status") != "ok":
-                lines.append(f"| `{lv_key}` | `{ctrl}` | n/a | n/a | 0/0 | n/a | n/a | `{c.get('seeds_dropped', [])}` |")
+                lines.append(f"| `{lv_key}` | `{ctrl}`{note} | n/a | n/a | n/a | 0/0 | n/a | n/a | `{c.get('seeds_dropped', [])}` | — |")
                 continue
+            ratio = c.get("ratio_b_over_a")
+            holm = f"`{c['p_two_sided_holm']:.4f}`" if "p_two_sided_holm" in c else "—"
             lines.append(
-                f"| `{lv_key}` | `{ctrl}` | `{c['mean_a']:.4g}` | `{c['mean_b']:.4g}` | `{c['a_wins']}/{c['n']}` "
-                f"| `{c['p_two_sided']:.4f}` | `{c.get('p_two_sided_holm', float('nan')):.4f}` | `{c['seeds_dropped']}` |"
+                f"| `{lv_key}` | `{ctrl}`{note} | `{c['mean_a']:.4g}` | `{c['mean_b']:.4g}` | {'—' if ratio is None else f'`{ratio:.2f}`'} | `{c['a_wins']}/{c['n']}` "
+                f"| `{c['p_two_sided']:.4f}` | {holm} | `{c['seeds_dropped']}` | {below.get(result['reference'], '—')} / {below.get(ctrl, '—')} |"
             )
     lines.append("")
     return lines
@@ -655,9 +730,14 @@ def cohens_kappa(a: Sequence[Any], b: Sequence[Any]) -> float:
 
 
 def _read_rating_csv(path: str | Path) -> dict[str, dict[str, int | None]]:
+    """Ratings per item id. A byte-order mark, as Excel writes it, is skipped; a sheet without a needed column is refused."""
     out: dict[str, dict[str, int | None]] = {}
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        for row in csv.DictReader(f):
+    with open(path, "r", encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        missing = {"item_id", "fluency", "concept_match"} - set(reader.fieldnames or ())
+        if missing:
+            raise ValueError(f"{path}: no column {sorted(missing)}; found {reader.fieldnames}")
+        for row in reader:
             iid = str(row.get("item_id", "")).strip()
             if not iid:
                 continue
@@ -673,6 +753,8 @@ def _read_rating_csv(path: str | Path) -> dict[str, dict[str, int | None]]:
             if iid in out:
                 raise ValueError(f"{path}: item {iid} rated twice")
             out[iid] = rec
+    if not out:
+        raise ValueError(f"{path}: no row with an item id")
     return out
 
 

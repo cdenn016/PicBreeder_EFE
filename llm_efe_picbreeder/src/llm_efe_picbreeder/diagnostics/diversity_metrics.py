@@ -20,6 +20,8 @@ Implements all Phase 2–4 quantitative diversity & anti-hacking metrics from
    ``paired_seed_stats``, whose reported interval is the paired Student-t 95% CI. The
    ``paired_bootstrap_ci`` percentile helper is kept for compatibility only; it
    undercovers at ``n = 5`` and is not the reported interval.
+8. ``diversity_at_size`` and ``compare_archives_at_equal_size`` — the size-dependent measures of 1-3 on random
+   subsets of a common number of texts, since archives of different arms differ in size.
 """
 
 from __future__ import annotations
@@ -544,10 +546,116 @@ def compute_diversity_suite(
     return out
 
 
+SIZE_DEPENDENT_METRICS: dict[str, str] = {
+    "cov_erank": "Covariance eRank",
+    "rbf_gram_erank": "RBF Gram eRank",
+    "vendi_score": "Vendi (q=1)",
+    "koleo_entropy": "KoLeo",
+}
+
+
+@torch.no_grad()
+def diversity_at_size(
+    embeddings: torch.Tensor,
+    n_common: int,
+    *,
+    draws: int = 100,
+    seed: int = 0,
+    lengthscales: Sequence[float] = (0.4, 0.8, 1.4),
+) -> dict[str, dict[str, float]]:
+    """Effective ranks, Vendi score and KoLeo of ``n_common`` rows drawn at random without replacement.
+
+    Every metric gets the mean and the standard deviation over ``draws`` subsets (``value_at_n_common``,
+    ``sd_over_draws``), the value over all rows (``value_as_stored``) and both sizes (``n``, ``n_common``). If
+    ``n_common`` is the number of rows, there is one subset, which is the whole archive.
+    """
+    n = int(embeddings.shape[0])
+    if not 2 <= int(n_common) <= n:
+        raise ValueError(f"n_common must lie in [2, {n}], got {n_common}")
+
+    def measure(z: torch.Tensor) -> dict[str, float]:
+        return {
+            "cov_erank": effective_rank(z),
+            "rbf_gram_erank": rbf_gram_effective_rank(z, lengthscales=lengthscales),
+            "vendi_score": vendi_score(z),
+            "koleo_entropy": koleo_entropy(z),
+        }
+
+    stored = measure(embeddings)
+    gen = torch.Generator().manual_seed(int(seed))
+    subsets = [stored] if int(n_common) == n else [measure(embeddings[torch.randperm(n, generator=gen)[: int(n_common)]]) for _ in range(int(draws))]
+    out: dict[str, dict[str, float]] = {}
+    for name in SIZE_DEPENDENT_METRICS:
+        s = summarize_seeds([x[name] for x in subsets])
+        out[name] = {"value_at_n_common": s["mean"], "sd_over_draws": s["sd_ddof1"], "value_as_stored": stored[name], "n": n, "n_common": int(n_common)}
+    return out
+
+
+def compare_archives_at_equal_size(
+    archives: dict[str, dict[int, torch.Tensor]],
+    reference: str,
+    *,
+    draws: int = 100,
+    lengthscales: Sequence[float] = (0.4, 0.8, 1.4),
+) -> dict[str, Any] | None:
+    """Every arm's archive of a seed reduced at random to the size of the smallest archive of that seed.
+
+    ``archives[arm][seed]`` holds the vectors ``(N, d)`` of the archived texts. Seeds without vectors for every arm
+    are left out; ``None`` is returned if the reference is missing, is the only arm, or no seed is left.
+    ``reference_higher`` counts the seeds on which the reference arm has the higher value. The comparison is a
+    description beside the registered measures, which are taken over the archives as they are.
+    """
+    if reference not in archives or len(archives) < 2:
+        return None
+    seeds = sorted(set.intersection(*({s for s, z in by_seed.items() if int(z.shape[0]) >= 2} for by_seed in archives.values())))
+    if not seeds:
+        return None
+    n_common = {s: min(int(by_seed[s].shape[0]) for by_seed in archives.values()) for s in seeds}
+    values = {
+        arm: {s: diversity_at_size(by_seed[s], n_common[s], draws=draws, seed=s, lengthscales=lengthscales) for s in seeds}
+        for arm, by_seed in archives.items()
+    }
+    arms: dict[str, Any] = {}
+    for arm, by_seed in values.items():
+        arms[arm] = {"n": summarize_seeds([int(archives[arm][s].shape[0]) for s in seeds])}
+        for name in SIZE_DEPENDENT_METRICS:
+            at_n = [by_seed[s][name]["value_at_n_common"] for s in seeds]
+            ahead = sum(values[reference][s][name]["value_at_n_common"] > v for s, v in zip(seeds, at_n))
+            arms[arm][name] = {**summarize_seeds(at_n), "per_seed": {str(s): v for s, v in zip(seeds, at_n)}}
+            if arm != reference:
+                arms[arm][name]["reference_higher"] = f"{ahead}/{len(seeds)}"
+    return {"reference": reference, "draws": int(draws), "n_common": {str(s): n for s, n in n_common.items()}, "arms": arms}
+
+
+def equal_size_markdown(comparison: dict[str, Any] | None, labels: dict[str, str]) -> list[str]:
+    """Report lines for the result of ``compare_archives_at_equal_size``."""
+    if comparison is None:
+        return ["*Not computed: the vectors of the archived texts were not stored for every arm.*"]
+    ref = labels.get(comparison["reference"], comparison["reference"])
+    lines = [
+        f"Descriptive, not a gate: the measures grow or shrink with the number of texts, so every archive of a seed is reduced to the size of the "
+        f"smallest one (`{comparison['n_common']}`), as the mean over `{comparison['draws']}` random subsets. In brackets: seeds on which {ref} is higher.",
+        "",
+        "| Arm | Texts | " + " | ".join(SIZE_DEPENDENT_METRICS.values()) + " |",
+        "| :--- | :---: |" + " :---: |" * len(SIZE_DEPENDENT_METRICS),
+    ]
+    for arm, row in comparison["arms"].items():
+        cells = [f"`{row['n']['mean']:.1f} ± {row['n']['sd_ddof1']:.1f}`"]
+        for name in SIZE_DEPENDENT_METRICS:
+            wins = f" ({row[name]['reference_higher']})" if "reference_higher" in row[name] else ""
+            cells.append(f"`{row[name]['mean']:.3f} ± {row[name]['sd_ddof1']:.3f}`{wins}")
+        lines.append(f"| {labels.get(arm, arm)} | " + " | ".join(cells) + " |")
+    return lines
+
+
 __all__ = [
     "PairedSeedStats",
+    "SIZE_DEPENDENT_METRICS",
+    "compare_archives_at_equal_size",
     "compute_diversity_suite",
+    "diversity_at_size",
     "effective_rank",
+    "equal_size_markdown",
     "exact_sign_flip_pvalue",
     "koleo_entropy",
     "lag_revisit_rate",

@@ -1,8 +1,8 @@
 # Phase 5B with a reserved null set. Same as phase5b_tier2_and_horizon.yaml, except that
 # audit.cross_family_null_n WikiText-2 passages are set aside for the cross-family audit before probe
 # positives are chosen, so the null set does not shrink with the number of seeds and arms (this also
-# holds for ten seeds given with --seeds). Four settings with a comment below also differ from the stored runs:
-# mutator.retry_own_request, evolution.rebase_unimproved_bursts, evolution.register_burst_feedback and
+# holds for ten seeds given with --seeds). Five settings with a comment below also differ from the stored runs:
+# audit.cross_family_zscore_null, mutator.retry_own_request, evolution.rebase_unimproved_bursts, evolution.register_burst_feedback and
 # evolution.rescore_frontier_from_mean.
 
 experiment:
@@ -283,6 +283,8 @@ audit:
   ista_top_k_per_seed: 16
   cross_family_ref_n: 1024
   cross_family_null_n: 512
+  # The z-scores are standardized by the null passages that took no part in the fit of the probes.
+  cross_family_zscore_null: heldout
   cross_family_top_k_ref_per_concept: 12
   cross_family_models:
     - name: pythia-160m

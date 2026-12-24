@@ -57,7 +57,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 import torch
 import torch.nn as nn
@@ -668,14 +668,38 @@ def make_synthetic_bridge_dataset(
 # ---------------------------------------------------------------------------
 
 
+def outputs_without_input_path(genome: Genome) -> list[int]:
+    """Output nodes that no enabled path joins to an input; such an output is the same for every passage."""
+    sources: dict[int, list[int]] = {}
+    for c in genome.connections.values():
+        if c.enabled:
+            sources.setdefault(c.out_id, []).append(c.in_id)
+    out: list[int] = []
+    for oid in genome.output_ids():
+        seen, stack = {oid}, [oid]
+        while stack:
+            for u in sources.get(stack.pop(), ()):
+                if u not in seen:
+                    seen.add(u)
+                    stack.append(u)
+        if not any(genome.nodes[n].kind == NodeKind.INPUT for n in seen):
+            out.append(oid)
+    return out
+
+
 def _ensure_all_outputs_connected(
     genome: Genome,
     tracker: InnovationTracker,
     rng: random.Random,
     *,
     init_weight_std: float = 0.5,
+    require_input_path: bool = False,
 ) -> None:
-    """Ensure every output node has >= 1 enabled incoming edge for exact DAG connectivity."""
+    """Ensure every output node has >= 1 enabled incoming edge for exact DAG connectivity.
+
+    That edge may come from a hidden node whose own inputs are all switched off. With
+    ``require_input_path`` an output that no path joins to an input also gets an edge from a random input.
+    """
     in_counts: dict[int, int] = {oid: 0 for oid in genome.output_ids()}
     for c in genome.connections.values():
         if c.enabled and c.out_id in in_counts:
@@ -702,6 +726,20 @@ def _ensure_all_outputs_connected(
                 enabled=True,
                 innovation_id=innov,
             )
+
+    if not require_input_path:
+        return
+    inputs = [nid for nid, n in genome.nodes.items() if n.kind == NodeKind.INPUT]
+    for oid in outputs_without_input_path(genome):
+        u = rng.choice(inputs)
+        existing = next((c for c in genome.connections.values() if (c.in_id, c.out_id) == (u, oid)), None)
+        if existing is not None:
+            existing.enabled = True
+            continue
+        innov = tracker.get_conn_innovation(u, oid)
+        genome.connections[innov] = ConnGene(
+            in_id=u, out_id=oid, weight=rng.gauss(0.0, init_weight_std), enabled=True, innovation_id=innov
+        )
 
 
 def create_initial_shared_router_genome(
@@ -805,6 +843,7 @@ def mutate_shared_router_genome(
     localized_node_mut_prob: float = 0.45,
     prune_weak_rate: float = 0.12,
     prune_threshold: float = 0.12,
+    require_input_path: bool = False,
 ) -> Genome:
     """DAG-invariant NEAT mutation applied IDENTICALLY across both evolutionary arms.
 
@@ -951,7 +990,9 @@ def mutate_shared_router_genome(
             c_drop = rng.choice(weak)
             c_drop.enabled = False
 
-    _ensure_all_outputs_connected(genome, tracker, rng, init_weight_std=init_weight_std)
+    _ensure_all_outputs_connected(
+        genome, tracker, rng, init_weight_std=init_weight_std, require_input_path=require_input_path
+    )
     return genome
 
 
@@ -970,6 +1011,7 @@ def _reproduce_shared_population(
     localized_node_mut_prob: float = 0.45,
     prune_weak_rate: float = 0.12,
     elite_pool_indices: list[int] | None = None,
+    require_input_path: bool = False,
 ) -> list[Genome]:
     """Generate next generation via elitism, intra-species crossover & shared mutations."""
     tracker.reset_generation()
@@ -1005,6 +1047,7 @@ def _reproduce_shared_population(
             init_bias_std=init_bias_std,
             localized_node_mut_prob=localized_node_mut_prob,
             prune_weak_rate=prune_weak_rate,
+            require_input_path=require_input_path,
         )
         next_pop.append(child)
     return next_pop
@@ -1038,6 +1081,9 @@ class Track3EvolutionConfig:
     crossover_rate: float = 0.45
     localized_node_mut_prob: float = 0.50
     prune_weak_rate: float = 0.12
+    # True gives every output a path from an input. The stored runs allow an output that hangs on a hidden
+    # node without inputs and is therefore constant.
+    outputs_reach_inputs: bool = False
     # Arm 1 (EFE Modular Router) specific Active Inference + Stepping-Stone parameters
     lambda_epi_start: float = 0.25
     lambda_epi_end: float = 0.02
@@ -1427,6 +1473,7 @@ def run_shared_router_evolution(
                 localized_node_mut_prob=ecfg.localized_node_mut_prob,
                 prune_weak_rate=ecfg.prune_weak_rate,
                 elite_pool_indices=list(range(len(population))),
+                require_input_path=ecfg.outputs_reach_inputs,
             )
 
     assert best_overall_genome is not None
@@ -2673,35 +2720,46 @@ def _run_incompat_entangled_edit(
     )
 
 
-def run_shared_bridge_forgetting_suite(
-    efe_genome: Genome,
+@dataclass
+class SharedBridgeEdits:
+    """Concept channels, masks and targets of the three edit protocols on one seed.
+
+    A target is relative to the output of the network that is edited, so there is one set for the evolved
+    router and its three dense copies (``efe``) and one for the direct multi-task network (``dir``).
+    """
+
+    learned_r2_min: float
+    learned: list[int]  # channels that both evolved routers have learned
+    edit3_slots: list[int]
+    masks3: list[torch.Tensor]
+    yedits3_efe: list[torch.Tensor]
+    yedits3_dir: list[torch.Tensor]
+    edit4_slots: list[int]
+    q_mix: torch.Tensor  # (4, 4)
+    mask_ent: torch.Tensor  # (N_tr,)
+    target_mix4_efe: torch.Tensor  # (N_tr, 4)
+    target_mix4_dir: torch.Tensor  # (N_tr, 4)
+
+
+def prepare_shared_bridge_edits(
     direct_genome: Genome,
     lay_efe: LayerizedDAG,
-    dense_sgd_twin: LayerizedDAG,
-    dense_lora_twin: SharedDenseMLPTwin,
     dataset: Track3SeedDataset,
     *,
-    steps_single: int = 120,
-    steps_seq3: int = 100,
-    lr_adam: float = 5e-3,
-    lr_sgd: float = 8e-2,
-    lr_lora_adam: float = 8e-3,
-    lora_rank: int = 4,
-    lora_alpha: float = 8.0,
-    seed: int = 42,
+    seed: int,
     edit_learned_r2_min: float | None = LEARNED_R2_MIN,
-) -> dict[str, Any]:
-    """Run full 5-model x 2-optimizer x 3-protocol true shared-weight UFR+X suite.
+    xor_on_learned_channels: bool = False,
+) -> SharedBridgeEdits:
+    """Choose the edited channels and build masks and targets.
 
-    The edited concepts of ``compat_single`` and ``compat_seq3`` are chosen among the channels with
-    train ``R^2`` above ``edit_learned_r2_min`` in both evolved routers. ``None`` chooses them without
-    looking at the fit (registered behavior); learned channels are then only reported, at
-    ``LEARNED_R2_MIN``. ``incompat_entangled`` always uses channels 0 to 3.
+    The concepts of ``compat_single`` and ``compat_seq3`` are chosen among the channels with train ``R^2``
+    above ``edit_learned_r2_min`` in both evolved routers; ``None`` chooses them without looking at the fit
+    (registered behavior) and reports the learned channels at ``LEARNED_R2_MIN``. ``incompat_entangled``
+    takes channels 0 to 3, or with ``xor_on_learned_channels`` the first four learned ones, filled up with the
+    first of the others if fewer than four are learned.
     """
     dev = lay_efe.device
     x_tr = dataset.x_train.to(dev)
-    x_va = dataset.x_val.to(dev)
-
     with torch.no_grad():
         base_efe_tr = lay_efe(x_tr).detach().cpu()
         dir_ref_model = DifferentiableDAG(direct_genome, output_mode="sigmoid", device=dev)
@@ -2712,7 +2770,6 @@ def run_shared_bridge_forgetting_suite(
     learned = learned_channel_slots([base_efe_tr, base_dir_tr], dataset.y_train.cpu(), learned_r2_min)
     edit3_slots = select_edit_slots(dataset, None if edit_learned_r2_min is None else learned)
 
-    c1 = edit3_slots[0]
     masks3: list[torch.Tensor] = []
     yedits3_efe: list[torch.Tensor] = []
     yedits3_dir: list[torch.Tensor] = []
@@ -2728,6 +2785,8 @@ def run_shared_bridge_forgetting_suite(
 
     # Incompatible entangled 4-concept random orthogonal + cross-axis XOR control edit
     edit4_slots = list(range(4))
+    if xor_on_learned_channels:
+        edit4_slots = (learned + [c for c in range(dataset.num_concepts) if c not in learned])[:4]
     gen_q = torch.Generator(device="cpu").manual_seed(int(seed) + 4099)
     q_orth, _ = torch.linalg.qr(torch.randn((4, 4), generator=gen_q, dtype=torch.float32))
     # Ensure dense orthogonal mixing across all 4 concepts (no near-identity permutation)
@@ -2745,8 +2804,59 @@ def run_shared_bridge_forgetting_suite(
         mask_ent = (((ax0 - ax0.median()) * (ax1 - ax1.median())) > 0.0).float()
     parity = torch.where((ax2 * ax3) >= 0.0, torch.ones_like(ax0), -torch.ones_like(ax0))
     shift_vec = torch.tensor([0.22, -0.22, 0.22, -0.22], dtype=torch.float32).unsqueeze(0)
-    target_mix4_efe = (base_efe_tr[:, edit4_slots] @ q_mix) + parity.unsqueeze(1) * shift_vec
-    target_mix4_dir = (base_dir_tr[:, edit4_slots] @ q_mix) + parity.unsqueeze(1) * shift_vec
+    return SharedBridgeEdits(
+        learned_r2_min=learned_r2_min,
+        learned=learned,
+        edit3_slots=edit3_slots,
+        masks3=masks3,
+        yedits3_efe=yedits3_efe,
+        yedits3_dir=yedits3_dir,
+        edit4_slots=edit4_slots,
+        q_mix=q_mix,
+        mask_ent=mask_ent,
+        target_mix4_efe=(base_efe_tr[:, edit4_slots] @ q_mix) + parity.unsqueeze(1) * shift_vec,
+        target_mix4_dir=(base_dir_tr[:, edit4_slots] @ q_mix) + parity.unsqueeze(1) * shift_vec,
+    )
+
+
+def run_shared_bridge_forgetting_suite(
+    efe_genome: Genome,
+    direct_genome: Genome,
+    lay_efe: LayerizedDAG,
+    dense_sgd_twin: LayerizedDAG,
+    dense_lora_twin: SharedDenseMLPTwin,
+    dataset: Track3SeedDataset,
+    *,
+    steps_single: int = 120,
+    steps_seq3: int = 100,
+    lr_adam: float = 5e-3,
+    lr_sgd: float = 8e-2,
+    lr_lora_adam: float = 8e-3,
+    lora_rank: int = 4,
+    lora_alpha: float = 8.0,
+    seed: int = 42,
+    edit_learned_r2_min: float | None = LEARNED_R2_MIN,
+    xor_on_learned_channels: bool = False,
+) -> dict[str, Any]:
+    """Run full 5-model x 2-optimizer x 3-protocol true shared-weight UFR+X suite.
+
+    ``edit_learned_r2_min`` and ``xor_on_learned_channels`` choose the edited channels, see
+    :func:`prepare_shared_bridge_edits`.
+    """
+    dev = lay_efe.device
+    x_tr = dataset.x_train.to(dev)
+    x_va = dataset.x_val.to(dev)
+
+    ed = prepare_shared_bridge_edits(
+        direct_genome,
+        lay_efe,
+        dataset,
+        seed=seed,
+        edit_learned_r2_min=edit_learned_r2_min,
+        xor_on_learned_channels=xor_on_learned_channels,
+    )
+    learned, edit3_slots, edit4_slots = ed.learned, ed.edit3_slots, ed.edit4_slots
+    c1 = edit3_slots[0]
 
     # Verify Rank-4 LoRA initial bit-exact equivalence before editing
     lora_check, _ = dense_lora_twin.wrap_with_lora(rank=lora_rank, alpha=lora_alpha, seed=seed)
@@ -2777,14 +2887,14 @@ def run_shared_bridge_forgetting_suite(
     for opt_kind in ("adam", "sgd"):
         # 1. Single-step localized concept edit
         for m_kind, model, params, lr in _build_models(opt_kind):
-            y_ed1 = yedits3_dir[0] if m_kind == "direct_neat_sparse" else yedits3_efe[0]
+            y_ed1 = ed.yedits3_dir[0] if m_kind == "direct_neat_sparse" else ed.yedits3_efe[0]
             res = _run_compat_single_edit(
                 model,
                 params,
                 x_tr,
                 x_va,
                 c1,
-                masks3[0],
+                ed.masks3[0],
                 y_ed1,
                 model_kind=m_kind,
                 optimizer_kind=opt_kind,
@@ -2796,14 +2906,14 @@ def run_shared_bridge_forgetting_suite(
 
         # 2. Sequential 3-step localized concept edit
         for m_kind, model, params, lr in _build_models(opt_kind):
-            y_ed3 = yedits3_dir if m_kind == "direct_neat_sparse" else yedits3_efe
+            y_ed3 = ed.yedits3_dir if m_kind == "direct_neat_sparse" else ed.yedits3_efe
             res3 = _run_compat_seq3_edit(
                 model,
                 params,
                 x_tr,
                 x_va,
                 edit3_slots,
-                masks3,
+                ed.masks3,
                 y_ed3,
                 model_kind=m_kind,
                 optimizer_kind=opt_kind,
@@ -2815,15 +2925,15 @@ def run_shared_bridge_forgetting_suite(
 
         # 3. Incompatible entangled 4-concept orthogonal XOR control edit
         for m_kind, model, params, lr in _build_models(opt_kind):
-            t_mix = target_mix4_dir if m_kind == "direct_neat_sparse" else target_mix4_efe
+            t_mix = ed.target_mix4_dir if m_kind == "direct_neat_sparse" else ed.target_mix4_efe
             res_inc = _run_incompat_entangled_edit(
                 model,
                 params,
                 x_tr,
                 x_va,
                 edit4_slots,
-                q_mix,
-                mask_ent,
+                ed.q_mix,
+                ed.mask_ent,
                 t_mix,
                 model_kind=m_kind,
                 optimizer_kind=opt_kind,
@@ -2839,17 +2949,23 @@ def run_shared_bridge_forgetting_suite(
         "seq3_slots": [int(s) for s in edit3_slots],
         "seq3_concepts": [dataset.concepts[s].concept_label for s in edit3_slots],
         "incompat4_slots": edit4_slots,
-        "learned_r2_min": learned_r2_min,
+        "learned_r2_min": ed.learned_r2_min,
         "learned_slots_both_arms": learned,
-        "edit_slots_chosen_among_learned": edit_learned_r2_min is not None,
+        "edit_slots_chosen_among_learned": edit_learned_r2_min is not None,  # single and three-step edits
         "unlearned_edit_slots": [int(s) for s in edit3_slots if s not in learned],
+        "xor_slots_chosen_among_learned": bool(xor_on_learned_channels),
+        "unlearned_incompat4_slots": [int(s) for s in edit4_slots if s not in learned],
         "lora_rank": int(lora_rank),
         "lora_alpha": float(lora_alpha),
         "lora_init_max_diff": float(lora_init_diff),
-        "compat_mask_frac": float(masks3[0].mean().item()),
-        "incompat_mask_frac": float(mask_ent.mean().item()),
+        "compat_mask_frac": float(ed.masks3[0].mean().item()),
+        "incompat_mask_frac": float(ed.mask_ent.mean().item()),
         "results": results,
     }
+
+
+#: Edits and optimizers of :func:`run_shared_bridge_adaptation_sweep` unless a caller asks for others.
+SWEEP_EDITS: dict[str, tuple[str, ...]] = {"compat_single": ("adam", "sgd")}
 
 
 def run_shared_bridge_adaptation_sweep(
@@ -2868,96 +2984,158 @@ def run_shared_bridge_adaptation_sweep(
     seed: int = 42,
     grad_clip_norm: float = 5.0,
     edit_learned_r2_min: float | None = LEARNED_R2_MIN,
+    xor_on_learned_channels: bool = False,
+    edits: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
-    r"""Learning-rate by step-count sweep of the single-concept shared-weight edit for all five models.
+    r"""Learning-rate by step-count sweep of the shared-weight edits for all five models.
 
-    The edit, its mask and target, and the five models are those of
-    :func:`run_shared_bridge_forgetting_suite` (``compat_single`` protocol; the LoRA twin trains only
-    its adapters). Every model gets the same learning-rate grid per optimizer, including LoRA, so
-    arms can be compared at matched target adaptation. One run per learning rate is recorded at
-    every step count in ``step_grid``; with a constant learning rate this equals separate runs.
-    Recorded per point: $a = 1 - \mathrm{MSE}_{c_1}(t)/\mathrm{MSE}_{c_1}(0)$ on the edit mask, and
-    the mean squared change of the other $C - 1$ output channels on train (``interference``) and on
-    held-out validation (``interference_val``).
+    The edits, their masks and targets, and the five models are those of
+    :func:`run_shared_bridge_forgetting_suite` (the LoRA twin trains only its adapters). ``edits`` maps an
+    edit kind to its optimizers; the default is the single edit under both. Every model gets the same
+    learning-rate grid per optimizer, including LoRA, so arms can be compared at matched target
+    adaptation. For ``compat_single`` one run per learning rate is recorded at every step count in
+    ``step_grid``; with a constant learning rate this equals separate runs. ``compat_seq3`` and
+    ``incompat_entangled`` are run once per learning rate and step count, since a later edit starts where the
+    earlier one stopped.
+
+    Recorded per point: the share of the edit learned, $a = 1 - \mathrm{MSE}(t)/\mathrm{MSE}(0)$ on the edit
+    mask (for three edits the mean of their shares), and the mean squared change of the output channels
+    that the edit does not name, on train (``interference``) and on held-out validation
+    (``interference_val``). ``interference_learned`` and ``interference_learned_val`` take only those of these
+    channels that both evolved routers have learned, because an output that was never learned is nearly
+    constant and hardly moves; ``None`` if there is none. ``compat_seq3`` also has
+    ``interference_prev_edited``, the change of the channels edited earlier.
     """
     dev = lay_efe.device
     x_tr = dataset.x_train.to(dev).float()
     x_va = dataset.x_val.to(dev).float()
-    with torch.no_grad():
-        base_efe_tr = lay_efe(x_tr).detach().cpu()
-        base_dir_tr = DifferentiableDAG(direct_genome, output_mode="sigmoid", device=dev)(x_tr).detach().cpu()
-    # Same first edit slot as run_shared_bridge_forgetting_suite.
-    learned = (
-        None
-        if edit_learned_r2_min is None
-        else learned_channel_slots([base_efe_tr, base_dir_tr], dataset.y_train.cpu(), float(edit_learned_r2_min))
+    kinds = {k: tuple(v) for k, v in (SWEEP_EDITS if edits is None else edits).items()}
+    unknown = set(kinds) - {"compat_single", "compat_seq3", "incompat_entangled"}
+    if unknown:
+        raise ValueError(f"unknown edits {sorted(unknown)}")
+    ed = prepare_shared_bridge_edits(
+        direct_genome,
+        lay_efe,
+        dataset,
+        seed=seed,
+        edit_learned_r2_min=edit_learned_r2_min,
+        xor_on_learned_channels=xor_on_learned_channels,
     )
-    c1 = int(select_edit_slots(dataset, learned, 1)[0])
-    mask, y_efe = _build_concept_edit_mask_and_target(
-        dataset.x_train, dataset.y_train, base_efe_tr, dataset.is_evolved_train, c1
-    )
-    y_dir = (0.78 * base_dir_tr[:, c1] + 0.19).clamp(0.02, 0.98)
-    m_dev = mask.to(dev).float()
+    c1 = int(ed.edit3_slots[0])
+    m_dev = ed.masks3[0].to(dev).float()
     m_den = max(1.0, float(m_dev.sum().item()))
     rec_steps = sorted({int(s) for s in step_grid if int(s) >= 1})
-    other = torch.tensor([j for j in range(dataset.num_concepts) if j != c1], dtype=torch.long, device=dev)
+    other = [j for j in range(dataset.num_concepts) if j != c1]
+    other_learned = [j for j in ed.learned if j != c1]
+
+    def _models() -> list[tuple[str, nn.Module, list[nn.Parameter]]]:
+        efe_sp = DifferentiableDAG(efe_genome, output_mode="sigmoid", device=dev)
+        ufr_x = lay_efe.clone_model()
+        sgd_tw = dense_sgd_twin.clone_model()
+        lora_tw, lora_params = dense_lora_twin.wrap_with_lora(rank=lora_rank, alpha=lora_alpha, seed=seed + 77)
+        dir_sp = DifferentiableDAG(direct_genome, output_mode="sigmoid", device=dev)
+        return [
+            ("efe_sparse_dag", efe_sp, list(efe_sp.parameters())),
+            ("dense_ufr_plus_x", ufr_x, list(ufr_x.parameters())),
+            ("dense_sgd_twin", sgd_tw, list(sgd_tw.parameters())),
+            ("dense_lora_twin", lora_tw, lora_params),
+            ("direct_neat_sparse", dir_sp, list(dir_sp.parameters())),
+        ]
 
     points: list[dict[str, Any]] = []
-    for opt_kind, lrs in (("adam", lrs_adam), ("sgd", lrs_sgd)):
-        for lr in lrs:
-            efe_sp = DifferentiableDAG(efe_genome, output_mode="sigmoid", device=dev)
-            ufr_x = lay_efe.clone_model()
-            sgd_tw = dense_sgd_twin.clone_model()
-            lora_tw, lora_params = dense_lora_twin.wrap_with_lora(rank=lora_rank, alpha=lora_alpha, seed=seed + 77)
-            dir_sp = DifferentiableDAG(direct_genome, output_mode="sigmoid", device=dev)
-            models: list[tuple[str, nn.Module, list[nn.Parameter]]] = [
-                ("efe_sparse_dag", efe_sp, list(efe_sp.parameters())),
-                ("dense_ufr_plus_x", ufr_x, list(ufr_x.parameters())),
-                ("dense_sgd_twin", sgd_tw, list(sgd_tw.parameters())),
-                ("dense_lora_twin", lora_tw, lora_params),
-                ("direct_neat_sparse", dir_sp, list(dir_sp.parameters())),
-            ]
-            for m_kind, model, params in models:
-                y_tgt = (y_dir if m_kind == "direct_neat_sparse" else y_efe).to(dev).float()
-                with torch.no_grad():
-                    p_tr0 = model(x_tr).detach().clone()  # (N_tr, C)
-                    p_va0 = model(x_va).detach().clone()  # (N_va, C)
-                    mse0 = float((((p_tr0[:, c1] - y_tgt) ** 2) * m_dev).sum().item() / m_den)
-                opt: torch.optim.Optimizer = (
-                    torch.optim.Adam(params, lr=float(lr)) if opt_kind == "adam" else torch.optim.SGD(params, lr=float(lr))
-                )
-                for step in range(1, (rec_steps[-1] if rec_steps else 0) + 1):
-                    opt.zero_grad(set_to_none=True)
-                    loss = (((model(x_tr)[:, c1] - y_tgt) ** 2) * m_dev).sum() / m_den
-                    loss.backward()
-                    if grad_clip_norm > 0.0:
-                        torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip_norm)
-                    opt.step()
-                    if step in rec_steps:
-                        with torch.no_grad():
-                            p_tr = model(x_tr)
-                            p_va = model(x_va)
-                            mse_t = float((((p_tr[:, c1] - y_tgt) ** 2) * m_dev).sum().item() / m_den)
-                            points.append(
-                                {
-                                    "edit": "compat_single",
-                                    "optimizer": opt_kind,
-                                    "model_kind": m_kind,
-                                    "lr": float(lr),
-                                    "steps": int(step),
-                                    "target_mse_initial": mse0,
-                                    "target_mse": mse_t,
-                                    "adaptation": float(1.0 - mse_t / max(mse0, 1e-12)),
-                                    "interference": float(
-                                        (p_tr.index_select(1, other) - p_tr0.index_select(1, other)).pow(2).mean().item()
-                                    ),
-                                    "interference_val": float(
-                                        (p_va.index_select(1, other) - p_va0.index_select(1, other)).pow(2).mean().item()
-                                    ),
-                                }
-                            )
+    grids = [(opt_kind, float(lr)) for opt_kind, lrs in (("adam", lrs_adam), ("sgd", lrs_sgd)) for lr in lrs]
+    for opt_kind, lr in grids:
+        if opt_kind not in kinds.get("compat_single", ()):
+            continue
+        for m_kind, model, params in _models():
+            y_tgt = (ed.yedits3_dir if m_kind == "direct_neat_sparse" else ed.yedits3_efe)[0].to(dev).float()
+            with torch.no_grad():
+                p_tr0 = model(x_tr).detach().clone()  # (N_tr, C)
+                p_va0 = model(x_va).detach().clone()  # (N_va, C)
+                mse0 = float((((p_tr0[:, c1] - y_tgt) ** 2) * m_dev).sum().item() / m_den)
+            opt: torch.optim.Optimizer = (
+                torch.optim.Adam(params, lr=lr) if opt_kind == "adam" else torch.optim.SGD(params, lr=lr)
+            )
+            for step in range(1, (rec_steps[-1] if rec_steps else 0) + 1):
+                opt.zero_grad(set_to_none=True)
+                loss = (((model(x_tr)[:, c1] - y_tgt) ** 2) * m_dev).sum() / m_den
+                loss.backward()
+                if grad_clip_norm > 0.0:
+                    torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip_norm)
+                opt.step()
+                if step in rec_steps:
+                    with torch.no_grad():
+                        p_tr = model(x_tr)
+                        p_va = model(x_va)
+                        mse_t = float((((p_tr[:, c1] - y_tgt) ** 2) * m_dev).sum().item() / m_den)
+                        points.append(
+                            {
+                                "edit": "compat_single",
+                                "optimizer": opt_kind,
+                                "model_kind": m_kind,
+                                "lr": lr,
+                                "steps": int(step),
+                                "target_mse_initial": mse0,
+                                "target_mse": mse_t,
+                                "adaptation": float(1.0 - mse_t / max(mse0, 1e-12)),
+                                "interference": _channel_drift(p_tr, p_tr0, other),
+                                "interference_val": _channel_drift(p_va, p_va0, other),
+                                "interference_learned": _channel_drift(p_tr, p_tr0, other_learned),
+                                "interference_learned_val": _channel_drift(p_va, p_va0, other_learned),
+                            }
+                        )
+
+    for kind in ("compat_seq3", "incompat_entangled"):
+        for opt_kind, lr in grids:
+            if opt_kind not in kinds.get(kind, ()):
+                continue
+            for steps in rec_steps:
+                for m_kind, model, params in _models():
+                    is_dir = m_kind == "direct_neat_sparse"
+                    common = {"model_kind": m_kind, "optimizer_kind": opt_kind, "lr": lr, "grad_clip_norm": grad_clip_norm, "learned_slots": ed.learned}
+                    if kind == "compat_seq3":
+                        res = _run_compat_seq3_edit(
+                            model, params, x_tr, x_va, ed.edit3_slots, ed.masks3, ed.yedits3_dir if is_dir else ed.yedits3_efe,
+                            steps_per_edit=steps, **common,
+                        )
+                        drift = {
+                            "interference": res.cumulative_untouched5_mse,
+                            "interference_val": res.cumulative_untouched5_val_mse,
+                            "interference_learned": res.cumulative_untouched_learned_mse,
+                            "interference_learned_val": res.cumulative_untouched_learned_val_mse,
+                            "interference_prev_edited": res.prev_edited_forgetting_mse,
+                        }
+                    else:
+                        res = _run_incompat_entangled_edit(
+                            model, params, x_tr, x_va, ed.edit4_slots, ed.q_mix, ed.mask_ent,
+                            ed.target_mix4_dir if is_dir else ed.target_mix4_efe, steps=steps, **common,
+                        )
+                        drift = {
+                            "interference": res.other_channels_forgetting_mse,
+                            "interference_val": res.other_channels_val_forgetting_mse,
+                            "interference_learned": res.other_learned_forgetting_mse,
+                            "interference_learned_val": res.other_learned_val_forgetting_mse,
+                        }
+                    points.append(
+                        {
+                            "edit": kind,
+                            "optimizer": opt_kind,
+                            "model_kind": m_kind,
+                            "lr": lr,
+                            "steps": int(steps),
+                            "target_mse_initial": res.target_mse_init,
+                            "target_mse": res.target_mse_final,
+                            "adaptation": float(1.0 - res.target_adapt_ratio),
+                            **drift,
+                        }
+                    )
     return {
         "single_edit_slot": c1,
+        "seq3_slots": [int(s) for s in ed.edit3_slots],
+        "incompat4_slots": [int(s) for s in ed.edit4_slots],
+        "learned_r2_min": ed.learned_r2_min,
+        "learned_slots_both_arms": list(ed.learned),
+        "edits": {k: list(v) for k, v in kinds.items()},
         "lrs_adam": [float(x) for x in lrs_adam],
         "lrs_sgd": [float(x) for x in lrs_sgd],
         "step_grid": rec_steps,
@@ -2968,6 +3146,7 @@ def run_shared_bridge_adaptation_sweep(
 __all__ = [
     "LEARNED_R2_MIN",
     "RouterModularityReport",
+    "SharedBridgeEdits",
     "SharedDenseMLPTwin",
     "SharedEditResult",
     "Track3ConceptSpec",
@@ -2985,6 +3164,8 @@ __all__ = [
     "learned_channel_slots",
     "make_synthetic_bridge_dataset",
     "mutate_shared_router_genome",
+    "outputs_without_input_path",
+    "prepare_shared_bridge_edits",
     "run_shared_bridge_adaptation_sweep",
     "run_shared_bridge_forgetting_suite",
     "run_shared_router_evolution",

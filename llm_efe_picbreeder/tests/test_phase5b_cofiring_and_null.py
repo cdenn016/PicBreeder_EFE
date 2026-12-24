@@ -159,6 +159,7 @@ def test_configuration_reserves_the_null_passages() -> None:
     new, base = load("phase5b_tier2_and_horizon_reserved_null.yaml"), load("phase5b_tier2_and_horizon.yaml")
     # The whitener needs 133 passages in the half of the null set it is fitted on.
     assert new["audit"].pop("cross_family_null_n") // 2 >= 133
+    assert new["audit"].pop("cross_family_zscore_null") == "heldout"
     assert new["experiment"].pop("output_dir") != base["experiment"].pop("output_dir")
     new["experiment"].pop("name"), base["experiment"].pop("name")
     for part in ("exp_a_horizon", "exp_b_tier2"):

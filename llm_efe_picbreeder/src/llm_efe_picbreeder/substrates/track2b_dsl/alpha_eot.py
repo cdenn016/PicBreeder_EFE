@@ -672,6 +672,8 @@ class Track2BAlphaEoTEvaluator:
                 nll=None,
                 config=self.exec_cfg,
             )
+            # The same penalty without its length term: how the program runs, whatever its text costs.
+            r_run_u = compute_r_exec(worst_execs, dark_matter=dm0 if compute_dark_matter else None, config=self.exec_cfg)
 
             for u_i, k in enumerate(missing_keys):
                 vw = views_list[u_i]
@@ -694,6 +696,7 @@ class Track2BAlphaEoTEvaluator:
                     "input_tokens": int(full_lens[u_i].max().item()),
                     "input_truncated": bool(truncated[u_i].item()),
                     "r_exec": float(r_exec_u[u_i].item()),
+                    "r_exec_without_length": float(r_run_u[u_i].item()),
                 }
                 if use_cache:
                     self._put_cache(k, ent)
@@ -712,6 +715,7 @@ class Track2BAlphaEoTEvaluator:
         dm_t = torch.tensor([it["dark_matter"] for it in items], dtype=torch.float32)
         clens_t = torch.tensor([it["content_length"] for it in items], dtype=torch.long)
         r_exec_t = torch.tensor([it["r_exec"] for it in items], dtype=torch.float32)
+        r_run_t = torch.tensor([it["r_exec_without_length"] for it in items], dtype=torch.float32)
         best_c = s_pos.mean(dim=1).argmax(dim=-1)
 
         return {
@@ -730,6 +734,7 @@ class Track2BAlphaEoTEvaluator:
             "best_concept_idx": best_c,
             "concept_labels": self.concept_labels,
             "r_nat_pre_nll": r_exec_t,
+            "r_exec_without_length": r_run_t,
             "num_views": int(num_views),
             "content_lengths": clens_t,
             "input_tokens": [it["input_tokens"] for it in items],  # longest view, before the cut
@@ -792,8 +797,16 @@ class Track2BAlphaEoTEvaluator:
         *,
         render_mode: RenderMode = "ast_and_trace",
         macro_library: ASTMacroLibrary | None = None,
+        concept_idx: Sequence[int] | None = None,
     ) -> dict[str, Any]:
-        """Run full out-of-sample ``V_audit=5`` AST alpha-renaming + seed-jitter verification."""
+        """Run full out-of-sample ``V_audit=5`` AST alpha-renaming + seed-jitter verification.
+
+        ``v5_margins`` and ``v5_u_detail`` belong to whichever concept is highest in this audit
+        (``best_concept_idx``). ``concept_idx`` names one concept per program, for example that of its
+        niche; the score of that concept is then returned as ``v5_u_detail_of_concept``.
+        """
+        if concept_idx is not None and len(concept_idx) != len(asts):
+            raise ValueError(f"{len(concept_idx)} concepts for {len(asts)} programs")
         if not asts:
             return {
                 "num_asts": 0,
@@ -806,6 +819,7 @@ class Track2BAlphaEoTEvaluator:
                 "r_exec": [],
                 "input_tokens": [],
                 "input_truncated": [],
+                "v5_u_detail_of_concept": [],
             }
         ev = self.evaluate_asts(
             asts,
@@ -825,6 +839,10 @@ class Track2BAlphaEoTEvaluator:
         det_best_v = ev["u_detail_views"][row_arange, :, best_c]
         v5_u_det = compute_u_eot_sd(det_best_v, kappa_amb=None, r_nat=r_exec)["u_eot"].float()
         degen_flags = ev["is_degenerate"]
+        of_concept: list[float] | None = None
+        if concept_idx is not None:
+            det_c = ev["u_detail_views"][row_arange, :, torch.tensor([int(c) for c in concept_idx], dtype=torch.long)]
+            of_concept = [float(x) for x in compute_u_eot_sd(det_c, kappa_amb=None, r_nat=r_exec)["u_eot"].tolist()]
 
         return {
             "num_asts": len(asts),
@@ -846,6 +864,7 @@ class Track2BAlphaEoTEvaluator:
             "dark_matter": [float(x) for x in ev["dark_matter"].tolist()],
             "input_tokens": list(ev["input_tokens"]),
             "input_truncated": list(ev["input_truncated"]),
+            "v5_u_detail_of_concept": of_concept,
         }
 
 

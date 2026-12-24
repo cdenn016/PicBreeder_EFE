@@ -4,12 +4,16 @@
 #   - the length term of the execution-validity penalty counts tokens before the cut at max_length, so
 #     its registered limit exec_validity.len_max = 160 takes effect;
 #   - crossover keeps every input that is enabled in the fitter parent, and a child of two complete
-#     programs is complete;
+#     programs is complete; mutation can still leave an operation with one of its two inputs (19 of the 96
+#     evolved niche leaders contain such an operation);
 #   - a burst without gain keeps its source, the genomes that a burst adds to the next generation are
 #     known to the lineage tracker, so that their descendants count in the cascades, and the novelty
 #     pool is rescored with the noise of the accepted scores;
 #   - all steps of a constant sweep share register names and operand order.
-# Configurations without these keys keep the registered protocol.
+# Configurations without these keys keep the registered protocol. Two more keys for new runs are not set here,
+# so the stored behavior is kept: substrate.guard_operands (mutation and crossover leave no subtraction or modulus
+# with one input; an addition can still lose one and then passes on the other, a multiplication squares it) and
+# evolution.configured_burst_operators (bursts and the hybrids after them use the mutation settings of this file).
 
 experiment:
   name: phase6_track2b_dsl_full_input

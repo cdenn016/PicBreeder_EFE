@@ -461,10 +461,13 @@ def plot_generators(folder: Path, out: Path) -> Path:
     ax.set_ylim(0, 80)
     ax = axes[0, 2]
     for i, (key, _) in enumerate(GENERATORS):
-        values = metric(folder, key, "top8_u_detail_v5_raw") if key != "madlibs_tight_nll" else []
+        niches = metric(folder, key, "num_archive_niches_raw")
+        values = [v for v, n in zip(metric(folder, key, "top8_u_detail_v5_raw"), niches) if n > 0]  # seeds with an archive
         if values:
             _column(ax, i, values, BLUE, half=0.32)
-    ax.text(1, 0.03, "archive\nempty", ha="center", va="bottom", fontsize=6.6, color=MUTED)
+        if len(values) < len(niches):
+            note = f"{len(values)} of {len(niches)}\nseeds" if values else "archive\nempty"
+            ax.text(i, 0.03, note, ha="center", va="bottom", fontsize=6.6, color=MUTED)
     ax.set_ylim(0, 1.02)
     ax.set_title("C. Top-8 margin")
     ax.set_ylabel("margin, before the filter")
@@ -640,12 +643,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     figures: dict[str, tuple[str, Callable[[Path], Path]]] = {
         "track1-signature": ("track1_signature_10seed.png", lambda out: plot_signature(load_track1(PAPER2 / "phase1_track1_10seed" / "summary.json"), out)),
         "track1-forgetting": ("track1_forgetting_10seed.png", lambda out: plot_forgetting(load_track1(PAPER2 / "phase1_track1_10seed" / "summary.json"), out)),
-        "observers": ("track2a_observers.png", lambda out: plot_observers(PAPER2 / "phase2_observer_l8" / "runs", out)),
-        "scores": ("track2a_scores.png", lambda out: plot_scores(PAPER2 / "phase3_sae_eot" / "runs", out)),
-        "generators": ("track2a_generators.png", lambda out: plot_generators(PAPER2 / "phase3b_deepity_cure_l8" / "runs", out)),
+        "observers": ("track2a_observers.png", lambda out: plot_observers(PAPER2 / "phase2_observer_corrected" / "runs", out)),
+        "scores": ("track2a_scores.png", lambda out: plot_scores(PAPER2 / "phase3_sae_eot_corrected" / "runs", out)),
+        "generators": ("track2a_generators.png", lambda out: plot_generators(PAPER2 / "phase3b_templates_corrected" / "runs", out)),
         "scaleup": ("track2a_scaleup.png", lambda out: plot_scaleup(PAPER2 / "phase3b_deepity_cure_l8" / "runs", PAPER2 / "phase5b_tier2_and_horizon_l8" / "runs", out)),
-        "track2b": ("track2b_programs.png", lambda out: plot_programs(PAPER2 / "phase6_track2b_dsl_l8" / "runs", out)),
-        "track3": ("track3_rerun.png", lambda out: plot_track3(load_track3(PAPER2 / "phase7_shared_bridge_u1u2_rerun" / "runs"), out)),
+        "track2b": ("track2b_programs.png", lambda out: plot_programs(PAPER2 / "phase6_track2b_dsl_full_input" / "runs", out)),
+        "track3": ("track3_rerun.png", lambda out: plot_track3(load_track3(PAPER2 / "phase7_shared_bridge_learned_edits" / "runs"), out)),
     }
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", nargs="+", choices=sorted(figures), default=None, help="draw these figures only")

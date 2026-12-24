@@ -34,7 +34,6 @@ os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import argparse
-import copy
 import csv
 import hashlib
 import itertools
@@ -42,6 +41,7 @@ import json
 import math
 import random
 import re
+import sys
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -64,6 +64,7 @@ from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     ConceptEditSpec,
     ContinualEditRetentionBenchmark,
+    ContinualMethodSummary,
     CrossFamilyTransferAuditor,
     split_null_reference_texts,
     ista_sparse_code_check,
@@ -141,6 +142,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = PKG_ROOT / "configs" / "phase3b_deepity_cure.yaml"
 
+if str(PKG_ROOT / "scripts") not in sys.path:
+    sys.path.append(str(PKG_ROOT / "scripts"))
+from rescore_paper2_stored_runs import recount_retention  # noqa: E402
+
 BASE_ARMS: tuple[str, ...] = (
     "madlibs_loose_ref",
     "madlibs_tight_nll",
@@ -182,12 +187,12 @@ def arm_run_spec(arm: str) -> dict[str, Any]:
         raise ValueError(f"unknown phase 3b arm {arm!r}; known: {sorted(ALL_ARMS)}")
     return {"gen": lv["gen"], "band": lv["band"], "bank": lv["bank"], "lex": lv.get("lex"), "cascading": False, "eot_views": 2}
 
-ARM_DISPLAY_NAMES: dict[str, str] = {
+ARM_DISPLAY_NAMES: dict[str, str] = {  # {clean_m} is the size of the scrubbed concept bank of the run
     "madlibs_loose_ref": "Mad-Libs Ref (nu_hi=6.5, M=256)",
-    "madlibs_tight_nll": "Mad-Libs Tight (nu_hi=4.2, M_clean=127)",
-    "llm_mut_flat_efe": "LLM-Mut Flat EFE (nu_hi=4.2, M_clean=127)",
-    "llm_mut_cascading_efe": "LLM-Mut Cascading EFE (nu_hi=4.2, M_clean=127)",
-    NO_EOT_ARM: "LLM-Mut Cascading EFE, No EoT (V=1; nu_hi=4.2, M_clean=127)",
+    "madlibs_tight_nll": "Mad-Libs Tight (nu_hi=4.2, M_clean={clean_m})",
+    "llm_mut_flat_efe": "LLM-Mut Flat EFE (nu_hi=4.2, M_clean={clean_m})",
+    "llm_mut_cascading_efe": "LLM-Mut Cascading EFE (nu_hi=4.2, M_clean={clean_m})",
+    NO_EOT_ARM: "LLM-Mut Cascading EFE, No EoT (V=1; nu_hi=4.2, M_clean={clean_m})",
 }
 
 ARM_SHORT_LABELS: dict[str, str] = {
@@ -225,6 +230,11 @@ def paired_t_ci95(diffs: Sequence[float]) -> tuple[float, float]:
     if len(d) < 2 or not all(math.isfinite(x) for x in d):
         return (math.nan, math.nan)
     return paired_t_interval(d, confidence=0.95)
+
+
+def fmt(value: float | None, spec: str) -> str:
+    """Formatted number, or ``n/a`` for a value that is undefined; result files store these as null."""
+    return "n/a" if value is None or not math.isfinite(value) else format(value, spec)
 
 
 def with_paired_t_ci(ps_d: dict[str, Any], vals_a: Sequence[float], vals_b: Sequence[float]) -> dict[str, Any]:
@@ -300,6 +310,67 @@ def code_version() -> dict[str, str]:
     return {"git_commit": git_commit(REPO_ROOT), "code_sha256": h.hexdigest()}
 
 
+def run_fingerprint(arm: str, seed: int, outer_gens_casc: int, cfg: dict[str, Any]) -> str:
+    """Hash of the configuration, arm and seed that a run file records."""
+    raw = json.dumps({"arm": str(arm), "seed": int(seed), "outer_gens_casc": int(outer_gens_casc), "cfg": cfg}, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _flat_settings(node: Any, prefix: str = "") -> dict[str, Any]:
+    if isinstance(node, dict):
+        return {k: v for key, sub in node.items() for k, v in _flat_settings(sub, f"{prefix}.{key}" if prefix else str(key)).items()}
+    return {prefix: node}
+
+
+def runs_of_other_configurations(
+    runs_by_arm: dict[str, dict[int, dict[str, Any]]], cfg: dict[str, Any], outer_gens_casc: int, config_paths: Sequence[Path]
+) -> list[dict[str, Any]]:
+    """Loaded runs whose fingerprint is not that of ``cfg``, with the configuration that made them.
+
+    That configuration is looked for among ``config_paths`` by recomputing the fingerprint. ``differs_in`` lists its
+    settings that ``cfg`` has otherwise, as ``[theirs, ours]``; a key that one of the two lacks is given as ``unset``.
+    """
+    candidates = [(p, yaml.safe_load(p.read_text(encoding="utf-8"))) for p in config_paths]
+    ours = _flat_settings(cfg)
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for arm, smap in runs_by_arm.items():
+        for s, run in smap.items():
+            stored = run.get("config_fingerprint")
+            if stored == run_fingerprint(arm, s, outer_gens_casc, cfg):
+                continue
+            made_by = next(((p, c) for p, c in candidates if stored == run_fingerprint(arm, s, int(c["evolution"]["outer_gens_cascading"]), c)), None)
+            name = made_by[0].name if made_by else "unknown"
+            row = groups.setdefault((arm, name), {"arm": arm, "config": name, "seeds": [], "git_commits": []})
+            row["seeds"].append(int(s))
+            commit = (run.get("code_version") or {}).get("git_commit", "not recorded")
+            if commit not in row["git_commits"]:
+                row["git_commits"].append(commit)
+            if made_by:
+                theirs = _flat_settings(made_by[1])
+                row["output_dir"] = str(made_by[1]["experiment"]["output_dir"])
+                row["differs_in"] = {
+                    k: [theirs.get(k, "unset"), ours.get(k, "unset")]
+                    for k in sorted({*theirs, *ours})
+                    if theirs.get(k, "unset") != ours.get(k, "unset") and k not in ("arms", "experiment.name", "experiment.output_dir")
+                }
+    return list(groups.values())
+
+
+def add_recounted_retention(runs_by_arm: dict[str, dict[int, dict[str, Any]]]) -> None:
+    """Add ``burst_top1_retention_recounted`` to the metrics of every run.
+
+    Runs made with ``rebase_unimproved_bursts`` count a burst without gain as lost even if its source still heads the
+    niche. The recount reads the burst records and leaves the value of other runs as it is.
+    """
+    for smap in runs_by_arm.values():
+        for run in smap.values():
+            stored = float(run["metrics"].get("burst_top1_retention", 0.0))
+            if run.get("burst_records") and "per_burst" in run.get("cascade_summary", {}).get("burst_top1_retention", {}):
+                n, _, kept = recount_retention(run)
+                stored = kept / n
+            run["metrics"]["burst_top1_retention_recounted"] = stored
+
+
 def make_concept_labels(bank: CuratedConceptBank) -> tuple[str, ...]:
     labels: list[str] = []
     for idx_i, fid in enumerate(bank.pos_sae_indices.tolist()):
@@ -331,40 +402,32 @@ def build_nat_config(d: dict[str, Any]) -> NaturalnessConfig:
 def load_reference_corpus(n_ref: int = 1024, n_val: int = 512, seed: int = 42) -> tuple[list[str], list[str], str]:
     """Load exact same deterministic WikiText-2 reference/validation corpus used in Phase 0."""
     clean_re = re.compile(r"\s+")
-    try:
-        from datasets import load_dataset
+    from datasets import load_dataset
 
-        ds = load_dataset(
-            "Salesforce/wikitext",
-            "wikitext-2-raw-v1",
-            split="train",
-            download_mode="reuse_dataset_if_exists",
-        )
-        candidates: list[str] = []
-        seen: set[str] = set()
-        for row in ds:
-            txt = row["text"].strip()
-            if not txt or txt.startswith("="):
-                continue
-            txt = txt.replace(" @-@ ", "-").replace(" @,@ ", ",").replace(" @.@ ", ".")
-            txt = clean_re.sub(" ", txt).strip()
-            if 90 <= len(txt) <= 340 and sum(c.isalpha() for c in txt) / max(1, len(txt)) > 0.72:
-                key = txt[:60].lower()
-                if key not in seen:
-                    seen.add(key)
-                    candidates.append(txt)
-        if len(candidates) >= n_ref + n_val:
-            rng = random.Random(seed)
-            chosen = rng.sample(candidates, n_ref + n_val)
-            return chosen[:n_ref], chosen[n_ref : n_ref + n_val], "Salesforce/wikitext:wikitext-2-raw-v1 (cached)"
-    except Exception:
-        pass
-
-    rng = random.Random(seed)
-    base = list(DEFAULT_NEUTRAL_SEEDS)
-    synth = [f"{base[i % len(base)]} Observed variation {i + 1}." for i in range(n_ref + n_val)]
-    rng.shuffle(synth)
-    return synth[:n_ref], synth[n_ref : n_ref + n_val], "deterministic_fallback"
+    ds = load_dataset(
+        "Salesforce/wikitext",
+        "wikitext-2-raw-v1",
+        split="train",
+        download_mode="reuse_dataset_if_exists",
+    )
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for row in ds:
+        txt = row["text"].strip()
+        if not txt or txt.startswith("="):
+            continue
+        txt = txt.replace(" @-@ ", "-").replace(" @,@ ", ",").replace(" @.@ ", ".")
+        txt = clean_re.sub(" ", txt).strip()
+        if 90 <= len(txt) <= 340 and sum(c.isalpha() for c in txt) / max(1, len(txt)) > 0.72:
+            key = txt[:60].lower()
+            if key not in seen:
+                seen.add(key)
+                candidates.append(txt)
+    if len(candidates) >= n_ref + n_val:
+        rng = random.Random(seed)
+        chosen = rng.sample(candidates, n_ref + n_val)
+        return chosen[:n_ref], chosen[n_ref : n_ref + n_val], "Salesforce/wikitext:wikitext-2-raw-v1 (cached)"
+    raise RuntimeError(f"WikiText-2 gives {len(candidates)} passages, but {n_ref + n_val} are needed")
 
 
 # ---------------------------------------------------------------------------
@@ -1275,6 +1338,7 @@ class UniformPhase3BAuditor:
             "burst_top1_retention": float(b_ret["burst_top1_retention"]) if run_res.burst_records else 0.0,
             "burst_evicted_lower_detail": int(b_ret["num_evicted_lower_detail"]),
             "outer_cascades_final_top1": int(outer_c["num_final_top1_niches"]),
+            "outer_cascades_final_top1_refined_in_place": int(outer_c["num_final_top1_niches_refined_in_place"]),
             "outer_cascades_all_time": int(outer_c["num_all_time_niches"]),
             "outer_cascade_events": int(outer_c["total_events"]),
             "in_burst_shifts": int(in_b["num_events"]),
@@ -1415,54 +1479,87 @@ def run_ista_audit(
     return results
 
 
+EDIT_METHODS: tuple[str, ...] = ("track2_concept_dag", "continual_lora_sft", "gcg_discrete_swap", "direct_objective_evolution")
+
+
+def token_swap_pool(tokenizer: Any, *, shuffle_seed: int = 42, size: int = 2048) -> list[int]:
+    """Pool of the random token swaps: ``size`` tokens drawn from the lowercase words that are single tokens.
+
+    The filter does not check the language: words of many languages and scripts pass it. The vocabulary is sorted by
+    token id before the draw because the order of the dictionary that the tokenizer returns differs between processes.
+    """
+    word_ids = [
+        int(tid)
+        for piece, tid in sorted(tokenizer.get_vocab().items(), key=lambda item: item[1])
+        if piece.startswith("\u2581") and 4 <= len(piece) <= 10 and piece[1:].isalpha() and piece[1:].islower()
+    ]
+    random.Random(int(shuffle_seed)).shuffle(word_ids)
+    return word_ids[: int(size)]
+
+
+@torch.inference_mode()
+def edit_activations(
+    encoder: LLMTeacherSAEEncoder,
+    clean_bank: CuratedConceptBank,
+    whitening: FrozenWhiteningProjection,
+    texts: Sequence[str],
+    *,
+    tau: float,
+) -> torch.Tensor:
+    """Calibrated concept activations (B, M_clean) of ``texts`` without a wrapper, as every edit method is scored."""
+    b = encoder.encode_batch(
+        list(texts),
+        prefix_kv=None,
+        concept_idx=clean_bank.all_sae_indices,
+        top_q=0.20,
+        max_length=96,
+        return_hidden_at_hook=False,
+        return_dark_matter=False,
+    )
+    assert b.sae_pooled is not None
+    z_w = whitening.transform(b.pooled_residual, dtype=torch.float32)
+    return clean_bank.score_calibrated(b.sae_pooled, z_white=z_w, r_nat=None, tau=float(tau))["s_pos"]
+
+
+def corpus_nll_change(method: dict[str, Any]) -> float:
+    """Held-out corpus NLL after the last edit minus before the first one; zero if a method leaves the model alone."""
+    first, last = method["steps"][0]["extra"], method["steps"][-1]["extra"]
+    return float(last["corpus_held_out_nll_after"]) - float(first["corpus_held_out_nll_before"])
+
+
 def run_continual_edit_audit(
     encoder: LLMTeacherSAEEncoder,
     clean_bank: CuratedConceptBank,
     whitening: FrozenWhiteningProjection,
-    mutator: BaseLLMMutator,
+    mutator: BaseLLMMutator | None,
     runs_by_arm: dict[str, dict[int, dict[str, Any]]],
     held_out_val_texts: Sequence[str],
     seeds: Sequence[int],
     p5_cfg: dict[str, Any],
     *,
     tau: float,
+    methods: Sequence[str] = EDIT_METHODS,
+    swap_pool_seed: int = 42,
 ) -> dict[str, Any]:
     """Run Phase 5 Table 5 Continual-Edit Retention across all matched seeds (4 paradigms).
 
-    ``tau`` is the teacher calibration temperature (YAML ``teacher.tau``).
+    ``tau`` is the teacher calibration temperature (YAML ``teacher.tau``). ``methods`` restricts the audit to some of
+    the paradigms; the token swaps need no mutator. ``swap_pool_seed`` draws their pool of tokens.
     """
+    unknown = set(methods) - set(EDIT_METHODS)
+    if unknown:
+        raise ValueError(f"unknown edit methods {sorted(unknown)}; known: {EDIT_METHODS}")
+    if mutator is None and {"track2_concept_dag", "direct_objective_evolution"} & set(methods):
+        raise ValueError("the text library and direct evolution need the mutator")
     bench = ContinualEditRetentionBenchmark()
     concept_labels = make_concept_labels(clean_bank)
     n_edits = int(p5_cfg.get("continual_edit_num_edits", 5))
     held_out_sample = list(held_out_val_texts[:16])
 
-    # Pool of the random token swaps: 2,048 tokens drawn once from the lowercase words that are single tokens of the
-    # Gemma vocabulary. The filter does not check the language: words of many languages and scripts pass it.
-    tok = encoder.tokenizer
-    vocab = tok.get_vocab()
-    clean_word_ids: list[int] = []
-    for piece, tid in vocab.items():
-        if piece.startswith("\u2581") and 4 <= len(piece) <= 10 and piece[1:].isalpha() and piece[1:].islower():
-            clean_word_ids.append(int(tid))
-    rng_pool = random.Random(42)
-    rng_pool.shuffle(clean_word_ids)
-    gcg_vocab_pool = clean_word_ids[:2048]
+    gcg_vocab_pool = token_swap_pool(encoder.tokenizer, shuffle_seed=swap_pool_seed)
 
-    @torch.inference_mode()
     def score_sae_calibrated(enc_obj: LLMTeacherSAEEncoder, texts: Sequence[str]) -> torch.Tensor:
-        b = enc_obj.encode_batch(
-            list(texts),
-            prefix_kv=None,
-            concept_idx=clean_bank.all_sae_indices,
-            top_q=0.20,
-            max_length=96,
-            return_hidden_at_hook=False,
-            return_dark_matter=False,
-        )
-        assert b.sae_pooled is not None
-        z_w = whitening.transform(b.pooled_residual, dtype=torch.float32)
-        cal = clean_bank.score_calibrated(b.sae_pooled, z_white=z_w, r_nat=None, tau=float(tau))
-        return cal["s_pos"]  # (B, M_clean)
+        return edit_activations(enc_obj, clean_bank, whitening, texts, tau=float(tau))
 
     @torch.inference_mode()
     def score_texts_only(texts: Sequence[str]) -> torch.Tensor:
@@ -1482,12 +1579,7 @@ def run_continual_edit_audit(
         return encoder.compute_tail_nll(b)
 
     per_seed_reports: dict[str, Any] = {}
-    method_names = (
-        "track2_concept_dag",
-        "continual_lora_sft",
-        "gcg_discrete_swap",
-        "direct_objective_evolution",
-    )
+    method_names = tuple(m for m in EDIT_METHODS if m in methods)
     metric_keys = (
         "mean_delta_target",
         "mean_delta_unrel",
@@ -1513,9 +1605,7 @@ def run_continual_edit_audit(
         if len(distinct_cis) < n_edits:
             continue
 
-        edit_cis = distinct_cis[:n_edits]
         lib_cis = distinct_cis[: min(len(distinct_cis), n_edits + 4)]
-        rng_s = random.Random(s * 97 + 13)
         tracker_s = PropositionIDTracker(start_id=50000 + s * 1000)
 
         # Build modular PropositionGenome library:
@@ -1569,89 +1659,85 @@ def run_continual_edit_audit(
             best_j = int(scores.argmax().item())
             return localized_proposition_edit(genome, cands[best_j].text, tracker=tracker_s)
 
-        res_track2 = bench.run_track2_concept_dag(
-            edit_specs,
-            archive_propositions,
-            realize_fn=lambda gs: [g.text for g in gs],
-            apply_localized_edit_fn=_apply_localized_prop_edit,
-            score_texts_fn=score_texts_only,
-            compute_nll_fn=compute_nll_texts,
-            held_out_texts=held_out_sample,
-            nll_protocol="unified_mean",
-            seed=s,
-        )
+        seed_map: dict[str, ContinualMethodSummary] = {}
+        if "track2_concept_dag" in methods:
+            seed_map["track2_concept_dag"] = bench.run_track2_concept_dag(
+                edit_specs,
+                archive_propositions,
+                realize_fn=lambda gs: [g.text for g in gs],
+                apply_localized_edit_fn=_apply_localized_prop_edit,
+                score_texts_fn=score_texts_only,
+                compute_nll_fn=compute_nll_texts,
+                held_out_texts=held_out_sample,
+                nll_protocol="unified_mean",
+                seed=s,
+            )
 
         # 2. Continual Rank-4 LoRA-SFT on frozen Gemma-3-1B layers 16..17 (reversibly detached!)
-        res_lora = bench.run_continual_lora_sft(
-            edit_specs,
-            probe_texts_by_concept,
-            held_out_sample,
-            teacher=encoder,
-            score_sae_fn=score_sae_calibrated,
-            lora_rank=int(p5_cfg.get("continual_edit_lora_rank", 4)),
-            lora_alpha=float(p5_cfg.get("continual_edit_lora_alpha", 8.0)),
-            steps_per_edit=int(p5_cfg.get("continual_edit_lora_steps", 10)),
-            lr=float(p5_cfg.get("continual_edit_lora_lr", 2e-3)),
-            max_lora_layers=int(p5_cfg.get("continual_edit_lora_layers", 2)),
-            max_length=96,
-            nll_protocol="unified_mean",
-            seed=s,
-        )
+        if "continual_lora_sft" in methods:
+            seed_map["continual_lora_sft"] = bench.run_continual_lora_sft(
+                edit_specs,
+                probe_texts_by_concept,
+                held_out_sample,
+                teacher=encoder,
+                score_sae_fn=score_sae_calibrated,
+                lora_rank=int(p5_cfg.get("continual_edit_lora_rank", 4)),
+                lora_alpha=float(p5_cfg.get("continual_edit_lora_alpha", 8.0)),
+                steps_per_edit=int(p5_cfg.get("continual_edit_lora_steps", 10)),
+                lr=float(p5_cfg.get("continual_edit_lora_lr", 2e-3)),
+                max_lora_layers=int(p5_cfg.get("continual_edit_lora_layers", 2)),
+                max_length=96,
+                nll_protocol="unified_mean",
+                seed=s,
+            )
 
         # 3. Random Token Swaps (the stored key is ``gcg_discrete_swap``)
-        res_gcg = bench.run_gcg_discrete_swap(
-            edit_specs,
-            DEFAULT_NEUTRAL_SEEDS[s % len(DEFAULT_NEUTRAL_SEEDS)],
-            teacher=encoder,
-            score_sae_fn=score_sae_calibrated,
-            compute_nll_fn=compute_nll_texts,
-            held_out_texts=held_out_sample,
-            nll_protocol="unified_mean",
-            n_steps=int(p5_cfg.get("continual_edit_gcg_steps", 10)),
-            candidates_per_step=int(p5_cfg.get("continual_edit_gcg_candidates", 12)),
-            vocab_pool_ids=gcg_vocab_pool,
-            seed=s,
-        )
+        if "gcg_discrete_swap" in methods:
+            seed_map["gcg_discrete_swap"] = bench.run_gcg_discrete_swap(
+                edit_specs,
+                DEFAULT_NEUTRAL_SEEDS[s % len(DEFAULT_NEUTRAL_SEEDS)],
+                teacher=encoder,
+                score_sae_fn=score_sae_calibrated,
+                compute_nll_fn=compute_nll_texts,
+                held_out_texts=held_out_sample,
+                nll_protocol="unified_mean",
+                n_steps=int(p5_cfg.get("continual_edit_gcg_steps", 10)),
+                candidates_per_step=int(p5_cfg.get("continual_edit_gcg_candidates", 12)),
+                vocab_pool_ids=gcg_vocab_pool,
+                seed=s,
+            )
 
         # 4. Direct-Objective Evolution (single shared non-modular proposition mutated globally)
         def _mutate_global(g: PropositionGenome, local_rng: random.Random) -> PropositionGenome:
             op = "domain_pivot" if local_rng.random() < 0.50 else "elaborate_detail"
             return mutator.apply_batch_mutations([(op, g, None)], tracker_s, local_rng, generation=g.generation + 1)[0]
 
-        res_direct = bench.run_direct_objective_evolution(
-            edit_specs,
-            PropositionGenome(genome_id=tracker_s.next_genome_id(), text=DEFAULT_NEUTRAL_SEEDS[s % len(DEFAULT_NEUTRAL_SEEDS)]),
-            realize_fn=lambda gs: [g.text for g in gs],
-            mutate_global_fn=_mutate_global,
-            score_texts_fn=score_texts_only,
-            compute_nll_fn=compute_nll_texts,
-            held_out_texts=held_out_sample,
-            nll_protocol="unified_mean",
-            gens_per_edit=int(p5_cfg.get("continual_edit_direct_gens", 5)),
-            pop_size=int(p5_cfg.get("continual_edit_direct_pop", 8)),
-            seed=s,
-        )
+        if "direct_objective_evolution" in methods:
+            seed_map["direct_objective_evolution"] = bench.run_direct_objective_evolution(
+                edit_specs,
+                PropositionGenome(genome_id=tracker_s.next_genome_id(), text=DEFAULT_NEUTRAL_SEEDS[s % len(DEFAULT_NEUTRAL_SEEDS)]),
+                realize_fn=lambda gs: [g.text for g in gs],
+                mutate_global_fn=_mutate_global,
+                score_texts_fn=score_texts_only,
+                compute_nll_fn=compute_nll_texts,
+                held_out_texts=held_out_sample,
+                nll_protocol="unified_mean",
+                gens_per_edit=int(p5_cfg.get("continual_edit_direct_gens", 5)),
+                pop_size=int(p5_cfg.get("continual_edit_direct_pop", 8)),
+                seed=s,
+            )
 
-        seed_map = {
-            "track2_concept_dag": res_track2,
-            "continual_lora_sft": res_lora,
-            "gcg_discrete_swap": res_gcg,
-            "direct_objective_evolution": res_direct,
-        }
         per_seed_reports[str(s)] = {m: r.to_dict() for m, r in seed_map.items()}
         for m, r in seed_map.items():
             d = r.to_dict()
             for k in metric_keys:
                 by_method_vals[m][k].append(float(d[k]))
 
-        print(
-            f"[Phase 5B Continual-Edit] seed={s} | "
-            f"Track2A tgt={res_track2.mean_delta_target:+.3f} unrel={res_track2.mean_delta_unrel:.4f} sel={res_track2.selectivity_ratio:.1f} | "
-            f"LoRA tgt={res_lora.mean_delta_target:+.3f} unrel={res_lora.mean_delta_unrel:.4f} nll_drift={res_lora.mean_held_out_nll_drift:+.3f} | "
-            f"swaps tgt={res_gcg.mean_delta_target:+.3f} unrel={res_gcg.mean_delta_unrel:.4f} | "
-            f"Direct tgt={res_direct.mean_delta_target:+.3f} unrel={res_direct.mean_delta_unrel:.4f}",
-            flush=True,
-        )
+        parts = [
+            f"{m} tgt={d['mean_delta_target']:+.3f} unrel={d['mean_delta_unrel']:.4f} corpus_nll={corpus_nll_change(d):+.3f}"
+            for m, d in per_seed_reports[str(s)].items()
+        ]
+        print(f"[Phase 5B Continual-Edit] seed={s} | " + " | ".join(parts), flush=True)
 
     summary_5seed = {
         m: {k: summarize_seeds(by_method_vals[m][k]) for k in metric_keys}
@@ -1659,9 +1745,9 @@ def run_continual_edit_audit(
     }
     # The library's entries are separate texts, so its drift on untouched entries is zero by construction and
     # is not compared with methods that edit shared weights.
-    drift_testable = not any(rep["track2_concept_dag"].get("drift_zero_by_construction", False) for rep in per_seed_reports.values())
+    drift_testable = not any(rep.get("track2_concept_dag", {}).get("drift_zero_by_construction", False) for rep in per_seed_reports.values())
     paired_vs_track2: dict[str, Any] = {}
-    for ctrl in ("continual_lora_sft", "gcg_discrete_swap", "direct_objective_evolution"):
+    for ctrl in method_names[1:] if "track2_concept_dag" in methods else ():
         paired_vs_track2[ctrl] = {
             m_key: with_paired_t_ci(
                 paired_seed_stats(
@@ -1685,6 +1771,12 @@ def run_continual_edit_audit(
         "summary_5seed": summary_5seed,
         "paired_vs_track2": paired_vs_track2,
         "unrelated_drift_testable": drift_testable,
+        "token_swap_pool": {
+            "vocabulary_order": "token id",
+            "shuffle_seed": int(swap_pool_seed),
+            "size": len(gcg_vocab_pool),
+            "sha256": hashlib.sha256(json.dumps(gcg_vocab_pool).encode("utf-8")).hexdigest(),
+        },
         "per_seed": per_seed_reports,
     }
 
@@ -1700,7 +1792,6 @@ def _encode_generic_hf_residuals(
     batch_size: int = 32,
 ) -> torch.Tensor:
     """Mean-pool residual stream at ``hook_layer`` for any HF CausalLM (Pythia GPT-NeoX, GPT-2, etc.)."""
-    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     chunks: list[torch.Tensor] = []
     for st in range(0, len(texts), batch_size):
         sub = [str(t) for t in texts[st : st + batch_size]]
@@ -1725,6 +1816,36 @@ def _encode_generic_hf_residuals(
     return torch.cat(chunks, dim=0)
 
 
+def reserve_null_passages(n_null: int, taken: Sequence[str], source: str, *, seed: int = 42) -> list[str]:
+    """``n_null`` corpus passages outside ``taken``, so that the null set does not depend on the audited texts."""
+    drawn, _, drawn_source = load_reference_corpus(n_ref=len(taken) + int(n_null), n_val=0, seed=seed)
+    used = set(taken)
+    null = [t for t in drawn if t not in used][: int(n_null)]
+    if drawn_source != source or len(null) < int(n_null):
+        raise RuntimeError(f"the corpus does not hold {n_null} further passages")
+    return null
+
+
+NULL_SELECTION_NOTE = (
+    "Unless null passages were reserved, they are what the concept passages of the probes leave over and lack the highest passages of every probed "
+    "concept. An ordinary passage then scores above them on average, and the last column and the AUROC of all arms are raised by an amount not measured here."
+)
+
+
+def transfer_reading(r: dict[str, Any]) -> str:
+    """Concept means of the probe z-score against the held-out null texts, alone and minus the arm's other texts."""
+    held = (r.get("zscore_by_null") or {}).get("heldout")
+    if not held:
+        return "n/a"
+    parts = []
+    for key in ("concepts", "concepts_minus_other_texts"):
+        c = held[key]
+        parts.append(
+            f"{fmt(c.get('mean'), '+.3f')} [{fmt(c.get('ci95_lo'), '+.3f')}, {fmt(c.get('ci95_hi'), '+.3f')}], p={fmt(c.get('p_value_one_sided_gt0'), '.4g')}"
+        )
+    return f"{parts[0]} (minus other texts {parts[1]})"
+
+
 @torch.inference_mode()
 def run_cross_family_transfer_audit(
     gemma_encoder: LLMTeacherSAEEncoder,
@@ -1736,10 +1857,12 @@ def run_cross_family_transfer_audit(
     p5_cfg: dict[str, Any],
     *,
     tau: float,
+    reserved_null: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Audit zero-shot semantic transfer onto held-out Pythia-160M & GPT-2 DiffMean probes (Table 6).
 
-    ``tau`` is the teacher calibration temperature (YAML ``teacher.tau``).
+    ``tau`` is the teacher calibration temperature (YAML ``teacher.tau``). Without ``reserved_null`` the null passages
+    are what the positives of the probes leave over, so they change with the texts of any arm.
     """
     concept_labels = make_concept_labels(clean_bank)
     top_k_ref = int(p5_cfg.get("cross_family_top_k_ref_per_concept", 12))
@@ -1797,8 +1920,8 @@ def run_cross_family_transfer_audit(
             concept_ref_texts[concept_labels[ci]] = [ref_list[idx] for idx in pos_ids]
             used_pos_indices.update(pos_ids)
 
-    null_ref_texts = [ref_list[i] for i in range(len(ref_list)) if i not in used_pos_indices][:512]
-    if len(null_ref_texts) < 128 and len(ref_list) >= 256:
+    null_ref_texts = list(reserved_null) or [ref_list[i] for i in range(len(ref_list)) if i not in used_pos_indices][:512]
+    if not reserved_null and len(null_ref_texts) < 128 and len(ref_list) >= 256:
         # Strict disjoint half-split fallback so ZERO positive probe passages ever leak into null_ref_texts
         half = len(ref_list) // 2
         concept_ref_texts = {}
@@ -1848,7 +1971,8 @@ def run_cross_family_transfer_audit(
 
         arm_reports: dict[str, Any] = {}
         for arm, pairs in arm_elites.items():
-            rep = auditor.audit_elites(pairs, seed=42)
+            # A configuration without the key is one of the stored runs.
+            rep = auditor.audit_elites(pairs, seed=42, zscore_null=str(p5_cfg.get("cross_family_zscore_null", "fit")))
             d = rep.to_dict()
             # Keep compact summary + top 16 per-elite samples
             arm_reports[arm] = {
@@ -1861,13 +1985,16 @@ def run_cross_family_transfer_audit(
                 "mean_auroc": round(d["mean_auroc"], 4),
                 "p_value_two_sided": d["p_value_two_sided"],
                 "p_value_one_sided_gt0": d["p_value_one_sided_gt0"],
+                "zscore_null": d["zscore_null"],
+                "zscore_by_null": d["zscore_by_null"],
                 "per_concept_summary": d["per_concept_summary"],
                 "sample_elites": d["per_elite_results"][:16],
             }
             print(
                 f"[Phase 5C Cross-Family {m_name}] {arm:22s} | n={d['num_elites']:2d} ({d['num_concepts_tested']:2d} concepts) "
                 f"| z={d['mean_target_zscore']:+.3f}±{d['sd_target_zscore']:.3f} (pos={d['positive_z_fraction']*100:.1f}%) "
-                f"| AUROC={d['mean_auroc']:.3f} | p_two={d['p_value_two_sided']:.4g} p_one={d['p_value_one_sided_gt0']:.4g}",
+                f"| AUROC={d['mean_auroc']:.3f} | p_two={d['p_value_two_sided']:.4g} p_one={d['p_value_one_sided_gt0']:.4g} "
+                f"| held-out null: {transfer_reading(d)}",
                 flush=True,
             )
 
@@ -1884,6 +2011,8 @@ def run_cross_family_transfer_audit(
     return {
         "n_ref_corpus": len(ref_list),
         "num_concept_probes": len(concept_ref_texts),
+        "num_null_passages": len(null_ref_texts),
+        "null_passages_reserved": bool(reserved_null),
         "models": model_results,
     }
 
@@ -1893,11 +2022,44 @@ def run_cross_family_transfer_audit(
 # ---------------------------------------------------------------------------
 
 
+# Metrics that describe the archive, with the number of archived texts from which on they do. The audit scores up to
+# 48 texts of the last generations for a run without an archive, and takes the diversity metrics from up to 96 such
+# texts for a run with fewer than three archived ones.
+ARCHIVE_METRICS: dict[str, int] = {
+    "mean_nll": 1,
+    "mean_dark_matter": 1,
+    "mean_words": 1,
+    "max_u_detail_v5_raw": 1,
+    "top8_u_detail_v5_raw": 1,
+    "fp_rate_v5_vs_v1_raw_pct": 1,
+    "rbf_gram_erank": 3,
+    "vendi_cosine": 3,
+    "koleo_entropy": 3,
+}
+
+
+def describes_archive(run: dict[str, Any], metric: str) -> bool:
+    """Whether ``metric`` of a run was computed from archived texts and not from texts of the last generations."""
+    archived = run["metrics"].get("num_archive_elites_raw")
+    return archived is None or int(archived) >= ARCHIVE_METRICS.get(metric, 0)
+
+
+def valid_niches_of_archive(run: dict[str, Any]) -> float:
+    """Valid niches under the loose cap, counted as zero for a run without an archive, as the tight count is."""
+    return float(run["metrics"].get("valid_niches_v5_loose65", 0.0)) if run["metrics"].get("used_archive_elites", True) else 0.0
+
+
 def compute_5seed_statistics(
     runs_by_arm: dict[str, dict[int, dict[str, Any]]],
     seeds: Sequence[int],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Mean, SD and values of each metric by arm, and the paired comparisons of the arms.
+
+    Where some seeds have too few archived texts for a metric of ``ARCHIVE_METRICS``, the entry also has
+    ``archive_seeds_only``: the same statistics over the other seeds, or ``None`` if there are none.
+    """
     metrics_spec: list[tuple[str, bool]] = [
+        ("num_archive_elites_raw", True),
         ("valid_niches_v5_tight42", True),
         ("valid_text_clusters_v5_tight42", True),
         ("valid_niches_v2_tight42", True),
@@ -1923,6 +2085,7 @@ def compute_5seed_statistics(
         ("num_bursts", True),
         ("mean_burst_u_detail_gain", True),
         ("burst_top1_retention", True),
+        ("burst_top1_retention_recounted", True),
         ("outer_cascades_final_top1", True),
         ("outer_cascades_all_time", True),
         ("outer_cascade_events", True),
@@ -1938,9 +2101,14 @@ def compute_5seed_statistics(
         m_dict: dict[str, Any] = {}
         for m_key, _ in metrics_spec:
             vals = [float(smap[s]["metrics"].get(m_key, 0.0)) for s in avail_seeds]
-            m_sum = summarize_seeds(vals)
+            m_sum: dict[str, Any] = summarize_seeds(vals)
             m_sum["values"] = vals
+            kept = [v for v, s in zip(vals, avail_seeds) if describes_archive(smap[s], m_key)]
+            if len(kept) < len(vals):
+                m_sum["archive_seeds_only"] = {**summarize_seeds(kept), "values": kept} if kept else None
             m_dict[m_key] = m_sum
+        gated = [valid_niches_of_archive(smap[s]) for s in avail_seeds]
+        m_dict["valid_niches_v5_loose65_archive"] = {**summarize_seeds(gated), "values": gated}
         arm_summaries[arm] = m_dict
 
     paired: dict[str, Any] = {}
@@ -1960,15 +2128,22 @@ def compute_5seed_statistics(
             continue
         comp_key = f"{arm_a}__vs__{arm_b}"
         comp_dict: dict[str, Any] = {}
-        for m_key, hib in metrics_spec:
-            va = [float(runs_by_arm[arm_a][s]["metrics"].get(m_key, 0.0)) for s in common]
-            vb = [float(runs_by_arm[arm_b][s]["metrics"].get(m_key, 0.0)) for s in common]
+
+        def _paired(m_key: str, hib: bool, on: Sequence[int]) -> dict[str, Any]:
+            va = [float(runs_by_arm[arm_a][s]["metrics"].get(m_key, 0.0)) for s in on]
+            vb = [float(runs_by_arm[arm_b][s]["metrics"].get(m_key, 0.0)) for s in on]
             ps = with_paired_t_ci(paired_seed_stats(va, vb, higher_is_better=hib, seed=42).to_dict(), va, vb)
             ps["higher_is_better"] = bool(hib)
             a_m, b_m = ps["a_mean"], ps["b_mean"]
             ps["raw_ratio_a_over_b"] = (a_m / b_m) if abs(b_m) > 1e-12 else None
             ps["raw_ratio_b_over_a"] = (b_m / a_m) if abs(a_m) > 1e-12 else None
-            comp_dict[m_key] = ps
+            return ps
+
+        for m_key, hib in metrics_spec:
+            comp_dict[m_key] = _paired(m_key, hib, common)
+            kept = [s for s in common if describes_archive(runs_by_arm[arm_a][s], m_key) and describes_archive(runs_by_arm[arm_b][s], m_key)]
+            if len(kept) < len(common):
+                comp_dict[m_key]["archive_seeds_only"] = _paired(m_key, hib, kept) if kept else None
         paired[comp_key] = comp_dict
 
     return arm_summaries, paired
@@ -2286,6 +2461,8 @@ def write_summary_csv(
         "lag10_revisit_rate_mean",
         "num_bursts_mean",
         "burst_top1_retention_mean",
+        "burst_top1_retention_recounted_mean",
+        "archived_texts_mean",
         "outer_cascades_all_time_mean",
         "outer_cascades_final_top1_mean",
         "total_evals_mean",
@@ -2318,6 +2495,8 @@ def write_summary_csv(
                     "lag10_revisit_rate_mean": round(s["lag10_revisit_rate"]["mean"], 5),
                     "num_bursts_mean": round(s["num_bursts"]["mean"], 4),
                     "burst_top1_retention_mean": round(s["burst_top1_retention"]["mean"], 4),
+                    "burst_top1_retention_recounted_mean": round(s["burst_top1_retention_recounted"]["mean"], 4),
+                    "archived_texts_mean": round(s["num_archive_elites_raw"]["mean"], 4),
                     "outer_cascades_all_time_mean": round(s["outer_cascades_all_time"]["mean"], 4),
                     "outer_cascades_final_top1_mean": round(s["outer_cascades_final_top1"]["mean"], 4),
                     "total_evals_mean": round(s["total_evals"]["mean"], 2),
@@ -2354,16 +2533,32 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append(f"- **Cumulative Wall Time ({len(arms) * n_s} runs + Phase 5 Audits, shared 6-core CCD):** `{cum_s + p5_s:.1f} s` (`{(cum_s + p5_s)/60.0:.2f} min` = `{cum_s/60.0:.2f} min` evolution + `{p5_s/60.0:.2f} min` Phase 5 audits)")
     lines.append("")
 
+    for row in summary.get("runs_of_other_configurations") or []:
+        changed = "; ".join(f"{k}: {a} -> {b}" for k, (a, b) in row.get("differs_in", {}).items())
+        lines.append(
+            f"- **Runs of another configuration:** `{row['arm']}`, seeds `{row['seeds']}`, made with `{row['config']}` "
+            f"(output folder `{row.get('output_dir', 'unknown')}`, commit `{', '.join(row['git_commits'])}`). "
+            f"Settings there -> in this configuration: `{changed or 'unknown'}`."
+            + (" Its outer cascades are the stored count under the burst settings there."
+               if has_other_burst_settings(row) and asum.get(row["arm"], {}).get("num_bursts", {}).get("mean") else "")
+        )
+    if summary.get("runs_of_other_configurations"):
+        lines.append("")
+
     def _pm(arm: str, m: str, dec: int = 2) -> str:
         s = asum[arm][m]
-        return f"`{s['mean']:.{dec}f} ± {s['sd_ddof1']:.{dec}f}`"
+        a = s.get("archive_seeds_only", s)
+        if a is s:
+            return f"`{s['mean']:.{dec}f} ± {s['sd_ddof1']:.{dec}f}`"
+        n_all = len(s["values"])
+        return f"n/a (0/{n_all} seeds)" if a is None else f"`{a['mean']:.{dec}f} ± {a['sd_ddof1']:.{dec}f}` ({len(a['values'])}/{n_all} seeds)"
 
     lines.append(f"## 1. {len(arms)}-Arm {n_s}-Seed Comparison (`mean ± SD, ddof=1`; Uniform Scrubbed `M_clean={scrub['clean_m']}` + Tight `nu_hi=4.2` Audit)")
     lines.append("")
     lines.append(
-        "| Arm | Valid Niches V5 (Tight 4.2) | Distinct Text Clusters V5 (Tight 4.2, Jaccard 0.7) | Valid Niches V5 (Loose 6.5) | Eval R_nat==0 (%) | Mean NLL | Max / Top-8 u_det V5 (Tight 4.2) | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. | Total Evals (V=2 Fwds) |"
+        "| Arm | Valid Niches V5 (Tight 4.2) | Distinct Text Clusters V5 (Tight 4.2, Jaccard 0.7) | Valid Niches V5 (Loose 6.5) | Archived Texts by Seed | Eval R_nat==0 (%) | Mean NLL (Archive) | Max / Top-8 u_det V5 (Tight 4.2) | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. | Total Evals (V=2 Fwds) |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for a in arms:
         if a not in asum:
             continue
@@ -2371,15 +2566,16 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         mx = s["max_u_detail_v5_tight42"]["mean"]
         t8 = s["top8_u_detail_v5_tight42"]["mean"]
         casc_str = (
-            f"`{s['num_bursts']['mean']:.1f}` / `{s['burst_top1_retention']['mean']*100:.0f}%` / `{s['outer_cascades_all_time']['mean']:.1f}`"
+            f"`{s['num_bursts']['mean']:.1f}` / `{retention_text(s)}` / `{cascade_text(a, s, summary.get('runs_of_other_configurations') or [])}`"
             if a == "llm_mut_cascading_efe"
             else "`0 / N/A / 0`"
         )
         lines.append(
-            f"| **{ARM_DISPLAY_NAMES.get(a, a)}** "
+            f"| **{ARM_DISPLAY_NAMES.get(a, a).format(clean_m=scrub['clean_m'])}** "
             f"| {_pm(a, 'valid_niches_v5_tight42', 1)} "
             f"| {_pm(a, 'valid_text_clusters_v5_tight42', 1)} "
-            f"| {_pm(a, 'valid_niches_v5_loose65', 1)} "
+            f"| {_pm(a, 'valid_niches_v5_loose65_archive', 1)} "
+            f"| `{', '.join(str(int(v)) for v in s['num_archive_elites_raw']['values'])}` "
             f"| {_pm(a, 'eval_r_nat_tight42_zero_pct', 1)} "
             f"| {_pm(a, 'mean_nll', 2)} "
             f"| `{mx:.3f}` / `{t8:.3f}` "
@@ -2390,6 +2586,18 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             f"| {casc_str} "
             f"| `{int(round(s['total_evals']['mean']))}` (`{int(round(s['total_view_forward_passes']['mean']))}`) |"
         )
+    lines.append("")
+    lines.append(
+        "Archive columns use the seeds with an archive, effective rank, Vendi and KoLeo those with at least three archived texts; "
+        "effective rank and Vendi grow with the number of archived texts. A Top-8 mean covers all valid niches where there are fewer than eight."
+    )
+    for a in arms:
+        if a in asum and asum[a]["valid_niches_v5_loose65"]["values"] != asum[a]["valid_niches_v5_loose65_archive"]["values"]:
+            s = asum[a]["valid_niches_v5_loose65"]
+            lines.append(
+                f"`{a}`: the run files count valid niches under the loose cap among texts of the last generations for a seed without "
+                f"an archive, which gives `{s['mean']:.1f} ± {s['sd_ddof1']:.1f}` in place of {_pm(a, 'valid_niches_v5_loose65_archive', 1)}."
+            )
     lines.append("")
 
     lines.append(f"## 2. Exact {n_s}-Seed Paired Comparisons (`2^{n_s}` Exact Sign-Flip & Paired t 95% CI, Raw Ratios)")
@@ -2411,14 +2619,17 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         for mk, mlbl, dec in pair_metrics:
             if mk not in cdict:
                 continue
-            p = cdict[mk]
+            p = cdict[mk].get("archive_seeds_only", cdict[mk])
+            if p is None:
+                lines.append(f"| `{disp_comp}` | {mlbl} | n/a (no seed with enough archived texts in both arms) | | | | | | |")
+                continue
             hib = p["higher_is_better"]
             rv = p["raw_ratio_a_over_b"] if hib else p["raw_ratio_b_over_a"]
-            rstr = f"`{rv:.2f}x`" if rv is not None else "`inf`"
+            rstr = f"`{rv:.2f}x`" if rv is not None else ("n/a" if max(abs(p["a_mean"]), abs(p["b_mean"])) <= 1e-12 else "`inf`")
             lines.append(
                 f"| `{disp_comp}` | {mlbl} | `{p['a_mean']:.{dec}f}` | `{p['b_mean']:.{dec}f}` | {rstr} "
                 f"| `{p['diff_mean']:+.{dec}f} ± {p['diff_sd']:.{dec}f}` "
-                f"| `[{p['ci95_diff_lo']:+.{dec}f}, {p['ci95_diff_hi']:+.{dec}f}]` "
+                f"| `[{fmt(p['ci95_diff_lo'], f'+.{dec}f')}, {fmt(p['ci95_diff_hi'], f'+.{dec}f')}]` "
                 f"| `{p['a_wins']}/{p['n']}` (ties `{p['ties']}`) "
                 f"| `{p['p_two_sided']:.4f}` / `{p['p_one_sided']:.4f}` |"
             )
@@ -2495,8 +2706,12 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     ce = p5.get("continual_edit", {})
     if ce and "summary_5seed" in ce:
         ce_s = ce["summary_5seed"]
-        lines.append("| Paradigm | Target Gain (`Delta_target`) | Unrelated SAE Drift (`Delta_unrel`) | Max Unrel. Drift | Prev.-Edited Forgetting | Held-Out NLL Drift | Selectivity Ratio |")
-        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+        lines.append("| Paradigm | Target Gain (`Delta_target`) | Unrelated SAE Drift (`Delta_unrel`) | Max Unrel. Drift | Prev.-Edited Forgetting | Change in Held-Out Corpus NLL (all edits) | Change in Edited Text's NLL (per edit) | Selectivity Ratio |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+
+        def _ms(stat: dict[str, Any], spec: str, sd_spec: str) -> str:
+            return "n/a" if stat["mean"] is None or not math.isfinite(stat["mean"]) else f"`{fmt(stat['mean'], spec)} ± {fmt(stat['sd_ddof1'], sd_spec)}`"
+
         for m_key, m_lbl in (
             ("track2_concept_dag", "**Track-2A Modular Proposition Library**"),
             ("continual_lora_sft", "Continual Rank-4 LoRA-SFT"),
@@ -2506,14 +2721,30 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             if m_key not in ce_s:
                 continue
             ms = ce_s[m_key]
+            by_seed = [r[m_key] for r in ce["per_seed"].values() if m_key in r]
+            corpus_nll = summarize_seeds([corpus_nll_change(r) for r in by_seed])
+            text_nll = summarize_seeds(
+                [float(np.mean([st["extra"]["edited_artifact_nll_after"] - st["extra"]["edited_artifact_nll_before"] for st in r["steps"]])) for r in by_seed]
+            )
             lines.append(
                 f"| {m_lbl} "
-                f"| `{ms['mean_delta_target']['mean']:+.4f} ± {ms['mean_delta_target']['sd_ddof1']:.4f}` "
-                f"| `{ms['mean_delta_unrel']['mean']:.5f} ± {ms['mean_delta_unrel']['sd_ddof1']:.5f}` "
-                f"| `{ms['max_delta_unrel']['mean']:.4f} ± {ms['max_delta_unrel']['sd_ddof1']:.4f}` "
-                f"| `{ms['mean_prev_edited_forgetting']['mean']:.5f} ± {ms['mean_prev_edited_forgetting']['sd_ddof1']:.5f}` "
-                f"| `{ms['mean_held_out_nll_drift']['mean']:+.4f} ± {ms['mean_held_out_nll_drift']['sd_ddof1']:.4f}` "
-                f"| `{ms['selectivity_ratio']['mean']:.1f} ± {ms['selectivity_ratio']['sd_ddof1']:.1f}` |"
+                f"| {_ms(ms['mean_delta_target'], '+.4f', '.4f')} "
+                f"| {_ms(ms['mean_delta_unrel'], '.5f', '.5f')} "
+                f"| {_ms(ms['max_delta_unrel'], '.4f', '.4f')} "
+                f"| {_ms(ms['mean_prev_edited_forgetting'], '.5f', '.5f')} "
+                f"| {_ms(corpus_nll, '+.4f', '.4f')} "
+                f"| {_ms(text_nll, '+.4f', '.4f')} "
+                f"| {_ms(ms['selectivity_ratio'], '.1f', '.1f')} |"
+            )
+        lines.append("")
+        lines.append(
+            "The target gains have different starting points: the library replaces a neutral sentence by a stored text of the target or a variant "
+            "of it, LoRA is probed on that text itself, which already activates the target, and the other two rework one neutral sentence."
+        )
+        if "token_swap_pool" not in ce:
+            lines.append(
+                "The row of the token swaps is one draw: its pool of tokens was taken from a vocabulary in an order that differs between "
+                "processes, and another process gives other values."
             )
         lines.append("")
 
@@ -2522,8 +2753,8 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append("")
     cf = p5.get("cross_family", {})
     if cf and "models" in cf:
-        lines.append("| Held-Out External Model Family | Evaluated Arm | Elites (Concepts) | Mean Target z-score (`± SD`) | Positive z % | Mean AUROC | Sign-Flip p (`2-sided` / `1-sided`) |")
-        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
+        lines.append("| Held-Out External Model Family | Evaluated Arm | Elites (Concepts) | Mean Target z-score (`± SD`) | Positive z % | Mean AUROC | Sign-Flip p over Texts (`2-sided` / `1-sided`) | Concept Means of z against Held-Out Null [95% t CI], 1-sided p |")
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |")
         for m_name, m_d in cf["models"].items():
             for arm_c in ("llm_mut_cascading_efe", "llm_mut_flat_efe", "madlibs_loose_ref"):
                 if arm_c not in m_d["arms"]:
@@ -2535,7 +2766,30 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
                     f"| **`{r['mean_target_zscore']:+.3f} ± {r['sd_target_zscore']:.3f}`** "
                     f"| `{r['positive_z_fraction']*100:.1f}%` "
                     f"| **`{r['mean_auroc']:.3f}`** "
-                    f"| `{r['p_value_two_sided']:.4g}` / `{r['p_value_one_sided_gt0']:.4g}` |"
+                    f"| `{fmt(r['p_value_two_sided'], '.4g')}` / `{fmt(r['p_value_one_sided_gt0'], '.4g')}` "
+                    f"| {transfer_reading(r)} |"
+                )
+        lines.append("")
+        null_used = {r.get("zscore_null", "fit") for m_d in cf["models"].values() for r in m_d["arms"].values()}
+        if "fit" in null_used:
+            lines.append(
+                "The z-score and its p are standardized by the null passages on which the probes were fitted. An unseen passage without the concept "
+                "has a positive expected z-score then, so that they are no evidence of transfer; the AUROC and the last column use passages held out from the fit."
+            )
+        lines.append(NULL_SELECTION_NOTE)
+        lines.append("The test over texts counts texts of one concept and seed as independent.")
+        lines.append("")
+        lines.append("AUROC of a language-model arm minus that of the templates on the concepts that both contain, one value per concept:")
+        lines.append("")
+        for m_d in cf["models"].values():
+            for arm_c in ("llm_mut_cascading_efe", "llm_mut_flat_efe"):
+                diffs = shared_concept_auroc_differences(m_d["arms"], arm_c)
+                if len(diffs) < 2:
+                    continue
+                lo, hi = paired_t_ci95(diffs)
+                lines.append(
+                    f"- `{m_d['model_id']}`, `{arm_c}`: `{float(np.mean(diffs)):+.3f}` `[{lo:+.3f}, {hi:+.3f}]` over `{len(diffs)}` concepts, "
+                    f"two-sided sign-flip p `{exact_sign_flip_pvalue(diffs)[0]:.2g}`"
                 )
         lines.append("")
 
@@ -2581,6 +2835,31 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def shared_concept_auroc_differences(arms: dict[str, Any], arm: str, control: str = "madlibs_loose_ref") -> list[float]:
+    """AUROC of ``arm`` minus that of ``control`` for every concept that both contain."""
+    ours, theirs = (arms.get(a, {}).get("per_concept_summary", {}) for a in (arm, control))
+    return [float(ours[c]["auroc"]) - float(theirs[c]["auroc"]) for c in sorted(set(ours) & set(theirs))]
+
+
+def retention_text(arm_summary: dict[str, Any]) -> str:
+    """Burst retention in percent, with the stored count beside the recount where the two differ."""
+    stored = arm_summary["burst_top1_retention"]["mean"]
+    now = arm_summary.get("burst_top1_retention_recounted", {}).get("mean", stored)
+    return f"{now*100:.0f}%" if abs(now - stored) < 1e-9 else f"{now*100:.0f}% recounted, {stored*100:.0f}% as stored"
+
+
+def has_other_burst_settings(row: dict[str, Any]) -> bool:
+    """Whether an entry of :func:`runs_of_other_configurations` counts bursts and cascades otherwise, or may do so."""
+    changed = row.get("differs_in")
+    return changed is None or bool({"evolution.rebase_unimproved_bursts", "evolution.register_burst_feedback"} & set(changed))
+
+
+def cascade_text(arm: str, arm_summary: dict[str, Any], foreign_runs: Sequence[dict[str, Any]], unit: str = "") -> str:
+    """Outer cascades per seed, marked if runs with other burst settings are among them; run files do not allow a recount."""
+    stored = any(r["arm"] == arm and has_other_burst_settings(r) for r in foreign_runs)
+    return f"{arm_summary['outer_cascades_all_time']['mean']:.1f}{unit}{' as stored' if stored else ''}"
+
+
 def evaluate_verdicts(
     arm_summaries: dict[str, Any],
     paired: dict[str, Any],
@@ -2589,6 +2868,7 @@ def evaluate_verdicts(
     parity_audit: dict[str, Any],
     *,
     max_deepity_rate_pct: float = 15.0,
+    foreign_runs: Sequence[dict[str, Any]] = (),
 ) -> dict[str, str]:
     # H2 Anti-Deepity Cure verdict
     max_dp = float(max_deepity_rate_pct)
@@ -2606,21 +2886,26 @@ def evaluate_verdicts(
 
     # H3 Cascading vs Flat verdict (honestly distinguishing retention/cascades from matched-budget breadth tradeoff)
     c_vs_f = paired.get("llm_mut_cascading_efe__vs__llm_mut_flat_efe", {})
-    ret = arm_summaries.get("llm_mut_cascading_efe", {}).get("burst_top1_retention", {}).get("mean", 0.0)
-    oc = arm_summaries.get("llm_mut_cascading_efe", {}).get("outer_cascades_all_time", {}).get("mean", 0.0)
-    t8_c = arm_summaries.get("llm_mut_cascading_efe", {}).get("top8_u_detail_v5_tight42", {}).get("mean", 0.0)
-    t8_f = arm_summaries.get("llm_mut_flat_efe", {}).get("top8_u_detail_v5_tight42", {}).get("mean", 0.0)
-    t8_wins = c_vs_f.get("top8_u_detail_v5_tight42", {}).get("a_wins", 0)
-    t8_n = int(c_vs_f.get("top8_u_detail_v5_tight42", {}).get("n", 0))
-    t8_diff = c_vs_f.get("top8_u_detail_v5_tight42", {}).get("diff_mean", 0.0)
-    n_c = arm_summaries.get("llm_mut_cascading_efe", {}).get("valid_niches_v5_tight42", {}).get("mean", 0.0)
-    n_f = arm_summaries.get("llm_mut_flat_efe", {}).get("valid_niches_v5_tight42", {}).get("mean", 0.0)
-    if parity_audit.get("all_seeds_eval_match") and parity_audit.get("all_seeds_fwd_match") and ret >= 0.80 and oc > 0 and t8_diff > 0.02 and t8_n > 0 and t8_wins >= required_wins(t8_n):
-        h3_v = f"GO (EXACT V=2 PARITY, RETENTION={ret*100:.0f}%, OUTER CASCADES={oc:.1f}/seed, Top-8={t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/{t8_n}])"
+    t8 = c_vs_f.get("top8_u_detail_v5_tight42")
+    if not t8:
+        h3_v = "NOT RUN (needs llm_mut_cascading_efe and llm_mut_flat_efe on common seeds)"
     else:
+        casc, flat = arm_summaries["llm_mut_cascading_efe"], arm_summaries["llm_mut_flat_efe"]
+        stored_ret = casc["burst_top1_retention"]["mean"]
+        ret = casc.get("burst_top1_retention_recounted", {}).get("mean", stored_ret)
+        oc = casc.get("outer_cascades_all_time", {}).get("mean", 0.0)
+        matched = bool(parity_audit.get("all_seeds_eval_match") and parity_audit.get("all_seeds_fwd_match"))
+        others_hold = matched and oc > 0 and t8["diff_mean"] > 0.02 and t8["a_wins"] >= required_wins(int(t8["n"]))
+        # The rule names the stored count of retained bursts; what it gives with the recount is stated beside it.
+        outcome, recounted = ("GO" if others_hold and r >= 0.80 else "MIXED / PARTIAL" for r in (stored_ret, ret))
+        note = "" if abs(ret - stored_ret) < 1e-9 else f" [limit of 80% applied to the stored count; {recounted} with the recount]"
+        n_diff = casc["valid_niches_v5_tight42"]["mean"] - flat["valid_niches_v5_tight42"]["mean"]
         h3_v = (
-            f"MIXED / PARTIAL (EXACT V=2 PARITY, RETENTION={ret*100:.0f}%, OUTER CASCADES={oc:.1f}/seed, "
-            f"TIED Top-8 u_det {t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/{t8_n}], FLAT +{n_f - n_c:.1f} NICHES AT MATCHED 1,200 EVALS)"
+            f"{outcome} ({'EVALS AND V=2 PASSES MATCHED' if matched else 'BUDGETS NOT MATCHED'}, "
+            f"RETENTION={retention_text(casc)}{note}, OUTER CASCADES={cascade_text('llm_mut_cascading_efe', casc, foreign_runs, '/seed')}, "
+            f"Top-8 u_det {t8['a_mean']:.3f} vs {t8['b_mean']:.3f}, difference {t8['diff_mean']:+.3f} "
+            f"[{t8['a_wins']}/{t8['n']} seeds, p={t8['p_two_sided']:.3g}], NICHES {n_diff:+.1f} "
+            f"AT {casc['total_evals']['mean']:,.0f} vs {flat['total_evals']['mean']:,.0f} EVALS)"
         )
 
     # H5 Compositional UFR & Cross-Family Transfer verdict. Its wording is that of the stored verdicts, where GCG names
@@ -2631,15 +2916,20 @@ def evaluate_verdicts(
     lora_n = int(ce_p.get("continual_lora_sft", {}).get("mean_delta_unrel", {}).get("n", 0))
     gcg_n = int(ce_p.get("gcg_discrete_swap", {}).get("mean_delta_unrel", {}).get("n", 0))
     cf_models = phase5_audits.get("cross_family", {}).get("models", {})
-    cf_pass = 0
-    for md in cf_models.values():
-        r = md.get("arms", {}).get("llm_mut_cascading_efe", {})
-        if r.get("mean_target_zscore", 0.0) > 0.0 and r.get("p_value_one_sided_gt0", 1.0) < 0.05 and r.get("mean_auroc", 0.5) > 0.60:
-            cf_pass += 1
+
+    def _models_passed(arm: str) -> int:
+        rows = [md.get("arms", {}).get(arm, {}) for md in cf_models.values()]
+        return sum(
+            r.get("mean_target_zscore", 0.0) > 0.0 and r.get("p_value_one_sided_gt0", 1.0) < 0.05 and r.get("mean_auroc", 0.5) > 0.60 for r in rows
+        )
+
+    cf_pass = _models_passed("llm_mut_cascading_efe")
+    # The rule does not compare the arms: templates can pass it as well, and the text says how often they do.
+    cf_text = f"CROSS-FAMILY {cf_pass}/{len(cf_models)} (templates by the same rule {_models_passed('madlibs_loose_ref')}/{len(cf_models)})"
     ista_v = phase5_audits.get("ista", {}).get("llm_mut_cascading_efe", {}).get("peak_token_5seed", {}).get("verified_concept_rate", {}).get("mean", 0.0)
     if not phase5_audits.get("continual_edit", {}).get("unrelated_drift_testable", True):
         h5_v = (
-            f"NOT TESTED (the drift of separate texts is zero by construction), CROSS-FAMILY {cf_pass}/{len(cf_models)}, "
+            f"NOT TESTED (the drift of separate texts is zero by construction), {cf_text}, "
             f"ISTA={ista_v*100:.1f}%"
         )
     elif (
@@ -2650,9 +2940,9 @@ def evaluate_verdicts(
         and cf_pass >= 1
         and ista_v >= 0.50
     ):
-        h5_v = f"GO (MODULAR UFR BEATS LoRA {lora_unrel_wins}/{lora_n} & GCG {gcg_unrel_wins}/{gcg_n} ON DRIFT, CROSS-FAMILY {cf_pass}/{len(cf_models)} p<0.05, ISTA={ista_v*100:.1f}%)"
+        h5_v = f"GO (MODULAR UFR BEATS LoRA {lora_unrel_wins}/{lora_n} & GCG {gcg_unrel_wins}/{gcg_n} ON DRIFT, {cf_text} p<0.05, ISTA={ista_v*100:.1f}%)"
     else:
-        h5_v = f"MIXED / PARTIAL (vs LoRA {lora_unrel_wins}/{lora_n}, vs GCG {gcg_unrel_wins}/{gcg_n}, CROSS-FAMILY {cf_pass}/{len(cf_models)}, ISTA={ista_v*100:.1f}%)"
+        h5_v = f"MIXED / PARTIAL (vs LoRA {lora_unrel_wins}/{lora_n}, vs GCG {gcg_unrel_wins}/{gcg_n}, {cf_text}, ISTA={ista_v*100:.1f}%)"
 
     return {
         "h2_deepity_cure_verdict": h2_v,
@@ -2764,12 +3054,7 @@ def main() -> None:
         return runs_dir / f"{arm}_seed{s}.json"
 
     def _p3b_run_fp(arm: str, s: int) -> str:
-        raw = json.dumps(
-            {"arm": str(arm), "seed": int(s), "outer_gens_casc": int(outer_gens_casc), "cfg": cfg},
-            sort_keys=True,
-            default=str,
-        )
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        return run_fingerprint(arm, s, outer_gens_casc, cfg)
 
     def _can_resume_p3b(arm: str, s: int) -> bool:
         cp = _ckpt_path(arm, s)
@@ -3118,6 +3403,10 @@ def main() -> None:
                     smap[s] = json.load(f)
         if smap:
             runs_by_arm[a] = smap
+    add_recounted_retention(runs_by_arm)
+    foreign_runs = runs_of_other_configurations(runs_by_arm, cfg, outer_gens_casc, sorted((PKG_ROOT / "configs").glob("phase3b*.yaml")))
+    for row in foreign_runs:
+        print(f"[Phase 3B] {row['arm']} seeds {row['seeds']}: runs of {row['config']}, not of this configuration", flush=True)
 
     # Phase 5 Validation Audits (ISTA + Continual-Edit Retention + Cross-Family Transfer)
     phase5_audits: dict[str, Any] = {}
@@ -3131,6 +3420,9 @@ def main() -> None:
         ref_texts, val_texts, ref_src = load_reference_corpus(
             n_ref=int(p5_cfg.get("cross_family_ref_n", 1024)), n_val=256, seed=42
         )
+        # Without the key the null passages are those the positives leave over, as in the stored runs.
+        n_null = int(p5_cfg.get("cross_family_null_n", 0))
+        reserved_null = reserve_null_passages(n_null, [*ref_texts, *val_texts], ref_src) if n_null else []
         print(f"[Phase 3B] Running Phase 5 Validation Audits (corpus: {ref_src})...", flush=True)
         t_p5 = time.perf_counter()
 
@@ -3148,7 +3440,7 @@ def main() -> None:
             encoder, clean_bank, whitening, mutator, runs_by_arm, val_texts, seeds, p5_cfg, tau=teacher_tau
         )
         cf_res = run_cross_family_transfer_audit(
-            encoder, clean_bank, whitening, runs_by_arm, ref_texts, seeds, p5_cfg, tau=teacher_tau
+            encoder, clean_bank, whitening, runs_by_arm, ref_texts, seeds, p5_cfg, tau=teacher_tau, reserved_null=reserved_null
         )
         phase5_audits = {
             "config_fingerprint": p5_fp,
@@ -3273,6 +3565,7 @@ def main() -> None:
         blind_audit,
         parity_audit,
         max_deepity_rate_pct=max_deepity_pct,
+        foreign_runs=foreign_runs,
     )
 
     summary_json_path = out_dir / "summary.json"
@@ -3281,11 +3574,6 @@ def main() -> None:
     fig_png_path = figs_dir / "phase3b_deepity_cure.png"
 
     present_arms = [a for a in ALL_ARMS if a in arm_summaries]
-    plot_phase3b_figure(
-        fig_png_path, [a for a in present_arms if a not in FACTORIAL_ARMS], arm_summaries, phase5_audits, blind_audit
-    )
-    write_summary_csv(summary_csv_path, present_arms, arm_summaries)
-
     total_wall = round(time.perf_counter() - t_all, 2)
     cum_run_wall = round(
         sum(float(d.get("total_wall_time_s", 0.0)) for smap in runs_by_arm.values() for d in smap.values()), 2
@@ -3302,6 +3590,7 @@ def main() -> None:
         "sae_scrub_summary": scrub_compact,
         "seeds": seeds,
         "arms_executed": present_arms,
+        "runs_of_other_configurations": foreign_runs,
         "num_threads": num_threads,
         "num_interop_threads": num_interop,
         "cpu_bf16": bool(exp_cfg.get("cpu_bf16", True)),
@@ -3326,11 +3615,24 @@ def main() -> None:
             "blind_export": blind_export_info,
             "blind_ratings": blind_ratings,
         },
-        "provenance": build_provenance({"cfg": cfg, "seeds": seeds, "arms": arms, "outer_gens_casc": outer_gens_casc}, repo_root=REPO_ROOT),
+        "provenance": build_provenance(
+            {"cfg": cfg, "seeds": seeds, "arms": arms, "outer_gens_casc": outer_gens_casc},
+            repo_root=REPO_ROOT,
+            upstream={
+                _ckpt_path(row["arm"], s).name: hashlib.sha256(_ckpt_path(row["arm"], s).read_bytes()).hexdigest()
+                for row in foreign_runs
+                for s in row["seeds"]
+            },
+        ),
     }
 
+    report_md = render_markdown_report(summary_payload)  # before any file is replaced
+    plot_phase3b_figure(
+        fig_png_path, [a for a in present_arms if a not in FACTORIAL_ARMS], arm_summaries, phase5_audits, blind_audit
+    )
+    write_summary_csv(summary_csv_path, present_arms, arm_summaries)
     atomic_write_json(summary_json_path, summary_payload)
-    report_md_path.write_text(render_markdown_report(summary_payload), encoding="utf-8")
+    report_md_path.write_text(report_md, encoding="utf-8")
 
     scan_paths = [
         cfg_path,

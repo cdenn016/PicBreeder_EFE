@@ -88,6 +88,16 @@ def required_wins(n: int, fraction: float = WIN_FRACTION) -> int:
     return int(math.ceil(fraction * n - 1e-9))
 
 
+def null_pass_rate(n: int, fraction: float = WIN_FRACTION) -> float:
+    r"""Probability that a comparison without a difference reaches :func:`required_wins`.
+
+    With $k = \lceil f n \rceil$ this is $2^{-n} \sum_{j \ge k} \binom{n}{j}$: 0.1875 at $n = 5$ and 0.0547 at $n = 10$
+    for $f = 0.8$. It holds for independent seeds without ties, on which each side is ahead with probability one half.
+    """
+    k = required_wins(n, fraction)
+    return float(sum(math.comb(int(n), j) for j in range(k, int(n) + 1)) / 2 ** int(n))
+
+
 def _values(metric_values: Mapping[str, Mapping[str, Sequence[float]]], metric: str, label: str) -> list[float] | None:
     by = metric_values.get(metric)
     if not by or label not in by:
