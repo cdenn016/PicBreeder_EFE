@@ -1,5 +1,8 @@
 """Wave C: Paper 1 targeted post-audit re-verification (Before-Fix vs. After-Fix).
 
+The stages ``posteval``, ``kumar`` and ``report`` no longer run: they read the results from before the corrections, and
+the re-runs of December 2026 replaced those.
+
 Stages (each writes under ``outputs/paper1/wave_c_p1_reverify/``):
   calib       VC-01 5-stimulus sanity check, VC-02 d=384 unit-sphere calibration
               and DINOv2 Check 1/2 sanity checks, and VE-01 protected_tail test.
@@ -1198,12 +1201,13 @@ def main() -> None:
     ap.add_argument("stage", choices=sorted(STAGES.keys()) + ["all"])
     ap.add_argument("--num-threads", type=int, default=6)
     args = ap.parse_args()
+    if args.stage in ("posteval", "kumar", "report", "all"):
+        raise SystemExit(
+            f"Stage {args.stage} cannot be repeated: the results from before the corrections, which it reads as the "
+            "'pre-fix' values, have been replaced by later runs."
+        )
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    if args.stage == "all":
-        for name in ("calib", "ablations", "posteval", "kumar", "cascading", "report"):
-            STAGES[name](args)
-    else:
-        STAGES[args.stage](args)
+    STAGES[args.stage](args)
 
 
 if __name__ == "__main__":

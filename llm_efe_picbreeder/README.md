@@ -67,11 +67,11 @@ Model access. Ungated: `openai-community/gpt2`, `EleutherAI/pythia-160m`, `jbloo
 
 ## 4. Hardware, precision and threads
 
-The scripts of Papers 2 to 4 are CPU-only: none has a device option, and they construct models, SAEs, random generators and intermediate tensors on the CPU. The language models are loaded in BF16, their documented CPU precision. The development machine is a 12-core AMD Ryzen 9 9900X without an NVIDIA GPU. Thread counts come from `experiment.num_threads` in each YAML config (6 in the shipped configs), or from `--threads` (`run_phase0_sanity.py`) and `--num-threads` (Paper 3 and Paper 4 scripts) where offered; `run_p4_phase0_preflight.py` pins 8 threads in code. The orchestrator's `--threads K` overrides these for every step that takes a thread flag. When the orchestrator runs with `--device cuda`, only the Paper 1 steps move to the GPU; the steps of this package still run on the CPU.
+The scripts of Papers 2 to 4 are CPU-only: none has a device option, and they construct models, SAEs, random generators and intermediate tensors on the CPU. The language models are loaded in BF16, their documented CPU precision. The development machine is a 12-core AMD Ryzen 9 9900X without an NVIDIA GPU. Thread counts come from `experiment.num_threads` in each YAML config (6 in the registered configs; a later config whose run is compared with a stored one uses the count of that run, which is 8 for Track 3 and for Paper 4 on Gemma-3-1B), or from `--threads` (`run_phase0_sanity.py`) and `--num-threads` (Paper 3 and Paper 4 scripts) where offered; `run_p4_phase0_preflight.py` pins 8 threads in code. The orchestrator's `--threads K` overrides these for every step that takes a thread flag. When the orchestrator runs with `--device cuda`, only the Paper 1 steps move to the GPU; the steps of this package still run on the CPU.
 
 ## 5. Running individual scripts
 
-The commands below are the registered invocations, run from the repository root. Each script's `--help` lists its full options. The re-run passes no `--resume`; where a script offers `--resume`, it reuses saved per-seed results.
+The commands below are the registered invocations, run from the repository root. The corrected runs that Paper 2 prints use the same scripts with other configs, which are listed in section 6. Each script's `--help` lists its full options. The re-run passes no `--resume`; where a script offers `--resume`, it reuses saved per-seed results.
 
 ```bash
 export USE_TF=0
@@ -100,13 +100,13 @@ python llm_efe_picbreeder/scripts/run_phase6_track2b_dsl.py --config llm_efe_pic
 python llm_efe_picbreeder/scripts/run_phase7_shared_bridge.py --config llm_efe_picbreeder/configs/phase7_shared_bridge.yaml --force-reextract
 ```
 
-The Phase 3 Fixed Single-Concept targets are given as SAE feature ids (`fixed_single_concept_target_sae_ids` in the config), so a rebuilt Phase 0 concept bank does not change them; `scripts/draw_phase3_targets.py --check` verifies them. Ten-seed runs use the `*_10seed.yaml` config of each phase, which writes to a separate `*_10seed` output folder.
+The Phase 3 Fixed Single-Concept targets are given as SAE feature ids (`fixed_single_concept_target_sae_ids` in the config), so a rebuilt Phase 0 concept bank does not change them; `scripts/draw_phase3_targets.py --check` repeats the registered draw and compares the config with it. Ten-seed runs use the `*_10seed.yaml` config of each phase, which repeats the registered protocol, without the corrections of section 6, and writes to a separate `*_10seed` output folder.
 
 Stage 2 controls (all off by default): `--matched-adaptation` on Phase 1 and Phase 7; `--with-factorial` and `--with-no-eot` on Phase 3b; `--export-blind-audit` on Phases 3, 3b and 5b, and `--import-blind-ratings` on Phase 3b once rater files are filled in. Parity exclusion and the comparison of EFE against every control are always on.
 
 ## 6. Reproducing the experiments
 
-The supported way to reproduce every result is the repository's orchestrator, `scripts/run_all_reruns.py`, described in the [root README](../README.md#5-reproducing-the-experiments). From the repository root:
+The repository's orchestrator, `scripts/run_all_reruns.py`, described in the [root README](../README.md#5-reproducing-the-experiments), reproduces the registered protocol. From the repository root:
 
 ```bash
 python scripts/run_all_reruns.py --dry-run                     # plan and exact commands
@@ -127,6 +127,18 @@ python scripts/run_all_reruns.py --status --state-file runs/rerun_campaign/state
 | Tier 2 and horizon (Table 8) | `p2_phase5b` | `run_phase5b_tier2_and_horizon.py` | `phase5b_tier2_and_horizon` | `phase5b_tier2_and_horizon_10seed` | `summary.json`, `summary.csv`, `PHASE5B_TIER2_AND_HORIZON_REPORT.md` |
 | Track 2B (Appendix C) | `p2_phase6` | `run_phase6_track2b_dsl.py` | `phase6_track2b_dsl` | `phase6_track2b_dsl_10seed` | `summary.json`, `summary.csv`, `PHASE6_TRACK2B_DSL_REPORT.md` |
 | Track 3 (Table 7) | `p2_phase7` | `run_phase7_shared_bridge.py` | `phase7_shared_bridge` | `phase7_shared_bridge_10seed` | `summary.json`, `summary.csv`, `PHASE7_SHARED_BRIDGE_REPORT.md` |
+
+Paper 2 prints Track 1 from the ten-seed folder of this table. Its other results come from corrected runs of the same scripts, which are started by hand with the configs below (all in `configs/`; output folders under `llm_efe_picbreeder/outputs/paper2/`). The exact commands, and the stored files that some of them need, are in the manifest, section ["Corrected reruns (2026-12-23)"](../docs/rerun-manifest_2026-12-09.md#corrected-reruns-2026-12-23).
+
+| Item | Script | Config | Output folder | What was corrected |
+| :--- | :--- | :--- | :--- | :--- |
+| Observer comparison | `run_phase2_observer_ablation.py` | `phase2_observer_ablation_corrected.yaml` | `phase2_observer_corrected` | graph operators, rescoring of the novelty pool |
+| Comparison of scores | `run_phase3_sae_eot_ablation.py` | `phase3_sae_eot_ablation_corrected.yaml` | `phase3_sae_eot_corrected` | graph operators, one filing rule for the texts of all arms, word control, rescoring |
+| Generators | `run_phase3b_deepity_cure.py` | `phase3b_templates_corrected.yaml` | `phase3b_templates_corrected` | graph operators of the template arms, bursts without gain, rescoring; the language-model arms are copied from `phase3b_deepity_cure_l8` |
+| Track 2B | `run_phase6_track2b_dsl.py` | `phase6_track2b_dsl_full_input.yaml` | `phase6_track2b_dsl_full_input` | programs read in full, crossover, length penalty, sweeps |
+| Track 3 | `run_phase7_shared_bridge.py` | `phase7_shared_bridge_learned_edits.yaml` | `phase7_shared_bridge_learned_edits` | edits on learned concepts only, counting of units |
+
+The longer-horizon results are printed from `phase5b_tier2_and_horizon_l8`, whose config differs from the registered one in the output folder only. `phase5b_tier2_and_horizon_reserved_null.yaml` sets the null passages aside before the probe positives are chosen and turns on the corrections of the bursts and of the novelty pool; it had not been run by 24 December 2026.
 
 The Paper 3 and Paper 4 steps are listed in [`GRAFTING_README.md`](GRAFTING_README.md#3-reproduction-through-the-orchestrator) and [`PLASTICITY_README.md`](PLASTICITY_README.md#3-reproduction-through-the-orchestrator).
 
@@ -160,7 +172,7 @@ llm_efe_picbreeder/
 │   ├── plasticity/               # Paper 4 dynamic SAE grafts, baselines, task suites, dark-matter audit, runner
 │   └── substrates/
 │       ├── track1_circuit/       # Track 1 concept-routing DAG and Z_17 x Z_17 companion
-│       ├── track2_concept_dag/   # Track 2 lexicon, ConceptDAG, realizer and Stitch macros
+│       ├── track2_concept_dag/   # Track 2 lexicon, ConceptDAG and realizer; its Stitch macros are tested, but no run uses them
 │       ├── track2_llm_mutator/   # Track 2A SAE scrubber and base-LLM semantic mutator
 │       ├── track2b_dsl/          # Track 2B executable ProgramAST, executor and alpha-renaming EoT
 │       └── track3_shared_bridge/ # Track 3 shared-weight concept router and rank-4 LoRA

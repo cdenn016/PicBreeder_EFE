@@ -1,6 +1,6 @@
 # Output index
 
-Results are grouped by paper: Paper 1 under `outputs/paper1/`, Papers 2 to 4 under `llm_efe_picbreeder/outputs/paper2/`, `paper3/` and `paper4/`, and the Phase 0 artifacts that several papers read under `llm_efe_picbreeder/outputs/shared/`. Folder names are the names the scripts, logs, state files and reports use. This table maps each manuscript item to its orchestrator step (`scripts/run_all_reruns.py`) and to the folder each seed preset writes. The registered preset is the seed set of the main campaign; the ten-seed preset is `dev5_plus_fresh5`, run by the supplementary campaign. A folder in italics does not exist on disk. The last column lists the campaigns in which the step completed, from the state files under `runs/`.
+Results are grouped by paper: Paper 1 under `outputs/paper1/`, Papers 2 to 4 under `llm_efe_picbreeder/outputs/paper2/`, `paper3/` and `paper4/`, and the Phase 0 artifacts that several papers read under `llm_efe_picbreeder/outputs/shared/`. Folder names are the names the scripts, logs, state files and reports use. This table maps each manuscript item to its orchestrator step (`scripts/run_all_reruns.py`) and to the folder each seed preset writes. The registered preset is the seed set of the main campaign; the ten-seed preset is `dev5_plus_fresh5`, run by the supplementary campaign. A folder in italics did not exist on disk, or its run had not finished, on the date of this index. The last column lists the campaigns in which the step completed, from the state files under `runs/`. The orchestrator runs the registered protocol. Later runs, among them the corrected ones whose folders the manuscripts now print, are listed in the sections "Runs outside the orchestrator" below, each with its script, its config and the commit in its provenance record ("+" stands for uncommitted changes at the time, "not stored" for a run whose files name no commit). State of this index: 24 December 2026.
 
 Campaign state files and logs written before the reorganization (2026-12-15) record the old flat paths (`outputs/<name>`, `llm_efe_picbreeder/outputs/<name>`), as do the provenance records and reports inside the result folders; the folder name itself is unchanged.
 
@@ -36,30 +36,107 @@ Campaign state files and logs written before the reorganization (2026-12-15) rec
 | Lens and jitter ablation | `p1_phase5` | `outputs/paper1/phase5` | `outputs/paper1/phase5_10seed` | main 2026-12-10, supplementary 2026-12-12 |
 | Table A1, observer sanity checks | `p1_sanity_checks` | `outputs/paper1/sanity_checks` |  | main 2026-12-11 |
 | RFF-BLR versus exact-GP posterior variance (N = 200 to 2,400) | `p1_rff_vs_exact_gp` | `outputs/paper1/rff_vs_exact_gp` | `outputs/paper1/rff_vs_exact_gp_10seed` (same seed-42 archive and queries as the registered run; values identical) | main 2026-12-11, supplementary 2026-12-12 |
-| Stage 2 control: selector-ablated UFR | `p1c_selector_ablated_ufr` |  | `outputs/paper1/selector_ablated_ufr` | selector retry 2026-12-14 |
-| Stage 2 control: budget-matched exaptation controls | `p1c_exaptation_budget_matched` |  | `outputs/paper1/phase11_exaptation/budget_matched` | supplementary 2026-12-15 |
+| Stage 2 control: selector-ablated UFR | `p1c_selector_ablated_ufr` | `outputs/paper1/selector_ablated_ufr` (holds the ten-seed run of December 2026) | *`outputs/paper1/selector_ablated_ufr_10seed`* | selector retry 2026-12-14 |
+| Stage 2 control: budget-matched exaptation controls | `p1c_exaptation_budget_matched` | `outputs/paper1/phase11_exaptation/budget_matched` (holds the ten-seed run of December 2026) | *`outputs/paper1/phase11_exaptation_10seed/budget_matched`* | supplementary 2026-12-15 |
 | Factored-representation ingredient factorial (pre-registration 2026-12-11) | `p1x_factorial_ufr` | *`outputs/paper1/factorial_ufr`* |  |  |
+
+### Runs outside the orchestrator
+
+All folders lie under `outputs/paper1/`. Reruns that had not been made on 24 December 2026 are in italics; their commands are in `docs/rerun-manifest_2026-12-09.md`, section "Corrected reruns (2026-12-23)".
+
+| Folder | Contents | Script | Commit |
+|---|---|---|---|
+| `knn_clone_control_10seed` | Seven selectors with elite copies barred from selection: the main selector table and its curves | `run_knn_clone_control.py`, `eval_knn_clone_control_final_population.py`, `analyze_knn_clone_control.py` | 387e757+ |
+| `phase10_ablation_10seed_barred` | Orthogonal ablation with elite copies barred | `run_phase10_ablation.py --bar-elite-copies` | e42caa9 |
+| `phase10_ablation_10seed_barred_analysis` | Its archive spacing and held-out critic | `score_ablation_heldout.py` | e42caa9+ |
+| `phase12_cascading_10seed_heldout` | Cascading archives scored with a held-out critic | `score_cascading_heldout.py` | 1fcb6a9+ |
+| `phase11_exaptation_heldout`, `phase11_exaptation_heldout_b32` | Budget-matched bursts scored with a held-out critic (CLIP ViT-B/16 and ViT-B/32) | `score_bursts_heldout.py` | 4772d92, 4772d92+ |
+| `forced_choice_10seed` | Forced choice among the 64 names on niche leaders and random-parent pictures | `score_names_forced_choice.py` | 3783349 |
+| `uniform_random_barred_10seed` | Uniform random parents with elite copies barred | `run_shift_penalty_control.py --arms rff_blr_reference uniform_random_barred` | 3783349 |
+| *`uniform_random_barred_one_parent_10seed`* | The same with genes of one parent only | `run_shift_penalty_control.py`, `configs/reruns/uniform_random_barred_one_parent.yaml` | |
+| *`replay_random_parents.json`* | Replay of the random-parent runs from their logs | `replay_random_parents.py` | |
+| `shift_penalty_control_10seed` | What the shift penalty measures and removes | `run_shift_penalty_control.py`, `measure_shift_penalty_variants.py`, `analyze_shift_penalty_control.py` | 387e757+ |
+| `lineage_logging_10seed` | Every individual of the ten RFF-BLR runs, and the offspring statistics | `run_lineage_logging.py`, `analyze_lineage_heritability.py` | 8a9c761+ |
+| `efe_offspring_10seed` | Selector that scores the expected free energy of offspring | `run_efe_offspring.py`, `analyze_efe_offspring.py` | 8a9c761+ |
+| `rff_saturation` | Random features against the exact kernel on the logged runs | `analyze_rff_saturation.py` | 387e757+ |
+| `semantic_emergence_10seed_f64` | Ten-seed semantic emergence with KoLeo in float64; the gallery of the three regimes reads it | `run_semantic_emergence.py` | not stored |
+| `selector_ablated_ufr_dense_v2` | Genomes of five selectors against dense twins: the selector table, whose counts of sparse twins come from `selector_ablated_ufr` | `run_selector_ablated_ufr.py --no-sparse` | c748737 |
+| *`selector_ablated_ufr_dense_lr1e-4`* | The same audit with masked fine-tuning at 1e-4 | `run_selector_ablated_ufr.py`, `configs/reruns/selector_ablated_ufr_lr1e-4.yaml` | |
+| `selection_growth_factorial` | Selection-versus-growth factorial (pre-registration 2026-12-15), RGB | `run_selection_growth_factorial.py`, `analyze_selection_growth_factorial.py` | c748737 |
+| `selection_growth_factorial_pilot`, `selection_growth_factorial_pilot2` | Its pilots | `run_selection_growth_factorial.py --pilot` | 1fcb6a9+ |
+| *`selection_growth_factorial_hsv`*, *`selection_growth_factorial_rgb_lr1e-4`*, *`selection_growth_factorial_rgb_one_parent`* | The factorial in HSV, with fine-tuning at 1e-4, and its drift cell with genes of one parent only | `run_selection_growth_factorial.py` with the config of the same name in `configs/reruns/` | |
+| `rconstruct_twins` | Dense twins of the factorial's random networks | `run_rconstruct_twins.py` | 7c7f9b9 |
+| `twin_fit` | Twin comparisons over a range of fit limits | `analyze_twin_fit.py` | d98c1f8+ |
+| `picbreeder_positive_control` | Five proxies on the three released Picbreeder networks | `run_picbreeder_positive_control.py`, `analyze_picbreeder_positive_control.py` | 8a9c761+ |
+| *`picbreeder_positive_control_lr1e-4`* | The same with masked fine-tuning at 1e-4 | `run_picbreeder_positive_control.py`, `configs/reruns/picbreeder_positive_control_lr1e-4.yaml` | |
+| `human_bred_control`, `human_bred_extras` | Proxies on 150 human-bred networks and their nulls. The genomes are not redistributed | `run_human_bred_control.py`, `describe_human_bred_extras.py` | e42caa9, e42caa9+ |
+| `cyclic_forgetting` | Weight sweeps and cyclic fine-tuning of heroes, random graphs and Picbreeder networks | `run_cyclic_forgetting.py`, `analyze_cyclic_forgetting.py` | c451263, 6e193ea |
+| *`cyclic_forgetting_live_tasks`* | The one rewiring whose task was a link of weight zero | `run_cyclic_forgetting.py --stage forget`, `configs/reruns/cyclic_forgetting_live_tasks.yaml` | |
+| `cyclic_forgetting_human_bred` | Cyclic fine-tuning of the human-bred networks | `run_cyclic_forgetting.py --group human_bred --graph-only`, `analyze_human_bred_forgetting.py` | e42caa9 |
+| *`live_unit_recount/rows.json`* | Live units of all stored audits under one rule | `recount_live_units.py` | |
+| `manuscript_figures` | Figures of the manuscript | `replot_paper1_figures.py` | |
 
 ## Paper 2
 
 | Manuscript item | Step | Registered preset | Ten-seed preset | Completed in |
 |---|---|---|---|---|
-| Track 1 (Table 1) | `p2_phase1` | `llm_efe_picbreeder/outputs/paper2/phase1_track1` | `llm_efe_picbreeder/outputs/paper2/phase1_track1_10seed` | main 2026-12-10, supplementary 2026-12-12 |
-| Observer ablation (Table 3) | `p2_phase2` | `llm_efe_picbreeder/outputs/paper2/phase2_observer` | *`llm_efe_picbreeder/outputs/paper2/phase2_observer_10seed`* | main 2026-12-10 |
-| SAE and EoT ablation (Table 4) | `p2_phase3` | `llm_efe_picbreeder/outputs/paper2/phase3_sae_eot` | *`llm_efe_picbreeder/outputs/paper2/phase3_sae_eot_10seed`* | main 2026-12-11 |
-| Deepity cure (Table 5) | `p2_phase3b` | `llm_efe_picbreeder/outputs/paper2/phase3b_deepity_cure` | *`llm_efe_picbreeder/outputs/paper2/phase3b_deepity_cure_10seed`* | main 2026-12-10 |
-| Tier 2 and horizon (Table 8) | `p2_phase5b` | `llm_efe_picbreeder/outputs/paper2/phase5b_tier2_and_horizon` | *`llm_efe_picbreeder/outputs/paper2/phase5b_tier2_and_horizon_10seed`*<br>`llm_efe_picbreeder/outputs/paper2/phase5b_tier2_and_horizon/runs/gemma2_2b_shared_prep.pt` | main 2026-12-11 |
-| Track 2B DSL (Appendix C) | `p2_phase6` | `llm_efe_picbreeder/outputs/paper2/phase6_track2b_dsl` | *`llm_efe_picbreeder/outputs/paper2/phase6_track2b_dsl_10seed`* | main 2026-12-10 |
-| Track 3 shared bridge (Table 7) | `p2_phase7` | `llm_efe_picbreeder/outputs/paper2/phase7_shared_bridge` | *`llm_efe_picbreeder/outputs/paper2/phase7_shared_bridge_10seed`* | main 2026-12-10 |
+| Track 1 | `p2_phase1` | `llm_efe_picbreeder/outputs/paper2/phase1_track1` | `llm_efe_picbreeder/outputs/paper2/phase1_track1_10seed` | main 2026-12-10, supplementary 2026-12-12 |
+| Observer ablation | `p2_phase2` | `llm_efe_picbreeder/outputs/paper2/phase2_observer` | *`llm_efe_picbreeder/outputs/paper2/phase2_observer_10seed`* | main 2026-12-10 |
+| SAE and EoT ablation | `p2_phase3` | `llm_efe_picbreeder/outputs/paper2/phase3_sae_eot` | *`llm_efe_picbreeder/outputs/paper2/phase3_sae_eot_10seed`* | main 2026-12-11 |
+| Deepity cure | `p2_phase3b` | `llm_efe_picbreeder/outputs/paper2/phase3b_deepity_cure` | *`llm_efe_picbreeder/outputs/paper2/phase3b_deepity_cure_10seed`* | main 2026-12-10 |
+| Tier 2 and horizon | `p2_phase5b` | `llm_efe_picbreeder/outputs/paper2/phase5b_tier2_and_horizon` | *`llm_efe_picbreeder/outputs/paper2/phase5b_tier2_and_horizon_10seed`*<br>`llm_efe_picbreeder/outputs/paper2/phase5b_tier2_and_horizon/runs/gemma2_2b_shared_prep.pt` | main 2026-12-11 |
+| Track 2B DSL | `p2_phase6` | `llm_efe_picbreeder/outputs/paper2/phase6_track2b_dsl` | *`llm_efe_picbreeder/outputs/paper2/phase6_track2b_dsl_10seed`* | main 2026-12-10 |
+| Track 3 shared bridge | `p2_phase7` | `llm_efe_picbreeder/outputs/paper2/phase7_shared_bridge` | *`llm_efe_picbreeder/outputs/paper2/phase7_shared_bridge_10seed`* | main 2026-12-10 |
+
+### Folders that the manuscript prints
+
+The rows above, Track 1 excepted, are superseded: the manuscript prints the folders of the second column. The third column names the config with which the script of the step was run, all in `llm_efe_picbreeder/configs/`. All folders lie under `llm_efe_picbreeder/outputs/paper2/`.
+
+| Manuscript item | Printed folder | Config | Commit |
+|---|---|---|---|
+| Track 1, structure and forgetting | `phase1_track1_10seed` | `tier1_gemma3_1b_track1_10seed.yaml` | supplementary campaign |
+| Track 1, random rewirings | `phase1_track1_random_graphs` | `track1_random_graphs.yaml` (`run_track1_random_graphs.py`) | 3783349 |
+| Observer comparison | `phase2_observer_corrected` | `phase2_observer_ablation_corrected.yaml` | 9400c47 (run log) |
+| Comparison of scores | `phase3_sae_eot_corrected` | `phase3_sae_eot_ablation_corrected.yaml` | 9400c47 (run log) |
+| Generators, template arms | `phase3b_templates_corrected` | `phase3b_templates_corrected.yaml` | 9400c47 |
+| Generators, language-model arms; edits and transfer | `phase3b_deepity_cure_l8`, copied into `phase3b_templates_corrected` | `phase3b_deepity_cure_l8.yaml` | 8a9c761 |
+| Mutator with and without selection | `phase3b_selection_null` (arms `A`, `B`, `D1`, `D2`; `C` is corpus text) | `phase3b_selection_null_{A,B,D1,D2}.yaml` with `--arms llm_mut_flat_efe --skip-phase5`; `score_corpus_null.py`; `analyze_selection_null.py` | e42caa9 |
+| Longer horizon and the two dictionaries | `phase5b_tier2_and_horizon_l8` | `phase5b_tier2_and_horizon_l8.yaml` | not stored |
+| Track 2B | `phase6_track2b_dsl_full_input` | `phase6_track2b_dsl_full_input.yaml` | 9400c47 (run log) |
+| Track 3 | `phase7_shared_bridge_learned_edits` | `phase7_shared_bridge_learned_edits.yaml` | 9400c47 |
+
+### Other runs outside the orchestrator
+
+| Folder | Contents | Config or script | Commit |
+|---|---|---|---|
+| `phase2_observer_l8`, `phase6_track2b_dsl_l8` | Runs of 18 December with a held-out null set in the audits, printed before the corrected runs; logs in `l8_rerun_logs` | the `*_l8.yaml` config of each phase | not stored |
+| `phase7_shared_bridge_u1u2_rerun` | Track 3 run of 15 December, printed before the corrected run | its own `config.yaml` | c61e8f7 |
+| `phase3_delta_comp_printed_words` | Emergence margin of the stored Phase 3 texts against all words that a text prints | `rescore_paper2_stored_runs.py composition` | 9400c47 (run log) |
+| `phase6_track2b_dsl_random_full_budget` | Random programs with as many evaluations as a search; run files without a summary, and copies of the cascading runs of `phase6_track2b_dsl_full_input` | `phase6_track2b_dsl_random_full_budget.yaml` | 108c253 (run log) |
+| *`phase3_sae_eot_native_archives`* | The two curated arms audited on the archives they kept | `phase3_sae_eot_ablation_native_archives.yaml` | |
+| *`phase5b_tier2_and_horizon_reserved_null`* | Phase 5b with a reserved null set | `phase5b_tier2_and_horizon_reserved_null.yaml` | |
+| `manuscript_figures` | Figures of the manuscript | `replot_paper2_figures.py` | |
 
 ## Paper 3
 
 | Manuscript item | Step | Registered preset | Ten-seed preset | Completed in |
 |---|---|---|---|---|
-| Suite A, Gemma-3-1B | `p3_suite_a_gemma3` | `llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma3_1b` |  | main 2026-12-11 |
-| Suite B1/B2, Gemma-3-1B | `p3_suite_b_gemma3` | `llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma3_1b` |  | main 2026-12-11 |
-| Suite A, Gemma-2-2B | `p3_suite_a_gemma2` | `llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma2_2b` |  | main 2026-12-11 |
-| Suite B1/B2, Gemma-2-2B | `p3_suite_b_gemma2` | `llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b` |  | Gemma-2 retry 2026-12-12 |
+| Suite A, Gemma-3-1B | `p3_suite_a_gemma3` | `llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma3_1b` | *`llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma3_1b_10seed`* | main 2026-12-11 |
+| Suite B1/B2, Gemma-3-1B | `p3_suite_b_gemma3` | `llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma3_1b` | *`llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma3_1b_10seed`* | main 2026-12-11 |
+| Suite A, Gemma-2-2B | `p3_suite_a_gemma2` | `llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma2_2b` | *`llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma2_2b_10seed`* | main 2026-12-11 |
+| Suite B1/B2, Gemma-2-2B | `p3_suite_b_gemma2` | `llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b` | *`llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b_10seed`* | Gemma-2 retry 2026-12-12 |
+
+### Runs outside the orchestrator
+
+All under `llm_efe_picbreeder/outputs/paper3/`.
+
+| Folder | Contents | Config or script | Commit |
+|---|---|---|---|
+| *`p3_suite_b_gemma3_1b_v5`*, *`p3_suite_b_gemma2_2b_v6`* | Suite B with corrected controls; partial reruns that keep the other arms of the stored registered runs | `p3_gemma3_1b_suite_b_v5.yaml`, `p3_gemma2_2b_suite_b_v6.yaml` | |
+| `p3_suite_b_gemma2_2b_v5_b1`, `p3_suite_b_gemma2_2b_pilot_fp32` | Suite B1 on Gemma-2-2B with a float32 output head (four seeds; seed 42) | `run_p3_suite_b_gemma2.py --stage b1` | 7a4deaa and c451263; fc5466e |
+| `p3_suite_a_gemma3_1b_pilot_v4`, `p3_suite_a_gemma2_2b_pilot_v4`, `p3_suite_a_gemma2_2b_pilot_v5` | One-seed pilots of the matched-lift design of 20 December | `run_p3_suite_a_*.py` | 8a9c761 |
+| `p3_11_fp32_floor_test_gemma2.json`, `.log` | Precision floor of the steering baselines | | not stored |
+| `manuscript_figures` | Figures of the manuscript | `replot_merged_figures.py` | |
 
 ## Paper 4
 
@@ -68,7 +145,20 @@ Campaign state files and logs written before the reorganization (2026-12-15) rec
 | Suites C1 to C3, Gemma-3-1B | `p4_gemma3` | `llm_efe_picbreeder/outputs/paper4/p4_gemma3_1b` | *`llm_efe_picbreeder/outputs/paper4/p4_gemma3_1b_10seed`* | main 2026-12-11 |
 | Suites C1 to C3, Gemma-2-2B | `p4_gemma2` | `llm_efe_picbreeder/outputs/paper4/p4_gemma2_2b` | *`llm_efe_picbreeder/outputs/paper4/p4_gemma2_2b_10seed`* | Gemma-2 retry 2026-12-12 |
 
-## Folders written outside the orchestrator
+### Runs outside the orchestrator
+
+All under `llm_efe_picbreeder/outputs/paper4/`.
+
+| Folder | Contents | Config or script | Commit |
+|---|---|---|---|
+| `p4_gemma3_1b_rescored`, `p4_gemma2_2b_rescored` | The stored registered runs scored again; nothing is trained | `run_p4_all_*.py --suite aggregate --summary-dir` | 9400c47 (run log) |
+| `p4_gemma3_1b_deployed_gate`, `p4_gemma2_2b_deployed_gate` | Suites C1 and C2 with the routed arms trained through the gate they are evaluated with | `p4_gemma3_1b_deployed_gate.yaml`, `p4_gemma2_2b_deployed_gate.yaml` | 9400c47 (run log) |
+| `p4_equal_gain` | Recruited span against an unconfined edit at equal gain, two seeds per model | `run_p4_equal_gain.py` with `p4_equal_gain_*.yaml`, `analyze_p4_equal_gain.py` | 3783349 |
+| `p4_stopped_stream` | Edits stopped on validation data and carried through Suite C1 | `run_p4_stopped_stream.py` with `p4_stopped_stream_*.yaml` | 0afb0d0 |
+| `p4_plasticity_diag` | Single-seed diagnostic on Gemma-3-1B | `run_p4_plasticity_diag.py` | not stored |
+| `manuscript_figures` | Figures of the manuscript | `replot_merged_figures.py` | |
+
+## Folders of the ingredient factorial and the archive
 
 | Folder | Contents |
 |---|---|
