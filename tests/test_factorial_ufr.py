@@ -531,6 +531,8 @@ def test_network_metrics_on_a_tiny_genome() -> None:
         assert k in m and m[k] is not None
     assert 0.0 <= m["novel_map_fraction"] <= 1.0 and m["r2"] == pytest.approx(1.0)
     assert m["layerization_max_abs_diff"] < 1e-4
+    assert isinstance(m["num_active_sweeps"], int) and m["num_active_sweeps"] > 0
+    assert 0.0 <= m["active_sweep_straightness"] <= 1.0 and math.isfinite(m["active_sweep_jitter"])
 
 
 def test_tuning_run_and_refusal_without_tuning_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

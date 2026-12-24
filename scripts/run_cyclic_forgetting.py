@@ -42,6 +42,9 @@ A link of weight zero is no candidate for a task in any group (``LIVE_TASK_TIERS
 The stored thirty-cycle run had no such condition and holds one task of this kind, that of the rewiring
 ``butterfly_r001``; ``--allow-zero-weight-tasks`` gives its rule. The condition changes the task of no other network of
 that run, so that ``configs/reruns/cyclic_forgetting_live_tasks.yaml`` repeats this rewiring alone, in a folder of its own.
+``scripts/analyze_cyclic_forgetting.py --replace-units`` reads such a partial run in place of the stored units.
+
+Neither stage replaces units made with other settings, and units made with the same settings need ``--resume``.
 """
 
 from __future__ import annotations
@@ -226,17 +229,22 @@ def _nonconstant(genome: Genome, cfg: CPPNConfig, size: int) -> bool:
     return bool(torch.isfinite(img).all()) and float(img.var().item()) >= MIN_RENDER_VARIANCE
 
 
-def stage_sweeps(args: argparse.Namespace, out_dir: Path) -> None:
-    from efe_picbreeder.encoder import CLIPEncoder
-    from efe_picbreeder.observer.semantic_efe import CLIPTextEncoderCache
-
-    settings = {
+def sweep_settings(args: argparse.Namespace) -> dict[str, Any]:
+    """Settings of the sweeps stage for the four stored groups."""
+    return {
         "render_size": int(args.render_size), "num_gradations": int(args.num_gradations), "delta": float(args.delta),
         "max_conns": int(args.max_conns), "box_mass": 0.95, "box_pad": 1, "clip_model": CLIP_MODEL,
         "clip_precision": "float32", "num_rewired": int(args.num_rewired), "num_random": int(args.num_random),
         "rng_base": RNG_BASE, "min_render_variance": MIN_RENDER_VARIANCE,
         "hero_seeds": list(args.hero_seeds), "picbreeder": list(args.picbreeder),
     }
+
+
+def stage_sweeps(args: argparse.Namespace, out_dir: Path) -> None:
+    from efe_picbreeder.encoder import CLIPEncoder
+    from efe_picbreeder.observer.semantic_efe import CLIPTextEncoderCache
+
+    settings = sweep_settings(args)
     key = _settings_key(settings)
     prov = build_provenance(settings, repo_root=REPO_ROOT)
     clip = CLIPEncoder(model_name=CLIP_MODEL, device="cpu", cpu_bf16=False)
@@ -355,7 +363,8 @@ def human_sweep_settings(args: argparse.Namespace, networks: list[dict[str, Any]
 def option_problems(args: argparse.Namespace, out_dir: Path) -> list[str]:
     """Options that do not go together; both new kinds of run are kept out of the default folder."""
     default = out_dir == (REPO_ROOT / DEFAULT_OUTPUT).resolve()
-    problems = [f"{out_dir} is the default folder with the stored thirty-cycle runs; pass another --output-dir"] if default else []
+    problems = [f"{out_dir} is the default folder, which is kept for the thirty-cycle run of the four groups with --allow-zero-weight-tasks; "
+                "pass that option or another --output-dir"] if default else []
     if args.group is None:
         misplaced = [f"{flag} belongs to --group {HUMAN_BRED}" for flag, on in (("--dry-run", args.dry_run), ("--full-picture", args.full_picture)) if on]
         return misplaced + (problems if args.stage == "forget" and (args.graph_only or not args.allow_zero_weight_tasks) else [])
@@ -379,14 +388,11 @@ def _groups_in(out_dir: Path) -> set[str]:
 def folder_problem(args: argparse.Namespace, out_dir: Path, key: str) -> str | None:
     """Reason not to write the units of this stage into ``out_dir``, or ``None``.
 
-    The unit files are read, since an interrupted run leaves no index. The stored groups in the sweeps stage are only
-    kept out of a folder of ``human_bred``.
+    The unit files are read, since an interrupted run leaves no index.
     """
     groups = _groups_in(out_dir)
     if args.group is None and HUMAN_BRED in groups:
         return f"{out_dir} holds units of another group ({HUMAN_BRED})"
-    if args.group is None and args.stage == "sweeps":
-        return None
     if args.group == HUMAN_BRED and (foreign := groups - {HUMAN_BRED, *(c[0] for c in HUMAN_CHILDREN)}):
         return f"{out_dir} holds units of another group ({', '.join(sorted(foreign))})"
     if args.stage == "sweeps":
@@ -730,7 +736,7 @@ def main(argv: list[str] | None = None) -> None:
     if problems := option_problems(args, out_dir):
         raise SystemExit("cannot start:\n  " + "\n  ".join(problems))
     if args.group is None:
-        if args.stage == "sweeps" and (problem := folder_problem(args, out_dir, "")):
+        if args.stage == "sweeps" and (problem := folder_problem(args, out_dir, _settings_key(sweep_settings(args)))):
             raise SystemExit(problem)
         out_dir.mkdir(parents=True, exist_ok=True)
     if args.stage == "sweeps" and args.group == HUMAN_BRED:

@@ -154,10 +154,16 @@ class ObserverConfig:
     use_eot: bool = True
     tau: float = 20.0
     gamma_amb: float = 50.0
+    # Epistemic term of the semantic observer: "rff" (rff_dim random features, as in the stored runs) or "exact" (the
+    # Gaussian process with the same kernel, prior and noise). The features saturate once the winners outnumber them, and
+    # exact copies of old winners then no longer score low. "exact" keeps an N x N factor of the N winners in memory and in
+    # every checkpoint: 1.2 GB at 12,000 winners, 4.6 GB at 24,000.
+    epistemic_kernel: str = "rff"
 
     # Offspring expected free energy: view noise taken off the spectrum of the measured displacements. False subtracts
     # 2 sigma_a^2 / V after the division by the leverage normalizer (stored runs); True the noise of a difference of two
-    # single views, 2 sigma_a^2, before it.
+    # single views, 2 sigma_a^2, before it, and takes the same noise out of the scales of the children. Read by
+    # scripts/run_efe_offspring.py.
     offspring_single_view_noise: bool = False
 
 
@@ -175,6 +181,9 @@ class BranchingConfig:
     showcase_max_items: int = 16
     # True keeps out of the frontier pool a genome whose genotype the pool already holds under another id.
     reject_frontier_copies: bool = False
+    # True assigns species before the genomes are archived. False archives first, as in the stored runs: a crossover
+    # child then enters the archive without a species and, as a branch parent, is not mated within its own.
+    speciate_before_archive: bool = False
 
 
 @dataclass
@@ -201,10 +210,13 @@ class DiagnosticsConfig:
 
 # Fields that are newer than the stored runs, with the value that describes those runs. ``ExperimentConfig.to_dict``
 # leaves them out at that value, so that the fingerprints of stored runs, which hash the whole config, still match.
+# A script that hashes a config must therefore hash ``cfg.to_dict()`` and not the object.
 _LATER_FIELDS: tuple[tuple[str, str, Any], ...] = (
     ("neat", "tie_inherits_both", True),
     ("observer", "offspring_single_view_noise", False),
+    ("observer", "epistemic_kernel", "rff"),
     ("branching", "reject_frontier_copies", False),
+    ("branching", "speciate_before_archive", False),
 )
 
 

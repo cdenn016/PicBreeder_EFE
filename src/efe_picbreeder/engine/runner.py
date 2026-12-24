@@ -228,6 +228,7 @@ def build_observer(
                 lambda_epi=cfg.observer.lambda_epi,
                 lambda_prag=cfg.observer.lambda_prag,
                 use_eot=cfg.observer.use_eot,
+                epistemic_kernel=cfg.observer.epistemic_kernel,
                 tau=cfg.observer.tau,
                 gamma_amb=cfg.observer.gamma_amb,
                 num_features=cfg.observer.rff_dim,
@@ -399,6 +400,7 @@ class EvolutionRunner:
         grid_interval = self.cfg.diagnostics.grid_interval
         ckpt_interval = self.cfg.diagnostics.checkpoint_interval
 
+        self.logger.start_fresh()
         t_run_start = time.perf_counter()
         last_record: dict[str, Any] = {}
 

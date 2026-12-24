@@ -9,9 +9,9 @@ Two fields of the stored audits need the genomes to be corrected:
   bit-identical, the mean over the active sweeps lies in $[(S \bar s - k)/A,\ S \bar s / A]$; it is exact for $k = 0$.
 
 Sources, each skipped if its folder is absent: the Picbreeder positive control (its units hold the genomes), the
-human-bred control (``sample.json``), the selector audit (winner pools), and the selection-versus-growth factorial,
-where the two random cells are drawn again from their seeds and an evolved genome is found only if it is in the last
-checkpoint. Twins were not stored and cannot be recounted. ``reproduced`` counts the graphs whose novel-map count over
+human-bred control (``sample.json``), the selector audit (winner pools), and the selection-versus-growth factorial, whose
+later runs store every audited genome; in the first run the two random cells are drawn again from their seeds and an
+evolved genome is found only if it is in the last checkpoint. Twins were not stored and cannot be recounted. ``reproduced`` counts the graphs whose novel-map count over
 all units equals the stored one; a graph that is not reproduced is not the audited one.
 
 The script writes nothing unless ``--output`` names a new file, which then holds one row per graph and no genome.
@@ -99,22 +99,35 @@ def random_cell(cell: str, seed: int, cells: dict[str, Any], cfg: CPPNConfig, pr
     if cell == "R-CONSTRUCT":
         sizes = [(int(protocol["n_hidden"]), int(protocol["n_conns"]))] * int(protocol["genomes_per_cell"])
     else:
-        sizes = [(int(a["num_hidden_nodes"]), int(a["num_enabled_conns"])) for src in ("G-EFE", "G-FG", "G-DRIFT") for a in cells[src]["audits"]]
+        sizes = [(int(a["num_hidden_nodes"]), int(a["num_enabled_conns"])) for src in ("G-EFE", "G-FG", "G-DRIFT") if src in cells for a in cells[src]["audits"]]
     return [random_sparse_dag(cfg, tracker, rng, num_hidden=h, num_conns=max(e, 2 * h + cfg.num_outputs - 1)) for h, e in sizes]
+
+
+def factorial_config(summary: dict[str, Any]) -> CPPNConfig:
+    cfg = load_config(REPO_ROOT / "configs/default_rff_dinov2.yaml").cppn
+    cfg.color_mode = summary["protocol"].get("color_mode", cfg.color_mode)
+    return cfg
+
+
+def factorial_genomes(folder: Path, summary: dict[str, Any], seed: str, cell: str, cfg: CPPNConfig) -> list[Genome | None]:
+    """The audited genomes of one cell and seed in the order of their audits; ``None`` for one that no file holds."""
+    cells = summary["records"][seed]
+    audits = cells[cell]["audits"]
+    if all("genome" in a for a in audits):
+        return [Genome.from_dict(a["genome"]) for a in audits]
+    if cell.startswith("R-"):
+        return [*random_cell(cell, int(seed), cells, cfg, summary["protocol"])]
+    checkpoint = sorted((folder / "runs" / f"{cell}_seed{seed}" / "checkpoints").glob("*.pt"))[-1]
+    population = {int(g["genome_id"]): g for g in torch.load(checkpoint, map_location="cpu", weights_only=False)["population"]}
+    return [Genome.from_dict(population[a["genome_id"]]) if a["genome_id"] in population else None for a in audits]
 
 
 def factorial(folder: Path) -> Iterator[Item]:
     summary = _json(folder / "summary.json")
-    cfg = load_config(REPO_ROOT / "configs/default_rff_dinov2.yaml").cppn
-    cfg.color_mode = summary["protocol"].get("color_mode", cfg.color_mode)
+    cfg = factorial_config(summary)
     for seed, cells in summary["records"].items():
         for cell, rec in cells.items():
-            if cell.startswith("R-"):
-                genomes: list[Genome | None] = [*random_cell(cell, int(seed), cells, cfg, summary["protocol"])]
-            else:
-                checkpoint = sorted((folder / "runs" / f"{cell}_seed{seed}" / "checkpoints").glob("*.pt"))[-1]
-                population = {int(g["genome_id"]): g for g in torch.load(checkpoint, map_location="cpu", weights_only=False)["population"]}
-                genomes = [Genome.from_dict(population[a["genome_id"]]) if a["genome_id"] in population else None for a in rec["audits"]]
+            genomes = factorial_genomes(folder, summary, seed, cell, cfg)
             for k, (genome, audit) in enumerate(zip(genomes, rec["audits"], strict=True)):
                 if genome is not None and render_is_fp32_determined(audit):
                     yield "factorial", cell, f"seed{seed}/{k}", genome, cfg, 1000 + int(seed), audit["evolved"]

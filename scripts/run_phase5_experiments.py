@@ -332,7 +332,7 @@ def run_phase5(
         lineage_fig_path = figures_dir / f"lineage_{regime_name}_seed{seed}.png"
 
         # A completed run is reused only if it was produced by this config and commit.
-        run_prov = build_provenance({"cfg": cfg, "regime": regime_name}, repo_root=REPO_ROOT)
+        run_prov = build_provenance({"cfg": cfg.to_dict(), "regime": regime_name}, repo_root=REPO_ROOT)
         prov_ok, prov_reason = run_is_reusable(run_dir, run_prov)
         files_done = (
             metrics_path.exists()

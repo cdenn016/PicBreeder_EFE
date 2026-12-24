@@ -33,6 +33,7 @@ block of :func:`aggregate_selector_ufr` lists such runs and repeats the forgetti
 from __future__ import annotations
 
 import argparse
+import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
@@ -100,9 +101,10 @@ def render_is_fp32_determined(audit: Mapping[str, Any], *, cap: float = LAYERIZE
     return math.isfinite(s) and s <= float(cap)
 
 
-# Fine-tuning learned the edit if it lowered the error inside the mask, i.e. if the ratio of the final to the initial
-# error lies below this value. Otherwise it diverged or stood still, and its held-out error and drift say nothing
-# about forgetting. The ratios are stored, so that a stricter value can be applied later.
+# Fine-tuning learned something of the edit if it lowered the error inside the mask, i.e. if the ratio of the final to
+# the initial error lies below this value. Otherwise it diverged or stood still, and its held-out error and drift say
+# nothing about forgetting. The rule finds failed runs only: networks that pass it have learned different shares of the
+# edit, and are compared at equal shares by :func:`held_out_mse_at_share`.
 EDIT_LEARNED_MAX_RATIO = 1.0
 # Largest initial error inside the mask that the ``warm_shift`` edit (0.85 x + (0.22, 0.12, 0), clamped) can give a
 # picture, reached at (0, 0, 1). Older audits hold the final error only; one above this value cannot have learned.
@@ -361,6 +363,21 @@ def twin_spread_summary(evolved: float, twins: Sequence[float]) -> dict[str, flo
     return out
 
 
+def dense_forgetting_metrics(report: Any) -> dict[str, Any]:
+    """The fields that an audit holds of a :class:`~efe_picbreeder.diagnostics.layerize.LayerizedMaskedForgettingReport`."""
+    return {
+        "dense_forget_held_out_mse": float(report.held_out_mse),
+        "dense_forget_dinov2_drift": float(report.dinov2_cosine_drift),
+        "dense_forget_in_mask_mse_initial": float(report.in_mask_mse_initial),
+        "dense_forget_in_mask_mse_final": float(report.in_mask_mse_final),
+        "dense_forget_in_mask_adaptation_ratio": float(report.in_mask_adaptation_ratio),
+        "dense_forget_held_out_dinov2_drift": float(report.held_out_cosine_drift),
+        # Both errors before training and after every step, read by :func:`held_out_mse_at_share`.
+        "dense_forget_in_mask_mse_path": [float(v) for v in report.in_mask_mse_path],
+        "dense_forget_held_out_mse_path": [float(v) for v in report.held_out_mse_path],
+    }
+
+
 def _structural_metrics(
     model: Any,
     renderer: CPPNRenderer,
@@ -424,15 +441,7 @@ def _structural_metrics(
         "col_sweep_active_mid_jitter": float(sweeps.active_mean_mid_sweep_jitter),
         "col_sweep_active_min_id_retention": float(sweeps.active_mean_min_identity_retention),
         "col_sweep_active_sym_preservation": float(sweeps.active_mean_sym_preservation),
-        "dense_forget_held_out_mse": float(fg.held_out_mse),
-        "dense_forget_dinov2_drift": float(fg.dinov2_cosine_drift),
-        "dense_forget_in_mask_mse_initial": float(fg.in_mask_mse_initial),
-        "dense_forget_in_mask_mse_final": float(fg.in_mask_mse_final),
-        "dense_forget_in_mask_adaptation_ratio": float(fg.in_mask_adaptation_ratio),
-        "dense_forget_held_out_dinov2_drift": float(fg.held_out_cosine_drift),
-        # Both errors before training and after every step, read by :func:`held_out_mse_at_share`.
-        "dense_forget_in_mask_mse_path": [float(v) for v in fg.in_mask_mse_path],
-        "dense_forget_held_out_mse_path": [float(v) for v in fg.held_out_mse_path],
+        **dense_forgetting_metrics(fg),
     }
 
 
@@ -446,7 +455,7 @@ def _sparse_forgetting(
     forget_lr: float,
     mask_type: str,
     edit_type: str,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     from efe_picbreeder.diagnostics.ufr_tests import run_masked_finetuning_forgetting
 
     rep = run_masked_finetuning_forgetting(
@@ -465,6 +474,9 @@ def _sparse_forgetting(
         "sparse_forget_in_mask_mse_initial": float(rep.in_mask_mse_initial),
         "sparse_forget_in_mask_mse_final": float(rep.in_mask_mse_final),
         "sparse_forget_in_mask_adaptation_ratio": float(rep.in_mask_adaptation_ratio),
+        "sparse_forget_held_out_dinov2_drift": float(rep.held_out_cosine_drift),
+        "sparse_forget_in_mask_mse_path": [float(v) for v in rep.in_mask_mse_path],
+        "sparse_forget_held_out_mse_path": [float(v) for v in rep.held_out_mse_path],
     }
 
 
@@ -494,6 +506,7 @@ def audit_genome_against_twins(
     sparse_twin_lr: float = 0.02,
     sparse_twin_target_psnr: float = 40.0,
     sparse_twin_max_restarts: int = 2,
+    twin_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Structural-only UFR audit of ``genome`` against ``num_twins`` independently seeded SGD twins.
 
@@ -505,6 +518,9 @@ def audit_genome_against_twins(
     :func:`aggregate_selector_ufr`, which drops the genome from the novel-map and forgetting
     comparisons if any of its $K$ dense (or, for sparse metrics, sparse) twins misses parity.
     ``*_twin_target_psnr`` only steer training restarts; they are not the parity threshold.
+
+    With ``twin_dir`` every twin is kept there, so that a probe can be repeated without training again:
+    ``dense_twin_<k>.pt`` holds the ``state_dict`` of a clone of the layerized genome, ``sparse_twin_<k>.json`` a genome.
     """
     from efe_picbreeder.diagnostics.layerize import (
         LayerizedCPPN,
@@ -571,6 +587,9 @@ def audit_genome_against_twins(
             "dense_twin_psnr": float(dense_info["psnr"]),
             "dense_twin_r2": float(dense_info["r2"]),
         }
+        if twin_dir is not None:
+            Path(twin_dir).mkdir(parents=True, exist_ok=True)
+            torch.save({"state_dict": dense_model.state_dict(), **rec}, Path(twin_dir) / f"dense_twin_{k}.pt")
         rec["dense_twin_meets_parity"] = genome_parity_record(
             {"t": {"r2": rec["dense_twin_r2"], "psnr": rec["dense_twin_psnr"]}}
         )["genome_ok"]
@@ -586,6 +605,8 @@ def audit_genome_against_twins(
                 target_psnr=sparse_twin_target_psnr,
                 max_restarts=sparse_twin_max_restarts,
             )
+            if twin_dir is not None:
+                (Path(twin_dir) / f"sparse_twin_{k}.json").write_text(json.dumps(sparse_genome.to_dict(), default=float), encoding="utf-8")
             rec["sparse_twin_psnr"] = float(sparse_info["psnr"])
             rec["sparse_twin_r2"] = float(sparse_info["r2"])
             rec["sparse_twin_meets_parity"] = genome_parity_record(

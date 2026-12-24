@@ -1,7 +1,8 @@
 # Options of scripts/run_selection_growth_factorial.py (--config): the design's HSV configuration in every cell.
 # The stored run in outputs/paper1/selection_growth_factorial used RGB. The forgetting probe fine-tunes at 1e-4,
-# because at the stored run's 3e-3 it diverged for most of the drift genomes of one seed. In G-DRIFT one of two parents,
-# drawn at random, supplies the genes that only one has, as the parent with the higher score does in G-EFE and G-FG.
+# because at the stored run's 3e-3 the error inside the mask did not fall for 25 of its 48 usable drift genomes, at least
+# one on every seed. In G-DRIFT one of two parents, drawn at random, supplies the genes that only one has, as the parent
+# with the higher score does in G-EFE and G-FG.
 output_dir: outputs/paper1/selection_growth_factorial_hsv
 color_mode: hsv
 forget_lr: 1.0e-4

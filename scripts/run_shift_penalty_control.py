@@ -157,7 +157,10 @@ def run_one(
     resume: bool,
     aa_chunk_size: int,
 ) -> dict[str, Any]:
-    """Run one arm and seed, or return its stored summary when ``resume`` finds it complete."""
+    """Run one arm and seed, or return its stored summary when ``resume`` finds it complete.
+
+    A finished run that is not reused is never deleted: the script stops instead.
+    """
     run_dir = output_dir / "runs" / f"{arm.name}_seed{seed}"
     summary_path = run_dir / "run_summary.json"
     metrics_path = run_dir / "metrics.jsonl"
@@ -173,11 +176,11 @@ def run_one(
         and control._count_lines(metrics_path) >= generations
     ):
         stored = json.loads(summary_path.read_text(encoding="utf-8"))
-        if int(stored.get("generations", -1)) == generations and stored.get("arm") == arm.name:
+        if control.is_same_run(stored, arm.name, generations=generations, pop_size=pop_size, num_parents=num_parents, render_size=render_size):
             print(f"  reusing completed run {arm.name} seed={seed}", flush=True)
             return stored
-    if summary_path.exists() and not resume:
-        raise SystemExit(f"{run_dir} holds a finished run, which would be deleted; pass --resume to reuse it or choose another --output-dir.")
+    if summary_path.exists():
+        raise SystemExit(f"{run_dir} holds a finished run, which would be deleted; pass --resume with its settings to reuse it or choose another --output-dir.")
     for stale in (metrics_path, run_dir / "lineage.json", summary_path, genomes_path):
         if stale.exists():
             stale.unlink()

@@ -93,7 +93,7 @@ from efe_picbreeder.config import (
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import effective_rank, koleo_entropy
 from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
-from efe_picbreeder.provenance import build_provenance, json_sha256, write_provenance
+from efe_picbreeder.provenance import build_provenance, json_sha256, read_provenance, write_provenance
 from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds
 from efe_picbreeder.stats import holm_adjust, paired_comparison, paired_t_interval, sign_flip_pvalues
 from efe_picbreeder.diagnostics.heldout_critic import HeldOutDetailCritic, evaluate_archive_heldout
@@ -1702,6 +1702,21 @@ def _compute_seed_fingerprint(args: argparse.Namespace, seed: int) -> str:
     return json_sha256(payload, compact=True)
 
 
+def _arm_fingerprints(args: argparse.Namespace, seed: int) -> tuple[str, set[str]]:
+    """Fingerprint of the evolution of an arm, and every fingerprint that a stored arm may carry.
+
+    The stage 2 controls do not change how an arm evolves, so the first value leaves them out. Runs
+    made before the two were told apart, finished or interrupted, carry the fingerprint of the seed
+    with its controls.
+    """
+    def _with(injection: bool, critic: str | None) -> str:
+        changed = {**vars(args), "flat_matched_injection": injection, "heldout_critic_model": critic}
+        return _compute_seed_fingerprint(argparse.Namespace(**changed), seed)
+
+    critics = {None, getattr(args, "heldout_critic_model", None)}
+    return _with(False, None), {_with(injection, critic) for injection in (False, True) for critic in critics}
+
+
 def _stamp_summary_fingerprint(summary_path: Path, config_fingerprint: str) -> None:
     if not summary_path.exists():
         return
@@ -1749,6 +1764,7 @@ def run_single_seed(
     flat_dir = seed_dir / "flat_branching"
     seed_summary_path = seed_dir / "seed_summary.json"
     expected_fp = _compute_seed_fingerprint(args, seed)
+    arm_fp, arm_fps = _arm_fingerprints(args, seed)
     allow_resume = bool(getattr(args, "resume", False))
 
     if (
@@ -1796,7 +1812,7 @@ def run_single_seed(
         else:
             try:
                 _cs = json.loads(casc_summary_path.read_text(encoding="utf-8"))
-                can_load_casc = _cs.get("config_fingerprint") == expected_fp
+                can_load_casc = _cs.get("config_fingerprint") in arm_fps
             except Exception:
                 can_load_casc = False
 
@@ -1866,7 +1882,7 @@ def run_single_seed(
         casc_full_dino, casc_full_clip = _get_runner_archive_tensors(casc_runner)
         casc_metrics = casc_runner.logger.load_metrics()
         _sanitize_sub_run_files(casc_dir)
-        _stamp_summary_fingerprint(casc_summary_path, expected_fp)
+        _stamp_summary_fingerprint(casc_summary_path, arm_fp)
         casc_summary = json.loads(casc_summary_path.read_text(encoding="utf-8"))
 
     casc_total_evals = int(casc_summary["eval_budget"]["total_evals"])
@@ -1893,7 +1909,7 @@ def run_single_seed(
         else:
             try:
                 _fs = json.loads(flat_summary_path.read_text(encoding="utf-8"))
-                can_load_flat = _fs.get("config_fingerprint") == expected_fp
+                can_load_flat = _fs.get("config_fingerprint") in arm_fps
             except Exception:
                 can_load_flat = False
 
@@ -1936,7 +1952,7 @@ def run_single_seed(
                 _old_flat_fp = json.loads(flat_summary_path.read_text(encoding="utf-8")).get(
                     "config_fingerprint"
                 )
-                if _old_flat_fp != expected_fp:
+                if _old_flat_fp not in arm_fps:
                     flat_fp_mismatch = True
             except Exception:
                 flat_fp_mismatch = True
@@ -1949,14 +1965,15 @@ def run_single_seed(
             archive_rank_by=args.archive_rank_by,
             archive_dedup_cos_threshold=dedup_cos,
             resume=bool(allow_resume and not args.force and not flat_fp_mismatch),
-            config_fingerprint=expected_fp,
+            config_fingerprint=arm_fp,
+            resume_fingerprints=arm_fps,  # checkpoints of an arm interrupted before it had its own fingerprint
         )
         flat_summary = flat_runner.run(verbose=True, render_showcase=True, showcase_tile_size=256)
         flat_archive = flat_runner.archive
         flat_full_dino, flat_full_clip = _get_runner_archive_tensors(flat_runner)
         flat_metrics = flat_runner.logger.load_metrics()
         _sanitize_sub_run_files(flat_dir)
-        _stamp_summary_fingerprint(flat_summary_path, expected_fp)
+        _stamp_summary_fingerprint(flat_summary_path, arm_fp)
         flat_summary = json.loads(flat_summary_path.read_text(encoding="utf-8"))
 
     # 3. Uniform Evaluation of BOTH Final Archives
@@ -2062,59 +2079,84 @@ def run_single_seed(
     if getattr(args, "flat_matched_injection", False):
         inj_dir = seed_dir / "flat_matched_injection"
         schedule = [int(ev["outer_gen"]) for ev in casc_summary.get("burst_events", [])]
-        print(
-            f"[Seed {seed}] === Stage 2: flat_matched_injection ({matched_flat_gens} gens, "
-            f"injections at {schedule}, no refinement) ===",
-            flush=True,
+        inj_summary_path = inj_dir / "summary.json"
+        inj_ckpt_path = inj_dir / "checkpoints" / f"gen_{matched_flat_gens - 1:04d}.pt"
+        inj_stored = (read_provenance(inj_dir) or {}).get("config") or {}
+        can_load_inj = (
+            (allow_resume or args.eval_only)
+            and not args.force
+            and inj_summary_path.exists()
+            and inj_ckpt_path.exists()
+            and (args.eval_only or (inj_stored.get("fingerprint") in arm_fps and inj_stored.get("schedule") == schedule))
         )
-        inj_exp_cfg = _build_experiment_config(
-            generations=matched_flat_gens,
-            pop_size=args.pop_size,
-            num_parents=args.num_parents,
-            seed=seed,
-            output_dir=_to_repo_rel_posix(seed_dir) or str(seed_dir),
-            exp_name="flat_matched_injection",
-            grid_interval=50,
-            checkpoint_interval=min(100, matched_flat_gens),
-            device=str(device),
-        )
-        inj_casc_cfg = CascadingConfig(
-            burst_threshold=args.burst_threshold,
-            burst_trigger_metric="eot_margin",
-            max_bursts=max(1, len(schedule)),
-            min_burst_gen=0,
-            burst_cooldown=0,
-            burst_generations=args.burst_gens,
-            burst_pop_size=args.burst_pop,
-            burst_num_parents=args.burst_parents,
-            burst_elitism=2,
-            burst_inject_exact=True,
-            burst_inject_children=5,
-            burst_inject_crossovers=2,
-        )
-        inj_dedup = (
-            float(args.archive_dedup_cos)
-            if args.archive_dedup_cos is not None and float(args.archive_dedup_cos) > 0.0
-            else None
-        )
-        inj_runner = MatchedInjectionFlatRunner(
-            cfg=inj_exp_cfg,
-            output_dir=inj_dir,
-            cascading_cfg=inj_casc_cfg,
-            encoder=encoder,
-            observer=_make_fresh_outer_observer(
-                obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=seed, device=device
-            ),
-            text_cache=text_cache,
-            detail_scorer=detail_scorer,
-            archive_rank_by=args.archive_rank_by,
-            archive_dedup_cos_threshold=inj_dedup,
-            injection_schedule=schedule,
-        )
-        inj_summary = inj_runner.run(verbose=True, render_showcase=False)
-        _sanitize_sub_run_files(inj_dir)
+        if can_load_inj:
+            print(f"[Seed {seed}] Loading completed flat_matched_injection from {_to_repo_rel_posix(inj_dir)}", flush=True)
+            inj_summary = json.loads(inj_summary_path.read_text(encoding="utf-8"))
+            inj_archive, _, _ = _load_archive_from_ckpt(inj_ckpt_path)
+        elif args.eval_only:
+            raise FileNotFoundError(f"--eval-only specified but missing injection outputs in {inj_dir}")
+        else:
+            print(
+                f"[Seed {seed}] === Stage 2: flat_matched_injection ({matched_flat_gens} gens, "
+                f"injections at {schedule}, no refinement) ===",
+                flush=True,
+            )
+            inj_exp_cfg = _build_experiment_config(
+                generations=matched_flat_gens,
+                pop_size=args.pop_size,
+                num_parents=args.num_parents,
+                seed=seed,
+                output_dir=_to_repo_rel_posix(seed_dir) or str(seed_dir),
+                exp_name="flat_matched_injection",
+                grid_interval=50,
+                checkpoint_interval=min(100, matched_flat_gens),
+                device=str(device),
+            )
+            inj_casc_cfg = CascadingConfig(
+                burst_threshold=args.burst_threshold,
+                burst_trigger_metric="eot_margin",
+                max_bursts=max(1, len(schedule)),
+                min_burst_gen=0,
+                burst_cooldown=0,
+                burst_generations=args.burst_gens,
+                burst_pop_size=args.burst_pop,
+                burst_num_parents=args.burst_parents,
+                burst_elitism=2,
+                burst_inject_exact=True,
+                burst_inject_children=5,
+                burst_inject_crossovers=2,
+            )
+            inj_dedup = (
+                float(args.archive_dedup_cos)
+                if args.archive_dedup_cos is not None and float(args.archive_dedup_cos) > 0.0
+                else None
+            )
+            inj_runner = MatchedInjectionFlatRunner(
+                cfg=inj_exp_cfg,
+                output_dir=inj_dir,
+                cascading_cfg=inj_casc_cfg,
+                encoder=encoder,
+                observer=_make_fresh_outer_observer(
+                    obj_text_embeds, abs_text_embeds, encoder.dino_dim, seed=seed, device=device
+                ),
+                text_cache=text_cache,
+                detail_scorer=detail_scorer,
+                archive_rank_by=args.archive_rank_by,
+                archive_dedup_cos_threshold=inj_dedup,
+                injection_schedule=schedule,
+            )
+            inj_summary = inj_runner.run(verbose=True, render_showcase=False)
+            _sanitize_sub_run_files(inj_dir)
+            inj_archive = inj_runner.archive
+            write_provenance(
+                inj_dir,
+                build_provenance(
+                    {"fingerprint": arm_fp, "schedule": schedule, "cfg": inj_exp_cfg.to_dict()},
+                    repo_root=REPO_ROOT,
+                ),
+            )
         inj_eval = evaluate_archive_uniformly(
-            archive=inj_runner.archive,
+            archive=inj_archive,
             renderer=eval_renderer,
             encoder=encoder,
             broad_observer=eval_broad_obs,
@@ -2124,7 +2166,7 @@ def run_single_seed(
             eval_seed=999,
             device=device,
         )
-        archives_for_heldout["flat_matched_injection"] = inj_runner.archive
+        archives_for_heldout["flat_matched_injection"] = inj_archive
         evals_for_heldout["flat_matched_injection"] = inj_eval
         stage2["flat_matched_injection"] = {
             "injection_schedule": schedule,
@@ -2137,13 +2179,6 @@ def run_single_seed(
             "head": {k: inj_eval[k] for k in STAGE2_HEAD_KEYS},
             "uniform_eval_top8_by_detail": inj_eval["top8_by_detail"],
         }
-        write_provenance(
-            inj_dir,
-            build_provenance(
-                {"fingerprint": expected_fp, "schedule": schedule, "cfg": inj_exp_cfg.to_dict()},
-                repo_root=REPO_ROOT,
-            ),
-        )
     if heldout_critic is not None:
         print(f"[Seed {seed}] Scoring archives with held-out critic {heldout_critic.model_name}...", flush=True)
         ho: dict[str, Any] = {}
@@ -2346,6 +2381,7 @@ HEAD_METRICS_DIRECTION: dict[str, bool | None] = {
     "niche_dino_erank": True,
     "niche_clip_erank": True,
     "mean_late_revisit_rate": False,
+    "matched_late_revisit_rate": False,  # the same over the generations both arms have
     "final_mean_nodes": None,
     "final_mean_conns": None,
     "final_mean_depth": None,
@@ -2514,6 +2550,76 @@ def _write_summary_csv(
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(rows)
+
+
+def add_matched_late_revisits(seed_summary: dict[str, Any], trajectories: dict[str, list[dict[str, Any]]], start_gen: int = 10) -> None:
+    """Add ``matched_late_revisit_rate`` to both arms: the mean late revisit rate over the cascading arm's generations.
+
+    A winner is compared with all winners at least ten generations older, so the rate grows with the
+    length of a run, and flat branching runs more outer generations than cascading.
+    """
+    end_gen = int(seed_summary["matched_eval_budget"]["cascading_efe_outer_gens"])
+    for arm, head in seed_summary["head_to_head"].items():
+        rates = [float(r["revisit_rate"]) for r in trajectories[arm] if start_gen <= int(r["gen"]) < end_gen]
+        head["matched_late_revisit_rate"] = float(np.mean(rates)) if rates else 0.0
+
+
+def leader_ranks_at_equal_count(
+    leaders: dict[str, list[dict[str, torch.Tensor]]], draws: int = 200, seed: int = 0
+) -> dict[str, dict[str, Any]]:
+    """Effective rank of the niche leaders after the arm with more niches is drawn down to the other's number.
+
+    ``leaders[arm][i]`` holds the ``dino`` and ``clip`` embeddings, one row per niche, of the i-th seed. The
+    rank of a set of rows grows with their number, so ``niche_dino_erank`` and ``niche_clip_erank`` partly
+    repeat the niche count. For each seed and pair of arms the larger set is subsampled ``draws`` times to the
+    size of the smaller one and its mean rank is taken. The tests are descriptive and not corrected.
+    """
+    def _rank(z: torch.Tensor, count: int, generator: torch.Generator) -> float:
+        if int(z.shape[0]) == count:
+            return float(effective_rank(z))
+        picks = (torch.randperm(int(z.shape[0]), generator=generator)[:count] for _ in range(draws))
+        return float(np.mean([effective_rank(z[idx]) for idx in picks]))
+
+    out: dict[str, dict[str, Any]] = {}
+    for a, b in STAGE2_ARM_PAIRS:
+        if a not in leaders or b not in leaders:
+            continue
+        res: dict[str, Any] = {}
+        for space in ("dino", "clip"):
+            generator = torch.Generator().manual_seed(seed)
+            ranks: tuple[list[float], list[float]] = ([], [])
+            for za, zb in zip((m[space] for m in leaders[a]), (m[space] for m in leaders[b])):
+                count = min(int(za.shape[0]), int(zb.shape[0]))
+                ranks[0].append(_rank(za, count, generator))
+                ranks[1].append(_rank(zb, count, generator))
+            res[f"niche_{space}_erank"] = paired_comparison(ranks[0], ranks[1], higher_is_better=True)
+        out[f"{a}_vs_{b}"] = res
+    return out
+
+
+def _leader_embeddings(archive: MultiNicheBranchingArchive) -> dict[str, torch.Tensor] | None:
+    """Stored DINOv2 and CLIP embeddings of the leader of each niche, or ``None`` if one is missing."""
+    top = [archive.niches[c][0] for c in sorted(archive.niches) if archive.niches[c]]
+    if not top or any(e.dino_embedding is None or e.clip_embedding is None for e in top):
+        return None
+    return {"dino": torch.stack([e.dino_embedding for e in top]), "clip": torch.stack([e.clip_embedding for e in top])}
+
+
+def leader_ranks_of_runs(out_dir: Path, seeds: Sequence[int], seed_summaries: dict[int, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """:func:`leader_ranks_at_equal_count` from the final checkpoints of the arms that every seed has."""
+    leaders: dict[str, list[dict[str, torch.Tensor]]] = {}
+    for arm, gens_key in (("cascading_efe", "cascading_efe_outer_gens"), ("flat_branching", "flat_branching_outer_gens"),
+                          ("flat_matched_injection", "flat_branching_outer_gens")):
+        rows: list[dict[str, torch.Tensor]] = []
+        for s in seeds:
+            last_gen = int(seed_summaries[s]["matched_eval_budget"][gens_key]) - 1
+            path = out_dir / f"seed_{s}" / arm / "checkpoints" / f"gen_{last_gen:04d}.pt"
+            z = _leader_embeddings(_load_archive_from_ckpt(path)[0]) if path.exists() else None
+            if z is not None:
+                rows.append(z)
+        if len(rows) == len(seeds):
+            leaders[arm] = rows
+    return leader_ranks_at_equal_count(leaders)
 
 
 def aggregate_5seed_results(
@@ -2699,6 +2805,14 @@ STAGE2_HEAD_KEYS: tuple[str, ...] = (
     "niche_dino_erank",
     "niche_clip_erank",
 )
+# Two members of the family carry no outcome of their own: the raw niche count equals the two-view count in
+# cascading and flat branching, and the two-view survival rechecks the admission rule on the same two views.
+STAGE2_REPEATED_KEYS: tuple[str, ...] = ("num_niches_raw", "eot_2v_survival_all_elites_frac")
+STAGE2_ARM_PAIRS: tuple[tuple[str, str], ...] = (
+    ("cascading_efe", "flat_branching"),
+    ("cascading_efe", "flat_matched_injection"),
+    ("flat_matched_injection", "flat_branching"),
+)
 HELDOUT_HEAD_KEYS: tuple[str, ...] = (
     "archive_mean_heldout_margin",
     "archive_max_heldout_margin",
@@ -2713,7 +2827,9 @@ def aggregate_stage2_controls(seeds: Sequence[int], seed_summaries: dict[int, di
     """Paired seed-level comparisons for the stage 2 cascading controls (via :mod:`efe_picbreeder.stats`).
 
     Arms: ``cascading_efe``, ``flat_branching`` and, when run, ``flat_matched_injection``. Each
-    comparison family (one arm pair, one metric group) gets Holm-adjusted p-values across its metrics.
+    comparison family (one arm pair, one metric group) gets Holm-adjusted p-values across its metrics
+    (``p_holm``). ``p_holm_without_repeats`` is descriptive: the correction over the archive metrics
+    without ``STAGE2_REPEATED_KEYS``.
     """
     s2 = {s: seed_summaries[s].get("stage2_controls") or {} for s in seeds}
     values: dict[str, dict[str, list[float]]] = {}
@@ -2738,13 +2854,8 @@ def aggregate_stage2_controls(seeds: Sequence[int], seed_summaries: dict[int, di
 
     n = len(seeds)
     complete = {arm: {k: v for k, v in kv.items() if len(v) == n} for arm, kv in values.items()}
-    pairs = (
-        ("cascading_efe", "flat_branching"),
-        ("cascading_efe", "flat_matched_injection"),
-        ("flat_matched_injection", "flat_branching"),
-    )
     out: dict[str, Any] = {"seeds": [int(s) for s in seeds], "comparisons": {}}
-    for a, b in pairs:
+    for a, b in STAGE2_ARM_PAIRS:
         if a not in complete or b not in complete:
             continue
         for group, keys in (("archive_metrics", STAGE2_HEAD_KEYS), ("heldout_critic", HELDOUT_HEAD_KEYS)):
@@ -2756,10 +2867,16 @@ def aggregate_stage2_controls(seeds: Sequence[int], seed_summaries: dict[int, di
                 continue
             for k, p_h in holm_adjust({k: v["p_two_sided"] for k, v in fam.items()}).items():
                 fam[k]["p_holm"] = p_h
+            if group == "archive_metrics":
+                own = {k: v["p_two_sided"] for k, v in fam.items() if k not in STAGE2_REPEATED_KEYS}
+                for k, p_h in holm_adjust(own).items():
+                    fam[k]["p_holm_without_repeats"] = p_h
             out["comparisons"][f"{a}_vs_{b}__{group}"] = fam
     out["notes"] = {
         "u_detail_eot": "treatment objective: scored by the critic the bursts optimize",
         "heldout": "critic, templates, negatives and views never used by any burst",
+        "p_holm_without_repeats": f"descriptive: Holm over the archive metrics without {', '.join(STAGE2_REPEATED_KEYS)}",
+        "niche_eranks": "taken over one leader per niche, so they fall with the number of niches; see leader_rank_at_equal_count",
     }
     return out
 
@@ -2945,6 +3062,9 @@ def main() -> None:
             seed_summaries[seed] = s_res
             trajectories[seed] = s_traj
 
+    for seed in seeds:
+        add_matched_late_revisits(seed_summaries[seed], trajectories[seed])
+
     # Aggregate 5-seed statistics from raw floats
     print("\n[Phase 12C 5-Seed] Aggregating paired statistics & 15-elite UFR summaries...", flush=True)
     agg = aggregate_5seed_results(seeds=seeds, seed_summaries=seed_summaries)
@@ -3088,13 +3208,19 @@ def main() -> None:
         },
     }
 
+    combined_summary["leader_rank_at_equal_count"] = leader_ranks_of_runs(out_dir, seeds, seed_summaries)
+    has_stage2 = any(seed_summaries[s].get("stage2_controls") for s in seeds)
+    if has_stage2:
+        combined_summary["stage2_controls"] = aggregate_stage2_controls(seeds, seed_summaries)
+
     summary_out = out_dir / "summary.json"
     summary_out.write_text(json.dumps(combined_summary, indent=2), encoding="utf-8")
 
-    if any(seed_summaries[s].get("stage2_controls") for s in seeds):
+    if has_stage2:
         stage2_path = out_dir / "stage2_controls_summary.json"
         stage2_path.write_text(
-            json.dumps(aggregate_stage2_controls(seeds, seed_summaries), indent=2), encoding="utf-8"
+            json.dumps({**combined_summary["stage2_controls"], "leader_rank_at_equal_count": combined_summary["leader_rank_at_equal_count"]}, indent=2),
+            encoding="utf-8",
         )
         write_provenance(
             stage2_path,
@@ -3123,7 +3249,8 @@ def main() -> None:
         ("subpixel_drop_all_elites_mean", "Subpixel Drop (All)"),
         ("matched_3000_dino_erank", "Matched DINOv2 eRank"),
         ("matched_3000_clip_erank", "Matched CLIP eRank"),
-        ("mean_late_revisit_rate", "Late Revisit Rate"),
+        ("mean_late_revisit_rate", "Late Revisit (whole run)"),
+        ("matched_late_revisit_rate", "Late Revisit (same gens)"),
     ):
         st = ps[mkey]
         fm, fsd = st["flat_branching"]["mean"], st["flat_branching"][sd_k]

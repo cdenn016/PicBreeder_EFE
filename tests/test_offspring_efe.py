@@ -218,3 +218,53 @@ def test_tiny_run_bars_clones_and_learns_from_offspring(tmp_path: Path) -> None:
     fresh = OffspringEfeObserver(encoder.dim, num_features=16, lengthscales=(0.8,), seed=3)
     fresh.load_state_dict(obs.state_dict())
     assert fresh.num_pairs == obs.num_pairs and torch.equal(fresh.precision, obs.precision)
+
+
+@pytest.mark.parametrize("view_noise", [0.0, 1.0e-4, 1.0e-3])
+def test_single_view_noise_recovers_the_scales_of_the_children(view_noise: float) -> None:
+    """Displacements from the model with two scales, seen through single views with noise: the option returns the true scales."""
+    d, gen, small, large = 24, torch.Generator().manual_seed(4), 0.385, 3.46
+    spectrum = 1.0e-3 * torch.logspace(-0.5, 0.5, d, dtype=F64)
+    spread: dict[bool, tuple[float, float]] = {}
+    data = []
+    for _ in range(120):
+        is_large = torch.rand(20, generator=gen) < 0.2  # mean scale one
+        tau2 = torch.where(is_large, torch.tensor(large, dtype=F64), torch.tensor(small, dtype=F64))
+        content = torch.randn((20, d), generator=gen, dtype=F64) * (tau2[:, None] * spectrum).sqrt()
+        noise = math.sqrt(2.0 * view_noise) * torch.randn((20, d), generator=gen, dtype=F64)
+        data.append((_unit(torch.randn((20, 8), generator=gen, dtype=F64)), content + noise, is_large))
+    for single in (False, True):
+        obs = OffspringEfeObserver(d, num_features=8, lengthscales=(0.8,), kappa=1.0e3, single_view_noise=single)
+        obs.view_noise_sum, obs.view_noise_count = view_noise, 1
+        for psi, delta, _ in data:
+            obs.absorb_pairs(psi, delta)
+        history = obs.content_scale_history if single else obs.scale_history
+        late, groups = torch.cat(history[-60:]), torch.cat([g for _, _, g in data[-60:]])
+        spread[single] = (float(late[~groups].median()), float(late[groups].median()))
+        assert obs.mixture_scales().numel() == obs.num_scales
+    assert spread[True] == pytest.approx((small, large), rel=0.2)
+    if view_noise > 0.0:
+        assert spread[False][0] > 1.2 * small and spread[False][1] < 0.95 * large  # pulled toward one
+    else:
+        assert spread[False] == pytest.approx(spread[True], rel=1e-9)
+
+
+def test_the_factorizations_are_kept_until_the_pairs_change(monkeypatch: pytest.MonkeyPatch) -> None:
+    d, gen = 5, torch.Generator().manual_seed(2)
+    calls = {"cholesky": 0, "eigvalsh": 0}
+    for name in calls:
+        real = getattr(torch.linalg, name)
+        monkeypatch.setattr(torch.linalg, name, lambda *a, _real=real, _name=name, **k: (calls.__setitem__(_name, calls[_name] + 1), _real(*a, **k))[1])
+    obs = OffspringEfeObserver(d, num_features=8, lengthscales=(0.8,))
+    calls["cholesky"] = calls["eigvalsh"] = 0
+    for step in range(3):
+        obs.absorb_pairs(torch.randn((6, 8), generator=gen, dtype=F64), 0.1 * torch.randn((6, d), generator=gen, dtype=F64))
+        psi = torch.randn((4, 8), generator=gen, dtype=F64)
+        lev, spectrum = obs.leverage(psi), obs.content_spectrum()
+        assert torch.equal(obs.leverage(psi), lev) and torch.equal(obs.content_spectrum(), spectrum)
+        fresh = OffspringEfeObserver(d, num_features=8, lengthscales=(0.8,))
+        counted = dict(calls)
+        fresh.load_state_dict(obs.state_dict())
+        assert torch.equal(fresh.leverage(psi), lev) and torch.equal(fresh.content_spectrum(), spectrum)
+        calls.update(counted)
+        assert calls == {"cholesky": step + 2, "eigvalsh": step + 1}  # the first pairs also need the factor of the prior

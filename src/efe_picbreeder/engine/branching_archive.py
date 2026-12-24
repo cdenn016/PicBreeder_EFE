@@ -28,9 +28,10 @@ import json
 import math
 import random
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Collection, Sequence
 
 import matplotlib
 matplotlib.use("Agg")
@@ -124,6 +125,13 @@ class NicheEntry:
             self.num_nodes = len(self.genome.nodes)
         if self.num_conns <= 0:
             self.num_conns = len(self.genome.enabled_connections())
+
+    def signature(self) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+        """:func:`genotype_signature` of the archived genome, computed once: an archived genome is never mutated."""
+        sig = getattr(self, "_signature", None)
+        if sig is None:
+            sig = self._signature = genotype_signature(self.genome)
+        return sig
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a plain dict + tensors for ``weights_only=True`` checkpoints (VA-01)."""
@@ -346,7 +354,7 @@ class MultiNicheBranchingArchive:
                 if self.reject_duplicate_genotypes:
                     cand_sig = genotype_signature(genome)
                     for b_idx, existing in enumerate(bucket):
-                        if genotype_signature(existing.genome) == cand_sig:
+                        if existing.signature() == cand_sig:
                             dup_idx = b_idx
                             dup_cos = 1.0
                             break
@@ -391,7 +399,7 @@ class MultiNicheBranchingArchive:
                 will_add_frontier = True
                 if self.reject_frontier_copies:
                     sig = genotype_signature(genome)
-                    will_add_frontier = all(genotype_signature(e.genome) != sig for e in self.frontier_pool)
+                    will_add_frontier = all(e.signature() != sig for e in self.frontier_pool)
 
         if not will_add_niche and not will_add_frontier:
             return {
@@ -759,6 +767,7 @@ class BranchingEvolutionRunner:
         resume: bool = False,
         config_fingerprint: str | None = None,
         bar_elite_copies: bool = False,
+        resume_fingerprints: Collection[str] = (),
     ) -> None:
         self.cfg = cfg
         self.config_fingerprint: str | None = config_fingerprint
@@ -841,6 +850,7 @@ class BranchingEvolutionRunner:
                 lambda_epi=float(cfg.observer.lambda_epi),
                 lambda_prag=self.lambda_prag,
                 use_eot=bool(cfg.observer.use_eot),
+                epistemic_kernel=cfg.observer.epistemic_kernel,
                 tau=self.tau,
                 gamma_amb=self.gamma_amb,
                 num_features=cfg.observer.rff_dim,
@@ -903,6 +913,7 @@ class BranchingEvolutionRunner:
         # Check for existing checkpoint BEFORE preseed / Gen-0 init / overwriting config.json
         # C4: If config_fingerprint is provided and the checkpoint's stored fingerprint does
         # not match, refuse to resume from the stale checkpoint and start fresh instead.
+        # ``resume_fingerprints`` are further fingerprints of the same evolution.
         ckpt_path = (
             self._latest_checkpoint_path(self.output_dir / "checkpoints")
             if resume
@@ -914,7 +925,7 @@ class BranchingEvolutionRunner:
             try:
                 _probe_state = safe_load_checkpoint(ckpt_path)
                 _ckpt_fp = _probe_state.get("config_fingerprint")
-                if _ckpt_fp != self.config_fingerprint:
+                if _ckpt_fp != self.config_fingerprint and _ckpt_fp not in resume_fingerprints:
                     ckpt_path = None
             except Exception:
                 ckpt_path = None
@@ -1129,6 +1140,16 @@ class BranchingEvolutionRunner:
         self.use_eot = bool(self.observer.use_eot)
         self.tau = float(self.observer.tau)
         self.gamma_amb = float(self.observer.gamma_amb)
+        for i in state.get("elite_copy_indices", []):
+            setattr(self.population[int(i)], ELITISM_CLONE_FLAG, True)
+        self.elite_copies_barred_total = int(state.get("elite_copies_barred_total", 0))
+        if self.bar_elite_copies and "elite_copy_indices" not in state:
+            warnings.warn(
+                f"{path} does not say which genomes are elite copies: the first generation after it is scored with them, "
+                "and the number of barred copies counts from here.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self.archive.load_state_dict(state["archive"])
         if self.archive.rank_by != self._resolved_rank_by:
             raise ValueError(
@@ -1414,6 +1435,7 @@ class BranchingEvolutionRunner:
             else:
                 bald_z_t = torch.zeros_like(raw_bald_t)
 
+            species = self.speciator.speciate(self.population, self.rng) if self.cfg.branching.speciate_before_archive else None
             new_concepts_this_gen = 0
             for idx in cand_list:
                 f_score_i = float(bald_z_t[idx].item()) if torch.isfinite(bald_z_t[idx]) else float("-inf")
@@ -1446,7 +1468,8 @@ class BranchingEvolutionRunner:
             observer_ms = score_ms + (time.perf_counter() - t_post0) * 1000.0
 
             # 8. Speciation & telemetry
-            species = self.speciator.speciate(self.population, self.rng)
+            if species is None:
+                species = self.speciator.speciate(self.population, self.rng)
             complexity = compute_cppn_complexity(self.population)
 
             score_t = scores.score.detach().float().cpu()
@@ -1547,12 +1570,16 @@ class BranchingEvolutionRunner:
             # Periodic checkpointing (with next_population if advancing)
             should_ckpt = gen == num_gens - 1 or (ckpt_interval > 0 and (gen + 1) % ckpt_interval == 0)
             if should_ckpt:
+                saved_population = next_population if next_population is not None else self.population
                 self.logger.save_checkpoint(
                     gen,
                     {
                         "generation": gen,
                         "config": self.cfg.to_dict(),
-                        "population": next_population if next_population is not None else self.population,
+                        "population": saved_population,
+                        # Genome.to_dict does not hold the flag of an unmutated elite copy.
+                        "elite_copy_indices": [i for i, g in enumerate(saved_population) if getattr(g, ELITISM_CLONE_FLAG, False)],
+                        "elite_copies_barred_total": self.elite_copies_barred_total,
                         "is_reproduced": next_population is not None,
                         "last_scores": score_t.tolist(),
                         "last_winner_idx": list(winner_idx),

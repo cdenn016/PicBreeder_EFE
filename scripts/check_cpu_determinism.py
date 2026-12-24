@@ -6,10 +6,11 @@ Run this before any experiment whose results depend on small logit differences::
     python scripts/check_cpu_determinism.py 8 120
 
 Arguments are the thread count and the number of passes. Prints one JSON line with, per dtype,
-the number of passes that differ from the first and the largest difference. Uses only torch.
+the number of passes that differ from the first and the largest difference (a comparison with a
+NaN or an infinity counts as an infinite difference). Uses only torch.
 See docs/cpu-nondeterminism_2026-12-09.md for the result that motivated it.
 """
-import sys, time, json, torch, torch.nn.functional as F
+import sys, time, json, math, torch, torch.nn.functional as F
 threads = int(sys.argv[1]); passes = int(sys.argv[2])
 torch.set_num_threads(threads); torch.manual_seed(0)
 d, L, B, S, H = 1152, 12, 16, 48, 4
@@ -32,7 +33,8 @@ with torch.no_grad():
     for name, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
         ref = fwd(dt); diffs = []; t0 = time.perf_counter()
         for _ in range(passes - 1):
-            diffs.append(float((fwd(dt) - ref).abs().max()))
+            diff = float((fwd(dt) - ref).abs().max())
+            diffs.append(diff if math.isfinite(diff) else float("inf"))  # NaN > 0 is False: it would count as equal
         out[name] = {"max_abs": float(ref.abs().max()), "n_nonzero": sum(x > 0 for x in diffs), "n_gt_1e-3": sum(x > 1e-3 for x in diffs),
                      "n_gt_1": sum(x > 1 for x in diffs), "max_diff": max(diffs), "sec_per_pass": round((time.perf_counter() - t0) / (passes - 1), 3)}
 print(json.dumps(out), flush=True)

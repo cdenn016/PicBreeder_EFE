@@ -37,8 +37,10 @@ from efe_picbreeder.diagnostics.layerize import (
     LayerMapsAndPCAReport,
     LayerizedCPPN,
     extract_layer_maps_and_pca,
+    float32_render_sensitivity,
     run_layer_column_sweeps,
 )
+from efe_picbreeder.diagnostics.selector_ufr import LAYERIZE_ROUNDOFF_FACTOR
 from efe_picbreeder.encoder.base import BaseEncoder, EncodedBatch
 from efe_picbreeder.observer.base import BaseObserver, ObserverScores
 from efe_picbreeder.observer.rff_blr import RffBlrObserver
@@ -726,6 +728,7 @@ class GenomeUFRAudit:
     col_sweep_sym_energy: float
     maps_report: LayerMapsAndPCAReport = field(repr=False)
     sweep_report: LayerColumnSweepReport = field(repr=False)
+    layerize_fp32_sensitivity: float | None = None  # measured only when the port differs by 1e-4 or more
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -739,6 +742,7 @@ class GenomeUFRAudit:
             "total_hidden_neurons": self.total_hidden_neurons,
             "dense_num_parameters": self.dense_num_parameters,
             "layerize_max_abs_diff": self.layerize_max_abs_diff,
+            "layerize_fp32_sensitivity": self.layerize_fp32_sensitivity,
             "num_structural_novel": self.num_structural_novel,
             "num_novel_maps": self.num_novel_maps,
             "novel_map_fraction": self.novel_map_fraction,
@@ -773,7 +777,9 @@ def audit_genome_kumar_ufr(
     """Run Kumar-exact LayerizedCPPN internal UFR audit on a single evolved genome.
 
     Computes:
-      - Exact lossless port verification (``max_abs_diff < 1e-5``)
+      - Verification of the port: the renders must agree within 1e-4, or, for a genome whose picture
+        depends on float32 roundoff, within ``LAYERIZE_ROUNDOFF_FACTOR`` times the change that one-ulp
+        weight perturbations cause, the rule of :func:`~efe_picbreeder.diagnostics.selector_ufr.audit_genome_against_twins`
       - NEAT structural complexity (nodes, hidden nodes, enabled edges, depth)
       - Novel Latent Maps (``|rho| <= 0.98`` deduplication)
       - Raw & PCA Hidden Symmetry Energy ``L_sym``
@@ -781,7 +787,15 @@ def audit_genome_kumar_ufr(
         Min Identity Retention, and Sweep Symmetry Energy.
     """
     layerized = LayerizedCPPN(genome, renderer)
-    max_diff = layerized.verify_equivalence(genome, render_size=render_size, atol=1e-4, strict=True)
+    max_diff = layerized.verify_equivalence(genome, render_size=render_size, atol=1e-4, strict=False)
+    fp32_sensitivity: float | None = None
+    if not max_diff < 1e-4:
+        fp32_sensitivity = float32_render_sensitivity(genome, renderer, render_size=render_size)
+        if not max_diff <= LAYERIZE_ROUNDOFF_FACTOR * fp32_sensitivity:
+            raise AssertionError(
+                f"LayerizedCPPN equivalence check failed: max_abs_diff={max_diff:.3e} exceeds 1e-4 and "
+                f"{LAYERIZE_ROUNDOFF_FACTOR:g} x the float32 one-ulp sensitivity {fp32_sensitivity:.3e}"
+            )
 
     maps_rep = extract_layer_maps_and_pca(
         model=layerized,
@@ -831,6 +845,7 @@ def audit_genome_kumar_ufr(
         col_sweep_sym_energy=float(sweep_rep.mean_sweep_sym_energy),
         maps_report=maps_rep,
         sweep_report=sweep_rep,
+        layerize_fp32_sensitivity=fp32_sensitivity,
     )
 
 

@@ -9,6 +9,8 @@ each winner. For each run:
                      exact copy contributes $\log \epsilon = -13.8$.
 ``copies``           subsample points whose nearest neighbor is an exact copy.
 ``koleo_distinct``   the same statistic after one member of each group of exact copies is kept.
+``koleo_all_rows``   the statistic of ``koleo_raw`` on all $N$ winners. The subsample separates some copies
+                     from their originals, so on an archive with copies ``koleo_raw`` lies above it.
 ``median_nn``        median nearest-neighbor distance of the subsample, which no floor enters.
 ``repeat_winners``   winners of the full archive that equal an earlier winner exactly.
 ``late_revisits``    winners of generations $g \ge 10$ whose cosine similarity to a winner of
@@ -95,6 +97,7 @@ PIXEL_STORED_REGIME = "baseline_a_pixel_surprisal"
 METRICS: list[tuple[str, bool]] = [  # (name, higher_is_better)
     ("koleo_raw", True),
     ("koleo_distinct", True),
+    ("koleo_all_rows", True),
     ("median_nn", True),
     ("effective_rank", True),
     ("late_revisits", False),
@@ -194,6 +197,7 @@ def archive_metrics(
     zf = F.normalize(embeddings.double(), p=2, dim=-1, eps=1e-12)  # (N, d)
     d_sq = (2.0 - 2.0 * (zf @ zf.T)).clamp(min=0.0)
     same = d_sq <= ZERO_SQ
+    nn_all = torch.where(same, torch.zeros_like(d_sq), d_sq).fill_diagonal_(float("inf")).min(dim=1).values.sqrt()  # (N,)
     earlier = torch.tril(torch.ones(n, n, dtype=torch.bool), diagonal=-1)  # j < i
     same_earlier = same & earlier
     is_repeat = same_earlier.any(dim=1)
@@ -216,6 +220,7 @@ def archive_metrics(
         "koleo_distinct": float(torch.log(nn_distinct + eps).mean().item()),
         "distinct_points": float(int(z_distinct.shape[0])),
         "copies_after_dedup": float(int((nn_distinct == 0).sum().item())),
+        "koleo_all_rows": float(torch.log(nn_all + eps).mean().item()),
         "median_nn": float(nn.median().item()),
         "median_nn_distinct": float(nn_distinct.median().item()),
         "effective_rank": float(effective_rank(embeddings)),
@@ -446,7 +451,7 @@ def main() -> None:
     # Console report.
     print(f"complete arms: {len(complete)}; missing runs: {len(missing)}")
     print(f"reproduction checks: {json.dumps(bridge)}")
-    cols = ["koleo_raw", "copies", "koleo_distinct", "median_nn", "effective_rank", "repeat_winners", "clone_winners",
+    cols = ["koleo_raw", "copies", "koleo_distinct", "koleo_all_rows", "median_nn", "effective_rank", "repeat_winners", "clone_winners",
             "final_pop_clip_erank", "final_pop_dinov2_erank", "final_pop_shift_sens"]
     print("\n| arm | " + " | ".join(cols) + " | late revisits (total / 22800) | of which exact copies |")
     print("|" + " --- |" * (len(cols) + 3))

@@ -433,6 +433,21 @@ def test_finished_units_are_not_replaced_under_other_settings(monkeypatch: pytes
     assert {p: p.read_bytes() for p in before} == before
 
 
+def test_no_unit_is_added_to_units_with_the_earlier_count_of_live_units(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    argv = _stage(monkeypatch, tmp_path)
+    hb.main([*argv, "--n", "3", "--go-on"])
+    units = sorted((tmp_path / "out" / "units").glob("img_*.json"))
+    for path in units:  # as the units of the stored run
+        unit = json.loads(path.read_text(encoding="utf-8"))
+        assert unit.pop("live_unit_rule") == hb.LIVE_UNIT_RULE
+        path.write_text(json.dumps(unit), encoding="utf-8")
+    before = {p: p.read_bytes() for p in units}
+    hb.main([*argv, "--n", "3", "--go-on", "--resume"])  # the finished run can be analyzed again
+    with pytest.raises(SystemExit, match="earlier rule, and 1 are to be added"):
+        hb.main([*argv, "--n", "4", "--go-on", "--resume"])
+    assert {p: p.read_bytes() for p in (tmp_path / "out" / "units").glob("img_*.json")} == before
+
+
 def test_only_the_drawn_sheets_are_accepted_and_the_import_leaves_the_threads_alone(tmp_path: Path) -> None:
     (tmp_path / "sheet_003.webp").touch()
     sheets, problems = hb.find_sheets(tmp_path)

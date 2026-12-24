@@ -1131,13 +1131,20 @@ def _fmt_pm(mean: float, sd: float, dec: int = 2) -> str:
 
 
 def _sanitize_empty_layer_nans(obj: Any, parent_key: str = "") -> Any:
-    """Convert structural-only empty-layer NaN sentinels (per_layer_*_sym) to JSON null."""
+    """Convert the NaN values that mean "not defined" to JSON null.
+
+    These are the symmetry energies of a layer without units (``per_layer_*_sym``) and the path
+    straightness of a sweep that moves no pixel (``is_active`` false).
+    """
     if isinstance(obj, float):
         if not math.isfinite(obj) and parent_key in ("per_layer_raw_sym", "per_layer_pca_sym"):
             return None
         return obj
     if isinstance(obj, dict):
-        return {k: _sanitize_empty_layer_nans(v, k) for k, v in obj.items()}
+        out = {k: _sanitize_empty_layer_nans(v, k) for k, v in obj.items()}
+        if obj.get("is_active") is False and isinstance(obj.get("path_straightness"), float) and math.isnan(obj["path_straightness"]):
+            out["path_straightness"] = None
+        return out
     if isinstance(obj, list):
         return [_sanitize_empty_layer_nans(v, parent_key) for v in obj]
     return obj

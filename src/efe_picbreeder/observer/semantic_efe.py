@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from efe_picbreeder.encoder.base import EncodedBatch
 from efe_picbreeder.observer.base import BaseObserver, ObserverScores
+from efe_picbreeder.observer.exact_gp import ExactGpObserver
 from efe_picbreeder.observer.rff_blr import RffBlrObserver
 
 # ---------------------------------------------------------------------------
@@ -504,7 +505,7 @@ class EoTSemanticBatchDetails:
 class EoTSemanticEfeObserver(BaseObserver):
     """EoT-Hardened Broad Goal-Free Semantic EFE Observer.
 
-    Fuses exact Multi-Scale RFF-BLR epistemic BALD in DINOv2 space with an
+    Fuses Multi-Scale RFF-BLR epistemic BALD in DINOv2 space with an
     Expectation-Over-Transformations (EoT) + Ambiguity-Penalized CLIP pragmatic
     prior over 64 concrete object concepts contrasted against 10 abstract controls:
 
@@ -513,6 +514,10 @@ class EoTSemanticEfeObserver(BaseObserver):
 
         Score(o_i) = lambda_epi * zscore(I_t^{DINOv2}(o_i; theta))
                    + lambda_prag * zscore(u_EoT(o_i))
+
+    With ``epistemic_kernel="exact"`` the epistemic term comes from :class:`ExactGpObserver`, the same
+    kernel, prior and noise without the random-feature approximation (``observer.epistemic_kernel``).
+    ``rff_observer`` holds the epistemic observer in either case.
     """
 
     def __init__(
@@ -536,7 +541,11 @@ class EoTSemanticEfeObserver(BaseObserver):
         device: str | torch.device = "cpu",
         lambda_epi: float = 1.0,
         use_eot: bool = True,
+        epistemic_kernel: str = "rff",
     ) -> None:
+        if epistemic_kernel not in ("rff", "exact"):
+            raise ValueError(f"epistemic_kernel must be 'rff' or 'exact', got {epistemic_kernel!r}")
+        self.epistemic_kernel = epistemic_kernel
         self.dino_dim = int(dino_dim)
         self.lambda_epi = float(lambda_epi)
         self.lambda_prag = float(lambda_prag)
@@ -573,17 +582,28 @@ class EoTSemanticEfeObserver(BaseObserver):
             else tuple(f"abstract_{i}" for i in range(int(self.abstract_text_embeds.shape[0])))
         )
 
-        self.rff_observer = RffBlrObserver(
-            embed_dim=self.dino_dim,
-            num_features=num_features,
-            lengthscales=lengthscales,
-            prior_precision=prior_precision,
-            sigma0_sq=sigma0_sq,
-            alpha_jit=alpha_jit,
-            cholesky_refresh_interval=cholesky_refresh_interval,
-            seed=seed,
-            device=self.device,
-        )
+        self.rff_observer: RffBlrObserver | ExactGpObserver
+        if epistemic_kernel == "exact":
+            self.rff_observer = ExactGpObserver(
+                embed_dim=self.dino_dim,
+                lengthscales=lengthscales,
+                prior_precision=prior_precision,
+                sigma0_sq=sigma0_sq,
+                alpha_jit=alpha_jit,
+                device=self.device,
+            )
+        else:
+            self.rff_observer = RffBlrObserver(
+                embed_dim=self.dino_dim,
+                num_features=num_features,
+                lengthscales=lengthscales,
+                prior_precision=prior_precision,
+                sigma0_sq=sigma0_sq,
+                alpha_jit=alpha_jit,
+                cholesky_refresh_interval=cholesky_refresh_interval,
+                seed=seed,
+                device=self.device,
+            )
 
         self._last_stats: dict[str, float] = {}
         self.last_details: EoTSemanticBatchDetails | None = None
@@ -820,10 +840,14 @@ class EoTSemanticEfeObserver(BaseObserver):
             "abstract_labels": list(self.abstract_labels),
             "object_text_embeds": self.object_text_embeds.detach().cpu(),
             "abstract_text_embeds": self.abstract_text_embeds.detach().cpu(),
+            "epistemic_kernel": self.epistemic_kernel,
             "rff_observer": self.rff_observer.state_dict(),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        stored_kernel = str(state.get("epistemic_kernel", "rff"))
+        if stored_kernel != self.epistemic_kernel:
+            raise ValueError(f"The state was saved with epistemic_kernel={stored_kernel!r}, this observer uses {self.epistemic_kernel!r}.")
         self.dino_dim = int(state["dino_dim"])
         self.clip_dim = int(state["clip_dim"])
         self.lambda_epi = float(state.get("lambda_epi", 1.0))

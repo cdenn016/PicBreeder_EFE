@@ -154,6 +154,17 @@ def _count_lines(path: Path) -> int:
         return sum(1 for line in fh if line.strip())
 
 
+def is_same_run(stored: dict[str, Any], name: str, *, generations: int, pop_size: int, num_parents: int, render_size: int) -> bool:
+    """Whether a stored ``run_summary.json`` belongs to arm ``name`` at this budget."""
+    return (
+        stored.get("arm") == name
+        and int(stored.get("generations", -1)) == generations
+        and int(stored.get("pop_size", -1)) == pop_size
+        and int(stored.get("num_parents", -1)) == num_parents
+        and int(stored["config"]["cppn"]["render_size"]) == render_size
+    )
+
+
 def run_one(
     arm: Arm,
     seed: int,
@@ -167,7 +178,10 @@ def run_one(
     render_size: int,
     resume: bool,
 ) -> dict[str, Any]:
-    """Run one arm and seed, or return its stored summary when ``resume`` finds it complete."""
+    """Run one arm and seed, or return its stored summary when ``resume`` finds it complete.
+
+    A finished run that is not reused is never deleted: the script stops instead.
+    """
     name = arm.name
     run_dir = output_dir / "runs" / f"{name}_seed{seed}"
     summary_path = run_dir / "run_summary.json"
@@ -194,9 +208,11 @@ def run_one(
         and (not pixel_space or uniform_path.exists())
     ):
         stored = json.loads(summary_path.read_text(encoding="utf-8"))
-        if int(stored.get("generations", -1)) == generations and stored.get("arm") == name:
+        if is_same_run(stored, name, generations=generations, pop_size=pop_size, num_parents=num_parents, render_size=render_size):
             print(f"  reusing completed run {name} seed={seed}", flush=True)
             return stored
+    if summary_path.exists():
+        raise SystemExit(f"{run_dir} holds a finished run, which would be deleted; pass --resume with its settings to reuse it or choose another --output-dir.")
     for stale in (metrics_path, run_dir / "lineage.json", summary_path, uniform_path):
         if stale.exists():
             stale.unlink()

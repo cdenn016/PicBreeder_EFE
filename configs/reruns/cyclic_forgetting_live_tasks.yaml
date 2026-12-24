@@ -1,6 +1,7 @@
 # Options of scripts/run_cyclic_forgetting.py (--config, with --stage forget): the one rewiring of the stored run whose
 # task was a link of weight zero, with its task under the present rule. Copy sweeps_index.json and units/sweeps of
-# outputs/paper1/cyclic_forgetting into output_dir first; no sweep is repeated.
+# outputs/paper1/cyclic_forgetting into output_dir first; no sweep is repeated. Afterward
+# scripts/analyze_cyclic_forgetting.py --replace-units <output_dir> gives all tables with the new units.
 output_dir: outputs/paper1/cyclic_forgetting_live_tasks
 only: [butterfly_r001]
 workers: 2

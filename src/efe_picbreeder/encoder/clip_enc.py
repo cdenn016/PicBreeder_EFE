@@ -13,6 +13,7 @@ from contextlib import nullcontext
 import torch
 import torch.nn.functional as F
 
+from efe_picbreeder.device import cuda_has_native_bf16
 from efe_picbreeder.encoder.base import BaseEncoder
 
 _CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
@@ -66,7 +67,7 @@ class CLIPEncoder(BaseEncoder):
         if self.device.type == "cuda" and self.use_amp_bf16:
             cuda_amp_dtype = (
                 torch.bfloat16
-                if getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+                if cuda_has_native_bf16()
                 else torch.float16
             )
             amp_ctx = torch.amp.autocast("cuda", dtype=cuda_amp_dtype)

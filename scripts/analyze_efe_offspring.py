@@ -179,9 +179,17 @@ def main() -> None:
                 ev = json.loads(eval_path.read_text(encoding="utf-8"))
                 m["final_pop_clip_erank"] = float(ev["clip_effective_rank"])
                 m["final_pop_dinov2_erank"] = float(ev["dinov2_effective_rank"])
+                if "final_mean_jitter_var" in ev:
+                    m["final_pop_shift_sens"] = float(ev["final_mean_jitter_var"])
             per_run.setdefault(arm, {})[seed] = m
             diagnostics.setdefault(arm, {})[seed] = selector_diagnostics(run_dir)
     complete = [a for a, runs in per_run.items() if all(s in runs for s in seeds)]
+    # A comparison is left out when a run of either arm lacks the metric; say which.
+    metrics_missing = {
+        arm: absent
+        for arm in complete
+        if (absent := [metric for metric, _ in METRICS if any(metric not in per_run[arm][s] for s in seeds)])
+    }
 
     keys = sorted({k for runs in per_run.values() for m in runs.values() for k in m})
     aggregates: dict[str, dict[str, Any]] = {}
@@ -226,6 +234,7 @@ def main() -> None:
         "generations": int(args.generations),
         "complete_arms": complete,
         "missing_runs": missing,
+        "metrics_missing_per_arm": metrics_missing,
         "aggregates": aggregates,
         "selector_diagnostics": diag_aggregates,
         "stored_rff_blr_shift_reference": reference_aggregates,
@@ -242,7 +251,10 @@ def main() -> None:
     )
 
     print(f"complete arms: {complete}; missing runs: {missing}")
-    cols = ["koleo_raw", "copies", "median_nn", "effective_rank", "final_pop_clip_erank", "final_pop_dinov2_erank"]
+    for arm, absent in metrics_missing.items():
+        print(f"not compared, because {arm} lacks them: {', '.join(absent)} (final-population metrics: "
+              f"scripts/eval_knn_clone_control_final_population.py --control-dir {args.efe_dir})")
+    cols = ["koleo_raw", "copies", "median_nn", "effective_rank", "final_pop_clip_erank", "final_pop_dinov2_erank", "final_pop_shift_sens"]
     print("\n| arm | " + " | ".join(cols) + " | late revisits (total / late winners) |")
     for arm in NEW_ARMS + COMPARATORS:
         if arm not in aggregates:

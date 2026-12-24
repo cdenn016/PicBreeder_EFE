@@ -325,6 +325,7 @@ def run_selector_ablated_ufr(
                         audit_encoder,
                         twin_seed_base=int(seed) * 100 + rank,
                         sweep_seed=1000 + int(seed),
+                        twin_dir=audit_path.with_suffix(""),
                         **audit_kw,
                     )
                     audit_path.parent.mkdir(parents=True, exist_ok=True)

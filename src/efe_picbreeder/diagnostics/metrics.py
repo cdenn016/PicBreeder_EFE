@@ -97,7 +97,9 @@ def koleo_entropy(
 ) -> float:
     """Compute KoLeo nearest-neighbor entropy ``(1/N) sum_i log(min_{j!=i} ||z_i - z_j||_2 + eps)``.
 
-    Higher values mean better dispersion / coverage on ``S^{d-1}``.
+    Higher values mean better dispersion / coverage on ``S^{d-1}``. More than ``max_samples`` rows are
+    cut to that many evenly spaced ones, which separates some exact copies from their originals: with
+    copies in the archive the value lies above that of all rows (``max_samples=N``).
     """
     n = int(embeddings.shape[0])
     if n < 2:
@@ -140,8 +142,13 @@ def revisit_rate(
     current_gen: int,
     min_gen_gap: int = 20,
     cos_threshold: float = 0.95,
+    max_gen_gap: int | None = None,
 ) -> float:
-    """Fraction of current winners with cosine similarity > ``cos_threshold`` to old archive entries."""
+    """Fraction of current winners with cosine similarity > ``cos_threshold`` to old archive entries.
+
+    An entry is old if it is at least ``min_gen_gap`` generations older and, with ``max_gen_gap``, at
+    most that many. Without the upper limit the rate grows with the archive.
+    """
     if (
         archive_embeddings is None
         or archive_gens is None
@@ -156,6 +163,8 @@ def revisit_rate(
         gens_t = torch.tensor(list(archive_gens), device=archive_embeddings.device, dtype=torch.long)
 
     old_mask = gens_t <= (current_gen - min_gen_gap)
+    if max_gen_gap is not None:
+        old_mask = old_mask & (gens_t >= current_gen - max_gen_gap)
     if not bool(old_mask.any().item()):
         return 0.0
 
@@ -174,6 +183,7 @@ def late_revisit_rate_single_space(
     start_gen: int = 20,
     min_gen_gap: int = 20,
     cos_threshold: float = 0.95,
+    max_gen_gap: int | None = None,
 ) -> float:
     """Mean per-generation revisit rate of a winner archive measured in ONE embedding space.
 
@@ -186,6 +196,8 @@ def late_revisit_rate_single_space(
     Args:
         embeddings: ``(N, d)`` winner embeddings from the common encoder, in archive order.
         gens: length-``N`` generation index of each winner.
+        max_gen_gap: Compare a winner only with those at most this many generations older, so that runs of
+            different length can be compared; ``None`` compares with all older ones.
     """
     gens_t = gens if isinstance(gens, torch.Tensor) else torch.tensor(list(gens), dtype=torch.long)
     gens_t = gens_t.to(dtype=torch.long, device=embeddings.device)
@@ -197,9 +209,21 @@ def late_revisit_rate_single_space(
     for g in sorted({int(v) for v in gens_t.tolist() if int(v) >= int(start_gen)}):
         cur = embeddings[gens_t == g]  # (M_g, d)
         rates.append(
-            revisit_rate(cur, embeddings, gens_t, current_gen=g, min_gen_gap=min_gen_gap, cos_threshold=cos_threshold)
+            revisit_rate(cur, embeddings, gens_t, current_gen=g, min_gen_gap=min_gen_gap, cos_threshold=cos_threshold, max_gen_gap=max_gen_gap)
         )
     return float(sum(rates) / len(rates)) if rates else 0.0
+
+
+@torch.no_grad()
+def repeated_rows(embeddings: torch.Tensor) -> torch.Tensor:
+    """Mask of the rows that equal an earlier row in every entry, shape ``(N,)``."""
+    n = int(embeddings.shape[0])
+    order = torch.arange(n)
+    if n == 0:
+        return torch.zeros(0, dtype=torch.bool)
+    _, group = torch.unique(embeddings, dim=0, return_inverse=True)
+    first = torch.full((int(group.max().item()) + 1,), n).scatter_reduce(0, group.cpu(), order, "amin")
+    return first[group.cpu()] != order
 
 
 @torch.no_grad()

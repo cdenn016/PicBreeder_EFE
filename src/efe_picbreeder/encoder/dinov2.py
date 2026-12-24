@@ -21,6 +21,7 @@ from contextlib import nullcontext
 import torch
 import torch.nn.functional as F
 
+from efe_picbreeder.device import cuda_has_native_bf16
 from efe_picbreeder.encoder.base import BaseEncoder
 
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -91,7 +92,7 @@ class DINOv2Encoder(BaseEncoder):
         if self.device.type == "cuda" and self.use_amp_bf16:
             cuda_amp_dtype = (
                 torch.bfloat16
-                if getattr(torch.cuda, "is_bf16_supported", lambda: False)()
+                if cuda_has_native_bf16()
                 else torch.float16
             )
             amp_ctx = torch.amp.autocast("cuda", dtype=cuda_amp_dtype)

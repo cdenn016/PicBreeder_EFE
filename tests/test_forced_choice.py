@@ -222,18 +222,26 @@ def test_spacing_is_that_of_the_text_numbers(tmp_path: Path, monkeypatch: pytest
     text = _load("recompute_text_numbers_2026_12_22")
     seeds = (*text.SEEDS, 2027, 3141, 4243, 5501, 6067)
     values: dict[tuple[str, int], float] = {}
-    for a, arm in enumerate(("uniform_random", "efe_rff_blr", "knn_novelty", "rnd", "pixel_surprisal")):
+    for a, arm in enumerate(("uniform_random", "rff_blr", "knn_k15", "rnd_replay", "rnd_no_replay", "pixel_surprisal")):
         for s in seeds:
             z = F.normalize(torch.randn(12, 5, generator=torch.Generator().manual_seed(100 * a + s)), dim=1)
             z = torch.cat([z, z[:3]])  # three copies
-            folder = tmp_path / "selector_ablated_ufr" / "runs" / f"{arm}_seed{s}" / "checkpoints"
+            run = (f"uniform_random_barred_10seed/runs/uniform_random_barred_seed{s}" if arm == "uniform_random"
+                   else f"knn_clone_control_10seed/runs/{arm}_clones_barred_seed{s}")
+            folder = tmp_path / run / "checkpoints"
             folder.mkdir(parents=True)
-            torch.save({"archive_embeddings": z}, folder / "gen_0199.pt")
+            archive = {"archive_embeddings": z, "archive_gens": list(range(15))}
+            if arm == "pixel_surprisal":  # its checkpoint holds pixels, and the winners were encoded again
+                torch.save(archive, tmp_path / run / "uniform_dinov2_archive.pt")
+                archive = {**archive, "archive_embeddings": torch.ones(15, 9)}
+            torch.save(archive, folder / "gen_0199.pt")
             values[arm, s] = fc.log_spacing(z, 7)
     monkeypatch.setattr(text, "P1", tmp_path)
     text.selectors_against_chance(num_winners=7)
-    ratio = math.exp(np.mean([values["efe_rff_blr", s] - values["uniform_random", s] for s in seeds]))
-    assert f"efe_rff_blr: {ratio:.2f} [" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    for arm in ("rff_blr", "pixel_surprisal"):
+        ratio = math.exp(np.mean([values[arm, s] - values["uniform_random", s] for s in seeds]))
+        assert f"{arm}: {ratio:.2f} [" in printed
     with pytest.raises(ValueError, match="distinct"):
         fc.log_spacing(z, 13)
 

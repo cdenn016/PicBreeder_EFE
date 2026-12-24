@@ -1,4 +1,4 @@
-"""Recompute, from stored results, the numbers that were added to the three manuscripts on 2026-12-22.
+"""Recompute, from stored results, the numbers that were added to the three manuscripts on 2026-12-22 and after.
 
 Nothing is trained and no model is loaded. Each function prints the values beside the paper that uses them.
 
@@ -7,17 +7,26 @@ Nothing is trained and no model is loaded. Each function prints the values besid
 
 from __future__ import annotations
 
+import argparse
 import itertools
 import json
 import math
 import random
 import statistics as st
+import sys
 from pathlib import Path
 from typing import Any, Sequence
 
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts")]
+
+from analyze_knn_clone_control import _load_archive  # noqa: E402
+from score_names_forced_choice import log_spacing  # noqa: E402
+
+from efe_picbreeder.stats import paired_t_interval  # noqa: E402
+
 P1 = ROOT / "outputs" / "paper1"
 P2 = ROOT / "llm_efe_picbreeder" / "outputs" / "paper2"
 P3 = ROOT / "llm_efe_picbreeder" / "outputs" / "paper3"
@@ -37,23 +46,42 @@ def sign_flip(values: Sequence[float]) -> float:
     return hits / 2 ** len(values)
 
 
-def cyclic_forgetting() -> None:
-    """Paper 1: rewired networks under the published forgetting protocol, depth, and tasks with one path."""
-    part = load(P1 / "cyclic_forgetting" / "analysis.json")["part_b"]
+def factor(logs: Sequence[float]) -> str:
+    """Factor of a mean of decimal logarithms with its 95% t interval, the share above one and the sign-flip p."""
+    lo, hi = paired_t_interval(logs)
+    return (f"{10 ** st.mean(logs):.2f} [{10 ** lo:.2f}, {10 ** hi:.2f}], ahead on {sum(v > 0 for v in logs)}/{len(logs)}, "
+            f"p = {sign_flip(logs):.3f}")
+
+
+def rewired_against_twins(genomes: dict[str, Any], unlearnable: set[str], dead: set[str]) -> None:
+    """Rewirings against their twins, with and without the graph whose task it cannot learn, and with the parent as the unit.
+
+    The rewirings are made from three networks and share their parts within each, so that the tests over graphs hold for
+    rewirings of these three networks only.
+    """
+    names = ("skull", "butterfly", "apple")
+    for outcome in ("log_ratio_mse", "log_ratio_clip"):
+        released = {n: genomes[f"picbreeder/{n}"][outcome] for n in names}
+        live = {k: v[outcome] for k, v in genomes.items() if k.startswith("rewired/") and k not in dead}
+        for label, rows in (("with every live twin", live), ("without tasks of weight zero", {k: v for k, v in live.items() if k not in unlearnable})):
+            pooled, few = [*released.values(), *rows.values()], len(released)
+            gaps = [abs(st.mean(pooled[i] for i in s) - st.mean(pooled[i] for i in range(len(pooled)) if i not in s))
+                    for s in itertools.combinations(range(len(pooled)), few)]
+            print(f"  {outcome}, {label}: released {10 ** st.mean(released.values()):.2f}; rewired {factor(list(rows.values()))}; "
+                  f"released against rewired p = {sum(g >= gaps[0] - 1e-12 for g in gaps) / len(gaps):.3f}")
+            by_parent = {n: st.mean(v for k, v in rows.items() if k.startswith(f"rewired/{n}")) for n in names}
+            print(f"    one mean for each of the three networks: {factor(list(by_parent.values()))}; released over its own rewirings "
+                  + ", ".join(f"{n} {10 ** (released[n] - by_parent[n]):.1f}" for n in names))
+
+
+def cyclic_forgetting(analysis: Path | None = None) -> None:
+    """Paper 1: rewired networks under the published forgetting protocol, depth, and tasks with one path.
+
+    ``analysis`` is an ``analysis.json`` with replaced units (``analyze_cyclic_forgetting.py --replace-units``).
+    """
+    part = load(analysis or P1 / "cyclic_forgetting" / "analysis.json")["part_b"]
     genomes, dead = part["genomes"], set(part["post_hoc"]["collapsed_twins"])
     print("Paper 1, cyclic forgetting (twin error over graph error)")
-    for outcome in ("log_ratio_mse", "log_ratio_clip"):
-        released = [v[outcome] for k, v in genomes.items() if k.startswith("picbreeder/")]
-        rewired = [v[outcome] for k, v in genomes.items() if k.startswith("rewired/") and k not in dead]
-        half = 2.4469 * st.stdev(rewired) / math.sqrt(len(rewired))  # t(6), 97.5%
-        pooled, observed = released + rewired, st.mean(released) - st.mean(rewired)
-        splits = list(itertools.combinations(range(len(pooled)), len(released)))
-        extreme = sum(abs(st.mean([pooled[i] for i in s]) - st.mean([pooled[i] for i in range(len(pooled)) if i not in s]))
-                      >= abs(observed) - 1e-12 for s in splits)
-        print(f"  {outcome}: released {10 ** st.mean(released):.2f}; rewired {10 ** st.mean(rewired):.2f} "
-              f"[{10 ** (st.mean(rewired) - half):.2f}, {10 ** (st.mean(rewired) + half):.2f}], ahead on "
-              f"{sum(v > 0 for v in rewired)}/{len(rewired)}, p = {sign_flip(rewired):.3f}; "
-              f"released against rewired p = {extreme / len(splits):.2f}")
     for name in ("skull", "butterfly", "apple"):
         def per_change(v: dict[str, Any]) -> float:
             return v["graph"]["mse"] / v["task"]["inside_mse"]
@@ -65,6 +93,10 @@ def cyclic_forgetting() -> None:
         for path in (P1 / "cyclic_forgetting" / "units" / "sweeps" / group).glob("*.pt"):
             unit = torch.load(path, map_location="cpu", weights_only=False)
             units[f"{group}/{unit['name']}"] = {"depth": unit["max_depth"], "genome": unit["genome"]}
+    weight = {k: next(c["weight"] for c in units[k]["genome"]["connections"] if c["innovation_id"] == v["task"]["innovation_id"]) for k, v in genomes.items()}
+    unlearnable = {k for k, w in weight.items() if w == 0.0}  # fine-tuning keeps weights of zero frozen
+    print(f"  tasks of weight zero: {sorted(unlearnable) or 'none'}")
+    rewired_against_twins(genomes, unlearnable, dead)
     for name in ("skull", "butterfly", "apple"):
         depths = [v["depth"] for k, v in units.items() if k.startswith(f"rewired/{name}")]
         print(f"  {name}: longest path {units[f'picbreeder/{name}']['depth']}, rewirings {st.mean(depths):.1f} "
@@ -281,23 +313,20 @@ def score_ablation_in_clip() -> None:
 
 
 def selectors_against_chance(num_winners: int = 1500) -> None:
-    """Paper 1, selector control (copies eligible): archive spacing of each selector over that of random parents."""
-    def spacing(run: str) -> float:
-        stored = torch.load(P1 / "selector_ablated_ufr" / "runs" / run / "checkpoints" / "gen_0199.pt", map_location="cpu", weights_only=False)
-        z = torch.nn.functional.normalize(stored["archive_embeddings"].double(), dim=1)
-        distance = (2 - 2 * z @ z.T).clamp_min(0).sqrt()
-        distinct = z[~torch.tril(distance < 1e-3, diagonal=-1).any(dim=1)]
-        u = distinct[torch.linspace(0, len(distinct) - 1, num_winners).round().long()]
-        d = torch.cdist(u, u)
-        d.fill_diagonal_(math.inf)
-        return float(d.min(dim=1).values.log().mean())
+    """Paper 1, limits: archive spacing of each selector over that of random parents, with elite copies barred.
+
+    All archives are in DINOv2 space. Pixel surprisal selects on pixels, and its archive is read from the file in which
+    its winners were encoded again.
+    """
+    def spacing(folder: str, run: str) -> float:
+        return log_spacing(_load_archive(P1 / folder / "runs" / run, 200)[0], num_winners)
     seeds = (*SEEDS, 2027, 3141, 4243, 5501, 6067)
-    chance = [spacing(f"uniform_random_seed{s}") for s in seeds]
-    print(f"Paper 1, selector control, spacing over random parents among {num_winners} distinct winners")
-    for arm in ("efe_rff_blr", "knn_novelty", "rnd", "pixel_surprisal"):
-        d = [spacing(f"{arm}_seed{s}") - c for s, c in zip(seeds, chance)]
-        half = 2.2622 * st.stdev(d) / math.sqrt(len(d))
-        print(f"  {arm}: {math.exp(st.mean(d)):.2f} [{math.exp(st.mean(d) - half):.2f}, {math.exp(st.mean(d) + half):.2f}], "
+    chance = [spacing("uniform_random_barred_10seed", f"uniform_random_barred_seed{s}") for s in seeds]
+    print(f"Paper 1, spacing over random parents among {num_winners} distinct winners, elite copies barred")
+    for arm in ("rff_blr", "knn_k15", "rnd_replay", "rnd_no_replay", "pixel_surprisal"):
+        d = [spacing("knn_clone_control_10seed", f"{arm}_clones_barred_seed{s}") - c for s, c in zip(seeds, chance)]
+        lo, hi = paired_t_interval(d)
+        print(f"  {arm}: {math.exp(st.mean(d)):.2f} [{math.exp(lo):.2f}, {math.exp(hi):.2f}], "
               f"wider on {sum(v > 0 for v in d)}/{len(d)}, p = {sign_flip(d):.4f}")
 
 
@@ -372,8 +401,11 @@ def evolved_against_mask() -> None:
 
 
 def main() -> None:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--cyclic-analysis", type=Path, default=None, help="analysis.json of the cyclic test with replaced units.")
+    args = p.parse_args()
     torch.set_num_threads(4)
-    cyclic_forgetting()
+    cyclic_forgetting(args.cyclic_analysis)
     positive_control_power()
     dictionaries_and_bursts()
     router_edge_swaps()

@@ -29,8 +29,9 @@ inside the mask ends above its initial value), so that the stored drift is no fo
 ``configs/reruns/picbreeder_positive_control_lr1e-4.yaml`` repeats the run at 1e-4 in a folder of its own.
 
 Every unit is one JSON file under ``<output-dir>/units``; ``--resume`` reuses a unit whose stored
-settings match, and no stored unit is replaced. The archives under ``--genome-dir`` are downloaded
-data: run this script with the interpreter's isolated mode,
+settings match, and no stored unit is replaced. The weights of the twins lie beside their unit in
+``picbreeder_twins/``. The archives under ``--genome-dir`` are downloaded data: run this script with the
+interpreter's isolated mode,
 ``python -I scripts/run_picbreeder_positive_control.py ...``.
 """
 
@@ -203,7 +204,8 @@ def main() -> None:
 
         if args.stage == "twins":
             rec = _unit(name, "picbreeder_twins", {"audit": twin_audit, "genome": genome.to_dict()},
-                        lambda: {"cell": "picbreeder", "audit": _audit(genome, renderer, encoder, twin_audit, twin_seed_base=100 * (gi + 1))})
+                        lambda: {"cell": "picbreeder", "audit": _audit(genome, renderer, encoder, twin_audit, twin_seed_base=100 * (gi + 1),
+                                                                         twin_dir=out_dir / "units" / name / "picbreeder_twins")})
             a = rec["audit"]
             psnr = [round(float(t["dense_twin_psnr"]), 1) for t in a.get("twins", [])]
             print(f"[{name}] twins: PSNR {psnr}, dense parity {a.get('parity', {}).get('dense', {}).get('genome_ok')}, "

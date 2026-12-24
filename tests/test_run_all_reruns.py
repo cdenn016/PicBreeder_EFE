@@ -304,18 +304,233 @@ def test_stale_outputs_are_refused(tmp_path: Path) -> None:
     assert "files older than the step" in summary and "outputs/x/cache.pt" in summary
 
 
+# A script that keeps its stored file. ``--resume`` reuses the file if the present code (code.txt) made it; otherwise
+# the script stops, unless it is told to replace the file.
+_GUARDED_SCRIPT = """
+import sys
+from pathlib import Path
+seed, calls, code = Path("outputs/x/seed.json"), Path("calls.txt"), Path("code.txt").read_text()
+with calls.open("a") as fh:
+    fh.write(" ".join(sys.argv[1:]) + "\\n")
+if not (seed.exists() and "--resume" in sys.argv and seed.read_text() == code):
+    if seed.exists() and "--overwrite-stored" not in sys.argv:
+        sys.exit(5)
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    seed.write_text(code)
+sys.exit(int(Path("exit.txt").read_text()))
+"""
+
+
+def _guarded(tmp_path: Path, exit_code: int, code: str = "new") -> list[Any]:
+    (tmp_path / "guarded.py").write_text(_GUARDED_SCRIPT, encoding="utf-8")
+    (tmp_path / "code.txt").write_text(code, encoding="utf-8")
+    (tmp_path / "exit.txt").write_text(str(exit_code), encoding="utf-8")
+    return [rar.Step("guarded", "p3", "guarded", script="guarded.py", outputs=("outputs/x",), estimate_h=0.1,
+                     resume_args=("--resume",), overwrite_args=("--overwrite-stored",))]
+
+
+def _calls(tmp_path: Path) -> list[str]:
+    return (tmp_path / "calls.txt").read_text(encoding="utf-8").splitlines()
+
+
+def test_a_repeated_attempt_replaces_the_files_of_the_earlier_one(tmp_path: Path) -> None:
+    assert _run(tmp_path, [], steps=_guarded(tmp_path, 1)) == rar.EXIT_STEP_FAILED  # dies after storing its file
+    assert _run(tmp_path, [], steps=_guarded(tmp_path, 0)) == 0
+    assert _run(tmp_path, ["--rerun", "guarded"], steps=_guarded(tmp_path, 1)) == rar.EXIT_STEP_FAILED
+    assert _run(tmp_path, ["--resume-interrupted"], steps=_guarded(tmp_path, 0)) == 0
+    assert _calls(tmp_path) == ["", "--overwrite-stored", "--overwrite-stored", "--resume --overwrite-stored"]
+
+
+def test_a_resumed_attempt_replaces_the_stored_runs_that_no_longer_match(tmp_path: Path) -> None:
+    seed = tmp_path / "outputs" / "x" / "seed.json"
+    assert _run(tmp_path, [], steps=_guarded(tmp_path, 1, code="first")) == rar.EXIT_STEP_FAILED
+    later = ["--resume-interrupted", "--allow-commit-mismatch"]
+    _run(tmp_path, later, steps=_guarded(tmp_path, 0, code="second"), git=FakeGit(commit="b" * 40))
+    assert _state(tmp_path)["steps"]["guarded"]["status"] == "completed" and seed.read_text(encoding="utf-8") == "second"
+
+
+def test_files_from_before_the_first_attempt_are_never_replaced(tmp_path: Path) -> None:
+    old = tmp_path / "outputs" / "x" / "seed.json"
+    old.parent.mkdir(parents=True)
+    old.write_text("old", encoding="utf-8")
+    past = time.time() - 86400
+    os.utime(old, (past, past))
+    for _ in range(2):  # the script stops on both attempts, although the second one is a repetition
+        assert _run(tmp_path, ["--allow-stale-outputs"], steps=_guarded(tmp_path, 0)) == rar.EXIT_STEP_FAILED
+    assert _run(tmp_path, ["--allow-stale-outputs", "--resume-interrupted"], steps=_guarded(tmp_path, 0)) == rar.EXIT_STEP_FAILED
+    assert _calls(tmp_path) == ["", "", "--resume"] and old.read_text(encoding="utf-8") == "old"
+
+
+def _an_hour_earlier(tmp_path: Path, *files: Path) -> None:
+    """Move the times of the stored campaign and of ``files`` back by an hour, as if a long step had run."""
+    path = tmp_path / "campaign" / "state.json"
+
+    def back(match: re.Match[str]) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(rar._parse_time(match[0]) - 3600))
+
+    path.write_text(re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", back, path.read_text(encoding="utf-8")), encoding="utf-8")
+    for f in files:
+        os.utime(f, (f.stat().st_mtime - 3600,) * 2)
+
+
+@pytest.mark.parametrize("dirty", [[], ["src/x.py"]])
+def test_files_kept_from_an_attempt_with_uncommitted_code_fail_the_provenance_check(tmp_path: Path, dirty: list[str]) -> None:
+    assert _run(tmp_path, ["--allow-dirty"], steps=_guarded(tmp_path, 1), git=FakeGit(dirty=dirty)) == rar.EXIT_STEP_FAILED
+    _an_hour_earlier(tmp_path, tmp_path / "outputs" / "x" / "seed.json")
+    code = _run(tmp_path, ["--resume-interrupted"], steps=_guarded(tmp_path, 0))
+    st = _state(tmp_path)["steps"]["guarded"]
+    assert st["uncommitted_code"] == [] and st["previous_attempts"][0]["uncommitted_code"] == dirty
+    assert st["output_files_not_written_by_step"] == 1
+    summary = (tmp_path / "campaign" / "rerun_summary.md").read_text(encoding="utf-8")
+    assert code == (rar.EXIT_PROVENANCE if dirty else 0)
+    assert ("1 files kept from an attempt that started with uncommitted changes: outputs/x/seed.json" in summary) == bool(dirty)
+
+
+# Scripts that hand their command line to a shared module, by the call that does it.
+_SHARED_COMMAND_LINES = {"run_suite_a(": "grafting/p3_suite_a_protocol.py", "run_p4_cli(": "plasticity/p4_runner_core.py"}
+
+
+def _command_line_source(script: str) -> str:
+    """Text of a script, with that of the shared module that parses its options, if there is one."""
+    text = (REPO_ROOT / script).read_text(encoding="utf-8")
+    package = REPO_ROOT / "llm_efe_picbreeder" / "src" / "llm_efe_picbreeder"
+    return text + "".join((package / module).read_text(encoding="utf-8") for call, module in _SHARED_COMMAND_LINES.items() if call in text)
+
+
+def test_every_script_that_keeps_its_stored_files_can_be_repeated() -> None:
+    for s in rar.default_steps():
+        text = _command_line_source(s.script)
+        assert bool(s.overwrite_args) == ("--overwrite" in text or "refuse_to_replace(" in text), s.id
+        assert all(f'"{a}' in text or f"``{a}``" in text for a in s.overwrite_args), s.id
+        if s.overwrite_args:
+            assert rar.build_command(s, rar.RunConfig(), overwrite=True) != rar.build_command(s, rar.RunConfig())
+
+
+def test_ten_seed_configs_of_the_language_model_steps_name_the_declared_folders() -> None:
+    """No ten-seed run writes into a registered folder, and Suite B starts from the Suite A checkpoints of its own seeds."""
+    ten, registered = rar.RunConfig(seed_preset="dev5_plus_fresh5"), _registered_outputs()
+    steps = {s.id: s for s in rar.default_steps() if s.seed_mode == "config10"}
+    keys = {"p3_suite_a": "suite_a_output_dir", "p3_suite_b": "suite_b_output_dir", "p4": "output_root"}
+    for sid, step in steps.items():
+        folder = rar.step_outputs(step, ten)[0]
+        assert folder.endswith("_10seed") and not any(_nested(folder, r) for r in registered), sid
+        exp = yaml.safe_load((REPO_ROOT / step.config_10seed).read_text(encoding="utf-8"))["experiment"]
+        named = exp[keys.get(sid.rsplit("_", 1)[0], "output_dir")]
+        assert folder.endswith(named), sid  # one config names its folder relative to the package
+        if sid.startswith("p3_suite_b"):
+            suite_a = rar.step_outputs(steps[sid.replace("suite_b", "suite_a")], ten)[0]
+            assert exp["suite_a_checkpoints_dir"] == f"{suite_a}/checkpoints"
+
+
+@pytest.mark.parametrize("model", ["gemma3", "gemma2"])
+def test_ten_seed_paper4_starts_from_the_ten_seed_paper3_runs(model: str) -> None:
+    """Paper 4 finds the Suite A checkpoints beside the Suite B folder that its config names."""
+    ten = rar.RunConfig(seed_preset="dev5_plus_fresh5")
+    steps = {s.id: s for s in rar.default_steps()}
+    exp = yaml.safe_load((REPO_ROOT / steps[f"p4_{model}"].config_10seed).read_text(encoding="utf-8"))["experiment"]
+    assert exp["p3_suite_b_runs_dir"] == rar.step_outputs(steps[f"p3_suite_b_{model}"], ten)[0] + "/runs"
+
+
+def test_uncommitted_code_is_checked_in_every_session_with_steps_to_run(tmp_path: Path) -> None:
+    assert _run(tmp_path, ["--only", "a_first"]) == 0
+    dirty = FakeGit(dirty=["src/x.py", "README.md"])
+    assert _run(tmp_path, [], git=dirty) == rar.EXIT_REFUSED
+    assert "b_second" not in _state(tmp_path)["steps"]
+    assert _run(tmp_path, ["--only", "a_first"], git=dirty) == 0  # nothing to run
+    assert _run(tmp_path, ["--allow-dirty"], git=dirty) == rar.EXIT_PROVENANCE
+    st = _state(tmp_path)
+    assert st["steps"]["a_first"]["uncommitted_code"] == [] and st["steps"]["b_second"]["uncommitted_code"] == ["src/x.py"]
+    assert st["overrides"][-1]["flag"] == "--allow-dirty"
+    assert "started with uncommitted changes in src/x.py" in (tmp_path / "campaign" / "rerun_summary.md").read_text(encoding="utf-8")
+
+
+def test_a_failed_determinism_check_binds_and_mirrors_nothing(tmp_path: Path) -> None:
+    (tmp_path / "outputs").mkdir()
+    (tmp_path / "outputs" / "local.txt").write_text("l", encoding="utf-8")
+    root = tmp_path / "mirror"
+    argv = ["--output-root", str(root)]
+    assert _run(tmp_path, argv, det=FakeDeterminism(passed=False)) == rar.EXIT_REFUSED
+    assert not (root / "outputs").exists()
+    # No step ran, so another commit and other settings are free to start the campaign; the failed check stays on record.
+    assert _run(tmp_path, [*argv, "--with-controls"], git=FakeGit(commit="b" * 40)) == 0
+    st = _state(tmp_path)
+    assert st["git_commit"] == "b" * 40 and st["settings"]["with_controls"] is True and st["overrides"] == []
+    assert [d["passed"] for d in st["determinism_checks"]] == [False, True]
+    assert (root / "outputs" / "local.txt").exists()
+
+
+def test_rerun_marks_dependents_and_refuses_unknown_ids(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _run(tmp_path, []) == 0
+    assert _run(tmp_path, ["--rerun", "a_first", "typo"]) == rar.EXIT_REFUSED
+    assert "typo" in capsys.readouterr().err
+    assert _run(tmp_path, ["--only", "a_first", "--rerun", "a_first"]) == 0
+    st = _state(tmp_path)["steps"]
+    assert (st["a_first"]["attempts"], st["b_second"]["attempts"], st["b_second"]["status"]) == (2, 1, "pending")
+    assert "[rerun] b_second: marked for rerun with a step it depends on (not selected in this session)" in capsys.readouterr().out
+    assert _run(tmp_path, []) == 0
+    assert _state(tmp_path)["steps"]["b_second"]["attempts"] == 2
+
+
+def test_a_step_that_ran_before_its_dependency_fails_the_provenance_check(tmp_path: Path) -> None:
+    assert _run(tmp_path, []) == 0
+    st = _state(tmp_path)
+    st["steps"]["a_first"]["ended_at"] = "2999-01-01T00:00:00Z"
+    (tmp_path / "campaign" / "state.json").write_text(json.dumps(st), encoding="utf-8")
+    assert _run(tmp_path, ["--check-only"]) == rar.EXIT_PROVENANCE
+    assert "started before the present run of a_first" in (tmp_path / "campaign" / "rerun_summary.md").read_text(encoding="utf-8")
+
+
+def test_a_dependency_of_another_campaign_that_ran_again_fails_the_provenance_check(tmp_path: Path) -> None:
+    other, summary = tmp_path / "main" / "state.json", tmp_path / "campaign" / "rerun_summary.md"
+    other.parent.mkdir()
+    dep = {"status": "completed", "git_commit": "a" * 40, "started_at": "2000-01-01T00:00:00Z", "ended_at": "2000-01-01T01:00:00Z"}
+    main = {"git_commit": "a" * 40, "settings": {"device": "cpu"}, "processors": rar.runtime_lock(fake_runtime("cpu"))}
+
+    def write(**change: str) -> None:
+        other.write_text(json.dumps({**main, "steps": {"a_first": {**dep, **change}}}), encoding="utf-8")
+
+    write()
+    argv = ["--only", "b_second", "--deps-from-state", str(other)]
+    assert _run(tmp_path, argv) == 0 and _run(tmp_path, ["--check-only"]) == 0
+    write(ended_at="2999-01-01T00:00:00Z")
+    assert _run(tmp_path, ["--check-only"]) == rar.EXIT_PROVENANCE
+    assert "started before the present run of a_first in " in summary.read_text(encoding="utf-8")
+    write(status="failed")
+    assert _run(tmp_path, ["--check-only"]) == rar.EXIT_PROVENANCE
+    assert "a_first, which it depends on, is no longer completed in " in summary.read_text(encoding="utf-8")
+    other.unlink()  # nothing left to compare with
+    assert _run(tmp_path, ["--check-only"]) == 0
+
+
 # ---------------------------------------------------------------------------
 # Parallel scheduling (--jobs, --thread-budget)
 # ---------------------------------------------------------------------------
 
 
+_TIMED_STEP = """
+import sys, time
+from pathlib import Path
+ev, name, code, waits = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4:]
+t0 = time.time()
+(ev / f"{name}.start").write_text(str(t0))
+while not all((ev / w).exists() for w in waits):
+    if time.time() - t0 > 60:
+        sys.exit(9)
+    time.sleep(0.02)
+(ev / f"{name}.txt").write_text(f"{t0} {time.time()}")
+sys.exit(code)
+"""
+
+
 def _timed(tmp_path: Path, name: str, *, needs: tuple[str, ...] = (), outputs: tuple[str, ...] = (),
-           sleep: float = 0.2, exit_code: int = 0, threads_pin: int | None = None) -> Any:
-    """A fake step that sleeps and records its own start and end time in ``ev/<name>.txt``."""
+           waits_for: tuple[str, ...] = (), exit_code: int = 0, threads_pin: int | None = None) -> Any:
+    """A fake step that records its start in ``ev/<name>.start`` and its start and end time in ``ev/<name>.txt``.
+
+    It ends only when every file of ``waits_for`` exists in ``ev``, or fails with exit code 9 after a minute. Steps that
+    wait for each other's start show that they ran at the same time, however slowly their processes start.
+    """
     (tmp_path / "ev").mkdir(exist_ok=True)
-    code = ("import sys, time; from pathlib import Path; t0 = time.time(); "
-            f"time.sleep({sleep}); Path(sys.argv[1]).write_text(f'{{t0}} {{time.time()}}'); sys.exit({exit_code})")
-    return rar.Step(name, "p1", name, raw_command=(sys.executable, "-c", code, str(tmp_path / "ev" / f"{name}.txt")),
+    return rar.Step(name, "p1", name, raw_command=(sys.executable, "-c", _TIMED_STEP, str(tmp_path / "ev"), name, str(exit_code), *waits_for),
                     needs=needs, outputs=outputs, estimate_h=0.01, threads_pin=threads_pin)
 
 
@@ -327,23 +542,15 @@ def _intervals(tmp_path: Path) -> dict[str, tuple[float, float]]:
     return out
 
 
-def _max_concurrency(iv: dict[str, tuple[float, float]], names: set[str] | None = None) -> int:
-    pts = sorted([(a, 1) for k, (a, _) in iv.items() if names is None or k in names]
-                 + [(b, -1) for k, (_, b) in iv.items() if names is None or k in names], key=lambda p: (p[0], p[1]))
-    cur = best = 0
-    for _, d in pts:
-        cur += d
-        best = max(best, cur)
-    return best
-
-
-def _overlaps(iv: dict[str, tuple[float, float]], x: str, y: str) -> bool:
-    return iv[x][0] < iv[y][1] and iv[y][0] < iv[x][1]
+def _running(out: str) -> list[tuple[set[str], int]]:
+    """The running steps and their summed threads, as the orchestrator printed them after every start and end."""
+    return [(set(re.findall(r"(\w+):\d+", names)), int(threads)) for names, threads in re.findall(r"running \[([^\]]*)\] (\d+)", out)]
 
 
 def test_parallel_runs_steps_in_dependency_order(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    together = ("a.start", "b.start", "c.start")
     steps = [
-        _timed(tmp_path, "a"), _timed(tmp_path, "b"), _timed(tmp_path, "c"),
+        _timed(tmp_path, "a", waits_for=together), _timed(tmp_path, "b", waits_for=together), _timed(tmp_path, "c", waits_for=together),
         _timed(tmp_path, "d", needs=("a", "b")), _timed(tmp_path, "e", needs=("d",)), _timed(tmp_path, "f", needs=("c",)),
     ]
     assert _run(tmp_path, ["--jobs", "3"], steps=steps) == 0
@@ -353,18 +560,19 @@ def test_parallel_runs_steps_in_dependency_order(tmp_path: Path, capsys: pytest.
     for s in steps:
         for d in s.needs:
             assert iv[d][1] <= iv[s.id][0], (d, s.id)
-    assert 2 <= _max_concurrency(iv) <= 3
     out = capsys.readouterr().out
+    assert max(len(names) for names, _ in _running(out)) == 3
     assert "[start] a" in out and "running [" in out and "[done] e" in out
     assert st["sessions"][-1]["jobs"] == 3
 
 
-def test_thread_budget_limits_concurrency_and_threads_are_recorded(tmp_path: Path) -> None:
-    steps = [_timed(tmp_path, n, threads_pin=6) for n in ("a", "b", "c", "d")]
+def test_thread_budget_limits_concurrency_and_threads_are_recorded(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    partner = {"a": "b", "b": "a", "c": "d", "d": "c"}
+    steps = [_timed(tmp_path, n, threads_pin=6, waits_for=(f"{p}.start",)) for n, p in partner.items()]
     assert _run(tmp_path, ["--jobs", "4", "--thread-budget", "12"], steps=steps) == 0
     st = _state(tmp_path)
     assert all(st["steps"][n]["threads"] == 6 and st["steps"][n]["threads_source"] == "script pin" for n in "abcd")
-    assert _max_concurrency(_intervals(tmp_path)) == 2
+    assert max(threads for _, threads in _running(capsys.readouterr().out)) == 12
 
 
 def test_step_over_the_thread_budget_is_refused_in_parallel_mode(tmp_path: Path) -> None:
@@ -388,21 +596,21 @@ def test_step_threads_sources() -> None:
     assert rar.step_threads(steps["p1_branching_500"], extra) == (5, "command")
 
 
-def test_overlapping_outputs_are_never_co_scheduled(tmp_path: Path) -> None:
+def test_overlapping_outputs_are_never_co_scheduled(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert rar.outputs_overlap(["outputs/x"], ["outputs/x/sub"]) and rar.outputs_overlap(["outputs/x/"], ["outputs/x"])
     assert not rar.outputs_overlap(["outputs/x"], ["outputs/xy"])
-    steps = [_timed(tmp_path, "x", outputs=("outputs/x",), sleep=0.4),
-             _timed(tmp_path, "y", outputs=("outputs/x/sub",), sleep=0.4),
-             _timed(tmp_path, "z", outputs=("outputs/z",), sleep=0.4)]
+    steps = [_timed(tmp_path, "x", outputs=("outputs/x",), waits_for=("z.start",)),
+             _timed(tmp_path, "y", outputs=("outputs/x/sub",)),
+             _timed(tmp_path, "z", outputs=("outputs/z",), waits_for=("x.start",))]
     assert _run(tmp_path, ["--jobs", "3"], steps=steps) == 0
-    iv = _intervals(tmp_path)
-    assert not _overlaps(iv, "x", "y")
-    assert _overlaps(iv, "x", "z")
+    sets = [names for names, _ in _running(capsys.readouterr().out)]
+    assert not any({"x", "y"} <= names for names in sets)
+    assert any({"x", "z"} <= names for names in sets)
 
 
 def test_parallel_failure_blocks_only_its_dependents(tmp_path: Path) -> None:
-    steps = [_timed(tmp_path, "a", exit_code=3, sleep=0.0), _timed(tmp_path, "b", needs=("a",)),
-             _timed(tmp_path, "c", sleep=0.3), _timed(tmp_path, "d", needs=("c",))]
+    steps = [_timed(tmp_path, "a", exit_code=3), _timed(tmp_path, "b", needs=("a",)),
+             _timed(tmp_path, "c"), _timed(tmp_path, "d", needs=("c",))]
     assert _run(tmp_path, ["--jobs", "2", "--keep-going"], steps=steps) == rar.EXIT_STEP_FAILED
     st = _state(tmp_path)["steps"]
     assert st["a"]["status"] == "failed" and st["a"]["exit_code"] == 3
@@ -411,7 +619,8 @@ def test_parallel_failure_blocks_only_its_dependents(tmp_path: Path) -> None:
 
 
 def test_parallel_failure_without_keep_going_lets_running_steps_finish_and_starts_nothing(tmp_path: Path) -> None:
-    steps = [_timed(tmp_path, "a", exit_code=3, sleep=0.0), _timed(tmp_path, "c", sleep=0.6), _timed(tmp_path, "d")]
+    # c outlives a, so that no place is free for d before a has failed.
+    steps = [_timed(tmp_path, "a", exit_code=3), _timed(tmp_path, "c", waits_for=("a.txt",)), _timed(tmp_path, "d")]
     assert _run(tmp_path, ["--jobs", "2"], steps=steps) == rar.EXIT_STEP_FAILED
     st = _state(tmp_path)["steps"]
     assert st["a"]["status"] == "failed" and st["c"]["status"] == "completed" and "d" not in st
@@ -899,3 +1108,40 @@ def test_the_registered_control_commands_are_unchanged() -> None:
     for sid, tail in (("p1c_selector_ablated_ufr", ["scripts/run_selector_ablated_ufr.py"]),
                       ("p1c_exaptation_budget_matched", ["scripts/run_exaptation_bursts.py", "--budget-matched-controls", "--no-resume"])):
         assert rar.build_command(steps[sid], rar.RunConfig())[1:-2] == tail
+
+
+@pytest.mark.parametrize("stage", ["posteval", "kumar", "report", "all"])
+def test_comparisons_with_replaced_results_stop_before_writing(stage: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = importlib.util.spec_from_file_location("_wave_c_p1", REPO_ROOT / "scripts" / "run_wave_c_p1_reverify.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "USE_TF"):
+        monkeypatch.setenv(name, os.environ.get(name, "1"))  # the module sets these on import
+    monkeypatch.setattr(sys, "argv", ["run_wave_c_p1_reverify.py", stage, "--num-threads", "1"])
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod, "OUT_DIR", tmp_path / "out")
+    with pytest.raises(SystemExit, match="replaced by later runs"):
+        mod.main()
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_commands_of_the_corrected_reruns_name_existing_files_and_options() -> None:
+    """The manifest lists the runs that the orchestrator does not start; their scripts, configs and flags must exist."""
+    text = (REPO_ROOT / "docs" / "rerun-manifest_2026-12-09.md").read_text(encoding="utf-8")
+    section = text[text.index("## Corrected reruns (2026-12-23)"):text.index("## How to run it")]
+    commands = [ln.split() for ln in section.splitlines() if ln.startswith("python ")]
+    assert len(commands) == 26
+    configs = set()
+    for cmd in commands:
+        script = next(a for a in cmd if a.endswith(".py"))
+        source = _command_line_source(script)
+        for flag in (a for a in cmd if a.startswith("--") and a != "--config"):
+            assert f'"{flag}"' in source, (script, flag)
+        if "--config" in cmd:
+            configs.add(cmd[cmd.index("--config") + 1])
+            assert (REPO_ROOT / cmd[cmd.index("--config") + 1]).is_file(), cmd
+    index = (REPO_ROOT / "outputs" / "INDEX.md").read_text(encoding="utf-8")
+    for name in configs:
+        cfg = yaml.safe_load((REPO_ROOT / name).read_text(encoding="utf-8"))
+        folder = cfg.get("output_dir") or next(v for k, v in cfg["experiment"].items() if k in ("output_dir", "output_root", "suite_b_output_dir"))
+        assert f"{Path(folder).name}`" in index and Path(folder).name in section, name

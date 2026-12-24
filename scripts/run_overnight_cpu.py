@@ -373,7 +373,7 @@ def main(argv: list[str] | None = None) -> int:
             ckpt_path = run_dir / "checkpoints" / f"gen_{args.generations - 1:04d}.pt"
 
             # A completed run is reused only if it was produced by this config and commit.
-            run_prov = build_provenance({"cfg": cfg, "regime": r_name}, repo_root=REPO_ROOT)
+            run_prov = build_provenance({"cfg": cfg.to_dict(), "regime": r_name}, repo_root=REPO_ROOT)
             prov_ok, prov_reason = run_is_reusable(run_dir, run_prov)
             files_done = (
                 metrics_path.exists()

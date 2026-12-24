@@ -620,6 +620,8 @@ class ExaptationBurstConfig:
     crossover_rate: float = 0.50
     max_nodes: int = 64
     max_conns: int = 256
+    # Crossover of two parents with equal scores, as ``NEATConfig.tie_inherits_both``.
+    tie_inherits_both: bool = True
 
     def __post_init__(self) -> None:
         if self.pop_size < 1:
@@ -675,6 +677,7 @@ class ExaptationBurstConfig:
             max_conns=self.max_conns,
             elitism=self.elitism,
             target_species=4,
+            tie_inherits_both=self.tie_inherits_both,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -706,6 +709,8 @@ class ExaptationBurstConfig:
             "use_amp_bf16": self.use_amp_bf16,
             "cpu_bf16": self.cpu_bf16,
             "seed": self.seed,
+            # Newer than the stored bursts; left out at the value that describes them.
+            **({} if self.tie_inherits_both else {"tie_inherits_both": False}),
         }
 
 
