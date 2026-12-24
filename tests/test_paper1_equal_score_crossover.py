@@ -209,6 +209,9 @@ def test_the_drift_rerun_starts_reaches_the_rule_and_equals_its_replay(tmp_path:
     assert stored["protocol"]["drift_crossover"] == "one_parent" and set(stored["records"]["42"]) == {"G-DRIFT", "R-MATCHED"}
     assert stored["matched_graphs"]["graphs"] == len(stored["records"]["42"]["R-MATCHED"]["audits"]) == 2
     assert "matched random graphs have another connection count" in capsys.readouterr().out
+    for cell in stored["records"]["42"].values():  # each audited network is stored, so that a probe can be repeated on it
+        for a in cell["audits"]:
+            assert len(Genome.from_dict(a["genome"]).hidden_ids()) == a["num_hidden_nodes"]
     with pytest.raises(SystemExit, match="holds a finished run"):
         mod.main(argv)
 
@@ -256,6 +259,64 @@ def test_the_analysis_takes_single_cells_from_a_second_run(tmp_path: Path) -> No
         mod.analyze(whole, drift)
     with pytest.raises(SystemExit):  # the default output holds the analysis of the registered run
         mod.main(["--replace-cells", str(tmp_path / "x.json")])
+
+
+def _with_paths(summary: dict[str, Any], cells: dict[str, tuple[float, float]], steps: int = 150) -> dict[str, Any]:
+    """Give every audit the errors of a run that learns at a rate and forgets a cost per learned share, both by cell."""
+    for row in summary["records"].values():
+        audits = [(c, a) for c, rec in row.items() for a in rec["audits"]]
+        for cell, a in audits:
+            rate, cost = cells.get(cell, (1.0, 0.004))
+            left = [max(0.0, 1.0 - rate * t / steps) for t in range(steps + 1)]
+            a["evolved"] |= {"dense_forget_in_mask_mse_path": [0.01 * v for v in left], "dense_forget_held_out_mse_path": [cost * (1.0 - v) for v in left],
+                             "dense_forget_held_out_mse": cost * (1.0 - left[-1]), "dense_forget_in_mask_adaptation_ratio": left[-1]}
+    return summary
+
+
+def test_the_analysis_script_prints_the_whole_result_of_a_run_with_paths(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load("analyze_selection_growth_factorial")
+    cells = ("G-EFE", "G-FG", "G-DRIFT", "F-EFE", "F-FG", "F-DRIFT", "R-CONSTRUCT")
+    src = tmp_path / "summary.json"
+    printed = []
+    for summary in (_summary(0.0, cells), _with_paths(_summary(0.0, cells), {"F-DRIFT": (0.1, 0.004)})):
+        src.write_text(json.dumps(summary), encoding="utf-8")
+        mod.main(["--summary", str(src), "--output", str(tmp_path / "analysis.json")])
+        printed.append(capsys.readouterr().out)
+    for out in printed:  # both equivalence verdicts, whether the errors of every step are stored or not
+        assert all(any(ln.startswith(f"verdict {s}") for ln in out.splitlines()) for s in ("S3", "S4"))
+    assert "networks whose in-mask error fell to" not in printed[0] and printed[1].count("networks whose in-mask error fell to") == 3
+    assert "fewer than two seeds with networks of both cells there; missing ranked last: lower 2" in printed[1]
+
+
+def test_networks_that_learned_less_do_not_count_as_forgetting_less() -> None:
+    mod = _load("analyze_selection_growth_factorial")
+    cells = ("G-EFE", "G-FG", "G-DRIFT", "F-EFE", "F-FG", "F-DRIFT", "R-CONSTRUCT")
+    plain = mod.analyze(_summary(0.0, cells))
+    assert "matched_forgetting" not in plain and set(plain["secondary"]) == set(mod.SECONDARY_METRICS)
+    out = mod.analyze(_with_paths(_summary(0.0, cells), {"G-EFE": (0.3, 0.004), "F-DRIFT": (0.1, 0.004)}))
+    s1 = "S1: G-EFE < G-DRIFT"
+    assert out["secondary"]["dense_forget_held_out_mse"][s1]["mean_diff"] == pytest.approx(0.004 * (0.3 - 1.0))  # looks like less forgetting
+    at = out["secondary"]["dense_forget_held_out_mse_at_0.75"][s1]
+    assert at["mean_diff"] == pytest.approx(0.0, abs=0.004 / 150)  # the same forgetting for the same edit
+    block = out["matched_forgetting"]["0.75"]
+    assert block["reached_per_cell"]["F-DRIFT"] == {"networks": 2, "reached": 0} and block["reached_per_cell"]["G-EFE"]["reached"] == 2
+    last = block["contrasts_missing_ranked_last"]["S2: G-DRIFT < F-DRIFT"]
+    assert (last["wins"], last["losses"], last["ties"], last["p_sign_two_sided"]) == (2, 0, 0, 0.5)
+    assert out["primary_metrics"] == plain["primary_metrics"] and out["superiority"] == plain["superiority"]
+
+
+def test_cells_of_runs_with_other_settings_or_without_paths_are_not_mixed() -> None:
+    mod = _load("analyze_selection_growth_factorial")
+    cells = ("G-EFE", "G-FG", "G-DRIFT", "F-EFE", "F-FG", "F-DRIFT", "R-CONSTRUCT")
+    whole, drift = _summary(0.0, cells), _summary(3.0, ("G-DRIFT",))
+    whole["protocol"], drift["protocol"] = {"forget_lr": 1e-4, "cells": list(cells)}, {"forget_lr": 1e-4, "cells": ["G-DRIFT"], "drift_crossover": "one_parent"}
+    mod.analyze(whole, drift)
+    drift["protocol"]["forget_lr"] = 3e-3
+    with pytest.raises(ValueError, match="forget_lr"):
+        mod.analyze(whole, drift)
+    drift["protocol"]["forget_lr"] = 1e-4
+    with pytest.raises(ValueError, match="only some audits"):
+        mod.analyze(_with_paths(whole, {}), drift)
 
 
 # --- the barred random runs ------------------------------------------------------------------------------------------

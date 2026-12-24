@@ -46,6 +46,7 @@ import torch  # imported here, next to numpy, so that one OpenMP runtime is init
 
 from efe_picbreeder.config import load_config
 from efe_picbreeder.cppn import CPPNRenderer, Genome
+from efe_picbreeder.diagnostics.selector_ufr import MATCHED_EDIT_SHARES, matched_forgetting_readings
 from efe_picbreeder.provenance import build_provenance, write_provenance
 from efe_picbreeder.stats import holm_adjust, sample_sd
 
@@ -68,10 +69,17 @@ SECONDARY: tuple[tuple[str, bool], ...] = (
     ("col_sweep_sym_preservation", False),
     ("dense_forget_held_out_mse", True),
     ("dense_forget_dinov2_drift", True),
+    # Stored since the errors of every fine-tuning step are kept; older units lack them. Networks learn different shares
+    # of the edit in a fixed number of steps, so held-out error is also read where equal shares are learned.
+    ("dense_forget_in_mask_adaptation_ratio", True),
+    ("dense_forget_held_out_dinov2_drift", True),
+    *((f"dense_forget_held_out_mse_at_{s:g}", True) for s in MATCHED_EDIT_SHARES),
 )
 TWIN_METRICS: tuple[str, ...] = (
     "num_novel_maps", "novel_map_fraction", "novel_map_fraction_active", "pca_active_hidden_sym_energy",
     "raw_active_hidden_sym_energy", "col_sweep_straightness", "col_sweep_mid_jitter", "col_sweep_min_id_retention",
+    "dense_forget_held_out_mse", "dense_forget_dinov2_drift", "dense_forget_in_mask_adaptation_ratio",
+    "dense_forget_held_out_dinov2_drift", *(f"dense_forget_held_out_mse_at_{s:g}" for s in MATCHED_EDIT_SHARES),
 )
 
 
@@ -137,6 +145,8 @@ def _load_units(out_dir: Path, name: str) -> dict[str, Any]:
         if path.name.endswith(".provenance.json"):
             continue
         rec = json.loads(path.read_text(encoding="utf-8"))
+        for run in (rec["audit"].get("evolved") or {}, *rec["audit"].get("twins", [])):
+            run.update(matched_forgetting_readings(run))
         if path.stem == "picbreeder_levels":
             units["picbreeder"] = rec["audit"]
             units["picbreeder_genome"] = rec["genome"]
@@ -180,10 +190,12 @@ def main() -> None:
             per_genome = {}
             for n in genomes:
                 draws = [float(a["evolved"][metric]) for a in units[n][cell][:m_target] if metric in a["evolved"]]
+                measured = len(draws)
                 draws = [d for d in draws if math.isfinite(d)]
-                value = float(units[n]["picbreeder"]["evolved"][metric])
+                value = float(units[n]["picbreeder"]["evolved"].get(metric, math.nan))
                 if len(draws) >= 2 and math.isfinite(value):
                     per_genome[n] = empirical_p(value, draws, lower)
+                    per_genome[n]["num_draws_without_value"] = measured - len(draws)
             block: dict[str, Any] = {"per_genome": per_genome}
             if len(per_genome) == len(genomes) and genomes:
                 block["fisher_p_two_sided"] = fisher_combined([per_genome[n]["p_two_sided"] for n in genomes])
@@ -193,6 +205,7 @@ def main() -> None:
                     else (per_genome[n]["value"] > per_genome[n]["null_median"]) for n in genomes
                 ))
             levels[metric]["cells"][cell] = block
+    levels = {m: block for m, block in levels.items() if any(c["per_genome"] for c in block["cells"].values())}
     for cell in CELLS:
         raw = {m: levels[m]["cells"][cell]["fisher_p_two_sided"] for m, _ in PRIMARY if "fisher_p_two_sided" in levels[m]["cells"][cell]}
         if raw:
@@ -213,7 +226,7 @@ def main() -> None:
             "metrics": {
                 m: {"picbreeder": float(audit["evolved"][m]), "twins": [float(t[m]) for t in audit["twins"]],
                     "twin_mean": float(np.mean([float(t[m]) for t in audit["twins"]])) if audit["twins"] else math.nan}
-                for m in TWIN_METRICS
+                for m in TWIN_METRICS if m in audit["evolved"]
             },
         }
 
@@ -252,6 +265,8 @@ def main() -> None:
     for cell in CELLS:
         print(f"\nLevels against {cell} (value | null mean +/- sd | percentile | z | two-sided p)")
         for metric, lower in PRIMARY + SECONDARY:
+            if metric not in levels:  # not stored by older runs
+                continue
             block = levels[metric]["cells"][cell]
             tag = "primary" if levels[metric]["primary"] else "descriptive"
             cells_txt = []
