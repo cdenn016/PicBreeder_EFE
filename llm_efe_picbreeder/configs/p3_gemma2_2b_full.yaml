@@ -102,6 +102,9 @@ suite_a:
 suite_b1:
   headline_dormancy_cell: margin_per_channel__ste_selective
   eval_dtype: float32  # 2026-12-21: B1 metrics from a float32 model (bf16 floor note)
+  # Settings of the stored runs. Suite B uses the corrected value of a key that is absent (docs/p3-protocol-differences.md).
+  curve_every: 0  # corrected: 1
+  random_sparse_match: edges  # corrected: trainable
   steps: 60
   batch_size: 16
   max_length: 32
@@ -112,6 +115,7 @@ suite_b1:
   twin_distill_steps: 1500
 
 suite_b2:
+  t0_lora_selection: fixed_budget  # as in the stored runs; corrected: val
   t0_warmstart_steps: 120
   steps_per_task: 50
   batch_size: 16

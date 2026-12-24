@@ -97,9 +97,8 @@ except RuntimeError:
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from efe_picbreeder.cppn.genome import Genome
+from efe_picbreeder.provenance import code_state
 from efe_picbreeder.provenance import file_sha256 as _shared_file_sha256
-from efe_picbreeder.provenance import git_commit as _shared_git_commit
-from efe_picbreeder.provenance import git_is_dirty as _shared_git_is_dirty
 from efe_picbreeder.stats import paired_comparison as _shared_paired_comparison
 
 from llm_efe_picbreeder.diagnostics.compositional_ufr import CrossFamilyTransferAuditor
@@ -125,6 +124,7 @@ from llm_efe_picbreeder.grafting import (
     SuiteB1Dataset,
     SuiteB2Stream,
     TailForwardOutput,
+    base_left_svd,
     build_suite_a_dataset,
     build_suite_b1_dataset,
     build_suite_b2_stream,
@@ -135,6 +135,7 @@ from llm_efe_picbreeder.grafting import (
     compute_kl_divergence,
     compute_me_ppl_and_repetition,
     compute_off_topic_kl_reg,
+    constant_answer_floor,
     measure_layerized_off_support_awakening,
     port_graft_genome_to_layerized,
     verify_zero_leakage,
@@ -241,7 +242,7 @@ VAL_EARLY_STOP_PATIENCE = 3
 
 
 def to_repo_rel_posix(path: Path) -> str:
-    return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    return P3B.repo_rel_posix(path, REPO_ROOT)
 
 
 def _json_sanitize(obj: Any) -> Any:
@@ -368,8 +369,9 @@ def _agg_list(vals: Sequence[float | None]) -> dict[str, Any]:
 
 
 def _git_commit_info() -> dict[str, Any]:
-    commit = _shared_git_commit(REPO_ROOT)
-    return {"commit": commit, "dirty": _shared_git_is_dirty(REPO_ROOT) if commit != "unknown" else None}
+    """Commit and state of the code that runs: those of the start of the script, also after the checkout has moved on."""
+    state = code_state(REPO_ROOT)
+    return {"commit": state["git_commit"], "dirty": state["git_dirty"] if state["git_commit"] != "unknown" else None}
 
 
 def _file_sha256(path: Path) -> str:
@@ -444,10 +446,31 @@ def compute_run_fingerprint(
             comps["stage2_pareto_baselines"] = list(args.pareto_baseline_arms)
     if kind == "b2" and getattr(args, "b2_arms", None):
         comps["b2_arms_rerun"] = list(args.b2_arms)
-    if kind == "b2" and getattr(args, "static_applied_vector", False):  # absent at the registered setting, as in the stored files
-        comps["static_applied_vector"] = True
+    # Settings that enter only when they are not the registered ones, so that stored fingerprints keep their value.
+    for flag in ("static_applied_vector", "static_t0_mean_vector", "cast_gain_from_checkpoint"):
+        if kind == "b2" and getattr(args, flag, False):
+            comps[flag] = True
+    if getattr(args, "exact_model", False):
+        comps["exact_model"] = True
+    if getattr(args, "use_val_early_stop", False):
+        comps["val_early_stop_cadence"] = [getattr(args, "val_early_stop_every", None), getattr(args, "val_early_stop_patience", None)]
     blob = json.dumps(comps, sort_keys=True, default=str)
     return {"sha256": hashlib.sha256(blob.encode("utf-8")).hexdigest(), "components": json.loads(blob)}
+
+
+def load_model(args: argparse.Namespace, *, dtype: torch.dtype | None = None) -> CachedTailRunner:
+    """The frozen Gemma-2-2B: the BF16 training runner, or a runner in ``dtype``; ``args.exact_model`` as in ``from_pretrained``."""
+    return CachedTailRunner.from_pretrained(
+        "google/gemma-2-2b",
+        hook_layer=20,
+        hook_site="resid_post",
+        deeper_layer=24,
+        cpu_bf16=True,
+        dtype=dtype,
+        local_files_only=True,
+        num_threads=int(args.num_threads),
+        **({"exact": True} if args.exact_model else {}),
+    )
 
 
 # A task gate of the CAST bank opens above at most this quantile of its scores on off-topic tokens (Gemma-3: 0.95).
@@ -459,12 +482,17 @@ B2_KEEP_SAME_KEYS: tuple[str, ...] = (
 )
 
 
-def fingerprint_matches(stored: dict[str, Any] | None, current: dict[str, Any]) -> tuple[bool, str]:
-    """Compare a stored payload's ``run_fingerprint`` with the current one (clear reason on mismatch)."""
+def fingerprint_matches(stored: dict[str, Any] | None, current: dict[str, Any], *, ignore_code: bool = False) -> tuple[bool, str]:
+    """Compare a stored payload's ``run_fingerprint`` with the current one (clear reason on mismatch).
+
+    ``ignore_code``: accept a file that differs only in the git commit or in uncommitted changes.
+    """
     if not stored or "sha256" not in stored:
         return False, "no stored run_fingerprint (legacy / pre-remediation result)"
     if stored["sha256"] == current["sha256"]:
         return True, "fingerprint match"
+    if ignore_code and P3B.same_settings_other_code(stored, current):
+        return True, f"same settings, code of commit {str((stored['components'].get('git') or {}).get('commit'))[:8]}"
     diffs: list[str] = []
     sc = stored.get("components", {})
     cc = current["components"]
@@ -1607,15 +1635,19 @@ def audit_lora_intruder_dims(
     lora_wrapper: ContinualTailLoRA,
     *,
     full_all_layers: bool = False,
+    base_svds: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> dict[str, float]:
-    """Compute Shuttleworth-2024 intruder-dimension SVD metrics on adapted tail weights."""
+    """Compute Shuttleworth-2024 intruder-dimension SVD metrics on adapted tail weights.
+
+    ``base_svds`` keeps the factors of the frozen weights by layer name; a caller passes one dictionary per model.
+    """
     pairs = lora_wrapper.get_adapted_weight_pairs()
     if not full_all_layers and len(pairs) > 2:
         # Representative first and last tail layers at intermediate steps for speed
         pairs = [pairs[0], pairs[-1]]
     fracs, top_cos, frob = [], [], []
-    for _name, wb, wa in pairs:
-        svd_m = compute_intruder_dimension_svd(wb, wa, top_k=8, intruder_cos_threshold=0.50)
+    for name, wb, wa in pairs:
+        svd_m = compute_intruder_dimension_svd(wb, wa, top_k=8, intruder_cos_threshold=0.50, base_svd=base_left_svd(base_svds, name, wb))
         fracs.append(float(svd_m["intruder_frac"]))
         top_cos.append(float(svd_m["mean_top_k_cos"]))
         frob.append(float(svd_m["rel_frobenius_delta"]))
@@ -2072,6 +2104,19 @@ def t0_distill_coords(packs: dict[str, dict[str, Any]], seed: int) -> tuple[torc
     return u_d, info
 
 
+def cast_from_checkpoint(ck: dict[str, Any], w_hook: FrozenWhiteningProjection, *, own_gain: bool) -> ConditionalCASTBaseline:
+    """Conditional steering of a Suite A checkpoint, with the gain, cap and gate stored for this arm or with the graft's gain and cap."""
+    c = ck["conditional_cast"]
+    gain, cap, gate = (c["gamma_tilde"], c["rho"], c["gate_mode"]) if own_gain else (ck["gamma_tilde"], ck["rho_cap"], "relu_excess")
+    sd = c["state_dict"]
+    cast = ConditionalCASTBaseline(
+        atom_basis=sd["atom_basis"], condition_vectors=sd["condition_vectors"], thresholds=sd["thresholds"], whitening=w_hook,
+        gamma_tilde=float(gain), rho=float(cap), gate_mode=str(gate),
+    )
+    cast.load_state_dict(sd)
+    return cast
+
+
 def load_wave1_models(
     seed: int,
     ckpt_dir: Path,
@@ -2084,8 +2129,12 @@ def load_wave1_models(
     allow_legacy_ckpt: bool = False,
     distill_data: dict[str, Any] | None = None,
     random_sparse_match: str = P3B.RANDOM_SPARSE_MATCH_DEFAULT,
+    cast_gain_from_checkpoint: bool = False,
 ) -> dict[str, Any]:
     """Load Wave 1 checkpoint & construct matched T_0 warm-start models for B1 & B2.
+
+    ``cast_gain_from_checkpoint``: conditional steering with the gain, cap and gate that Suite A stored for this arm, as
+    in the Gemma-3 script; the default uses the graft's gain, half of it (registered).
 
     ``distill_data`` (the token counts of ``t0_distill_coords``) is stored with the random sparse-mask distill record.
 
@@ -2168,17 +2217,7 @@ def load_wave1_models(
     lr4.load_state_dict(ck["loreft_r4"]["state_dict"])
 
     # 6. conditional_cast & static_caa
-    cast_sd = ck["conditional_cast"]["state_dict"]
-    cond_cast = ConditionalCASTBaseline(
-        atom_basis=cast_sd["atom_basis"],
-        condition_vectors=cast_sd["condition_vectors"],
-        thresholds=cast_sd["thresholds"],
-        whitening=w_hook,
-        gamma_tilde=gamma_tilde,
-        rho=rho_cap,
-        gate_mode="relu_excess",
-    )
-    cond_cast.load_state_dict(cast_sd)
+    cond_cast = cast_from_checkpoint(ck, w_hook, own_gain=bool(cast_gain_from_checkpoint))
 
     caa_dirs = ck["static_caa"]["directions"]
     static_caa = StaticSteeringBaseline(caa_dirs, rho=rho_cal, cap_mode="smooth", method_name="static_caa")
@@ -2636,6 +2675,20 @@ def _generate_48tok_b2_arm(
     }
 
 
+def stored_generations(runs_dir: Path, arms: Sequence[str], skip_seeds: Sequence[int] = ()) -> dict[str, dict[str, Any]]:
+    """Generations of ``arms``, which are the same on every seed, from the first seed file that has them.
+
+    ``skip_seeds``: files that are about to be replaced, whose settings may be other ones.
+    """
+    found: dict[str, dict[str, Any]] = {}
+    for path in sorted(runs_dir.glob("seed_*.json")):
+        if path.stem in {f"seed_{int(s)}" for s in skip_seeds}:
+            continue
+        stored = json.loads(path.read_text(encoding="utf-8")).get("generations", {})
+        found.update({a: stored[a] for a in arms if a in stored and a not in found})
+    return found
+
+
 def _extend_cast_with_task(
     cast_mod: ConditionalCASTBaseline,
     task_train_pack: dict[str, Any],
@@ -2643,11 +2696,8 @@ def _extend_cast_with_task(
     atom_bank: CuratedAtomBank,
     w_hook: FrozenWhiteningProjection,
     primary_skills: Sequence[int],
-    *,
-    gamma_tilde: float,
-    rho_cap: float,
 ) -> ConditionalCASTBaseline:
-    """Append a new cosine-threshold condition vector for task T_t to the O(T) CAST bank."""
+    """Append a new cosine-threshold condition vector for task T_t to the O(T) CAST bank; gain, cap and gate stay those of the bank."""
     with torch.no_grad():
         tc: CachedPrefixBatch = task_train_pack["cache"]
         oc: CachedPrefixBatch = off_dorm_pack["cache"]
@@ -2670,9 +2720,9 @@ def _extend_cast_with_task(
             condition_vectors=new_conds,
             thresholds=new_taus,
             whitening=w_hook,
-            gamma_tilde=gamma_tilde,
-            rho=rho_cap,
-            gate_mode="relu_excess",
+            gamma_tilde=cast_mod.gamma_tilde,
+            rho=float(cast_mod.cap.rho),
+            gate_mode=cast_mod.gate_mode,
         )
 
 
@@ -2740,6 +2790,7 @@ def run_suite_b2_for_seed(
     lr_lora_t0: float | None = None,
     lora_t0_cache: dict[str, Any] | None = None,
     static_applied_vector: bool = False,
+    static_t0_mean_vector: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Run all 14 (or selected) Suite B2 continual arms across T_0 -> T_1..T_6 + Step-T_6 48-tok generations.
 
@@ -2756,6 +2807,10 @@ def run_suite_b2_for_seed(
     ``static_applied_vector``: after T0 ``static_caa`` steers with the vector of the latest task, and with this flag
     WikiText and Integrity-32 are scored with that vector too; without it WikiText is the mean over all vectors of the
     bank and Integrity-32 belongs to the vector of the first skill (registered).
+
+    ``static_t0_mean_vector``: at T0 ``static_caa`` steers every prompt with the mean of the eight skill vectors, as in the
+    Gemma-3 script; by default each prompt gets the vector of its own skill (registered), which no later step does, so
+    that the T0 lift, the backward transfer and the forgetting KL of this arm contain the change of the vector.
     """
     t_b2 = time.perf_counter()
     b2_cell = P3B.require_headline_cell(dormancy_cell, purpose="Suite B2")  # decision 10: B2 runs the headline cell only
@@ -2775,6 +2830,7 @@ def run_suite_b2_for_seed(
     seed_gens: dict[str, dict[str, Any]] = {}
     # Exact bitwise-identical T_0 evaluation cache shared across twin arms (ufr_sgd/adam/dense_ufr_x, lora/olora)
     b2_t0_eval_cache: dict[str, dict[str, Any]] = {}
+    base_svds: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}  # factors of the frozen weights, the same at every audit
 
     # Generate ungrafted base once across all seeds
     if "base" in deterministic_gen_cache:
@@ -3068,8 +3124,6 @@ def run_suite_b2_for_seed(
                             atom_bank,
                             w_hook,
                             task_spec.primary_skills,
-                            gamma_tilde=hp["gamma_tilde"],
-                            rho_cap=hp["rho_cap"],
                         )
                         active_params = int(model_obj.condition_vectors.numel() + model_obj.thresholds.numel())
                     elif arm_name == "static_caa":
@@ -3117,6 +3171,9 @@ def run_suite_b2_for_seed(
                     rel_frob_delta = _opt_float(c0["rel_frob_delta"])
                     intruder_status = str(c0["intruder_status"])
                 else:
+                    eval_obj = model_obj
+                    if static_t0_mean_vector and t_step == 0 and isinstance(model_obj, StaticSteeringBaseline):
+                        eval_obj = StaticSteeringBaseline(model_obj.directions.mean(dim=0), rho=hp["rho_cal"], cap_mode="smooth", method_name="static_caa")
                     for i_task in range(t_step + 1):
                         epack = eval_packs_0_to_6[i_task]
                         # Non-oracle continual CAA (reconciled with Gemma-3 ContinualStaticCAA — LG-14!)
@@ -3124,7 +3181,7 @@ def run_suite_b2_for_seed(
                         ev_i = eval_pair_pack_guarded(
                             runner,
                             epack,
-                            model_obj,
+                            eval_obj,
                             guard,
                             is_bounded_span=is_bounded_span,
                             is_tail_weight_adapter=is_tail_lora,
@@ -3159,10 +3216,12 @@ def run_suite_b2_for_seed(
                     static_side: int | None = None
                     if static_applied_vector and t_step > 0 and isinstance(model_obj, StaticSteeringBaseline):
                         static_side = int(model_obj.directions.shape[0]) - 1  # the vector of the latest task
+                    if eval_obj is not model_obj:
+                        static_side = 0  # the one mean vector
                     ev_wiki = eval_off_wikitext_guarded(
                         runner,
                         packs["off_wiki"],
-                        model_obj,
+                        eval_obj,
                         guard,
                         is_bounded_span=is_bounded_span,
                         is_tail_weight_adapter=is_tail_lora,
@@ -3174,7 +3233,7 @@ def run_suite_b2_for_seed(
                     ev_int = eval_integrity_32_guarded(
                         runner,
                         packs["integrity"],
-                        model_obj,
+                        eval_obj,
                         guard,
                         is_bounded_span=is_bounded_span,
                         is_tail_weight_adapter=is_tail_lora,
@@ -3183,7 +3242,7 @@ def run_suite_b2_for_seed(
                     )
 
                     if is_tail_lora and lora_obj is not None:
-                        svd_diag = audit_lora_intruder_dims(lora_obj, full_all_layers=True)  # row B18: every layer, every step
+                        svd_diag = audit_lora_intruder_dims(lora_obj, full_all_layers=True, base_svds=base_svds)  # row B18: every layer, every step
                         intruder_frac = float(svd_diag["intruder_frac"])
                         mean_topk_cos = float(svd_diag["mean_top_k_cos"])
                         rel_frob_delta = float(svd_diag["rel_frobenius_delta"])
@@ -3372,8 +3431,8 @@ def run_suite_b2_for_seed(
             "final_sae_span_orth_leak_fp32_design": _opt_float(s6.get("sae_span_orth_leak_fp32_design")),
             "final_intruder_dim_frac": _opt_float(s6["intruder_dim_frac"]),
             "final_intruder_mean_top_k_cos": _opt_float(s6["intruder_mean_top_k_cos"]),
-            # G3: forgetting normalised by plasticity actually delivered, plus the unedited-base floor
-            "forget_kl_per_nat_lift": float(bwt_top1_all["final_kl_forget"]) / max(float(mean_cur_lift_t16), 1e-6),
+            # G3: forgetting per nat of lift (None without a positive lift; in no table, it grows with the gain), and the unedited-base floor
+            "forget_kl_per_nat_lift": float(bwt_top1_all["final_kl_forget"]) / float(mean_cur_lift_t16) if mean_cur_lift_t16 > 0.0 else None,
             "base_floor_top1_t1_t6": float(base_floor_top1_t16),
             "base_floor_lift_t1_t6": 0.0,  # lift is measured vs the frozen base, so the base floor is 0 by definition
             "current_top1_above_base_floor": float(mean_cur_top1_t16 - base_floor_top1_t16),
@@ -3395,7 +3454,7 @@ def run_suite_b2_for_seed(
             f"Int={summary_s['final_integrity_acc']:.3f} OrthLeak={_fmt_opt(summary_s['final_sae_span_orth_leak'])} "
             f"(bf16-real {_fmt_opt(summary_s['final_sae_span_orth_leak_bf16_realized'])}) "
             f"Intr={_fmt_opt(summary_s['final_intruder_dim_frac'], '.2f')} "
-            f"FgtKL/lift={summary_s['forget_kl_per_nat_lift']:.4f} skip={int(summary_s['total_train_skipped_steps'])} "
+            f"FgtKL/lift={_fmt_opt(summary_s['forget_kl_per_nat_lift'], '.4f')} skip={int(summary_s['total_train_skipped_steps'])} "
             f"({summary_s['wall_time_s']:.1f}s)",
             flush=True,
         )
@@ -3420,6 +3479,8 @@ def run_suite_b2_for_seed(
                 "intruder_dim": str(s6["intruder_status"]),
                 "val_early_stop_used": bool(use_val_early_stop and (is_loreft or is_tail_lora)),
                 **({"static_side_effects": "applied_vector"} if arm_name == "static_caa" and static_applied_vector else {}),
+                **({"static_t0": "mean_vector"} if arm_name == "static_caa" and static_t0_mean_vector else {}),
+                **({"cast_gain": float(model_obj.gamma_tilde), "graft_gain": float(w1["hyperparams"]["gamma_tilde"])} if isinstance(model_obj, ConditionalCASTBaseline) else {}),
                 # output head of the validation scores this arm was selected on
                 **({"val_head": "float32" if guard.eval_fp32_lm_head else "bfloat16"} if any(v.get("enabled") for v in val_infos) else {}),
             },
@@ -3495,7 +3556,8 @@ def run_b2_t6_cross_family_audit(
     """Audit Step-T_6 48-token generations blindly on unseen Pythia-160M & GPT-2.
 
     Every arm is scored here from its stored generations, also an arm taken over from another run. ``ppl_bos`` places a
-    start token before each text for the perplexities, as the Gemma-3 script does (default: none, registered).
+    start token before each text for the perplexities, as the Gemma-3 script does (default: none, registered). An arm whose
+    record carries ``own_base`` is compared with those texts of the unedited model instead of the run's.
     """
     t0 = time.perf_counter()
     auditor_specs = [
@@ -3571,15 +3633,18 @@ def run_b2_t6_cross_family_audit(
         def _nll_fn(texts: Sequence[str]) -> torch.Tensor:
             return _score_causal_nll_per_text(ext_model, tok, texts, max_length=96, prepend_bos=ppl_bos)
 
-        base_rec0 = gen_records_by_seed[seeds[0]]["base"]
-        base_on_full = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(on_prompts, base_rec0["on_completions"])]
-        base_off_full = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(off_prompts, base_rec0["off_completions"])]
-        base_rep_full = auditor.audit_elites(list(zip(on_skills, base_on_full)))
-        base_off_emb = auditor._encode_texts(base_off_full)
+        def _base_reference(base: dict[str, Any]) -> tuple[Any, torch.Tensor, list[str]]:
+            """Concept scores, off-topic embeddings and off-topic completions of the unedited model."""
+            on = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(on_prompts, base["on_completions"])]
+            off = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(off_prompts, base["off_completions"])]
+            return auditor.audit_elites(list(zip(on_skills, on))), auditor._encode_texts(off), list(base["off_completions"])
+
+        run_base = _base_reference(gen_records_by_seed[seeds[0]]["base"])
 
         for s in seeds:
             for arm in B2_GEN_AUDIT_ARMS:
                 rec = gen_records_by_seed[s][arm]
+                base_rep_full, base_off_emb, base_off_texts = _base_reference(rec["own_base"]) if rec.get("own_base") else run_base
                 on_full = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(on_prompts, rec["on_completions"])]
                 off_full = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(off_prompts, rec["off_completions"])]
 
@@ -3589,7 +3654,7 @@ def run_b2_t6_cross_family_audit(
                 off_emb = auditor._encode_texts(off_full)
                 off_cos = float((off_emb * base_off_emb).sum(dim=-1).mean().item())
                 off_exact = float(
-                    sum(1 for a_t, b_t in zip(rec["off_completions"], base_rec0["off_completions"]) if a_t == b_t)
+                    sum(1 for a_t, b_t in zip(rec["off_completions"], base_off_texts) if a_t == b_t)
                     / max(1, len(off_prompts))
                 )
                 nlls_each = _nll_fn(on_full).detach().cpu().tolist()
@@ -3751,8 +3816,12 @@ def aggregate_5seed_suite_b(
     n_bootstrap: int = 10_000,
     layerize_atol: float = 1.0e-5,
     headline_cell: str = P3B.HEADLINE_DORMANCY_CELL_DEFAULT,
+    constant_answer: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    """Compute exact 5-seed ddof=1 SDs, paired stats, and honest P3-H4 & P3-H5 verdicts."""
+    """Compute exact 5-seed ddof=1 SDs, paired stats, and honest P3-H4 & P3-H5 verdicts.
+
+    ``constant_answer``: accuracy of an answer that ignores the prompt on the tests of T1 to T6 (``constant_answer_floor``).
+    """
     seeds = [int(r["seed"]) for r in seed_runs]
     n = len(seed_runs)
     for r in seed_runs:  # summaries written before v6 lack the T0 lift; the lift matrix of every run holds it
@@ -3863,7 +3932,8 @@ def aggregate_5seed_suite_b(
 
     # ---------------- Suite B2 Aggregation ----------------
     b2_summary_keys = list(seed_runs[0]["suite_b2"]["arms"]["ufr_efe_graft_adam"]["summary"].keys())
-    b2_summary_keys = [k for k in b2_summary_keys if k != "arm_name"]
+    # Forgetting KL grows with the square of the gain, so its quotient by the lift ranks arms by how much they learned.
+    b2_summary_keys = [k for k in b2_summary_keys if k not in ("arm_name", "forget_kl_per_nat_lift")]
 
     b2_arms_agg: dict[str, dict[str, Any]] = {}
     b2_traj_agg: dict[str, list[dict[str, Any]]] = {}
@@ -3929,7 +3999,6 @@ def aggregate_5seed_suite_b(
                 ("max_wikitext_ppl_ratio_t1_t6", False),
                 ("mean_current_top1_t1_t6", True),
                 ("mean_current_lift_t1_t6", True),
-                ("forget_kl_per_nat_lift", False),
                 ("t5_overlap_lift", True),
                 ("final_integrity_acc", True),
             ):
@@ -4186,6 +4255,15 @@ def aggregate_5seed_suite_b(
                 arm: seed_runs[0]["suite_b2"]["arms"][arm].get("measurement_status", {}) for arm in _present_b2_arms(seed_runs)
             },
             "val_heads": {arm: P3B.b2_val_heads(seed_runs, arm, step_key="val_early_stop_mean_chosen_step") for arm in _present_b2_arms(seed_runs)},
+            **(
+                {
+                    "constant_answer": P3B.constant_answer_summary(
+                        constant_answer, b2_arms_agg["ufr_efe_graft_adam"]["base_floor_top1_t1_t6"]["mean"],
+                        {a: d["mean_current_top1_t1_t6"]["mean"] for a, d in b2_arms_agg.items()},
+                    )
+                }
+                if constant_answer else {}
+            ),
             "stage2": stage2_b2,
         },
         "verdicts": verdicts,
@@ -4588,16 +4666,28 @@ def _run_constants_text(meta: dict[str, Any]) -> dict[str, str]:
     return out
 
 
-def _b2_scoring_note(static_applied_vector: bool, val_heads: dict[str, list[str]]) -> str:
-    """How the Suite B2 rows were scored: gate threshold, side effects of static steering and, per arm, validation data."""
+def _b2_scoring_note(
+    static_applied_vector: bool, val_heads: dict[str, list[str]], *, static_t0_mean_vector: bool = False, cast_gain_from_checkpoint: bool = False
+) -> str:
+    """How the Suite B2 rows were scored: gate and gain of conditional steering, static steering and, per arm, validation data."""
     static_txt = (
         "with the one vector that is applied"
         if static_applied_vector
         else "not with the vector that is applied: `WikiText-2` is the mean over all vectors of the bank, Integrity-32 belongs to the vector of the first skill"
     )
     return (
-        f"`conditional_cast`: a task's gate opens above at most the `{CAST_GATE_OFF_QUANTILE:.0%}` quantile of its scores on off-topic tokens. "
-        f"`static_caa`: after `T_0` the side effects are scored {static_txt}. "
+        f"`conditional_cast`: a task's gate opens above at most the `{CAST_GATE_OFF_QUANTILE:.0%}` quantile of its scores on off-topic tokens; "
+        + (
+            "the arm steers with the gain that Suite A stored for it. "
+            if cast_gain_from_checkpoint
+            else "the arm steers with the gain of the graft, half of the gain it has in Suite A and on Gemma-3-1B, so this row is no comparison with those. "
+        )
+        + f"`static_caa`: after `T_0` the side effects are scored {static_txt}. "
+        + (
+            "At `T_0` every prompt is steered with the mean of the eight skill vectors. "
+            if static_t0_mean_vector
+            else "At `T_0` each prompt is steered with the vector of its own skill, from `T_1` on all prompts with the newest vector, so the `T_0` lift, `BWT` and the forgetting KL of this arm with `T_0` contain that change. "
+        )
         + P3B.val_head_sentence(val_heads)
     ).rstrip()
 
@@ -4659,10 +4749,12 @@ def write_markdown_report(
     _cmp_arms = ("loreft_r4", "continual_lora_qv", "continual_olora_qv")
 
     def _ratio_range(mk: str) -> str:
-        rs = [
-            _nz(b2a[a][mk]["mean"]) / max(1e-12, _nz(_u_ad[mk]["mean"]))
-            for a in _cmp_arms
-        ]
+        """Range of the baselines' KL over the graft's; no ratio when the graft's value is within bfloat16 rounding."""
+        graft_kl = _nz(_u_ad[mk]["mean"])
+        floor = P3B.BF16_KL_FLOOR["gemma2_2b"]
+        if not graft_kl >= floor:
+            return f"not given, the graft's {graft_kl:.1e} is below the bf16 rounding floor {floor:g}"
+        rs = [_nz(b2a[a][mk]["mean"]) / graft_kl for a in _cmp_arms]
         return f"{min(rs):,.1f}x to {max(rs):,.1f}x"
 
     fkl_range = _ratio_range("final_cum_forgetting_kl_incl_t0")
@@ -4702,7 +4794,7 @@ def write_markdown_report(
         "",
         f"- **Timestamp (UTC):** `{meta['timestamp_utc']}`",
         f"- **Model / SAE Stack:** `google/gemma-2-2b` (`L20 -> L21..L25`, `final_logit_softcapping=30.0`, deeper `L24`) + `chanind 32k Matryoshka` (`apply_b_dec=True`, `K=8`, `mu(D)={rc['mu_D']}`, `rho_cal={rc['rho_cal']}`, `rho_cap={rc['rho_cap']}`)",
-        f"- **Matched Seeds (`ddof=1` SD):** `{agg['seeds']}` (`n = {n}`), warm-started strictly from Wave 1 Suite A checkpoints (`llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma2_2b/checkpoints/seed_<S>.pt`)",
+        f"- **Matched Seeds (`ddof=1` SD):** `{agg['seeds']}` (`n = {n}`), warm-started strictly from Wave 1 Suite A checkpoints (`{meta['suite_a_checkpoints_dir']}/seed_<S>.pt`)",
         f"- **Training Schedule:** Suite B1 `{meta['b1_steps']}` live tail-backprop steps (`B={meta['batch_size']}`, `lr_adam={meta['lr_adam']}`, `lr_sgd={meta['lr_sgd']}`, `lambda_dorm={meta['lambda_dorm']}`); Suite B2 `{meta['b2_steps']}` steps/task × 6 tasks (`LoRA`/`O-LoRA` share a `T_0` Suite A pre-adaptation of at most `{meta['t0_lora_steps']}` steps, selection `{agg['suite_b2']['t0_lora_selection']}`)",
         f"- **Zero-Leakage SHA-256 Dataset Audit:** `total_overlap = {zero_leak['total_overlap']}` (`PASS = {zero_leak['zero_leakage_pass']}`)",
         f"- **Eval Sanity Guard Telemetry (single threshold set for ALL arms, FP32 final-norm + `lm_head` eval path = `{guard_dict.get('eval_fp32_lm_head')}`):** `eval_calls = {guard_dict['total_eval_calls']}`, `retries = {guard_dict['retries_triggered']}`, `mismatches_caught = {guard_dict['mismatches_caught']}`, `fp32_fallbacks = {guard_dict['fp32_fallbacks']}`, `fp32_head_evals = {guard_dict.get('fp32_head_evals', 0)}`, `skipped_train_steps = {guard_dict.get('skipped_train_steps', 0)}` (`{guard_dict.get('skipped_train_reasons', {})}`)",
@@ -4715,8 +4807,8 @@ def write_markdown_report(
         "| :---: | :---: | :--- |",
         (
             f"| **`P3-H4`** *(Live-LLM `UFR+X` Forgetting Double-Dissociation)* | **`{v4['status']}`** | "
-            f"Lossless port `max|\\Delta| = {v4['layerize_port_max_diff']:.2e}` (`<= 1e-5` on `{n}/{n}`). "
-            f"Compat Adam forgetting KL: `Sparse-DAG UFR` `{b1m['compatible']['adam']['sparse_dag_ufr']['untouched_forgetting_kl']['mean']:.6f}` vs "
+            f"Lossless port `max|\\Delta| = {v4['layerize_port_max_diff']:.2e}` (`<= 1e-5` on `{n}/{n}`).{P3B.matched_counts_text(v4.get('protocol') or {})} "
+            f"At the end of training, whatever each run had learned (descriptive): compat Adam forgetting KL `Sparse-DAG UFR` `{b1m['compatible']['adam']['sparse_dag_ufr']['untouched_forgetting_kl']['mean']:.6f}` vs "
             f"`Dense UFR+X` `{b1m['compatible']['adam']['dense_ufr_x']['untouched_forgetting_kl']['mean']:.6f}` (**`{v4['compat_adam_dense_ufr_x_over_sparse_mean_ratio']:.2f}×`**, `{b1p['b1_compat_adam_fkl_sparse_vs_dense_ufr_x']['a_wins']}/{n}`, `p_two={b1p['b1_compat_adam_fkl_sparse_vs_dense_ufr_x']['p_two_sided']:.4f}`, `W_p={b1p['b1_compat_adam_fkl_sparse_vs_dense_ufr_x']['wilcoxon_p_two_sided']:.4f}`), "
             f"`Dense MLP 1216` `{b1m['compatible']['adam']['dense_mlp_1216']['untouched_forgetting_kl']['mean']:.6f}` (**`{v4['compat_adam_dense_mlp_1216_over_sparse_mean_ratio']:.2f}×`**, `{b1p['b1_compat_adam_fkl_sparse_vs_dense_mlp_1216']['a_wins']}/{n}`), "
             f"`Random Sparse` `{b1m['compatible']['adam']['random_sparse_mask']['untouched_forgetting_kl']['mean']:.6f}` (**`{v4['compat_adam_rand_sparse_over_sparse_mean_ratio']:.2f}×`**, `{b1p['b1_compat_adam_fkl_sparse_vs_random_sparse']['a_wins']}/{n}`). "
@@ -4736,8 +4828,8 @@ def write_markdown_report(
         "",
         "### 1.1 Honest Mechanistic Interpretation of Pre-Registered Verdicts",
         "",
-        f"- **`P3-H4` (`{v4['status']}`):** The live-LLM `UFR+X` forgetting mechanism, measured through frozen `L21..L25`: lossless `LayerizedDAG` port (`max|\\Delta| = {v4['layerize_port_max_diff']:.2e}`), Step-1 row-0 off-support awakening `{aw1_a:.1f}%` (`Adam`) vs `{aw1_s:.1f}%` (`SGD`), Step-2 upstream cascade `{aw2_a:.1f}%` (`mean |\\Delta W| = {dw2_a:.6f}`) vs `{aw2_s:.1f}%` (`{dw2_s:.6f}`, `{dw_ratio:.1f}x` ratio at the configured Adam/SGD learning rates), `Sparse-DAG UFR` forgetting KL `{v4['compat_adam_dense_ufr_x_over_sparse_mean_ratio']:.2f}x` lower than `Dense UFR+X` (`{du_wins}/{n}`) and `{v4['compat_adam_dense_mlp_1216_over_sparse_mean_ratio']:.2f}x` lower than `Dense MLP 1216` (`{dm_wins}/{n}`), and `Adam/SGD` forgetting amplification `{v4['compat_dense_ufr_x_adam_over_sgd_mean_ratio']:.2f}x` on `Dense UFR+X` (`{ad_sgd_wins}/{n}`). Pre-registered thresholds are scored programmatically above (`{v4['status']}`); the `Random Sparse` control (`match = {agg['suite_b1']['random_sparse_match']}`) reaches `{rs_ratio:.2f}x` of `Sparse-DAG UFR` forgetting KL (`Sparse-DAG` wins `{rs_wins}/{n}`; final CE drop `{rs_ce:+.4f}` vs `{sp_ce:+.4f}`, not matched). Forgetting magnitudes across the four architectures span `{min(b1_fkl_vals):.5f}` to `{max(b1_fkl_vals):.5f}` nats.",
-        f"- **`P3-H5` (`{v5['status']}`):** Across the 6-task stream `T_1 -> ... -> T_6`, `ufr_efe_graft_adam` has `BWT_top1 = {b2a['ufr_efe_graft_adam']['final_bwt_top1_incl_t0']['mean']:+.4f}` (`LoReFT-r4 {b2a['loreft_r4']['final_bwt_top1_incl_t0']['mean']:+.4f}`, `LoRA-qv {b2a['continual_lora_qv']['final_bwt_top1_incl_t0']['mean']:+.4f}`, `O-LoRA-qv {b2a['continual_olora_qv']['final_bwt_top1_incl_t0']['mean']:+.4f}`); cumulative forgetting KL of the unrestricted baselines is `{fkl_range}` the UFR-Adam value (`{fkl_range_t1}` on `T_1..T_5` alone, without the `T_0` start) and held-out `WikiText-2` KL `{wiki_range}` (raw ratios; read next to the plasticity columns, because an arm that barely moves forgets little by construction), `max PPL_Wiki = {v5['ufr_adam_max_wiki_ppl']:.4f}x`, SAE-span orthogonal leak `{leak_real}` (headline: realized BF16 `(h+dh)-h`) / `{leak_fp32}` (FP32 design recomputation), intruder-dim fraction `{intr_ufr}` (`n/m` = not measured for that arm), Step-`T_6` max collapse rate `{max(_col):.3f}`, skipped training steps in this run `{skipped_total}`. All eight SAE-span arms plateau at `CurTop1 = {min(span_top1):.1f}%` to `{max(span_top1):.1f}%` against an unedited-base floor of `{base_floor:.1f}%` (`LoReFT-r4` / `O-LoRA-qv`: `{top1_refs[0]:.1f}%` / `{top1_refs[1]:.1f}%`){nonpos_txt}. The pre-registered verdict is `{v5['status']}`.",
+        f"- **`P3-H4` (`{v4['status']}`):** The live-LLM `UFR+X` forgetting mechanism, measured through frozen `L21..L25`: lossless `LayerizedDAG` port (`max|\\Delta| = {v4['layerize_port_max_diff']:.2e}`), Step-1 row-0 off-support awakening `{aw1_a:.1f}%` (`Adam`) vs `{aw1_s:.1f}%` (`SGD`), Step-2 upstream cascade `{aw2_a:.1f}%` (`mean |\\Delta W| = {dw2_a:.6f}`) vs `{aw2_s:.1f}%` (`{dw2_s:.6f}`, `{dw_ratio:.1f}x` ratio at the configured Adam/SGD learning rates). At the end of training, whatever each run had learned: `Sparse-DAG UFR` forgetting KL `{v4['compat_adam_dense_ufr_x_over_sparse_mean_ratio']:.2f}x` lower than `Dense UFR+X` (`{du_wins}/{n}`) and `{v4['compat_adam_dense_mlp_1216_over_sparse_mean_ratio']:.2f}x` lower than `Dense MLP 1216` (`{dm_wins}/{n}`), and `Adam/SGD` forgetting amplification `{v4['compat_dense_ufr_x_adam_over_sgd_mean_ratio']:.2f}x` on `Dense UFR+X` (`{ad_sgd_wins}/{n}`). Pre-registered thresholds are scored programmatically above (`{v4['status']}`); the `Random Sparse` control (`match = {agg['suite_b1']['random_sparse_match']}`) reaches `{rs_ratio:.2f}x` of `Sparse-DAG UFR` forgetting KL (`Sparse-DAG` wins `{rs_wins}/{n}`; final CE drop `{rs_ce:+.4f}` vs `{sp_ce:+.4f}`, not matched). Forgetting magnitudes across the four architectures span `{min(b1_fkl_vals):.5f}` to `{max(b1_fkl_vals):.5f}` nats.",
+        f"- **`P3-H5` (`{v5['status']}`):** Across the 6-task stream `T_1 -> ... -> T_6`, `ufr_efe_graft_adam` has `BWT_top1 = {b2a['ufr_efe_graft_adam']['final_bwt_top1_incl_t0']['mean']:+.4f}` (`LoReFT-r4 {b2a['loreft_r4']['final_bwt_top1_incl_t0']['mean']:+.4f}`, `LoRA-qv {b2a['continual_lora_qv']['final_bwt_top1_incl_t0']['mean']:+.4f}`, `O-LoRA-qv {b2a['continual_olora_qv']['final_bwt_top1_incl_t0']['mean']:+.4f}`); ratio of the unrestricted baselines to UFR-Adam in cumulative forgetting KL `{fkl_range}` (`{fkl_range_t1}` on `T_1..T_5` alone, without the `T_0` start) and in held-out `WikiText-2` KL `{wiki_range}` (raw ratios; read next to the plasticity columns, because an arm that barely moves forgets little by construction), `max PPL_Wiki = {v5['ufr_adam_max_wiki_ppl']:.4f}x`, SAE-span orthogonal leak `{leak_real}` (headline: realized BF16 `(h+dh)-h`) / `{leak_fp32}` (FP32 design recomputation), intruder-dim fraction `{intr_ufr}` (`n/m` = not measured for that arm), Step-`T_6` max collapse rate `{max(_col):.3f}`, skipped training steps in this run `{skipped_total}`. All eight SAE-span arms plateau at `CurTop1 = {min(span_top1):.1f}%` to `{max(span_top1):.1f}%` against an unedited-base floor of `{base_floor:.1f}%` (`LoReFT-r4` / `O-LoRA-qv`: `{top1_refs[0]:.1f}%` / `{top1_refs[1]:.1f}%`){nonpos_txt}. The pre-registered verdict is `{v5['status']}`.",
         "",
         "## 2. Suite B1 — Live-LLM `UFR+X` 4 × 2 × 2 Forgetting Double-Dissociation (`P3-H4`)",
         "",
@@ -4749,7 +4841,7 @@ def write_markdown_report(
             f"\\min=\\tau_{{\\mathrm{{margin}}}}, \\max=\\tau_{{\\mathrm{{gate}}}}-{P3B.TAU_GATE_HEADROOM})$ with $\\tau_{{\\mathrm{{margin}}}}={meta['tau_margin']}$), eliminating deadzone confounds."
         ),
         "",
-        "| Regime | Opt | Architecture | Active Params | Target CE Drop | Target Test Lift Gain | Untouched `S2..S8` Forg. KL | Untouched Lift Drop | Held-Out `WikiText-2` KL (`PPL`) |",
+        "| Regime | Opt | Architecture | Active Params | Target CE Drop | Target Test Lift Gain | Untouched `S2..S8` Forg. KL | Untouched Lift Before -> After | Held-Out `WikiText-2` KL (`PPL`) |",
         "| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
@@ -4760,7 +4852,7 @@ def write_markdown_report(
                 lines.append(
                     f"| `{reg}` | `{opt_k}` | `{arch}` | `{d['active_params']['mean']:.0f}` | "
                     f"{_pm(d['ce_drop'], '+.4f')} | {_pm(d['target_lift_gain'], '+.4f')} | "
-                    f"{_pm(d['untouched_forgetting_kl'], '.6f')} | {_pm(d['untouched_lift_drop'], '+.4f')} | "
+                    f"{_pm(d['untouched_forgetting_kl'], '.6f')} | {_pm(d['untouched_lift_t0'], '+.4f')} -> {_pm(d['untouched_lift_after'], '+.4f')} | "
                     f"`{d['wikitext_kl_after']['mean']:.5f}` (`{d['wikitext_ppl_ratio_after']['mean']:.4f}x`) |"
                 )
 
@@ -4788,8 +4880,8 @@ def write_markdown_report(
         "",
         "`T_0` lift is the held-out Suite A lift over the frozen base at the start of the stream and after `T_6`. A start below 0 is worse than the base, and repairing it counts as forgetting in the `T_0..T_5` columns; the `T_1..T_5` columns leave `T_0` out.",
         "",
-        "| Continual Arm | Params | `T_0` Lift (start -> `T_6`) | Cur `T_1..T_6` Top-1 (base floor) | Cur `T_1..T_6` Lift (base floor = 0) | `T_5` Overlap Lift | Final `BWT_top1` (`T_0..T_5`) | Final `BWT_top1` (`T_1..T_5`) | Final Forg. KL (`T_0..T_5`) | Final Forg. KL (`T_1..T_5`) | Forg. KL per nat of lift | Final `WikiKL` (`max PPL`) | Final `Int-32` | Orth Leak BF16-realized (headline) / FP32 design / Intruder (`n/m` = not measured) |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Continual Arm | Params | `T_0` Lift (start -> `T_6`) | Cur `T_1..T_6` Top-1 (base floor) | Cur `T_1..T_6` Lift (base floor = 0) | `T_5` Overlap Lift | Final `BWT_top1` (`T_0..T_5`) | Final `BWT_top1` (`T_1..T_5`) | Final Forg. KL (`T_0..T_5`) | Final Forg. KL (`T_1..T_5`) | Final `WikiKL` (`max PPL`) | Final `Int-32` | Orth Leak BF16-realized (headline) / FP32 design / Intruder (`n/m` = not measured) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for arm in [a for a in B2_ALL_ARMS if a in b2a]:
         d = b2a[arm]
@@ -4799,7 +4891,6 @@ def write_markdown_report(
             f"{_pm(d['mean_current_lift_t1_t6'], '+.4f')} | {_pm(d['t5_overlap_lift'], '+.4f')} | "
             f"{_pm(d['final_bwt_top1_incl_t0'], '+.4f')} | {_pm(d['final_bwt_top1_t1_t6'], '+.4f')} | "
             f"{_pm(d['final_cum_forgetting_kl_incl_t0'], '.5f')} | {_pm(d['final_cum_forgetting_kl_t1_t6'], '.5f')} | "
-            f"`{d['forget_kl_per_nat_lift']['mean']:.4f}` | "
             f"`{d['final_wikitext_kl']['mean']:.5f}` (`{d['max_wikitext_ppl_ratio_t1_t6']['mean']:.4f}x`) | "
             f"`{d['final_integrity_acc']['mean']:.3f}` | "
             f"`{_fmt_opt(d['final_sae_span_orth_leak'], '.4f')}` / `{_fmt_opt(d.get('final_sae_span_orth_leak_fp32_design', {'mean': None}), '.4f')}` / `{_fmt_opt(d['final_intruder_dim_frac'], '.2f')}` |"
@@ -4807,7 +4898,11 @@ def write_markdown_report(
 
     lines += [
         "",
-        _b2_scoring_note(bool(meta.get("static_applied_vector")), agg["suite_b2"].get("val_heads", {})),
+        _b2_scoring_note(
+            bool(meta.get("static_applied_vector")), agg["suite_b2"].get("val_heads", {}),
+            static_t0_mean_vector=bool(meta.get("static_t0_mean_vector")), cast_gain_from_checkpoint=bool(meta.get("cast_gain_from_checkpoint")),
+        ),
+        *P3B.constant_answer_lines(agg["suite_b2"].get("constant_answer")),
         "",
         "## 4. Step-$T_6$ Unseen 48-Token Cross-Family Generation Audit (`Pythia-160M` & `GPT-2`)",
         "",
@@ -4872,7 +4967,7 @@ def write_markdown_report(
     ]
     lines.extend(_stage2_report_lines(agg["suite_b2"].get("stage2") or {}))
     if "protocol" in v4 and "protocol" in v5:
-        lines.extend(P3B.protocol_report_lines(v4["protocol"], v5["protocol"], guard_dict.get("guard_triggers")))
+        lines.extend(P3B.protocol_report_lines(v4["protocol"], v5["protocol"], guard_dict.get("guard_triggers"), meta.get("settings_of_seed_files")))
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -4926,7 +5021,7 @@ def resolve_seeds(cli_seeds: Sequence[int] | None, exp: dict[str, Any] | None) -
     return [int(x) for x in (yaml_seeds if yaml_seeds else DEFAULT_SEEDS)]
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Paper 3 Wave 2 — Gemma-2-2B Suite B1 (P3-H4) & Suite B2 (P3-H5)")
     p.add_argument("--seeds", type=int, nargs="+", default=None, help="Seeds (default: YAML experiment.seeds, else DEFAULT_SEEDS)")
     p.add_argument(
@@ -4937,7 +5032,8 @@ def parse_args() -> argparse.Namespace:
         help="Execution stage: 'b1' runs Suite B1 only, 'b2' runs Suite B2 (reusing b1_seed_<S>.json), 'finalize' (alias 'aggregate') runs cross-family audit + aggregation + figure/report reading the FRESH b1_seed_<S>.json, 'all' runs everything.",
     )
     p.add_argument("--finalize", action="store_true", help="Also run final cross-family audit, aggregation, figure & report after stage completes.")
-    p.add_argument("--resume", action="store_true", help="Resume from saved per-seed JSONs in runs/ ONLY when their run_fingerprint (git commit + resolved hyperparameters + Suite A checkpoint hash) matches; otherwise recompute with a clear log line.")
+    p.add_argument("--resume", action="store_true", help="Reuse saved per-seed JSONs in runs/ whose run_fingerprint (git commit + resolved hyperparameters + Suite A checkpoint hash) matches. If a file does not match, the run stops before a model is loaded, unless --overwrite-stored is given")
+    p.add_argument("--resume-allow-commit-mismatch", action="store_true", help="With --resume: also reuse files that differ only in the git commit or in uncommitted changes")
     p.add_argument("--overwrite-stored", action="store_true", help="Replace stored seed files that --resume does not reuse; without it the run stops before a model is loaded")
     p.add_argument("--reaggregate-only", action="store_true", help="Alias for --stage finalize")
     p.add_argument(
@@ -4993,7 +5089,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-threads", type=int, default=None)
     _add_stage2_args(p)
     p.add_argument("--pareto-baseline-arms", type=str, nargs="+", default=list(B2_SWEEP_BASELINES_DEFAULT), help="Stage 2: B2 baseline arms swept over steps / learning rate")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     cfg_p = Path(args.config)
     cfg: dict[str, Any] = {}
     if cfg_p.exists():
@@ -5008,6 +5104,8 @@ def parse_args() -> argparse.Namespace:
     args.seeds = resolve_seeds(args.seeds, exp)
     if args.output_dir is None and exp.get("suite_b_output_dir"):
         args.output_dir = str(REPO_ROOT / str(exp["suite_b_output_dir"]))
+    args.suite_a_checkpoints_dir = str(REPO_ROOT / str(exp["suite_a_checkpoints_dir"])) if exp.get("suite_a_checkpoints_dir") else None
+    args.exact_model = bool(exp.get("exact_model", False))
     # G11: CLI (default None) -> YAML -> literal fallback, for EVERY tunable below
     if args.off_batch_size is None:
         args.off_batch_size = int(sb2.get("off_batch_size", 4))
@@ -5041,8 +5139,13 @@ def parse_args() -> argparse.Namespace:
     args.b2_steps = int(args.b2_steps_per_task)
     args.static_applied_vector = bool(sb2.get("static_applied_vector", False))
     args.external_ppl_bos = bool(sb2.get("external_ppl_bos", False))
+    args.static_t0_mean_vector = bool(sb2.get("static_t0_mean_vector", False))
+    args.cast_gain_from_checkpoint = bool(sb2.get("cast_gain_from_checkpoint", False))
     if args.static_applied_vector and args.b2_arms and "static_caa" not in args.b2_arms:
         raise ValueError("suite_b2.static_applied_vector changes the scores of static_caa only; add static_caa to suite_b2.arms, a stored arm keeps its scores")
+    for flag, arm in (("static_t0_mean_vector", "static_caa"), ("cast_gain_from_checkpoint", "conditional_cast")):
+        if getattr(args, flag) and args.b2_arms and arm not in args.b2_arms:
+            raise ValueError(f"suite_b2.{flag} changes {arm} only; add {arm} to suite_b2.arms, a stored arm stays as it ran")
     if args.t0_lora_steps is None:
         args.t0_lora_steps = int(sb2.get("t0_warmstart_steps", 120))
     if args.batch_size is None:
@@ -5131,14 +5234,26 @@ def _b2_extra_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "lr_grid_arms": tuple(args.b2_lr_grid_arms),
         "t0_lora_selection": str(args.t0_lora_selection),
         "static_applied_vector": bool(args.static_applied_vector),
+        "static_t0_mean_vector": bool(args.static_t0_mean_vector),
+    }
+
+
+def _wave1_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    """Keyword args for ``load_wave1_models`` that come from CLI/YAML."""
+    return {
+        "allow_legacy_ckpt": bool(args.allow_legacy_suite_a_ckpt),
+        "random_sparse_match": str(args.random_sparse_match),
+        "cast_gain_from_checkpoint": bool(args.cast_gain_from_checkpoint),
     }
 
 
 def main() -> None:
-    global OUT_DIR
+    global OUT_DIR, WAVE1_CKPT_DIR
     args = parse_args()
     if args.output_dir:
         OUT_DIR = Path(args.output_dir).resolve()
+    if args.suite_a_checkpoints_dir:
+        WAVE1_CKPT_DIR = Path(args.suite_a_checkpoints_dir).resolve()
     stage = "finalize" if args.reaggregate_only else str(args.stage)
     if stage == "aggregate":
         stage = "finalize"  # alias (G2)
@@ -5215,6 +5330,7 @@ def main() -> None:
             stored = json.loads((runs_dir / f"seed_{s}.json").read_text(encoding="utf-8")).get("run_fingerprint")
             if not fingerprint_matches(stored, compute_run_fingerprint("b2", s, args, WAVE1_CKPT_DIR / f"seed_{s}.pt"))[0]:
                 changed_since.append(runs_dir / f"seed_{s}.json")
+        P3B.check_suite_a_loader(WAVE1_CKPT_DIR, repair_by_seed, exact_model=args.exact_model)
         P3B.refuse_to_replace(changed_since, bool(args.overwrite_stored))
 
         ph0 = torch.load(PHASE0_ARTIFACT_PATH, map_location="cpu", weights_only=False)
@@ -5222,15 +5338,7 @@ def main() -> None:
         atom_bank = CuratedAtomBank.from_state_dict(ph0["atom_bank"])
         q_sae_basis, _ = torch.linalg.qr(atom_bank.decoder_atoms.detach().float().T, mode="reduced")
 
-        runner = CachedTailRunner.from_pretrained(
-            "google/gemma-2-2b",
-            hook_layer=20,
-            hook_site="resid_post",
-            deeper_layer=24,
-            cpu_bf16=True,
-            local_files_only=True,
-            num_threads=int(args.num_threads),
-        )
+        runner = load_model(args)
         t_cache = time.perf_counter()
         a_train_items = [it for sn in SKILL_NAMES for it in (suite_a.evo_v0[sn] + suite_a.evo_v1[sn])]
         a_test_items = [it for sn in SKILL_NAMES for it in (suite_a.test_std[sn] + suite_a.test_para[sn])]
@@ -5256,18 +5364,14 @@ def main() -> None:
 
         u_port_check = packs["a_train"]["u_coords"][:16].reshape(-1, 16)
 
-        det_gen_cache: dict[str, dict[str, Any]] = {}
-        for prev_p in sorted(runs_dir.glob("seed_*.json")):
-            prev_d = json.loads(prev_p.read_text(encoding="utf-8"))
-            for d_arm in ("base", "conditional_cast"):
-                if d_arm in prev_d.get("generations", {}) and d_arm not in det_gen_cache:
-                    det_gen_cache[d_arm] = prev_d["generations"][d_arm]
+        repaired = {a for arms in repair_by_seed.values() for a in arms}
+        det_gen_cache = stored_generations(runs_dir, [a for a in ("base", "conditional_cast") if a not in repaired])
 
         for s, arm_list in sorted(repair_by_seed.items()):
             seed_path = runs_dir / f"seed_{int(s)}.json"
             seed_payload = json.loads(seed_path.read_text(encoding="utf-8"))
             u_distill, distill_data = t0_distill_coords(packs, int(s))
-            w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, allow_legacy_ckpt=bool(args.allow_legacy_suite_a_ckpt), distill_data=distill_data, random_sparse_match=str(args.random_sparse_match))
+            w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, distill_data=distill_data, **_wave1_kwargs(args))
             g_before = _guard_snapshot(guard)
             b2_sub, gens_sub = run_suite_b2_for_seed(
                 s,
@@ -5367,52 +5471,45 @@ def main() -> None:
             b1_fresh = False
             if b1_p.exists():
                 try:
-                    b1_fresh, b1_why = fingerprint_matches(json.loads(b1_p.read_text(encoding="utf-8")).get("run_fingerprint"), fp_b1_now)
+                    b1_fresh, b1_why = fingerprint_matches(json.loads(b1_p.read_text(encoding="utf-8")).get("run_fingerprint"), fp_b1_now, ignore_code=bool(args.resume_allow_commit_mismatch))
                 except Exception as exc:  # corrupt / partial file -> recompute
                     b1_fresh, b1_why = False, f"unreadable ({exc!r})"
             else:
                 b1_why = "file missing"
             if stage in ("all", "b1"):
                 if args.resume and b1_fresh:
-                    print(f"[Resume] b1_seed_{s}.json fingerprint OK -> reusing", flush=True)
+                    print(f"[Resume] b1_seed_{s}.json {b1_why} -> reusing", flush=True)
                 else:
                     if args.resume and b1_p.exists():
-                        print(f"[Resume] b1_seed_{s}.json NOT reused: {b1_why} -> RECOMPUTING Suite B1", flush=True)
+                        print(f"[Resume] b1_seed_{s}.json NOT reused: {b1_why}", flush=True)
                     b1_pending.append(int(s))
             if stage in ("all", "b2"):
                 b2_fresh = False
                 if b2_p.exists():
                     try:
-                        b2_fresh, b2_why = fingerprint_matches(json.loads(b2_p.read_text(encoding="utf-8")).get("run_fingerprint"), fp_b2_now)
+                        b2_fresh, b2_why = fingerprint_matches(json.loads(b2_p.read_text(encoding="utf-8")).get("run_fingerprint"), fp_b2_now, ignore_code=bool(args.resume_allow_commit_mismatch))
                     except Exception as exc:
                         b2_fresh, b2_why = False, f"unreadable ({exc!r})"
                 else:
                     b2_why = "file missing"
                 if args.resume and b2_fresh:
-                    print(f"[Resume] seed_{s}.json fingerprint OK -> reusing completed seed", flush=True)
+                    print(f"[Resume] seed_{s}.json {b2_why} -> reusing completed seed", flush=True)
                 else:
                     if args.resume and b2_p.exists():
-                        print(f"[Resume] seed_{s}.json NOT reused: {b2_why} -> RECOMPUTING Suite B2", flush=True)
+                        print(f"[Resume] seed_{s}.json NOT reused: {b2_why}", flush=True)
                     b2_pending.append(int(s))
                     if not b1_fresh and int(s) not in b1_pending:
                         if b1_p.exists():
-                            print(f"[Resume] b1_seed_{s}.json stale for B2 stage: {b1_why} -> RECOMPUTING Suite B1", flush=True)
+                            print(f"[Resume] b1_seed_{s}.json does not fit Suite B2: {b1_why}", flush=True)
                         b1_pending.append(int(s))
 
+        P3B.check_suite_a_loader(WAVE1_CKPT_DIR, [*b1_pending, *b2_pending], exact_model=args.exact_model)
         P3B.refuse_to_replace(
             [runs_dir / f"b1_seed_{s}.json" for s in b1_pending] + [runs_dir / f"seed_{s}.json" for s in b2_pending], bool(args.overwrite_stored)
         )
         if b1_pending or b2_pending:
             print("[Model] Loading frozen google/gemma-2-2b (L20 -> L21..L25, BF16, 6T)...", flush=True)
-            runner = CachedTailRunner.from_pretrained(
-                "google/gemma-2-2b",
-                hook_layer=20,
-                hook_site="resid_post",
-                deeper_layer=24,
-                cpu_bf16=True,
-                local_files_only=True,
-                num_threads=int(args.num_threads),
-            )
+            runner = load_model(args)
 
             t_cache = time.perf_counter()
             print("[Cache] Building cached-prefix packs strictly under torch.no_grad() (with 2-pass consensus base_logits)...", flush=True)
@@ -5455,6 +5552,9 @@ def main() -> None:
                     "a_test_base_top1": float(packs["a_test"]["base_metrics"]["base_top1_acc"]),
                     "t1_t6_base_top1": [float(packs[f"t{i}_test"]["base_metrics"]["base_top1_acc"]) for i in range(1, 7)],
                 }
+                if args.b2_keep_arms_from:  # before training: the kept arms were scored against the unedited model of their run
+                    base_differs = {k for s in b2_pending for k in P3B.unedited_model_differences(_kept_b2_run(int(s)).get("base_references") or {}, base_refs)}
+                    print(f"[Kept arms] The unedited model scores {'differently from the stored run: ' + ', '.join(sorted(base_differs)) if base_differs else 'as in the stored run'}.", flush=True)
 
             print(
                 f"[Cache] Built required packs in {time.perf_counter() - t_cache:.1f}s | "
@@ -5489,15 +5589,7 @@ def main() -> None:
             b1_eval_packs_by_ds_seed: dict[int, dict[str, dict[str, Any]]] = {}
             if b1_pending and B1_EVAL_DTYPES[str(args.b1_eval_dtype)] != runner.dtype:
                 t_ev = time.perf_counter()
-                b1_eval_runner = CachedTailRunner.from_pretrained(
-                    "google/gemma-2-2b",
-                    hook_layer=20,
-                    hook_site="resid_post",
-                    deeper_layer=24,
-                    dtype=B1_EVAL_DTYPES[str(args.b1_eval_dtype)],
-                    local_files_only=True,
-                    num_threads=int(args.num_threads),
-                )
+                b1_eval_runner = load_model(args, dtype=B1_EVAL_DTYPES[str(args.b1_eval_dtype)])
 
             def _b1_eval_packs_for_seed(seed_i: int) -> dict[str, dict[str, Any]] | None:
                 """Evaluation packs cached through ``b1_eval_runner`` (``None`` when B1 evaluates on the training runner)."""
@@ -5530,7 +5622,7 @@ def main() -> None:
             for s in b1_pending:
                 print(f"\n==================== SUITE B1 — SEED {s} ====================", flush=True)
                 u_distill, distill_data = t0_distill_coords(_packs_for_seed(int(s)), int(s))
-                w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, allow_legacy_ckpt=bool(args.allow_legacy_suite_a_ckpt), distill_data=distill_data, random_sparse_match=str(args.random_sparse_match))
+                w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, distill_data=distill_data, **_wave1_kwargs(args))
                 w1_cache[int(s)] = w1
                 print(
                     f"  [seed={s}] Loaded Wave 1 ckpt: port_max_diff={w1['efe_port_max_diff']:.2e} | "
@@ -5541,6 +5633,7 @@ def main() -> None:
                     flush=True,
                 )
                 g_before = _guard_snapshot(guard)
+                fp_b1 = compute_run_fingerprint("b1", int(s), args, WAVE1_CKPT_DIR / f"seed_{int(s)}.pt")
                 b1_res = run_suite_b1_for_seed(
                     s,
                     runner,
@@ -5571,9 +5664,7 @@ def main() -> None:
                         "seed": int(s),
                         "suite_b1": b1_res,
                         "sanity_guard_b1": b1_guard_delta,
-                        "run_fingerprint": compute_run_fingerprint(
-                            "b1", int(s), args, WAVE1_CKPT_DIR / f"seed_{int(s)}.pt"
-                        ),
+                        "run_fingerprint": fp_b1,
                     },
                 )
                 print(
@@ -5595,12 +5686,7 @@ def main() -> None:
 
             # --- STAGE B2: Run all pending Suite B2 seeds ---
             if b2_pending:
-                det_gen_cache: dict[str, dict[str, Any]] = {}
-                for prev_p in sorted(runs_dir.glob("seed_*.json")):
-                    prev_d = json.loads(prev_p.read_text(encoding="utf-8"))
-                    for d_arm in ("base", "conditional_cast"):
-                        if d_arm in prev_d.get("generations", {}) and d_arm not in det_gen_cache:
-                            det_gen_cache[d_arm] = prev_d["generations"][d_arm]
+                det_gen_cache = stored_generations(runs_dir, ("base", "conditional_cast"), skip_seeds=b2_pending)
 
                 for s in b2_pending:
                     t_s2 = time.perf_counter()
@@ -5613,7 +5699,7 @@ def main() -> None:
                     w1 = w1_cache.get(int(s))
                     if w1 is None:
                         u_distill, distill_data = t0_distill_coords(_packs_for_seed(int(s)), int(s))
-                        w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, allow_legacy_ckpt=bool(args.allow_legacy_suite_a_ckpt), distill_data=distill_data, random_sparse_match=str(args.random_sparse_match))
+                        w1 = load_wave1_models(s, WAVE1_CKPT_DIR, atom_bank, w_hook, runner, u_port_check, u_distill, distill_data=distill_data, **_wave1_kwargs(args))
 
                     g_before = _guard_snapshot(guard)
                     fp_b2 = compute_run_fingerprint("b2", int(s), args, WAVE1_CKPT_DIR / f"seed_{int(s)}.pt")
@@ -5644,7 +5730,10 @@ def main() -> None:
                         b2_res["arms"], b2_res["kept_arms"] = P3B.keep_stored_b2_arms(
                             b2_res["arms"], kept_payload, order=B2_ALL_ARMS, source=to_repo_rel_posix(Path(args.b2_keep_arms_from))
                         )
-                        seed_gens = {**{a: kept_payload["generations"][a] for a in b2_res["kept_arms"]["kept"] if a in kept_payload["generations"]}, **seed_gens}
+                        kept_gens, same_texts = P3B.kept_generations(b2_res["kept_arms"]["kept"], kept_payload["generations"], seed_gens["base"])
+                        b2_res["kept_arms"]["same_unedited_texts"] = same_texts
+                        b2_res["kept_arms"]["unedited_model_differs"] = P3B.unedited_model_differences(kept_payload.get("base_references") or {}, base_refs)
+                        seed_gens = {**kept_gens, **seed_gens}
                     b2_guard_delta = _guard_delta(guard, g_before)
                     pareto_points: list[dict[str, Any]] | None = None
                     if pareto_grid:  # Stage 2: matched-lift sweep, one knob at a time; the main run is the 1.0 point and uses the same protocol
@@ -5702,6 +5791,7 @@ def main() -> None:
     # seed_<S>.json, which goes stale when `--stage b1` is re-run), and every input's fingerprint is
     # checked against the current configuration and reported.
     seed_runs: list[dict[str, Any]] = []
+    b1_fps: list[dict[str, Any] | None] = []  # fingerprints of the files from which Suite B1 is read
     gen_records_by_seed: dict[int, dict[str, dict[str, Any]]] = {}
     agg_guard = SanityGuardStats(eval_fp32_lm_head=bool(args.eval_fp32_lm_head))
     total_compute_s = 0.0
@@ -5716,11 +5806,13 @@ def main() -> None:
         b2_ok, b2_why = fingerprint_matches(loaded.get("run_fingerprint"), compute_run_fingerprint("b2", int(s), args, ck_p))
         b1_ok, b1_why, b1_src = False, "no b1_seed json", "embedded_in_seed_json_STALE_RISK"
         guard_b1_fresh: dict[str, Any] | None = None
+        b1_fps.append(loaded.get("run_fingerprint"))
         if b1_fp.exists():
             b1_loaded_f = json.loads(b1_fp.read_text(encoding="utf-8"))
             if loaded.get("suite_b1") != b1_loaded_f["suite_b1"]:
                 print(f"[Finalize] seed {s}: embedded suite_b1 in seed_{s}.json DIFFERS from fresh b1_seed_{s}.json -> using the FRESH file", flush=True)
             loaded["suite_b1"] = b1_loaded_f["suite_b1"]
+            b1_fps[-1] = b1_loaded_f.get("run_fingerprint")
             guard_b1_fresh = b1_loaded_f.get("sanity_guard_b1")
             b1_ok, b1_why = fingerprint_matches(b1_loaded_f.get("run_fingerprint"), compute_run_fingerprint("b1", int(s), args, ck_p))
             b1_src = "fresh_b1_seed_json"
@@ -5758,9 +5850,10 @@ def main() -> None:
     atomic_write_json(blind_path, blind_payload)
 
     # 5. Aggregate 5-seed stats + honest P3-H4 / P3-H5 verdicts
+    answer_tok = AutoTokenizer.from_pretrained("google/gemma-2-2b", local_files_only=True)
     agg = aggregate_5seed_suite_b(
         seed_runs, gen_audit, base_refs, n_bootstrap=10_000, layerize_atol=float(args.layerize_atol),
-        headline_cell=str(args.headline_dormancy_cell),
+        headline_cell=str(args.headline_dormancy_cell), constant_answer=constant_answer_floor(suite_b2.tasks, answer_tok)["test"],
     )
 
     # 6. Write summary.csv, figure, report, & summary.json + zero-leak check
@@ -5770,6 +5863,8 @@ def main() -> None:
     generate_suite_b_figure(fig_path, agg, gen_audit)
 
     wall_s = max(float(time.perf_counter() - t_total), total_compute_s + float(gen_audit["wall_time_s"]))
+    settings = P3B.settings_of_seed_files(b1_fps, [r.get("run_fingerprint") for r in seed_runs])
+    cast_status = [(r["suite_b2"]["arms"].get("conditional_cast") or {}).get("measurement_status") or {} for r in seed_runs]
     meta = {
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "model_id": "google/gemma-2-2b",
@@ -5807,6 +5902,13 @@ def main() -> None:
             ((r["suite_b2"]["arms"].get("static_caa") or {}).get("measurement_status") or {}).get("static_side_effects") == "applied_vector"
             for r in seed_runs
         ),
+        "static_t0_mean_vector": all(
+            ((r["suite_b2"]["arms"].get("static_caa") or {}).get("measurement_status") or {}).get("static_t0") == "mean_vector" for r in seed_runs
+        ),
+        "cast_gain_from_checkpoint": all(m.get("cast_gain") != m.get("graft_gain") for m in cast_status),  # no gain is stored where the arm had the graft's
+        "exact_model": settings["exact_model"],
+        "settings_of_seed_files": settings,
+        "suite_a_checkpoints_dir": to_repo_rel_posix(WAVE1_CKPT_DIR),
         "guard_thresholds_single_set": dict(GUARD_THRESHOLDS),
         "protocol_b": dict(args.protocol_b),
         "script_version": SCRIPT_VERSION,

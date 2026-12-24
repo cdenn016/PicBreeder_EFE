@@ -100,6 +100,10 @@ suite_a:
 
 suite_b1:
   headline_dormancy_cell: margin_per_channel__ste_selective
+  # Settings of the stored runs. Suite B uses the corrected value of a key that is absent (docs/p3-protocol-differences.md).
+  eval_dtype: bfloat16  # corrected: float32
+  curve_every: 0  # corrected: 1
+  random_sparse_match: edges  # corrected: trainable
   steps: 60
   batch_size: 16
   max_length: 32
@@ -110,6 +114,7 @@ suite_b1:
   twin_distill_steps: 1800
 
 suite_b2:
+  t0_lora_selection: fixed_budget  # as in the stored runs; corrected: val
   t0_warmstart_steps: 120
   steps_per_task: 50
   batch_size: 16

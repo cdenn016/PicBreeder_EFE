@@ -53,8 +53,7 @@ import torch.nn.functional as F
 from efe_picbreeder.config import NEATConfig
 from efe_picbreeder.cppn.genome import ConnGene, Genome, InnovationTracker, NodeGene, NodeKind
 from efe_picbreeder.cppn.neat import Speciator
-from efe_picbreeder.provenance import git_commit as _shared_git_commit
-from efe_picbreeder.provenance import json_sha256
+from efe_picbreeder.provenance import code_state, json_sha256
 from efe_picbreeder.stats import exact_sign_flip_test
 from efe_picbreeder.stats import paired_comparison as _stats_paired_comparison
 from efe_picbreeder.stats import paired_t_interval
@@ -90,6 +89,7 @@ from llm_efe_picbreeder.grafting.null_anchor_efe import (
     compute_graft_pragmatic_utility,
     compute_split_prompt_eot,
 )
+from llm_efe_picbreeder.grafting.p3_suite_b_protocol import refuse_to_replace, repo_rel_posix, same_settings_other_code
 from llm_efe_picbreeder.grafting.sae_span_graft import (
     SAESpanResidualGraft,
     SmoothDeadzoneCap,
@@ -111,7 +111,7 @@ from llm_efe_picbreeder.grafting.stage2_controls import (
     pareto_record,
     resolve_suite_a_dataset_seed,
 )
-from llm_efe_picbreeder.grafting.tail_runner import CachedPrefixBatch, CachedTailRunner
+from llm_efe_picbreeder.grafting.tail_runner import EXACT_MODEL_NOTE, CachedPrefixBatch, CachedTailRunner
 from llm_efe_picbreeder.substrates.track1_circuit.concept_routing_dag import (
     Track1CircuitEvaluator,
     validate_dag_invariants,
@@ -203,7 +203,7 @@ VERDICT_NOGO = "NO-GO (REFUTED)"
 
 
 def _repo_rel_posix(path: Path) -> str:
-    return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    return repo_rel_posix(path, REPO_ROOT)
 
 
 def _nan_from_none(obj: Any) -> Any:
@@ -456,6 +456,11 @@ class SuiteAProtocolConfig:
     # Whether the functional modularity of the evolved graph counts output nodes that lie in a hidden layer of the
     # layered form as hidden units (registered).
     count_output_nodes_as_hidden: bool = True
+    # Tokens (start token included) that the generation audit keeps of a prompt. The auditors score the whole prompt with
+    # the completion, and one of the 16 prompts has 67 tokens, so at 64 (registered) its last three are never generated from.
+    gen_max_prompt_length: int = 64
+    # The released model instead of the loader of the stored runs (``CachedTailRunner.from_pretrained(exact=True)``).
+    exact_model: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
     def rho_cap(self, rho_cal: float) -> float:
@@ -470,8 +475,8 @@ class SuiteAProtocolConfig:
     def fingerprint_dict(self) -> dict[str, Any]:
         """Everything that changes per-seed results (seeds and thread count excluded).
 
-        ``steering_fit_tokens`` and ``count_output_nodes_as_hidden`` enter only when they are not the registered settings,
-        so that stored fingerprints still match.
+        ``steering_fit_tokens``, ``count_output_nodes_as_hidden``, ``gen_max_prompt_length`` and ``exact_model`` enter only
+        when they are not the registered settings, so that stored fingerprints still match.
         """
         d = self.to_dict()
         d.pop("seeds")
@@ -480,6 +485,10 @@ class SuiteAProtocolConfig:
             d.pop("steering_fit_tokens")
         if d["count_output_nodes_as_hidden"]:
             d.pop("count_output_nodes_as_hidden")
+        if d["gen_max_prompt_length"] == 64:
+            d.pop("gen_max_prompt_length")
+        if not d["exact_model"]:
+            d.pop("exact_model")
         return d
 
 
@@ -570,6 +579,8 @@ def build_protocol_config(cfg: Mapping[str, Any], *, overrides: Mapping[str, Any
         eval_dtype=str(sa.get("eval_dtype", "float32")),
         steering_fit_tokens=str(sa.get("steering_fit_tokens", STEERING_FIT_TOKENS[0])),
         count_output_nodes_as_hidden=bool(sa.get("count_output_nodes_as_hidden", True)),
+        gen_max_prompt_length=int(sa.get("gen_max_prompt_length", 64)),
+        exact_model=bool(exp.get("exact_model", False)),
     )
     if proto.eval_dtype not in EVAL_DTYPES:
         raise ValueError(f"suite_a.eval_dtype must be one of {sorted(EVAL_DTYPES)}, got {proto.eval_dtype!r}")
@@ -604,7 +615,8 @@ def configure_runtime(proto: SuiteAProtocolConfig) -> dict[str, Any]:
 
 
 def _git_commit_short() -> str:
-    return _shared_git_commit(REPO_ROOT)
+    """Commit of the code that runs: that of the start of the script, also after the checkout has moved on."""
+    return str(code_state(REPO_ROOT)["git_commit"])
 
 
 def compute_run_fingerprint(hyperparams: dict[str, Any], git_commit: str | None = None, *, include_commit: bool = True) -> dict[str, Any]:
@@ -620,12 +632,17 @@ def compute_run_fingerprint(hyperparams: dict[str, Any], git_commit: str | None 
     }
 
 
-def fingerprint_matches(stored: dict[str, Any] | None, current: dict[str, Any]) -> tuple[bool, str]:
-    """Compare a stored payload fingerprint against the current run's. Returns (ok, human-readable reason)."""
+def fingerprint_matches(stored: dict[str, Any] | None, current: dict[str, Any], *, ignore_code: bool = False) -> tuple[bool, str]:
+    """Compare a stored payload fingerprint against the current run's. Returns (ok, human-readable reason).
+
+    ``ignore_code``: accept a file whose settings are the same and whose git commit is another one.
+    """
     if not stored or "sha256" not in stored:
         return False, "no fingerprint in payload (pre-fix / legacy run)"
     if stored.get("sha256") == current.get("sha256"):
         return True, "fingerprint match"
+    if ignore_code and same_settings_other_code(stored, current):
+        return True, f"same settings, code of commit {str(stored.get('git_commit'))[:8]}"
     sh, ch = stored.get("hyperparams", {}) or {}, current.get("hyperparams", {}) or {}
     diff = sorted(k for k in set(sh) | set(ch) if sh.get(k) != ch.get(k))
     if stored.get("git_commit") != current.get("git_commit"):
@@ -2764,6 +2781,11 @@ def evaluate_static_identity_floor(
     return out
 
 
+def cut_generation_prompts(tokenizer: Any, prompts: Sequence[str], *, max_prompt_length: int, use_bos: bool = True) -> list[int]:
+    """Indices of the prompts of which ``generate_grafted`` drops the end at this length (start token included)."""
+    return [i for i, p in enumerate(prompts) if len(tokenizer.encode(str(p), add_special_tokens=False)) + int(use_bos) > int(max_prompt_length)]
+
+
 def assert_no_prompt_truncation(
     tokenizer: Any,
     items: Sequence[PromptContinuationItem],
@@ -2949,6 +2971,7 @@ def generate_seed_audit_samples(
     arm_modules: dict[str, nn.Module],
     *,
     max_new_tokens: int,
+    max_prompt_length: int = 64,
 ) -> dict[str, Any]:
     """Generate greedy KV-cached continuations for the fixed 8 on-trigger + 8 off-topic audit prompts."""
     t0 = time.perf_counter()
@@ -2960,8 +2983,8 @@ def generate_seed_audit_samples(
     samples: dict[str, dict[str, list[str]]] = {}
     for arm_name in GEN_AUDIT_ARMS:
         if arm_name == "base":
-            on_gen = runner.generate_grafted(on_prompts, None, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True)
-            off_gen = runner.generate_grafted(off_prompts, None, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True)
+            on_gen = runner.generate_grafted(on_prompts, None, max_new_tokens=max_new_tokens, max_prompt_length=max_prompt_length, do_sample=False, use_cache=True)
+            off_gen = runner.generate_grafted(off_prompts, None, max_new_tokens=max_new_tokens, max_prompt_length=max_prompt_length, do_sample=False, use_cache=True)
         elif arm_name == "static_sae_clamp":
             mod = arm_modules[arm_name]
             assert isinstance(mod, StaticSteeringBaseline)
@@ -2975,7 +2998,7 @@ def generate_seed_audit_samples(
                 dh = (float(mod.cap.rho) * hn * d_dev) * cm.to(device=h.device, dtype=torch.float32).unsqueeze(-1)
                 return h + dh.to(device=h.device, dtype=h.dtype)
 
-            on_gen = runner.generate_grafted(on_prompts, _fn_sk_batch, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True)
+            on_gen = runner.generate_grafted(on_prompts, _fn_sk_batch, max_new_tokens=max_new_tokens, max_prompt_length=max_prompt_length, do_sample=False, use_cache=True)
             # For off-topic, apply static skill 0..7 cycling across the 8 off-topic prompts in one B=8 batch!
             def _fn_off_batch(h: torch.Tensor, cm: torch.Tensor) -> torch.Tensor:
                 hn = torch.linalg.vector_norm(h.detach().float(), dim=-1, keepdim=True)
@@ -2983,13 +3006,13 @@ def generate_seed_audit_samples(
                 dh = (float(mod.cap.rho) * hn * d_dev) * cm.to(device=h.device, dtype=torch.float32).unsqueeze(-1)
                 return h + dh.to(device=h.device, dtype=h.dtype)
 
-            off_gen = runner.generate_grafted(off_prompts, _fn_off_batch, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True)
+            off_gen = runner.generate_grafted(off_prompts, _fn_off_batch, max_new_tokens=max_new_tokens, max_prompt_length=max_prompt_length, do_sample=False, use_cache=True)
         else:
             mod = arm_modules[arm_name]
             def _fn_mod(h: torch.Tensor, cm: torch.Tensor, _m: nn.Module = mod) -> torch.Tensor:
                 return _m(h, cm)
-            on_gen = runner.generate_grafted(on_prompts, _fn_mod, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True)
-            off_gen = runner.generate_grafted(off_prompts, _fn_mod, max_new_tokens=max_new_tokens, do_sample=False, use_cache=True)
+            on_gen = runner.generate_grafted(on_prompts, _fn_mod, max_new_tokens=max_new_tokens, max_prompt_length=max_prompt_length, do_sample=False, use_cache=True)
+            off_gen = runner.generate_grafted(off_prompts, _fn_mod, max_new_tokens=max_new_tokens, max_prompt_length=max_prompt_length, do_sample=False, use_cache=True)
 
         samples[arm_name] = {
             "on_completions": [str(x) for x in on_gen],
@@ -3434,7 +3457,7 @@ MATCHED_LIFT_NONPOSITIVE = "ufr_lift_nonpositive_undefined"
 MATCHED_LIFT_NO_SWEEP = "no_sweep_undefined"
 
 
-def matched_lift_kl_with_status(points: Sequence[Mapping[str, Any]], target_lift: float) -> tuple[float, str]:
+def matched_lift_kl_with_status(points: Sequence[Mapping[str, Any]], target_lift: float, *, power_law: bool = False) -> tuple[float, str]:
     r"""Collateral KL of a strength-swept static arm at ``target_lift``, with how it was obtained.
 
     Inside the swept range the value is the linear interpolation of the lower envelope
@@ -3443,6 +3466,9 @@ def matched_lift_kl_with_status(points: Sequence[Mapping[str, Any]], target_lift
     the resulting ratio $r$ can only understate UFR's advantage. Below the smallest lift on the envelope, and for a
     non-positive or non-finite UFR lift, it is NaN: no $(0, 0)$ anchor is used, because near zero strength lift is
     $O(m)$ while KL is $O(m^2)$, so a chord from the origin would overstate the static KL and inflate $r$.
+    For the same reason a chord between two swept points overstates it a little where the KL grows faster than the lift,
+    which it does not on a plateau of rounding. ``power_law`` takes the KL as a power of the lift between them and gives
+    the second, descriptive reading of the report.
     """
     t = float(target_lift)
     if not (math.isfinite(t) and t > 0.0):
@@ -3454,7 +3480,7 @@ def matched_lift_kl_with_status(points: Sequence[Mapping[str, Any]], target_lift
         return math.nan, MATCHED_LIFT_BELOW_SWEEP
     if t > front[-1][0]:
         return float(front[-1][1]), MATCHED_LIFT_TOP_BOUND
-    return float(interpolate_at_lift(points, t, metric="collateral_kl")), MATCHED_LIFT_INTERPOLATED
+    return float(interpolate_at_lift(points, t, metric="collateral_kl", power_law=power_law)), MATCHED_LIFT_INTERPOLATED
 
 
 def matched_lift_kl(points: Sequence[Mapping[str, Any]], target_lift: float) -> float:
@@ -3701,6 +3727,7 @@ def evaluate_p3_hypotheses(
     # --- P3-H2 (matched lift against the strength-swept static arms) ---
     ufr_lift = _vec("ufr_efe_graft", "a_test_lift")
     matched: dict[str, list[float]] = {}
+    ratio_power: dict[str, list[float]] = {}
     matched_rows: list[dict[str, Any]] = []
     for i, r in enumerate(seed_runs):
         sweep = r.get("static_strength_sweep") or {}
@@ -3708,6 +3735,8 @@ def evaluate_p3_hypotheses(
         for arm in STATIC_SWEEP_ARMS:
             kl_m, how = matched_lift_kl_with_status(sweep.get(arm) or [], ufr_lift[i])
             matched.setdefault(arm, []).append(kl_m)
+            kl_power = matched_lift_kl_with_status(sweep.get(arm) or [], ufr_lift[i], power_law=True)[0]
+            ratio_power.setdefault(arm, []).append(kl_reduction_ratio(kl_power, row["ufr_kl"]))
             row[f"{arm}_kl_at_ufr_lift"] = kl_m
             row[f"{arm}_kl_at_ufr_lift_status"] = how
             row[f"{arm}_adaptive_points"] = int(sum(1 for rec in (sweep.get(arm) or []) if (rec.get("extra") or {}).get("adaptive", rec.get("adaptive", False))))
@@ -3724,6 +3753,7 @@ def evaluate_p3_hypotheses(
         matched_static_kl=matched,
     )
     h2["matched_lift_rows"] = matched_rows
+    h2["per_seed_matched_kl_ratio_power_law"] = ratio_power  # descriptive; the verdict uses the linear interpolation
     h2["identity_floor_diagnostic"] = {
         "note": ("KL of each static arm at a negligible radius through the sweep's evaluation path; a seed is at floor "
                  f"when the graft's KL is below {AT_FLOOR_FACTOR:g} times that arm's floor. Diagnostic only: the verdict "
@@ -4081,6 +4111,7 @@ def write_markdown_report(
         f"`{proto['inner_generations']}` surrogate-guided inner generations per outer generation, `m_live = {proto['m_live']}`",
         f"- **Phase 0 artifact:** `{summary['phase0_artifact']}` (`K={summary['atom_bank']['num_atoms'] if 'num_atoms' in summary['atom_bank'] else 8}`, "
         f"`rho_cal={summary['rho_cal']:.5f}`, `rho = clamp({proto['rho_cap_scale']} rho_cal, {proto['rho_cap_min']}, {proto['rho_cap_max']}) = {summary['rho_cap']:.5f}`, `gamma_tilde = rho_cal`)",
+        *([EXACT_MODEL_NOTE] if proto.get("exact_model") else []),
         f"- **WikiText-2 source and SHA-256 leakage audit:** `{summary['wikitext_source']}` (`total_overlap = {summary['zero_leakage']['total_overlap']}`, `PASS = {summary['zero_leakage']['zero_leakage_pass']}`)",
         f"- **Total wall time:** `{summary['total_wall_time_s']:.1f} s` (`{summary['total_wall_time_s'] / 3600.0:.2f} h`); figure `{summary['figure_path']}`",
         "",
@@ -4101,7 +4132,10 @@ def write_markdown_report(
         + "; ".join(f"`{a}` `[{_seeds(v, '.1f')}]`" for a, v in h2["per_seed_matched_kl_ratio"].items())
         + f" (undefined seeds `{h2['checks']['matched_lift_undefined_seeds']}`; static KL bounded at the top swept lift, "
         + f"a conservative lower bound, on seeds `{h2.get('matched_lift_top_bound_seeds', {})}`); UFR Pareto-dominates CAST on `{h2['checks']['ufr_pareto_dominates_cast_count']}/{n_seeds}`, "
-        f"CAST matches or dominates on `{h2['checks']['cast_matches_or_dominates_count']}/{n_seeds}`; `|dPPL_off| > 3%` on `{h2['checks']['abs_dppl_off_gt_3pct_count']}/{n_seeds}`. |",
+        f"CAST matches or dominates on `{h2['checks']['cast_matches_or_dominates_count']}/{n_seeds}`; `|dPPL_off| > 3%` on `{h2['checks']['abs_dppl_off_gt_3pct_count']}/{n_seeds}`. "
+        + "The KL is read by linear interpolation in the lift, as registered, which overstates the static KL where the KL grows faster than the lift between two swept strengths (it does not where the KL is a plateau of rounding); with the KL as a power of the lift between two swept strengths the ratios are (descriptive): "
+        + "; ".join(f"`{a}` `[{_seeds(v, '.2f')}]`" for a, v in h2["per_seed_matched_kl_ratio_power_law"].items())
+        + ". |",
         f"| `P3-H3` | **`{h3['verdict']}`** | Paraphrase-gap ratio No-EoT/EoT per seed `[{_seeds(h3['per_seed_paraphrase_gap_ratio'], '.2f')}]`; "
         f"Loewner monotone `{h3['checks']['loewner_monotone_all_seeds']}`; lag-10 revisit `{_fmt(h3['diagnostics']['lag10_revisit_rate']['mean'], '.4f')}`; "
         f"BALD separation (mean over generations) `{_fmt(h3['diagnostics']['null_anchor_bald_sep_mean']['mean'], '.1f')}x`; "
@@ -4338,11 +4372,12 @@ def parse_suite_a_args(spec: SuiteAModelSpec, argv: Sequence[str] | None = None)
     ap.add_argument("--config", type=str, default=str(spec.default_config_path), help="P3 YAML config (authoritative for the protocol)")
     ap.add_argument("--seeds", type=int, nargs="+", default=None)
     ap.add_argument("--output-dir", type=str, default=None,
-                    help="Write runs, checkpoints, figures and the summary here instead of the model's registered folder (relative paths are under the repo root)")
+                    help="Write runs, checkpoints, figures and the summary here instead of the model's registered folder (YAML experiment.suite_a_output_dir; relative paths are under the repo root)")
     ap.add_argument("--num-threads", type=int, default=None, help="CLI > YAML experiment.num_threads")
     ap.add_argument("--resume", action="store_true", help="Reuse per-seed JSON/PT payloads whose fingerprint matches (JSON and checkpoint are both checked)")
+    ap.add_argument("--overwrite-stored", action="store_true", help="Replace stored seed files and checkpoints that --resume does not reuse; without it the run stops before a model is loaded")
     ap.add_argument("--resume-force", action="store_true", help="Accept existing per-seed payloads even if the fingerprint is missing or mismatched (not recommended)")
-    ap.add_argument("--resume-allow-commit-mismatch", action="store_true", help="Ignore the git-commit component of the resume fingerprint")
+    ap.add_argument("--resume-allow-commit-mismatch", action="store_true", help="With --resume: also reuse files that differ only in the git commit")
     ap.add_argument("--outer-gens", type=int, default=None, help="Override G (YAML suite_a.outer_generations)")
     ap.add_argument("--inner-gens", type=int, default=None, help="Override YAML suite_a.inner_generations")
     ap.add_argument("--pop-size", type=int, default=None, help="Override P (YAML suite_a.population_size)")
@@ -4366,6 +4401,8 @@ def parse_suite_a_args(spec: SuiteAModelSpec, argv: Sequence[str] | None = None)
         overrides["val_stop_every"] = vs["every"]
         overrides["val_stop_patience"] = 0 if vs["patience"] is None else vs["patience"]
     args.cfg = cfg
+    if args.output_dir is None:
+        args.output_dir = (cfg.get("experiment") or {}).get("suite_a_output_dir")
     args.protocol = build_protocol_config(cfg, overrides=overrides)
     args.runtime_cfg = configure_runtime(args.protocol)
     return args
@@ -4531,7 +4568,8 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
         "ckpt_version": P3_SUITE_A_CKPT_VERSION,
         **_stage2_hparams(args),
     }
-    run_fp = compute_run_fingerprint(fp_hyper, include_commit=not bool(args.resume_allow_commit_mismatch))
+    run_fp = compute_run_fingerprint(fp_hyper)
+    any_commit = bool(args.resume_allow_commit_mismatch)
 
     def _seed_resume_ok(seed_i: int) -> bool:
         jp, cp = runs_dir / f"seed_{seed_i}.json", ckpt_dir / f"seed_{seed_i}.pt"
@@ -4543,18 +4581,20 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
             with open(jp, "r", encoding="utf-8") as fj:
                 stored = json.load(fj).get("fingerprint")
         except Exception as exc:  # corrupt JSON -> recompute
-            print(f"[Seed {seed_i}] --resume REJECTED: unreadable run JSON ({exc!r}); recomputing")
+            print(f"[Seed {seed_i}] --resume REJECTED: unreadable run JSON ({exc!r})")
             return False
-        ok, why = fingerprint_matches(stored, run_fp)
+        ok, why = fingerprint_matches(stored, run_fp, ignore_code=any_commit)
         if ok:
             ck_fp = torch.load(cp, map_location="cpu", weights_only=False).get("fingerprint")
-            ok, why = fingerprint_matches(ck_fp, run_fp)
+            ok, why = fingerprint_matches(ck_fp, run_fp, ignore_code=any_commit)
             why = "checkpoint " + why
         if not ok:
-            print(f"[Seed {seed_i}] --resume REJECTED ({why}); recomputing this seed (use --resume-force to override)")
+            print(f"[Seed {seed_i}] --resume REJECTED ({why}); --resume-force accepts the files as they are")
         return ok
 
     missing_seeds = [int(s) for s in proto.seeds if not _seed_resume_ok(int(s))]
+    # Suite B and Paper 4 start from the checkpoints and identify them by their fingerprint and bytes.
+    refuse_to_replace([p for s in missing_seeds for p in (runs_dir / f"seed_{s}.json", ckpt_dir / f"seed_{s}.pt")], bool(args.overwrite_stored))
     base_integrity: dict[str, float] | None = None
     if missing_seeds:
         t_load = time.perf_counter()
@@ -4566,6 +4606,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
             cpu_bf16=True,
             local_files_only=True,
             num_threads=int(proto.num_threads),
+            **({"exact": True} if proto.exact_model else {}),
         )
         print(f"[{spec.display_name} Suite A] Loaded frozen model (BF16, {proto.num_threads}T) in {time.perf_counter() - t_load:.1f}s", flush=True)
 
@@ -4587,6 +4628,11 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
             ("comp_decoy", ds.comp_test_decoy),
         ):
             assert_no_prompt_truncation(runner.tokenizer, items, max_length=MAX_LEN_PROMPT_PACK, max_target_tokens=MAX_TARGET_TOKENS, use_bos=use_bos, label=lbl)
+
+        cut = cut_generation_prompts(runner.tokenizer, gen_spec["on_prompts"] + gen_spec["off_prompts"], max_prompt_length=proto.gen_max_prompt_length, use_bos=use_bos)
+        if cut:
+            print(f"[{spec.display_name} Suite A] The generation audit cuts {len(cut)} of its prompts to {proto.gen_max_prompt_length} tokens and scores the whole "
+                  "prompt (suite_a.gen_max_prompt_length raises the limit)", flush=True)
 
         def _pc(items: Sequence[PromptContinuationItem], r: CachedTailRunner | None = None) -> dict[str, Any]:
             return cache_prompt_continuation_split(
@@ -4629,6 +4675,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                 dtype=EVAL_DTYPES[proto.eval_dtype],
                 local_files_only=True,
                 num_threads=int(proto.num_threads),
+                **({"exact": True} if proto.exact_model else {}),
             )
             pc_items = {
                 "evo0": evo0_items, "evo1": evo1_items, "test_std": test_std_items, "test_para": test_para_items,
@@ -4781,7 +4828,9 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                 eval_runner, atom_bank, w_hook, evo_results["ufr_efe_graft"]["layerized_dag"], eval_splits, rho_cal=rho_cal
             )
             # Generation samples are a qualitative text audit, not a reported metric; they stay on the BF16 model.
-            gen_rec = generate_seed_audit_samples(seed_int, runner, gen_spec, all_modules, max_new_tokens=int(proto.gen_max_new_tokens))
+            gen_rec = generate_seed_audit_samples(
+                seed_int, runner, gen_spec, all_modules, max_new_tokens=int(proto.gen_max_new_tokens), max_prompt_length=int(proto.gen_max_prompt_length)
+            )
 
             _atomic_torch_save(
                 ckpt_pt_path,

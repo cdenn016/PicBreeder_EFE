@@ -53,7 +53,7 @@ import torch.nn.functional as F
 
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
 
-from llm_efe_picbreeder.diagnostics.layerize_dag import DifferentiableDAG, LayerizedDAG
+from llm_efe_picbreeder.diagnostics.layerize_dag import LayerizedDAG
 from llm_efe_picbreeder.grafting import (
     AtomCuratorConfig,
     CachedTailRunner,
@@ -61,7 +61,6 @@ from llm_efe_picbreeder.grafting import (
     NullAnchorGraftObserver,
     SAESpanResidualGraft,
     SKILL_NAMES,
-    SmoothDeadzoneCap,
     StaticSteeringBaseline,
     build_suite_a_dataset,
     build_suite_b1_dataset,
@@ -1164,6 +1163,18 @@ def _render_markdown_report(summary: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def load_settings(path: Path) -> dict[str, Any]:
+    """The ``experiment`` block of the config. Any key that this script does not read is an error."""
+    import yaml
+
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    exp = cfg.get("experiment") or {}
+    unknown = sorted(set(cfg) - {"experiment"}) + sorted(f"experiment.{k}" for k in set(exp) - {"seed", "num_threads"})
+    if unknown:
+        raise ValueError(f"{path.name} sets keys that this script does not read: {unknown}")
+    return exp
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Paper 3 Phase 0 live sanity gates on Gemma-3-1B and Gemma-2-2B.")
     parser.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_phase0_sanity.yaml"))
@@ -1171,13 +1182,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--output-dir", type=str, default=str(OUT_DIR))
     args = parser.parse_args()
-    cfg_p = Path(args.config)
-    cfg: dict[str, Any] = {}
-    if cfg_p.exists():
-        import yaml
-        with open(cfg_p, "r", encoding="utf-8") as cf:
-            cfg = yaml.safe_load(cf) or {}
-    exp = cfg.get("experiment", {})
+    exp = load_settings(Path(args.config))
     if args.num_threads is None:
         args.num_threads = int(exp.get("num_threads", 6))
     if args.seed is None:

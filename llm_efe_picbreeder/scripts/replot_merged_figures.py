@@ -7,15 +7,18 @@ Usage::
 
     python llm_efe_picbreeder/scripts/replot_merged_figures.py
     python llm_efe_picbreeder/scripts/replot_merged_figures.py --only suite-b2 --output-dir <folder>
+    python llm_efe_picbreeder/scripts/replot_merged_figures.py --only suite-b2 \\
+        --suite-b-runs gemma3_1b=p3_suite_b_gemma3_1b_v5 gemma2_2b=p3_suite_b_gemma2_2b_v6
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+from functools import partial
 from pathlib import Path
 from statistics import fmean
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import matplotlib
 
@@ -154,13 +157,24 @@ def b2_series(run: dict[str, Any], arm: str) -> dict[str, list[float]]:
     return {"forget": [fmean(float(v) for v in row[:-1]) for row in kl[1:]], "wiki": [float(step[wiki_key]) for step in cell["steps"]]}
 
 
-def plot_suite_b2(root: Path, out: Path) -> Path:
-    """The course of Suite B2: change of the output on earlier skills and on unrelated text."""
+def script_version(run: dict[str, Any]) -> str:
+    """Version of the Suite B script that wrote a seed file, from the fingerprint layout of either script."""
+    stored = run.get("run_fingerprint", {}).get("components") or run.get("fingerprint", {}).get("hyperparams") or {}
+    return str(stored.get("script_version", "not recorded"))
+
+
+def plot_suite_b2(root: Path, out: Path, folders: Mapping[str, str] | None = None) -> Path:
+    """The course of Suite B2: change of the output on earlier skills and on unrelated text.
+
+    ``folders`` names the run folder of a model; the default is that of the registered run, ``p3_suite_b_<model>``.
+    """
     _style()
     fig, axes = plt.subplots(1, 4, figsize=(7.6, 2.75))
     letters = iter("ABCD")
     for r, (model, name) in enumerate(MODELS):
-        runs = load_seeds(root / f"p3_suite_b_{model}")
+        folder = root / (folders or {}).get(model, f"p3_suite_b_{model}")
+        runs = load_seeds(folder)
+        print(f"{name}: {folder.name}, script version {', '.join(sorted({script_version(r) for r in runs}))}")
         for ax, key, first, what in ((axes[2 * r], "forget", 1, "earlier skills"), (axes[2 * r + 1], "wiki", 0, "WikiText-2")):
             for arm, _, color, style in SUITE_B2_ARMS:
                 columns = list(zip(*(b2_series(run, arm)[key] for run in runs)))
@@ -244,7 +258,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--only", nargs="+", choices=sorted(figures), default=None)
     parser.add_argument("--results", type=Path, default=None, help="folder with the run folders, in place of the figure's own default")
     parser.add_argument("--output-dir", type=Path, default=PAPER3 / "manuscript_figures")
+    parser.add_argument("--suite-b-runs", nargs="+", default=(), metavar="MODEL=FOLDER", help="run folder of Suite B for a model, e.g. of a rerun; the default is the registered run")
     args = parser.parse_args(argv)
+    if wrong := [item for item in args.suite_b_runs if "=" not in item]:
+        parser.error(f"--suite-b-runs: {', '.join(wrong)} is not of the form MODEL=FOLDER")
+    folders = dict(item.split("=", 1) for item in args.suite_b_runs)
+    if unknown := set(folders) - {m for m, _ in MODELS}:
+        parser.error(f"--suite-b-runs: unknown model {', '.join(sorted(unknown))}")
+    figures["suite-b2"] = (figures["suite-b2"][0], partial(plot_suite_b2, folders=folders), PAPER3)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     for name in args.only or figures:
         filename, draw, results = figures[name]

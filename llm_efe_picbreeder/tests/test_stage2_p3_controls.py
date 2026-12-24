@@ -340,17 +340,25 @@ def test_dataset_seed_helper_and_seed_only_moves_off_topic_pools() -> None:
     assert [x.prompt for x in sb_a.tasks[0].test] == [x.prompt for x in sb_b.tasks[0].test]
 
 
-def test_ten_seed_presets_differ_from_the_five_seed_configs_only_in_seeds_and_name() -> None:
+def test_ten_seed_presets_differ_from_the_five_seed_configs_only_in_seeds_name_folders_and_corrected_settings() -> None:
     import yaml
+
+    from llm_efe_picbreeder.grafting.p3_suite_b_protocol import CORRECTED_SETTINGS
 
     cfg_dir = Path(__file__).resolve().parents[1] / "configs"
     for m in ("gemma3_1b", "gemma2_2b"):
         base = yaml.safe_load((cfg_dir / f"p3_{m}_full.yaml").read_text(encoding="utf-8"))
         ten = yaml.safe_load((cfg_dir / f"p3_{m}_full_10seed.yaml").read_text(encoding="utf-8"))
         assert ten["experiment"]["seeds"][:5] == base["experiment"]["seeds"] and len(set(ten["experiment"]["seeds"])) == 10
+        # no file of the five-seed runs is replaced, and Suite B starts from the ten-seed checkpoints
+        folders = [ten["experiment"].pop(k) for k in ("suite_a_output_dir", "suite_b_output_dir", "suite_a_checkpoints_dir")]
+        assert all(f.split("/")[3].endswith("_10seed") for f in folders) and folders[2] == folders[0] + "/checkpoints"
         for blk in (ten, base):
             blk["experiment"].pop("seeds")
             blk["experiment"].pop("name")
+        # the five-seed config names the settings of the stored runs, the ten-seed one those with which P3-H4 can be scored
+        named = [[blk["suite_b1"].pop(k) for k in ("eval_dtype", "curve_every", "random_sparse_match")] + [blk["suite_b2"].pop("t0_lora_selection")] for blk in (base, ten)]
+        assert named == [["bfloat16" if m == "gemma3_1b" else "float32", 0, "edges", "fixed_budget"], list(CORRECTED_SETTINGS.values())]
         assert ten == base
 
 

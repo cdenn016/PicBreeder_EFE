@@ -1,9 +1,13 @@
 """Wave C: Paper 2 & Paper 3 targeted post-audit re-verification (Before-Fix vs. After-Fix).
 
+No longer runs. Its "before" values are read from the summaries of Papers 2 and 3, which the re-runs of December 2026
+replaced, and the Suite B parts lack the validation splits that the current scripts need. The code is kept as the record
+of how the comparison was made.
+
 Read-only with respect to ``src/``, ``configs/``, ``tests/``, existing ``scripts/`` and existing
 ``outputs/``. Every artifact is written under ``outputs/shared/wave_c_p2_p3_reverify/``.
 
-Parts (``--part``):
+Parts:
   lc02    Track 1 ufr_suite dense-twin forgetting measured vs. each twin's own ``init_pred``.
   ls03    Track 2B AST-DAG Stitch MDL with non-double-counted macro argument edges.
   ls06    Track 3 shared-weight bridge unswapped incompatible XOR metrics + 3-step ``step_other_va``.
@@ -26,7 +30,6 @@ os.environ.setdefault("MKL_NUM_THREADS", "6")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "6")
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
-import argparse
 import copy
 import csv
 import importlib.util
@@ -432,7 +435,7 @@ def run_ls06(out_dir: Path) -> None:
             flush=True,
         )
 
-    agg = p7.aggregate_5seed_results(seed_results, n_bootstrap=int(cfg.get("audit", {}).get("bootstrap_resamples", 10_000)))
+    agg = p7.aggregate_5seed_results(seed_results)
     pre_summary = json.loads((PKG_ROOT / "outputs" / "paper2" / "phase7_shared_bridge" / "summary.json").read_text(encoding="utf-8"))
     payload = {
         "part": "ls06_track3_shared_bridge",
@@ -1682,29 +1685,10 @@ def run_report(part_dir: Path) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--part", required=True)
-    ap.add_argument("--teachers", nargs="*", default=["primary_gemma3_1b", "crosscheck_gemma2_2b", "algo_companion"])
-    args = ap.parse_args()
-    OUT_ROOT.mkdir(parents=True, exist_ok=True)
-    part_dir = OUT_ROOT / "parts"
-    part_dir.mkdir(parents=True, exist_ok=True)
-    if args.part == "lc02":
-        run_lc02(part_dir, args.teachers)
-    elif args.part == "ls03":
-        run_ls03(part_dir)
-    elif args.part == "ls06":
-        run_ls06(part_dir)
-    elif args.part == "lc04":
-        run_lc04(part_dir)
-    elif args.part == "p3b2_g3":
-        run_p3b2_gemma3(part_dir)
-    elif args.part == "p3b2_g2":
-        run_p3b2_gemma2(part_dir)
-    elif args.part == "report":
-        run_report(part_dir)
-    else:
-        raise SystemExit(f"unknown part {args.part}")
+    raise SystemExit(
+        "This comparison cannot be repeated: the results from before the corrections, which it reads as the 'pre' "
+        "values, have been replaced by later runs. The scripts of the single phases compute the present values."
+    )
 
 
 if __name__ == "__main__":

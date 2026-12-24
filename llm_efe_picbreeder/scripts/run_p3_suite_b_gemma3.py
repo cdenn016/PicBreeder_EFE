@@ -61,8 +61,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
-from efe_picbreeder.provenance import git_commit as _shared_git_commit
-from efe_picbreeder.provenance import json_sha256
+from efe_picbreeder.provenance import code_state, json_sha256
 from efe_picbreeder.stats import paired_comparison as _shared_paired_comparison
 from efe_picbreeder.stats import paired_t_interval
 from llm_efe_picbreeder.grafting import p3_suite_b_protocol as P3B
@@ -121,6 +120,7 @@ from llm_efe_picbreeder.grafting import (
     SuiteB1Dataset,
     SuiteB2Stream,
     TailForwardOutput,
+    base_left_svd,
     build_suite_a_dataset,
     build_suite_b1_dataset,
     build_suite_b2_stream,
@@ -131,6 +131,7 @@ from llm_efe_picbreeder.grafting import (
     compute_kl_divergence,
     compute_me_ppl_and_repetition,
     compute_off_topic_kl_reg,
+    constant_answer_floor,
     measure_layerized_off_support_awakening,
     port_graft_genome_to_layerized,
     verify_zero_leakage,
@@ -211,7 +212,7 @@ _WS_RE = re.compile(r"\s+")
 
 
 def _repo_rel_posix(path: Path) -> str:
-    return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    return P3B.repo_rel_posix(path, REPO_ROOT)
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -267,7 +268,8 @@ def configure_runtime_b(cfg: dict[str, Any] | None) -> None:
 
 
 def _git_commit_full() -> str:
-    return _shared_git_commit(REPO_ROOT)
+    """Commit of the code that runs: that of the start of the script, also after the checkout has moved on."""
+    return str(code_state(REPO_ROOT)["git_commit"])
 
 
 def compute_run_fingerprint(
@@ -284,12 +286,17 @@ def compute_run_fingerprint(
     }
 
 
-def fingerprint_matches(stored: dict[str, Any] | None, current: dict[str, Any]) -> tuple[bool, str]:
-    """Compare a stored payload fingerprint with the current run's. Returns (ok, human-readable reason)."""
+def fingerprint_matches(stored: dict[str, Any] | None, current: dict[str, Any], *, ignore_code: bool = False) -> tuple[bool, str]:
+    """Compare a stored payload fingerprint with the current run's. Returns (ok, human-readable reason).
+
+    ``ignore_code``: accept a file whose settings are the same and whose git commit is another one.
+    """
     if not stored or "sha256" not in stored:
         return False, "no fingerprint in payload (pre-fix / legacy run)"
     if stored.get("sha256") == current.get("sha256"):
         return True, "fingerprint match"
+    if ignore_code and P3B.same_settings_other_code(stored, current):
+        return True, f"same settings, code of commit {str(stored.get('git_commit'))[:8]}"
     sh, ch = stored.get("hyperparams", {}) or {}, current.get("hyperparams", {}) or {}
     diff = sorted(k for k in set(sh) | set(ch) if sh.get(k) != ch.get(k))
     if stored.get("git_commit") != current.get("git_commit"):
@@ -1173,14 +1180,16 @@ def eval_continuation_split(
     """Paired evaluation with the shared outer guard rule (forgetting KL vs ``ref_prev_logits`` and mean lift).
 
     With the FP32 head an outer anomaly is counted and accepted; with the BF16 head the split is re-measured
-    once under forced 2-pass consensus (decision 11, same rule as the Gemma-2 script).
+    once under forced 2-pass consensus (decision 11, same rule as the Gemma-2 script). With ``ref_prev_logits`` the
+    metrics contain ``forgetting_kl``.
     """
+    def _forgetting_kl(logits: torch.Tensor) -> float | None:
+        return None if ref_prev_logits is None else float(compute_kl_divergence(ref_prev_logits, logits, split_pack["pv"])["mean_kl"])
+
     res, lg = _eval_continuation_split_once(
         safe_eval, mod, split_pack, is_bounded_graft=is_bounded_graft, tag=tag, batch_chunk=batch_chunk
     )
-    fkl = (
-        float(compute_kl_divergence(ref_prev_logits, lg, split_pack["pv"])["mean_kl"]) if ref_prev_logits is not None else None
-    )
+    fkl = _forgetting_kl(lg)
     o_reason = outer_pair_reason(fkl, res["mean_logprob_lift"])
     if o_reason:
         safe_eval.triggers.add("outer_pair_triggers", o_reason)
@@ -1198,8 +1207,8 @@ def eval_continuation_split(
                 safe_eval.force_consensus = False
             if abs(res2["mean_logprob_lift"] - res["mean_logprob_lift"]) > 1e-2 or float((lg2 - lg).abs().max()) > 1e-3:
                 safe_eval.triggers.remeasure_mismatches += 1
-            res, lg = res2, lg2
-    return res, (lg if return_logits else None)
+            res, lg, fkl = res2, lg2, _forgetting_kl(lg2)
+    return ({**res, "forgetting_kl": fkl} if fkl is not None else res), (lg if return_logits else None)
 
 
 def _chunk_base_logits(
@@ -1523,8 +1532,11 @@ def audit_intruder_dimensions_arm(
     sample_pack: dict[str, Any],
     q_basis: torch.Tensor,
     realized_dtype: torch.dtype = torch.bfloat16,
+    base_svds: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
 ) -> dict[str, Any]:
     """Shuttleworth-2024 intruder-dimension SVD (weight-space arms only) + FP32-design vs realized-BF16 orth leak.
+
+    ``base_svds`` keeps the factors of the frozen weights by layer name; a caller passes one dictionary per model.
 
     G8: LoRA/O-LoRA perturb weights, not the layer-l residual, so their activation-space leak and LoReFT's weight-space
     intruder count are ``None`` with an explicit label (never the old literal 1.0 / 0.0). ``subspace_orth_leak_rel`` is
@@ -1536,8 +1548,8 @@ def audit_intruder_dimensions_arm(
         fracs: list[float] = []
         top_cos: list[float] = []
         rel_frob: list[float] = []
-        for _name, wb, wa in pairs:
-            svd_m = compute_intruder_dimension_svd(wb, wa, top_k=8, intruder_cos_threshold=0.50)
+        for name, wb, wa in pairs:
+            svd_m = compute_intruder_dimension_svd(wb, wa, top_k=8, intruder_cos_threshold=0.50, base_svd=base_left_svd(base_svds, name, wb))
             intruders.append(float(svd_m["intruder_count"]))
             fracs.append(float(svd_m["intruder_frac"]))
             top_cos.append(float(svd_m["mean_top_k_cos"]))
@@ -2007,16 +2019,13 @@ def run_suite_b1_seed(
 
     def _curve_point(mod_now: nn.Module, arch_now: str, target_pack: dict[str, Any]) -> tuple[float, float, float, list[float]]:
         """Untouched-skill forgetting KL, held-out target NLL, untouched-skill lift and NLL per target prompt of a graft in training, evaluated as the reported values."""
-        ref = pre_cache[arch_now]["untouched_logits"]
-        untouched, lg_now = eval_continuation_split(
+        untouched, _ = eval_continuation_split(
             safe_eval, mod_now, ev_splits["b1_untouched"], is_bounded_graft=True, tag=f"b1_s{seed}_curve_{arch_now}_un",
-            return_logits=True, ref_prev_logits=ref,
+            ref_prev_logits=pre_cache[arch_now]["untouched_logits"],
         )
-        assert lg_now is not None
         target, lg_target = eval_continuation_split(safe_eval, mod_now, target_pack, is_bounded_graft=True, tag=f"b1_s{seed}_curve_{arch_now}_te", return_logits=True)
         assert lg_target is not None
-        kl = float(compute_kl_divergence(ref, lg_now, ev_splits["b1_untouched"]["pv"])["mean_kl"])
-        return kl, float(target["graft_nll"]), float(untouched["mean_logprob_lift"]), P3B.per_prompt_nll(lg_target, target_pack["tgt"], target_pack["pv"])
+        return float(untouched["forgetting_kl"]), float(target["graft_nll"]), float(untouched["mean_logprob_lift"]), P3B.per_prompt_nll(lg_target, target_pack["tgt"], target_pack["pv"])
 
     cell_out: dict[str, dict[str, Any]] = {}
     for cell_name in dormancy_cells:
@@ -2359,6 +2368,7 @@ def run_suite_b2_seed(
     all_train_packs = [splits[f"t{i}_train"] for i in range(1, 7)]
 
     arm_results: dict[str, Any] = {}
+    base_svds: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}  # factors of the frozen weights, the same at every audit
 
     # G3: frozen-base floor (no edit) on the T1..T6 test splits: top-1 / lift that any arm 'sitting on the floor' gets.
     floor_top1: list[float] = []
@@ -2778,7 +2788,7 @@ def run_suite_b2_seed(
                     tag=f"b2_s{seed}_{arm_name}_t{step_t}",
                 )
                 # Compute intruder-dim / orth-leak at every step (fast: ~0.6s for LoRA/LoReFT, ~1ms for grafts)
-                svd_m = audit_intruder_dimensions_arm(arm_name, mod, lora_ctl, splits["t1_test"], q_basis, realized_dtype=runner.dtype)
+                svd_m = audit_intruder_dimensions_arm(arm_name, mod, lora_ctl, splits["t1_test"], q_basis, realized_dtype=runner.dtype, base_svds=base_svds)
 
                 bwt_acc_t = (
                     float(sum(acc_row[i] - acc_matrix[i][i] for i in range(step_t)) / step_t)
@@ -2876,13 +2886,13 @@ def run_suite_b2_seed(
         def _opt_f(v: Any) -> float | None:
             return None if v is None else float(v)
 
-        # G3: forgetting normalised by the lift the arm actually achieved (matched-lift view) + base-floor columns.
-        cur_lift_den = max(diag_t1_t6_lift, 1e-6)
+        # G3: forgetting per nat of lift (None without a positive lift; in no table, it grows with the gain) + base-floor columns.
+        per_nat = (lambda kl: kl / diag_t1_t6_lift) if diag_t1_t6_lift > 0.0 else (lambda kl: None)
         arm_summary = {
             "arm_name": arm_name,
             "active_params": int(active_params),
-            "forget_kl_per_nat_lift": float(bwt_acc_full["final_kl_forget"]) / cur_lift_den,
-            "forget_kl_t1_t5_per_nat_lift": forget_kl_t1_t5 / cur_lift_den,
+            "forget_kl_per_nat_lift": per_nat(float(bwt_acc_full["final_kl_forget"])),
+            "forget_kl_t1_t5_per_nat_lift": per_nat(forget_kl_t1_t5),
             "base_floor_top1_t1_t6": float(base_floor["avg_top1_t1_t6"]),
             "base_floor_lift_t1_t6": float(base_floor["avg_lift_t1_t6"]),
             "top1_above_base_floor_t1_t6": float(diag_t1_t6_top1 - base_floor["avg_top1_t1_t6"]),
@@ -2958,7 +2968,7 @@ def run_suite_b2_seed(
             f"Intr={_fmt_opt(_svd6['mean_intruder_count'], '.2f')} Orth(real/design)="
             f"{_fmt_opt(_svd6.get('subspace_orth_leak_realized_bf16'), '.3f')}/"
             f"{_fmt_opt(_svd6.get('subspace_orth_leak_design_fp32'), '.3g')} | "
-            f"FgtKL/nat={arm_summary['forget_kl_per_nat_lift']:.4f} (floor top1={base_floor['avg_top1_t1_t6']:.3f}, "
+            f"FgtKL/nat={_fmt_opt(arm_summary['forget_kl_per_nat_lift'])} (floor top1={base_floor['avg_top1_t1_t6']:.3f}, "
             f"above={arm_summary['top1_above_base_floor_t1_t6']:+.3f}) skip={arm_skipped_steps}"
         )
 
@@ -3078,7 +3088,10 @@ def run_cross_family_generation_audit(
     *,
     num_threads: int = 6,
 ) -> dict[str, Any]:
-    """Audit all Step-T6 48-token generations blindly on unseen Pythia-160M & GPT-2."""
+    """Audit all Step-T6 48-token generations blindly on unseen Pythia-160M & GPT-2.
+
+    An arm whose record carries ``own_base`` is compared with those texts of the unedited model instead of the run's.
+    """
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     t0 = time.perf_counter()
@@ -3122,13 +3135,19 @@ def run_cross_family_generation_audit(
             on_prompts = grec["on_prompts"]
             on_skills = grec["on_skills"]
             off_prompts = grec["off_prompts"]
-            base_off_comps = grec["samples"]["base"]["off_completions"]
-            base_on_full = [
-                f"{p.rstrip()} {c.lstrip()}" for p, c in zip(on_prompts, grec["samples"]["base"]["on_completions"])
-            ]
-            base_z = float(auditor.audit_elites(list(zip(on_skills, base_on_full)), seed=int(seed)).mean_target_zscore)
+
+            def _base_zscore(base: dict[str, Any]) -> float:
+                """Mean concept score of the unedited model's completions."""
+                full = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(on_prompts, base["on_completions"])]
+                return float(auditor.audit_elites(list(zip(on_skills, full)), seed=int(seed)).mean_target_zscore)
+
+            run_base = grec["samples"]["base"]
+            run_base_z = _base_zscore(run_base)
 
             for arm_name in B2_GEN_AUDIT_ARMS:
+                own = grec["samples"][arm_name].get("own_base")
+                base_z = _base_zscore(own) if own else run_base_z
+                base_off_comps = (own or run_base)["off_completions"]
                 on_comps = grec["samples"][arm_name]["on_completions"]
                 off_comps = grec["samples"][arm_name]["off_completions"]
                 on_full = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(on_prompts, on_comps)]
@@ -3301,8 +3320,12 @@ def aggregate_and_score_hypotheses(
     cross_family: dict[str, Any],
     *,
     headline_cell: str = P3B.HEADLINE_DORMANCY_CELL_DEFAULT,
+    constant_answer: Sequence[float] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Aggregate all Suite B1 & Suite B2 metrics (ddof=1) and score P3-H4 & P3-H5 honestly."""
+    """Aggregate all Suite B1 & Suite B2 metrics (ddof=1) and score P3-H4 & P3-H5 honestly.
+
+    ``constant_answer``: accuracy of an answer that ignores the prompt on the tests of T1 to T6 (``constant_answer_floor``).
+    """
     n = len(seed_runs)
     need_4of5 = max(1, n - 1)
 
@@ -3318,6 +3341,8 @@ def aggregate_and_score_hypotheses(
         "train_ce_drop",
         "untouched_forget_kl",
         "untouched_kl_vs_base",
+        "untouched_pre_lift",
+        "untouched_post_lift",
         "untouched_lift_drop",
         "untouched_top1_drop",
         "forget_kl_per_ce_drop",
@@ -3365,6 +3390,8 @@ def aggregate_and_score_hypotheses(
         k
         for k, v in seed_runs[0]["suite_b2"]["arms"]["ufr_efe_graft_adam"]["summary"].items()
         if isinstance(v, (int, float)) and not isinstance(v, bool)
+        # Forgetting KL grows with the square of the gain, so its quotient by the lift ranks arms by how much they learned.
+        and k not in ("forget_kl_per_nat_lift", "forget_kl_t1_t5_per_nat_lift")
     ]
     if all("no_adapter" in sr["suite_b1"] for sr in seed_runs):
         b1_agg["no_adapter"] = {
@@ -3612,6 +3639,11 @@ def aggregate_and_score_hypotheses(
         },
     }
     b2_agg["stage2"] = stage2_b2
+    if constant_answer:
+        b2_agg["constant_answer"] = P3B.constant_answer_summary(
+            constant_answer, b2_agg["arms"]["ufr_efe_graft_adam"]["base_floor_top1_t1_t6"]["mean"],
+            {a: d["avg_current_top1_t1_t6"]["mean"] for a, d in b2_agg["arms"].items()},
+        )
     return b1_agg, b2_agg, hyps
 
 
@@ -3639,6 +3671,7 @@ def make_suite_b_figure(
 
     # Panel A: Suite B1 4x2x2 Forgetting KL Double-Dissociation (Compat vs Incompat, Adam vs SGD)
     ax = axes[0, 0]
+    drawn: list[float] = []
     arch_labels = ["Sparse-DAG\nUFR", "Random\nSparse", "Dense\nUFR+X", "Dense\nMLP 1.2k"]
     x = np.arange(len(B1_ARCHS))
     w = 0.20
@@ -3653,8 +3686,9 @@ def make_suite_b_figure(
         sds = [float(b1_agg["cells"][f"{pref}__{a}"]["untouched_forget_kl"]["sd_ddof1"]) for a in B1_ARCHS]
         ax.bar(x + off, vals, width=w, label=lbl, color=col, edgecolor="black", lw=0.5, alpha=0.92)
         ax.errorbar(x + off, vals, yerr=sds, fmt="none", ecolor="black", capsize=2.0, lw=0.8)
+        drawn += vals
     ax.set_yscale("log")
-    ax.set_ylim(5.0e-4, 2.5e-2)
+    ax.set_ylim(min(drawn) / 3.0, max(drawn) * 5.0)  # every bar is inside the axis, with room for the legend
     ax.set_xticks(x)
     ax.set_xticklabels(arch_labels, fontsize=8.8)
     ax.set_ylabel("Untouched Skills (S2..S8) Forgetting KL (nats, log)")
@@ -3690,7 +3724,7 @@ def make_suite_b_figure(
     ]
     steps_x = np.arange(7)
     for arm, lbl, col, sty, lw in traj_arms:
-        ys = [max(1e-6, float(b2_agg["trajectories"][arm][t]["wiki_kl"]["mean"])) for t in range(7)]
+        ys = [max(1e-6, float(b2_agg["trajectories"][arm][t]["wiki_kl"]["mean"])) for t in range(7)]  # 1e-6: exact zeros
         ax.plot(steps_x, ys, sty, label=lbl, color=col, lw=lw, markersize=4.8, alpha=0.92)
     ax.set_yscale("log")
     ax.set_ylim(5.0e-7, 6.0)
@@ -3829,7 +3863,6 @@ def write_summary_csv(b1_agg: dict[str, Any], b2_agg: dict[str, Any], out_path: 
         "integrity_acc_mean",
         "intruder_count_mean",
         "orth_leak_mean",
-        "forget_kl_per_nat_lift_mean",
         "base_floor_top1_mean",
         "base_floor_lift_mean",
         "orth_leak_design_fp32_mean",
@@ -3858,7 +3891,6 @@ def write_summary_csv(b1_agg: dict[str, Any], b2_agg: dict[str, Any], out_path: 
                     "",
                     "",
                     "",
-                    "",
                 ]
             )
         for arm in [a for a in B2_ALL_ARMS if a in b2_agg["arms"]]:
@@ -3880,7 +3912,6 @@ def write_summary_csv(b1_agg: dict[str, Any], b2_agg: dict[str, Any], out_path: 
                     f"{ad['t6_integrity_acc']['mean']:.6f}",
                     _fmt_opt_agg(ad['t6_intruder_count'], 'mean', '.4f'),
                     _fmt_opt_agg(ad['t6_subspace_orth_leak'], 'mean', '.6f'),
-                    f"{ad['forget_kl_per_nat_lift']['mean']:.8g}",
                     f"{ad['base_floor_top1_t1_t6']['mean']:.6f}",
                     f"{ad['base_floor_lift_t1_t6']['mean']:.6g}",
                     _fmt_opt_agg(ad.get('t6_orth_leak_design_fp32', {}), 'mean', '.6g'),
@@ -3945,7 +3976,7 @@ def _synthesis_lines(summary: dict[str, Any]) -> list[str]:
         f"`{_pm(aw_s['step1_row0_off_awaken_frac'], '.1%')}`; Step-2 upstream Adam `{_pm(aw_a['step2_upstream_off_awaken_frac'], '.1%')}` "
         f"vs SGD `{_pm(aw_s['step2_upstream_off_awaken_frac'], '.1%')}` (upstream `|ΔW|` ratio Adam/SGD "
         f"`{b1['ratios']['step2_upstream_delta_adam_over_sgd']['mean']:.1f}×`).",
-        f"  3. Compatible (Adam) forgetting KL, Sparse-DAG vs Dense UFR+X {_cmp('compat_sparse_vs_dense_ufr_adam_forget_kl')}; "
+        f"  3. At the end of training, at unequal target CE drops: compatible (Adam) forgetting KL, Sparse-DAG vs Dense UFR+X {_cmp('compat_sparse_vs_dense_ufr_adam_forget_kl')}; "
         f"vs Dense MLP 1216 {_cmp('compat_sparse_vs_dense_mlp_adam_forget_kl')}; vs Random Sparse {_cmp('compat_sparse_vs_rand_sparse_adam_forget_kl')}.",
         f"  4. Incompatible (Adam) forgetting KL, Sparse-DAG vs Dense UFR+X {_cmp('incompat_sparse_vs_dense_ufr_adam_forget_kl')}; "
         f"Dense UFR+X SGD vs Adam {_cmp('incompat_dense_ufr_sgd_vs_adam_forget_kl')}; Sparse-DAG incompatible vs compatible "
@@ -4023,12 +4054,12 @@ def write_markdown_report(
         "",
         f"| Hypothesis | Verdict | Key Quantitative Evidence (`n = {n_seeds}`, `ddof=1` SD, exact `2^{n_seeds}` sign-flip `p` & paired t 95% CI) |",
         "| :---: | :---: | :--- |",
-        f"| **`P3-H4`** (Live-LLM `UFR+X` Double-Dissociation) | **`{h4['verdict']}`** | Port `max|Δ| = {b1['port_max_diff']['max']:.2e}` (`{n_seeds}/{n_seeds}`); Compat(Adam) ForgetKL: `Sparse-DAG` vs `Dense UFR+X` ratio `{h4['paired']['compat_sparse_vs_dense_ufr_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_dense_ufr_adam_forget_kl']['wins']}/{n_seeds}`), vs `Dense MLP 1216` `{h4['paired']['compat_sparse_vs_dense_mlp_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_dense_mlp_adam_forget_kl']['wins']}/{n_seeds}`), vs `Random Sparse` `{h4['paired']['compat_sparse_vs_rand_sparse_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_rand_sparse_adam_forget_kl']['wins']}/{n_seeds}`); `Dense UFR+X` Step-1 Adam awaken `{b1['awakening']['compatible_adam']['step1_row0_off_awaken_frac']['mean']:.1%}` (max-row `{b1['awakening']['compatible_adam']['step1_max_row_off_awaken_frac']['mean']:.1%}`), Step-2 upstream Adam `{b1['awakening']['compatible_adam']['step2_upstream_off_awaken_frac']['mean']:.1%}` vs SGD `{b1['awakening']['compatible_sgd']['step2_upstream_off_awaken_frac']['mean']:.1%}` (`Δ`-ratio `{b1['ratios']['step2_upstream_delta_adam_over_sgd']['mean']:.1f}×`), Compat Adam/SGD ForgetKL `{h4['paired']['compat_dense_ufr_sgd_vs_adam_forget_kl']['raw_float_ratio']:.2f}×` (Incompat `{h4['paired']['incompat_dense_ufr_sgd_vs_adam_forget_kl']['raw_float_ratio']:.2f}×`); Sparse Incompat/Compat `{h4['paired']['incompat_vs_compat_sparse_adam_forget_kl']['raw_float_ratio']:.2f}×`. |",
+        f"| **`P3-H4`** (Live-LLM `UFR+X` Double-Dissociation) | **`{h4['verdict']}`** | Port `max|Δ| = {b1['port_max_diff']['max']:.2e}` (`{n_seeds}/{n_seeds}`).{P3B.matched_counts_text(h4.get('protocol') or {})} At the end of training, whatever each run had learned (descriptive): Compat(Adam) ForgetKL: `Sparse-DAG` vs `Dense UFR+X` ratio `{h4['paired']['compat_sparse_vs_dense_ufr_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_dense_ufr_adam_forget_kl']['wins']}/{n_seeds}`), vs `Dense MLP 1216` `{h4['paired']['compat_sparse_vs_dense_mlp_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_dense_mlp_adam_forget_kl']['wins']}/{n_seeds}`), vs `Random Sparse` `{h4['paired']['compat_sparse_vs_rand_sparse_adam_forget_kl']['raw_float_ratio']:.2f}×` (`{h4['paired']['compat_sparse_vs_rand_sparse_adam_forget_kl']['wins']}/{n_seeds}`); `Dense UFR+X` Step-1 Adam awaken `{b1['awakening']['compatible_adam']['step1_row0_off_awaken_frac']['mean']:.1%}` (max-row `{b1['awakening']['compatible_adam']['step1_max_row_off_awaken_frac']['mean']:.1%}`), Step-2 upstream Adam `{b1['awakening']['compatible_adam']['step2_upstream_off_awaken_frac']['mean']:.1%}` vs SGD `{b1['awakening']['compatible_sgd']['step2_upstream_off_awaken_frac']['mean']:.1%}` (`Δ`-ratio `{b1['ratios']['step2_upstream_delta_adam_over_sgd']['mean']:.1f}×`), Compat Adam/SGD ForgetKL `{h4['paired']['compat_dense_ufr_sgd_vs_adam_forget_kl']['raw_float_ratio']:.2f}×` (Incompat `{h4['paired']['incompat_dense_ufr_sgd_vs_adam_forget_kl']['raw_float_ratio']:.2f}×`); Sparse Incompat/Compat `{h4['paired']['incompat_vs_compat_sparse_adam_forget_kl']['raw_float_ratio']:.2f}×`. |",
         f"| **`P3-H5`** (6-Task Sequential Continual Stream `T1..T6`) | **`{h5['verdict']}`** | `ufr_efe_graft_adam`: **`{h5_a['verdict']}`** (CurTop1 ratio vs `LoReFT-r4` `{h5_a['cur_top1_ratio_vs_loreft_r4']:.1%}`, vs `O-LoRA` `{h5_a['cur_top1_ratio_vs_olora']:.1%}`; `BWT_top1` `{b2['arms']['ufr_efe_graft_adam']['final_bwt_top1_t0_t5']['mean']:+.4f}` vs `O-LoRA` `{b2['arms']['continual_olora_qv']['final_bwt_top1_t0_t5']['mean']:+.4f}` & `LoReFT-r4` `{b2['arms']['loreft_r4']['final_bwt_top1_t0_t5']['mean']:+.4f}`; `T6 WikiKL` `{b2['arms']['ufr_efe_graft_adam']['t6_wiki_kl']['mean']:.5f}` vs `O-LoRA` `{b2['arms']['continual_olora_qv']['t6_wiki_kl']['mean']:.5f}` & `LoReFT-r4` `{b2['arms']['loreft_r4']['t6_wiki_kl']['mean']:.5f}`; max Wiki PPL `{b2['arms']['ufr_efe_graft_adam']['max_wiki_ppl_ratio']['mean']:.4f}x`, Int-32 `{b2['arms']['ufr_efe_graft_adam']['t6_integrity_acc']['mean']:.3f}`). `ufr_efe_graft_sgd`: **`{h5_s['verdict']}`**. |",
         "",
         f"## Table 1 — Suite B1: Live-LLM `UFR+X` Forgetting Double-Dissociation (`4` Archs × `2` Opts × `2` Regimes, `n = {n_seeds}`)",
         "",
-        "| Regime | Optimizer | Architecture | Active Params | Target Lift (`Δ`) | Target Test CE Drop | Untouched (`S2..S8`) Forget KL | Untouched Lift Drop | `WikiText-2` KL | `Wiki` PPL Ratio |",
+        "| Regime | Optimizer | Architecture | Active Params | Target Lift (`Δ`) | Target Test CE Drop | Untouched (`S2..S8`) Forget KL | Untouched Lift Before -> After | `WikiText-2` KL | `Wiki` PPL Ratio |",
         "| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
@@ -4041,7 +4072,7 @@ def write_markdown_report(
                     f"| `{reg}` | `{opt_n}` | `{arch}` | `{int(round(cd['active_params']['mean']))}` | "
                     f"`{cd['target_post_lift']['mean']:+.4f}` (`{cd['target_lift_gain']['mean']:+.4f}`) | "
                     f"{_pm(cd['target_test_ce_drop'], '+.4f')} | {_pm(cd['untouched_forget_kl'], '.6f')} | "
-                    f"{_pm(cd['untouched_lift_drop'], '+.4f')} | {_pm(cd['wiki_kl'], '.6f')} | "
+                    f"{_pm(cd['untouched_pre_lift'], '+.4f')} -> {_pm(cd['untouched_post_lift'], '+.4f')} | {_pm(cd['wiki_kl'], '.6f')} | "
                     f"{_pm(cd['wiki_ppl_ratio'], '.4f')} |"
                 )
 
@@ -4089,19 +4120,19 @@ def write_markdown_report(
             f"`{_fmt_opt_agg(ad.get('t6_subspace_orth_leak', {}), 'mean', '.3f')}` |"
         )
 
-    lines.extend(["", _b2_scoring_note({a: list(d.get("val_heads", [])) for a, d in b2["arms"].items()})])
+    lines.extend(["", _b2_scoring_note({a: list(d.get("val_heads", [])) for a, d in b2["arms"].items()}), *P3B.constant_answer_lines(b2.get("constant_answer"))])
 
     # G3 / G8: matched-lift forgetting, base floor, and design-vs-realized leak, uniformly for every arm
     lines.extend(
         [
             "",
-            "### Table 2b — Forgetting per nat of lift, frozen-base floor, and orthogonal-leak provenance (all arms)",
+            "### Table 2b — Frozen-base floor and orthogonal-leak provenance (all arms)",
             "",
-            "*`FgtKL/nat` = Forget KL (`T0..T5`) / max(Cur Lift `T1..T6`, 1e-6): arms that never moved off the frozen-base floor "
-            "(top-1 ≈ floor, lift ≈ 0) have a tiny numerator AND denominator, so compare per-nat values only at matched lift.*",
+            "*An arm that never moved off the frozen-base floor (top-1 ≈ floor, lift ≈ 0) forgets little because it learned little; "
+            "forgetting is comparable only at equal lift.*",
             "",
-            "| Arm | Cur Top-1 | Base-Floor Top-1 | Top-1 − Floor | Cur Lift (nats) | Base-Floor Lift | Forget KL (`T0..T5`) | `FgtKL/nat` | Orth Leak realized-BF16 | Orth Leak design-FP32 | Orth/Intruder Label | Skipped Steps |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :---: |",
+            "| Arm | Cur Top-1 | Base-Floor Top-1 | Top-1 − Floor | Cur Lift (nats) | Base-Floor Lift | Forget KL (`T0..T5`) | Orth Leak realized-BF16 | Orth Leak design-FP32 | Orth/Intruder Label | Skipped Steps |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :---: |",
         ]
     )
     for arm in [a for a in B2_ALL_ARMS if a in b2["arms"]]:
@@ -4110,7 +4141,7 @@ def write_markdown_report(
             f"| `{arm}` | {_pm(ad['avg_current_top1_t1_t6'], '.3f')} | `{ad['base_floor_top1_t1_t6']['mean']:.3f}` | "
             f"`{ad['top1_above_base_floor_t1_t6']['mean']:+.3f}` | {_pm(ad['avg_current_lift_t1_t6'], '+.3f')} | "
             f"`{ad['base_floor_lift_t1_t6']['mean']:+.4f}` | {_pm(ad['final_forget_kl_t0_t5'], '.5f')} | "
-            f"{_pm(ad['forget_kl_per_nat_lift'], '.4f')} | `{_fmt_opt_agg(ad.get('t6_orth_leak_realized_bf16', {}), 'mean', '.4f')}` | "
+            f"`{_fmt_opt_agg(ad.get('t6_orth_leak_realized_bf16', {}), 'mean', '.4f')}` | "
             f"`{_fmt_opt_agg(ad.get('t6_orth_leak_design_fp32', {}), 'mean', '.3g')}` | "
             f"`{ad.get('orth_leak_label', '')}` / `{ad.get('intruder_label', '')}` | `{ad['train_skipped_steps']['mean']:.1f}` |"
         )
@@ -4152,6 +4183,8 @@ def write_markdown_report(
         ratio_str = (
             f"`Δ={st['diff_mean']:+.4f}`"
             if (st["a_mean"] * st["b_mean"] <= 0.0 and "BWT" in label)
+            else "below bf16 rounding"  # Suite B2 is evaluated on the BF16 model
+            if label.startswith("B2") and "KL" in label and not st["a_mean"] >= P3B.BF16_KL_FLOOR["gemma3_1b"]
             else f"`{st['raw_float_ratio']:.2f}×`"
         )
         lines.append(
@@ -4223,7 +4256,7 @@ def write_markdown_report(
     lines.append("")
     lines.extend(_stage2_report_lines(b2.get("stage2") or {}))
     if "protocol" in h4 and "protocol" in h5:
-        lines.extend(P3B.protocol_report_lines(h4["protocol"], h5["protocol"], guard.get("guard_triggers")))
+        lines.extend(P3B.protocol_report_lines(h4["protocol"], h5["protocol"], guard.get("guard_triggers"), summary.get("settings_of_seed_files")))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
@@ -4295,10 +4328,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Paper 3 Wave 2 — Gemma-3-1B Suite B1 & B2 5-Seed Runner")
     ap.add_argument("--seeds", type=int, nargs="+", default=None, help="default: YAML experiment.seeds, else the 5 canonical seeds")
     ap.add_argument("--num-threads", type=int, default=None, help="default: YAML experiment.num_threads, else 6")
-    ap.add_argument("--resume", action="store_true", help="Resume from saved per-seed JSON checkpoints ONLY if their config/commit fingerprint matches (see --resume-force)")
+    ap.add_argument("--resume", action="store_true", help="Reuse saved per-seed JSON files whose config/commit fingerprint matches (see --resume-force). If a file does not match, the run stops before a model is loaded, unless --overwrite-stored is given")
     ap.add_argument("--overwrite-stored", action="store_true", help="Replace stored seed files that --resume does not reuse; without it the run stops before a model is loaded")
     ap.add_argument("--resume-force", action="store_true", help="G2: accept existing per-seed payloads even if fingerprint is missing/mismatched (NOT recommended)")
-    ap.add_argument("--resume-allow-commit-mismatch", action="store_true", help="G2: ignore the git-commit component of the resume fingerprint (config/hyperparams must still match)")
+    ap.add_argument("--resume-allow-commit-mismatch", action="store_true", help="With --resume: also reuse files that differ only in the git commit (config/hyperparams must still match)")
     ap.add_argument("--allow-legacy-suite-a-ckpt", action="store_true", help="G2: allow warm-starting from a Suite A checkpoint lacking suite_a_ckpt_version>=2 (pre-fix state)")
     ap.add_argument("--stage", choices=("all", "b1", "b2", "aggregate"), default="all")
     ap.add_argument("--config", type=str, default=str(REPO_ROOT / "llm_efe_picbreeder" / "configs" / "p3_gemma3_1b_full.yaml"), help="YAML config providing default P3 hyperparameters")
@@ -4332,12 +4365,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     exp = cfg.get("experiment", {}) or {}
     sb1 = cfg.get("suite_b1", {}) or {}
     sb2 = cfg.get("suite_b2", {}) or {}
+    if (int(sb2.get("lora_rank", 4)), float(sb2.get("lora_alpha", 8.0))) != (4, 8.0):
+        raise SystemExit("suite_b2.lora_rank and lora_alpha are fixed at 4 and 8.0 in this script; the config asks for other values")
     if args.seeds is None:
         args.seeds = [int(s) for s in exp.get("seeds", DEFAULT_SEEDS)]
     if args.num_threads is None:
         args.num_threads = int(exp.get("num_threads", 6))
     if args.output_dir is None and exp.get("suite_b_output_dir"):
         args.output_dir = str(REPO_ROOT / str(exp["suite_b_output_dir"]))
+    args.suite_a_checkpoints_dir = str(REPO_ROOT / str(exp["suite_a_checkpoints_dir"])) if exp.get("suite_a_checkpoints_dir") else None
+    args.exact_model = bool(exp.get("exact_model", False))
     # (arg name, YAML block, YAML key, caster)
     for name, blk, key, cast in (
         ("b1_steps", sb1, "steps", int),
@@ -4370,10 +4407,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main() -> None:
-    global OUT_DIR
+    global OUT_DIR, SUITE_A_CKPT_DIR
     args = parse_args()
     if args.output_dir:
         OUT_DIR = Path(args.output_dir).resolve()
+    if args.suite_a_checkpoints_dir:
+        SUITE_A_CKPT_DIR = Path(args.suite_a_checkpoints_dir).resolve()
     if args.stage in ("all", "b2"):
         P3B.require_headline_cell(args.headline_dormancy_cell, purpose="Suite B2")  # fail before any model load
     t_grand = time.perf_counter()
@@ -4444,6 +4483,7 @@ def main() -> None:
         "protocol_b": dict(args.protocol_b),
         **_stage2_hparams(args),  # empty unless a stage 2 flag is set, so old fingerprints still match
         **({"stage2_pareto_baselines": list(args.pareto_baseline_arms)} if args.pareto_sweep else {}),
+        **({"exact_model": True} if args.exact_model else {}),
     }
 
     def _fp_b1(seed_i: int) -> dict[str, Any]:
@@ -4456,7 +4496,7 @@ def main() -> None:
             eval_fp32_lm_head=bool(args.eval_fp32_lm_head),
             **_suite_a_meta(seed_i),
         )
-        return compute_run_fingerprint(hp, include_commit=not bool(args.resume_allow_commit_mismatch))
+        return compute_run_fingerprint(hp)
 
     def _fp_b2(seed_i: int) -> dict[str, Any]:
         hp = dict(_common_hp)
@@ -4478,7 +4518,7 @@ def main() -> None:
             **({"val_fp32_head": True} if args.val_fp32_head else {}),  # absent at the registered setting, as in the stored files
             **_suite_a_meta(seed_i),
         )
-        return compute_run_fingerprint(hp, include_commit=not bool(args.resume_allow_commit_mismatch))
+        return compute_run_fingerprint(hp)
 
     def _payload_ok(path: Path, fp: dict[str, Any], label: str) -> bool:
         if not (args.resume and path.exists()):
@@ -4489,11 +4529,10 @@ def main() -> None:
             with open(path, "r", encoding="utf-8") as fj:
                 stored = json.load(fj).get("fingerprint")
         except Exception as exc:
-            print(f"[{label}] --resume REJECTED: unreadable payload ({exc!r}); recomputing")
+            print(f"[{label}] --resume REJECTED: unreadable payload ({exc!r})")
             return False
-        ok, why = fingerprint_matches(stored, fp)
-        if not ok:
-            print(f"[{label}] --resume REJECTED ({why}); recomputing (use --resume-force to override)")
+        ok, why = fingerprint_matches(stored, fp, ignore_code=bool(args.resume_allow_commit_mismatch))
+        print(f"[{label}] --resume: {why}" if ok else f"[{label}] --resume REJECTED ({why}); --resume-force accepts the file as it is")
         return ok
 
     need_b1_seeds = (
@@ -4520,6 +4559,7 @@ def main() -> None:
     if args.b2_keep_arms_from:  # fail before any model load
         for s in need_b2_seeds:
             _kept_b2_run(int(s))
+    P3B.check_suite_a_loader(SUITE_A_CKPT_DIR, [*need_b1_seeds, *need_b2_seeds], exact_model=args.exact_model)
     P3B.refuse_to_replace(
         [runs_dir / f"b1_seed_{s}.json" for s in need_b1_seeds] + [runs_dir / f"seed_{s}.json" for s in need_b2_seeds], bool(args.overwrite_stored)
     )
@@ -4535,6 +4575,7 @@ def main() -> None:
             cpu_bf16=True,
             local_files_only=True,
             num_threads=int(args.num_threads),
+            **({"exact": True} if args.exact_model else {}),
         )
         safe_eval = SafeTailEvaluator(runner, fp32_lm_head=False)
         print(f"[Gemma-3-1B Suite B] Loaded frozen Gemma-3-1B (BF16, {args.num_threads}T) in {time.perf_counter()-t_load:.1f}s")
@@ -4576,6 +4617,9 @@ def main() -> None:
             f"[Gemma-3-1B Suite B] Cached all B1+B2 splits (strict no_grad) in {time.perf_counter()-t_cache:.1f}s | "
             f"Base Integrity-32={base_integrity['overall_acc']:.3f}"
         )
+        if args.b2_keep_arms_from:  # before training: the kept arms were scored against the unedited model of their run
+            base_differs = {k for s in need_b2_seeds for k in P3B.unedited_model_differences(_kept_b2_run(int(s)).get("base_integrity") or {}, base_integrity)}
+            print(f"[Kept arms] The unedited model scores Integrity-32 {'differently from the stored run' if base_differs else 'as in the stored run'}.")
 
         # Quick fused-batch numerical parity check (assert < 1e-4 vs unfused!)
         with torch.no_grad():
@@ -4626,6 +4670,7 @@ def main() -> None:
                     dtype=P3B.B1_EVAL_DTYPES[str(args.b1_eval_dtype)],
                     local_files_only=True,
                     num_threads=int(args.num_threads),
+                    **({"exact": True} if args.exact_model else {}),
                 ),
                 fp32_lm_head=bool(args.eval_fp32_lm_head),
             )
@@ -4656,6 +4701,7 @@ def main() -> None:
                     print(f"[Seed {seed_int} B1] Resuming from existing {_repo_rel_posix(b1_path)} (fingerprint verified)")
                     continue
                 print(f"\n================ SUITE B1 — SEED {seed_int} ({s_idx + 1}/{len(args.seeds)}) ================")
+                fp_b1 = _fp_b1(seed_int)
                 b1_safe_eval.reset_stats()
                 b1_safe_eval.clear_base_memo()
                 b1_safe_eval.set_fp32_lm_head(bool(args.eval_fp32_lm_head))  # row B16: one FP32-head setting for B1 and B2
@@ -4679,7 +4725,7 @@ def main() -> None:
                 )
                 b1_payload = {
                     "seed": seed_int,
-                    "fingerprint": _fp_b1(seed_int),
+                    "fingerprint": fp_b1,
                     "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "base_integrity": base_integrity,
                     "suite_b1": b1_res,
@@ -4747,7 +4793,12 @@ def main() -> None:
                     kept_gen, new_gen = kept_payload["suite_b2"]["generation_samples"], b2_res["generation_samples"]
                     if any(kept_gen[k] != new_gen[k] for k in ("on_prompts", "off_prompts")):
                         raise ValueError(f"the stored generations of seed {seed_int} used other prompts than this run")
-                    new_gen["samples"] = {**{a: kept_gen["samples"][a] for a in b2_res["kept_arms"]["kept"] if a in kept_gen["samples"]}, **new_gen["samples"]}
+                    kept_samples, same_texts = P3B.kept_generations(b2_res["kept_arms"]["kept"], kept_gen["samples"], new_gen["samples"]["base"])
+                    new_gen["samples"] = {**kept_samples, **new_gen["samples"]}
+                    b2_res["kept_arms"]["same_unedited_texts"] = same_texts
+                    b2_res["kept_arms"]["unedited_model_differs"] = P3B.unedited_model_differences(
+                        {**(kept_payload.get("base_integrity") or {}), **(kept_payload["suite_b2"].get("base_floor") or {})}, {**base_integrity, **(b2_res.get("base_floor") or {})}
+                    )
                 g_b1 = b1_data.get("bf16_sanity_guard_b1", {})
                 g_b2 = safe_eval.snapshot_stats()
                 guard_comb = combine_guard_stats(g_b1, g_b2)
@@ -4790,6 +4841,7 @@ def main() -> None:
 
     # 5. Final Aggregation, Cross-Family Step-T6 Audit, Figure, CSV, Report & Zero-Leak Hygiene Scan
     seed_runs: list[dict[str, Any]] = []
+    b1_fps: list[dict[str, Any] | None] = []
     gen_records_by_seed: dict[int, dict[str, Any]] = {}
     for s in args.seeds:
         p = runs_dir / f"seed_{int(s)}.json"
@@ -4813,6 +4865,7 @@ def main() -> None:
         if b1_stale:
             print(f"[Seed {int(s)}] NOTE: embedded B1 in seed JSON is stale; using fresh {_repo_rel_posix(b1_fresh_path)}")
         sr["suite_b1"] = b1_fresh["suite_b1"]
+        b1_fps.append(b1_fresh.get("fingerprint"))
         sr["b1_source"] = {"path": _repo_rel_posix(b1_fresh_path), "embedded_copy_was_stale": b1_stale}
         sr["seed_wall_time_s"] = float(b1_fresh["suite_b1"]["wall_time_s"]) + float(sr["suite_b2"]["wall_time_s"])
         if "bf16_sanity_guard_b2" in sr:
@@ -4831,7 +4884,12 @@ def main() -> None:
     )
     print(f"[Gemma-3-1B Suite B] Cross-family audit finished in {cross_family['audit_wall_time_s']:.1f}s")
 
-    b1_agg, b2_agg, hyps = aggregate_and_score_hypotheses(seed_runs, cross_family, headline_cell=str(args.headline_dormancy_cell))
+    from transformers import AutoTokenizer
+
+    answer_tok = AutoTokenizer.from_pretrained("google/gemma-3-1b-pt", local_files_only=True)
+    b1_agg, b2_agg, hyps = aggregate_and_score_hypotheses(
+        seed_runs, cross_family, headline_cell=str(args.headline_dormancy_cell), constant_answer=constant_answer_floor(b2.tasks, answer_tok)["test"],
+    )
 
     fig_path = fig_dir / "p3_suite_b_gemma3.png"
     make_suite_b_figure(b1_agg, b2_agg, cross_family, fig_path, n_seeds=len(seed_runs))
@@ -4844,6 +4902,7 @@ def main() -> None:
         guard_total.setdefault(_k, 0)
     b2_fps = [sr.get("fingerprint") or {} for sr in seed_runs]
     b2_hp0 = (b2_fps[0].get("hyperparams") or {}) if b2_fps else {}
+    settings = P3B.settings_of_seed_files(b1_fps, b2_fps)
 
     sum_seed_wall = float(sum(float(sr["seed_wall_time_s"]) for sr in seed_runs))
     total_wall = float(time.perf_counter() - t_grand)
@@ -4881,6 +4940,8 @@ def main() -> None:
         "suite_b2_aggregates": b2_agg,
         "hypotheses": hyps,
         "protocol_b": dict(args.protocol_b),
+        "exact_model": settings["exact_model"],
+        "settings_of_seed_files": settings,
         "guard_triggers_by_seed": {str(sr["seed"]): (sr.get("bf16_sanity_guard", {}) or {}).get("guard_triggers") for sr in seed_runs},
         "cross_family_generation_audit": cross_family,
         "total_wall_time_s": max(total_wall, sum_seed_wall + float(cross_family["audit_wall_time_s"])),

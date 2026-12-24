@@ -20,9 +20,7 @@ experiment:
   suite_b_output_dir: llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b_v6
   num_threads: 6
 
-graft:
-  tau_gate: 0.15
-  delta_dz: 0.05
+graft:  # the gate itself (tau_gate, delta_dz) comes from the Suite A checkpoint
   tau_margin: 0.10
   leaky_ste_eps_coldstart: 0.05
 
