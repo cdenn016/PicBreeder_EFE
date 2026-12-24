@@ -16,7 +16,7 @@ Implements the exact mathematical routing and temporal gating primitives for Pap
          deadzone gate ``tanh(beta * ReLU((s - tau) / scale))``.
        - ``ShrinkageLDAGate``: Pure Shrinkage-LDA residual key with optional ``T0``
          base-domain protection anchors (Seed-42 diagnostic anchor & C2 ablation).
-       - ``HybridSAEKeyGate`` (Theorem 3 winning router): Exact unit-norm fusion
+       - ``HybridSAEKeyGate`` (the registered primary router): Exact unit-norm fusion
          ``phi_hyb(h) = [sqrt(1-omega) phi_LDA(h), sqrt(omega) phi_SAE(h)]`` with
          competitive ``T0`` base-domain anchors, optional logarithmic ``N``-task
          union-bound scaling (Eq. 3.2), and bitwise ``0.0`` dormancy outside the
@@ -1143,24 +1143,25 @@ class SoftSAEDifferentialGate(BaseTriggerGate):
 
 
 # ---------------------------------------------------------------------------
-# 7. Router Family 4: HybridSAEKeyGate (Theorem 3 Winning Router!)
+# 7. Router Family 4: HybridSAEKeyGate (the registered primary router)
 # ---------------------------------------------------------------------------
 
 
 class HybridSAEKeyGate(BaseTriggerGate):
     """Hybrid Shrinkage-LDA Residual + Differential SAE Concept Key with ``T0`` Anchors.
 
-    Implements Theorem 3's winning router:
+    The registered primary router. In the stored runs of Suite C2 the LDA key alone, on the same trained values, has
+    the lower near-miss KL and the higher paraphrase recall on both models. Its feature map is
       ``phi_hyb(h) = [sqrt(1 - omega) * phi_LDA(h), sqrt(omega) * phi_SAE(h)]``
     whose exact inner product with the hybrid task prototype
       ``mu_i = [sqrt(1 - omega) * mu_i^{LDA}, sqrt(omega) * mu_i^{SAE}]``
     is:
       ``s_i(h) = (1 - omega) * <mu_i^{LDA}, phi_LDA(h)> + omega * <mu_i^{SAE}, phi_SAE,i(h)>``.
 
-    Properties verified by Theorem 3:
-      - Semantic paraphrase robustness from JumpReLU differential SAE component (``omega``);
-      - Fine conflicting-pair & near-miss discrimination from Shrinkage-LDA residual
-        whitening (``1 - omega``) + competitive ``T0`` base-domain protection anchors;
+    Design:
+      - Differential SAE component (``omega``), meant to carry over to paraphrases;
+      - Shrinkage-LDA residual whitening (``1 - omega``) with competitive ``T0`` base-domain protection anchors, meant
+        to tell conflicting pairs and near-misses apart;
       - Exact bitwise ``0.0`` dormant output outside the active trigger cone (``KL_off == 0.0``);
       - Optional logarithmic ``N``-task union-bound threshold scaling (Eq. 3.2).
     """

@@ -162,6 +162,38 @@ def test_replot_paper4_all_five_figures_and_31_arm_matching(tmp_path: Path) -> N
     assert stats["fkl_spearman_rho"] > 0.99
 
 
+def test_rank_correlations_without_the_exchanged_keys_and_per_suite(tmp_path: Path) -> None:
+    g3, g2 = _make_synthetic_summary("l17", 1152, 0.0), _make_synthetic_summary("l20", 2304, 0.01)
+    _, stats = rp4.plot_fig_cross_model(g3, g2, tmp_path / "a.png")
+    assert (stats["n_arms"], stats["n_arms_own_kl"], stats["n_arms_c1"], stats["n_arms_c2"], stats["n_arms_c3"]) == (31, 26, 12, 7, 7)
+    # The KL of an arm with exchanged keys is another quantity: turning its order around moves the pooled value only.
+    exchanged = [k for k, a in g2["suite_c2"]["arms"].items() if "router_swap_kl_vs_hybrid_diag" in a]
+    kls = [g2["suite_c2"]["arms"][k]["router_swap_kl_vs_hybrid_diag"] for k in exchanged]
+    for k, v in zip(exchanged, reversed(kls)):
+        g2["suite_c2"]["arms"][k]["router_swap_kl_vs_hybrid_diag"] = v
+    _, turned = rp4.plot_fig_cross_model(g3, g2, tmp_path / "b.png")
+    assert turned["fkl_spearman_rho"] < stats["fkl_spearman_rho"] and turned["fkl_spearman_rho_own_kl"] == stats["fkl_spearman_rho_own_kl"]
+    assert not any(k.endswith("_p") for k in stats)
+
+
+def test_axes_grow_where_a_value_lies_outside_them(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert rp4._limits(0.02, 2.7, [0.0275, 1.0], log=True) == (0.02, 2.7)  # the limits of the registered runs stay
+    low, high = rp4._limits(0.02, 2.7, [0.004, 1.0], log=True)
+    assert low < 0.004 and high == 2.7
+    assert rp4._limits(18.0, 46.0, [50.0]) == (18.0, 50.0 + 0.05 * 32.0)
+    g3, g2 = _make_synthetic_summary("l17", 1152, 0.0), _make_synthetic_summary("l20", 2304, 0.01)
+    g3["suite_c2"]["arms"]["pure_lda_key"]["near_miss_kl"]["mean"] = 0.003
+    g3["suite_c1"]["arms"]["dyn_sae_m256"]["final_avg_top1_t1_t6"]["mean"] = 0.62
+    close, figs = rp4.plt.close, []
+    monkeypatch.setattr(rp4.plt, "close", figs.append)
+    rp4.plot_fig_c1_frontier(g3, g2, tmp_path / "c1.png")
+    rp4.plot_fig_c2_stress(g3, g2, tmp_path / "c2.png")
+    assert figs[0].axes[0].get_ylim()[1] > 62.0 and figs[0].axes[1].get_ylim()[1] > 62.0
+    assert figs[1].axes[1].get_xlim()[0] < 0.003
+    for f in figs:
+        close(f)
+
+
 def test_arms_with_exchanged_keys_are_hollow_and_named_in_the_legend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     g3, g2 = _make_synthetic_summary("l17", 1152, 0.0), _make_synthetic_summary("l20", 2304, 0.01)
     rows = rp4.collect_cross_model_arms(g3, g2)

@@ -193,6 +193,11 @@ def check_config(cfg: dict[str, Any]) -> None:
     ranks = {int(cfg["suite_c1"]["read_rank"]), int(cfg["suite_c2"]["read_rank"]), int(cfg["suite_c2"]["kv_rank"]), int(eg["rank"])}
     if len(ranks) != 1:
         raise SystemExit(f"span and unconfined edit must read with the same rank, got {sorted(ranks)}")
+    if core.p4_train_gate(cfg) != "floored":
+        raise SystemExit(
+            "routing.train_gate has no effect here: train_with_snapshots trains every edit through the gate of the registered "
+            "runs, at least 0.25 on every content token, so that such a run would carry a wrong label"
+        )
     if int(eg["span_atoms"]) not in _c1_block_sizes(cfg):
         raise SystemExit(f"span_atoms={eg['span_atoms']} is not a block size of the registered recruitment")
 

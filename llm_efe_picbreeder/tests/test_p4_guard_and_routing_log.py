@@ -16,8 +16,9 @@ import torch
 import yaml
 from test_p4_deployed_gate import HOOK, _config, _run_c1, _run_c2, tiny  # noqa: F401  (fixture)
 from test_p4_equal_gain import _load_script
-from test_stage2_p4_controls import _mock_runs
+from test_stage2_p4_controls import _mock_runs, _tiny_runner
 
+from llm_efe_picbreeder.grafting.tail_runner import CachedTailRunner
 from llm_efe_picbreeder.plasticity import p4_runner_core as core
 from llm_efe_picbreeder.plasticity.baselines_p4 import GRACEAdapter
 from llm_efe_picbreeder.plasticity.dark_matter_audit import SafeTailEvaluator
@@ -39,7 +40,7 @@ def _logits(value: float) -> torch.Tensor:
     return lg
 
 
-def _guarded(bf16: Sequence[float], fp32: Sequence[float] = (), **kw: Any) -> tuple[float, dict[str, Any], int]:
+def _guarded(bf16: Sequence[float], fp32: Sequence[float] = (), *, force_consensus: bool = False, **kw: Any) -> tuple[float, dict[str, Any], int]:
     """Value returned by the guard, its counters and the number of passes, when the passes give these values in turn."""
     ev, passes = SafeTailEvaluator(SimpleNamespace(), **kw), {False: iter(bf16), True: iter(fp32)}  # type: ignore[arg-type]
     n = [0]
@@ -49,7 +50,9 @@ def _guarded(bf16: Sequence[float], fp32: Sequence[float] = (), **kw: Any) -> tu
         return SimpleNamespace(logits=_logits(next(passes[fp32_lm_head])))
 
     ev._run_tail_once = _once  # type: ignore[method-assign]
-    out = ev.forward_tail_safe(None, None, base_logits=_logits(0.0), kl_mask=torch.ones(2, 4, dtype=torch.bool), tag="x")  # type: ignore[arg-type]
+    out = ev.forward_tail_safe(  # type: ignore[arg-type]
+        None, None, force_consensus=force_consensus, base_logits=_logits(0.0), kl_mask=torch.ones(2, 4, dtype=torch.bool), tag="x"
+    )
     return float(out.logits[0, 0, 0]), ev.snapshot_stats(), n[0]
 
 
@@ -73,7 +76,7 @@ def test_without_the_setting_it_is_replaced_by_the_float32_head_as_in_the_stored
     "bf16, fp32, value, resolution",
     [
         ([60.0, 0.5, 0.5], [], 0.5, "bf16_2pass_consensus"),  # a transient wrong first pass
-        ([60.0, 61.0, 61.0], [59.0, 59.0], 59.0, "fp32_lm_head_fallback"),  # an outlier of another size
+        ([60.0, 61.0, 62.0], [59.0, 59.0], 59.0, "fp32_lm_head_fallback"),  # three outliers of different sizes
         ([float("nan")] * 3, [0.5, 0.5], 0.5, "fp32_lm_head_fallback"),  # reproduced, but not finite
     ],
 )
@@ -84,6 +87,31 @@ def test_a_first_pass_that_is_not_reproduced_is_replaced_and_its_error_recorded(
     assert got == value and stats["events"][0]["resolution"] == resolution
     assert stats["reproduced_outliers"] == 0 and stats["mismatches_caught"] == 1
     assert stats["mismatch_diff_ge_1"] == 1  # the size of the error of the first pass
+
+
+@pytest.mark.parametrize("first", [0.3, 61.0])
+def test_an_outlier_of_two_later_passes_is_kept_after_a_wrong_first_pass(first: float) -> None:
+    got, stats, passes = _guarded([first, 60.0, 60.0], force_consensus=True)
+    assert (got, passes) == (60.0, 3)
+    assert (stats["reproduced_outliers"], stats["mismatches_caught"], stats["fp32_lm_head_fallbacks"]) == (1, 1, 0)
+    assert stats["events"][0]["resolution"] == "second_pass_kept" and "kl_outlier" in stats["events"][0]["reason"]
+    # The stored protocol replaces it by the float32 head.
+    got, stats, _ = _guarded([first, 60.0, 60.0], [59.0, 59.0], force_consensus=True, keep_reproduced_outliers=False)
+    assert got == 59.0 and stats["reproduced_outliers"] == 0
+
+
+def test_the_strict_policy_runs_the_final_norm_in_float32() -> None:
+    """Logits behind a bf16 model against the exact float32 norm and head; the fallback of bf16 passes keeps its bf16 norm."""
+    runner = _tiny_runner(d_model=8, num_layers=4, hook_layer=1)
+    runner = CachedTailRunner(runner.model.to(torch.bfloat16), runner.tokenizer, hook_layer=1, hook_site="resid_post", dtype=torch.bfloat16)
+    guard = SafeTailEvaluator(runner)
+    cache = runner.cache_prefix(torch.randint(1, 20, (3, 6), generator=torch.Generator().manual_seed(0)), compute_base_tail=False)
+    tail, _ = runner._run_layers(cache.hidden_at_hook, runner.num_prefix_layers, runner.num_layers, cache.tail_ctx)
+    exact = runner.project_logits(tail, fp32_head=True)
+    strict = guard.forward_tail_safe(cache.hidden_at_hook, cache, eval_fp32_lm_head=True, force_consensus=True).logits
+    fallback = guard._run_tail_once(cache.hidden_at_hook, cache, fp32_lm_head=True).logits
+    assert strict.dtype == torch.float32 and torch.equal(strict, exact)
+    assert not torch.equal(fallback, exact)
 
 
 def test_the_integrity_probe_is_evaluated_twice(tiny: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
@@ -185,6 +213,7 @@ def test_the_router_log_changes_no_weight_no_result_and_no_random_draw(
             if not log:
                 mp.setattr(core, "_register_task_key", lambda r, pack, x, bg: r.register_task(core._gather_pred_h(pack, x), bg) and {"pos_route_recall": 0.0})
                 mp.setattr(core, "_grace_key_log", lambda *_: {"pos_route_recall_loose": 0.0})
+                mp.setattr(core, "_ensemble_route_recall", lambda *_: {})
             torch.manual_seed(3)
             res = run(tiny, cfg)
         return json.loads(json.dumps(core._sanitize_json(res))), weights, torch.random.get_rng_state()
@@ -219,6 +248,8 @@ def test_the_router_log_changes_no_weight_no_result_and_no_random_draw(
             assert logs[-1]["key_taus_tight"] == grace[0].taus_tight.tolist() and logs[-1]["key_taus_loose"] == grace[0].taus_loose.tolist()
         elif arm.startswith("multilayer"):
             assert {"key_tau_l1", "key_scale_l1", "key_pos_med_l1", "pos_route_recall_l1", "key_tau_l2"} <= logs[0].keys()
+            assert all(x["pos_route_recall_deployed_l1"] == x["pos_route_recall_l1"] for x in logs)  # nothing is edited before the first site
+            assert "own_token_route_recall_deployed" in table[arm] and "pos_route_recall_deployed_l2" in logs[0]
         elif arm in ("grace_tight_key", "grace_loose_key"):
             assert {"key_tau_tight", "key_tau_loose", "key_pos_med"} <= logs[0].keys()
         else:

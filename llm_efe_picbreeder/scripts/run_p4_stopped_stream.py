@@ -326,8 +326,13 @@ def stream_unit(bench: StreamBench, u: Unit, pack: Callable[[int, str], dict[str
     """The six kept modules of one kind behind a router that grew task by task, evaluated after the sixth task.
 
     The averages over T0 to T5 need the outputs on the test prompts of T1 to T5 right after their own task, as in
-    ``run_six_task_continual_arm``; these are the only evaluations before the end.
+    ``run_six_task_continual_arm``; these are the only evaluations before the end. All prompts are cached first,
+    because a resumed campaign may not have cached them yet and their base logits must not pass through an attached
+    LoRA.
     """
+    for i in range(1, N_TASKS + 1):
+        pack(i, "train")
+        pack(i, "test")
     core._reset_safe_eval(bench.safe_eval)
     router = bench.new_router()
     graft = bench.new_graft(eg.ARMS[u.arm], "c1", router)

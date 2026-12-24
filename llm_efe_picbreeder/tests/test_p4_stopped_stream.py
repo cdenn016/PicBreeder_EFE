@@ -10,6 +10,7 @@ import dataclasses
 import gc
 import json
 import math
+import shutil
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -330,6 +331,19 @@ def test_other_splits_share_one_read_matrix_and_resume_gives_the_same_units(
     assert _read(tmp_path, lost)["lift_val"] == before[lost]["lift_val"] and _read(tmp_path, stream)["final"] == before[stream]["final"]
     monkeypatch.setattr(bench, "new_router", lambda: pytest.fail("a finished campaign must not compute anything"))
     st.run_campaign(bench, streams, units, tmp_path)
+
+
+def test_a_campaign_can_be_resumed_at_a_lora_stream(bench: Any, streams: dict[int, Any], campaign: Path, tmp_path: Path) -> None:
+    """All training units are on disk, so that no prompt is cached yet when the LoRA is attached for its stream."""
+    out = tmp_path / "copy"
+    shutil.copytree(campaign, out)
+    lost = st.Unit(42, LORA, 0, "fixed")
+    want = _read(campaign, lost)
+    (out / f"{lost.stem}.json").unlink()
+    st.run_campaign(bench, streams, _units(42), out)
+    got = _read(out, lost)
+    assert got["final"] == want["final"] and got["steps"] == want["steps"] and got["router"] == want["router"]
+    assert got["guard"] == want["guard"]
 
 
 def test_settings_are_not_mixed_and_foreign_folders_are_refused(tmp_path: Path) -> None:
