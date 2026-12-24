@@ -1993,6 +1993,8 @@ def run_suite_b1_seed(
         pre_cache[arch] = {
             "untouched_metrics": un_m0,
             "untouched_logits": un_lg0,
+            # What a graft that switched itself off would score as forgetting.
+            "untouched_kl_to_base": float(compute_kl_divergence(un_lg0, un_base_logits, ev_splits["b1_untouched"]["pv"])["mean_kl"]),
             "compat_test": c_m0,
             "incompat_test": i_m0,
             "wiki": wk_m0,
@@ -2003,16 +2005,18 @@ def run_suite_b1_seed(
             ),
         }
 
-    def _curve_point(mod_now: nn.Module, arch_now: str, target_pack: dict[str, Any]) -> tuple[float, float]:
-        """Untouched-skill forgetting KL and held-out target NLL of a graft in training, evaluated as the reported values."""
+    def _curve_point(mod_now: nn.Module, arch_now: str, target_pack: dict[str, Any]) -> tuple[float, float, float, list[float]]:
+        """Untouched-skill forgetting KL, held-out target NLL, untouched-skill lift and NLL per target prompt of a graft in training, evaluated as the reported values."""
         ref = pre_cache[arch_now]["untouched_logits"]
-        _, lg_now = eval_continuation_split(
+        untouched, lg_now = eval_continuation_split(
             safe_eval, mod_now, ev_splits["b1_untouched"], is_bounded_graft=True, tag=f"b1_s{seed}_curve_{arch_now}_un",
             return_logits=True, ref_prev_logits=ref,
         )
         assert lg_now is not None
-        target, _ = eval_continuation_split(safe_eval, mod_now, target_pack, is_bounded_graft=True, tag=f"b1_s{seed}_curve_{arch_now}_te")
-        return float(compute_kl_divergence(ref, lg_now, ev_splits["b1_untouched"]["pv"])["mean_kl"]), float(target["graft_nll"])
+        target, lg_target = eval_continuation_split(safe_eval, mod_now, target_pack, is_bounded_graft=True, tag=f"b1_s{seed}_curve_{arch_now}_te", return_logits=True)
+        assert lg_target is not None
+        kl = float(compute_kl_divergence(ref, lg_now, ev_splits["b1_untouched"]["pv"])["mean_kl"])
+        return kl, float(target["graft_nll"]), float(untouched["mean_logprob_lift"]), P3B.per_prompt_nll(lg_target, target_pack["tgt"], target_pack["pv"])
 
     cell_out: dict[str, dict[str, Any]] = {}
     for cell_name in dormancy_cells:
@@ -2032,7 +2036,7 @@ def run_suite_b1_seed(
                         else torch.optim.SGD(mod.parameters(), lr=lr)
                     )
                     aw_track: dict[str, Any] | None = {} if arch == "dense_ufr_x" else None
-                    log_curve = int(curve_every) > 0 and P3B.h4_needs_curve(regime, opt_name)
+                    log_curve = int(curve_every) > 0 and P3B.h4_needs_curve(regime, opt_name, arch)
                     tr_stats = train_sae_span_steps(
                         runner,
                         mod,
@@ -2109,6 +2113,7 @@ def run_suite_b1_seed(
                         "train_ce_drop": float(tr_stats["train_ce_drop"]),
                         "untouched_forget_kl": un_forget_kl,
                         "untouched_kl_vs_base": un_kl_vs_base,
+                        "untouched_t0_kl_to_base": float(pre_cache[arch]["untouched_kl_to_base"]),
                         "untouched_pre_lift": float(pre_un["mean_logprob_lift"]),
                         "untouched_post_lift": float(post_un["mean_logprob_lift"]),
                         "untouched_lift_drop": un_lift_drop,
@@ -2131,7 +2136,7 @@ def run_suite_b1_seed(
                             "ste_channels": list(tr_stats["ste_channels"]),
                             "skipped_steps": int(tr_stats["skipped_steps"]),
                             "skipped_reasons": dict(tr_stats["skipped_reasons"]),
-                            **{k: tr_stats[k] for k in ("curve_steps", "forget_kl_curve", "ce_drop_curve") if k in tr_stats},
+                            **{k: tr_stats[k] for k in P3B.B1_CURVE_KEYS if k in tr_stats},
                         }
                     )
                     safe_eval.count_skipped_train_steps(int(tr_stats["skipped_steps"]))

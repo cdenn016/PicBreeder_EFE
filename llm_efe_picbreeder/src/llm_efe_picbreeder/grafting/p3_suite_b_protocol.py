@@ -50,9 +50,10 @@ from llm_efe_picbreeder.grafting.sae_span_graft import (
     compute_dormancy_hinge,
     measure_layerized_off_support_awakening,
 )
-from llm_efe_picbreeder.grafting.stage2_controls import NO_ADAPTER_ARM, ValidationEarlyStopper, interpolate_at_lift
+from llm_efe_picbreeder.grafting.stage2_controls import NO_ADAPTER_ARM, ValidationEarlyStopper
 
-PROTOCOL_VERSION = "p3_suite_b_protocol/2026-12-23-v2"  # v2: matched-CE-drop scoring, LoRA T0 start selected on val, live-parameter-matched random sparse control
+# v3: every ratio of P3-H4 is read at a matched target CE drop, from fitted curves and with a noise-based minimum.
+PROTOCOL_VERSION = "p3_suite_b_protocol/2026-12-24-v3"  # v2: matched-CE-drop scoring, LoRA T0 start selected on val, live-parameter-matched random sparse control
 
 # ---------------------------------------------------------------------------
 # 1. Protocol constants (decision 9 and shared category ii choices)
@@ -559,7 +560,7 @@ def train_sae_span_graft(
     lr_for_awaken: float | None = None,
     stopper: ValidationEarlyStopper | None = None,
     n_probe: int = CE_PROBE_SIZE,
-    curve_fn: Callable[[], tuple[float, float]] | None = None,
+    curve_fn: Callable[[], tuple[float, float, float, list[float]]] | None = None,
     curve_every: int = B1_CURVE_EVERY_DEFAULT,
 ) -> dict[str, Any]:
     r"""Live frozen-tail training of an SAE-span graft: $\mathcal{L} = \mathrm{CE} + \lambda_{\mathrm{dorm}}\mathcal{L}_{\mathrm{dorm}}$.
@@ -571,11 +572,13 @@ def train_sae_span_graft(
     first ``n_probe`` training items before and after training. Leaky STE is backward-only and is off at
     evaluation (``graft.cap.leaky_ste_eps`` is left at 0).
 
-    ``curve_fn`` evaluates the current parameters and returns the untouched-skill forgetting KL against T0 and the NLL
-    of the held-out target prompts, both from the evaluation that computes the reported metrics. When given, it is
-    called once before training, every ``curve_every`` updates and after the last one, and the KL and the drop of the
-    NLL below its starting value are logged (``curve_steps``, ``forget_kl_curve``, ``ce_drop_curve``). Logging leaves
-    the training run unchanged.
+    ``curve_fn`` evaluates the current parameters and returns the untouched-skill forgetting KL against T0, the NLL of
+    the held-out target prompts, the lift that is left on the untouched skills and the NLL of every target prompt, all
+    from the evaluation that computes the reported metrics. When given, it is called once before training, every ``curve_every`` updates and after the
+    last one, and the KL, the drop of the NLL below its starting value and the lift are logged (``B1_CURVE_KEYS``).
+    The lift tells a graft that keeps the untouched skills from one that switches itself off, whose KL stays as small
+    as its own first effect, and the values per prompt give the standard error of a drop. Logging leaves the training run
+    unchanged.
     """
     t0 = time.perf_counter()
     tv = pack_view(train_pack)
@@ -608,14 +611,17 @@ def train_sae_span_graft(
     curve: dict[str, list[Any]] = {}
     start_nll = 0.0
     if curve_fn is not None:
-        start_kl, start_nll = curve_fn()
-        curve = {"curve_steps": [0], "ce_drop_curve": [0.0], "forget_kl_curve": [float(start_kl)]}
+        start_kl, start_nll, start_lift, start_prompts = curve_fn()
+        curve = {"curve_steps": [0], "ce_drop_curve": [0.0], "forget_kl_curve": [float(start_kl)], "untouched_lift_curve": [float(start_lift)],
+                 "target_nll_per_prompt_curve": [list(start_prompts)]}
 
     def _log_curve_point(step: int) -> None:
-        kl, nll = curve_fn()
+        kl, nll, lift, prompts = curve_fn()
         curve["curve_steps"].append(int(step))
         curve["ce_drop_curve"].append(float(start_nll - nll))
         curve["forget_kl_curve"].append(float(kl))
+        curve["untouched_lift_curve"].append(float(lift))
+        curve["target_nll_per_prompt_curve"].append(list(prompts))
 
     if stopper is not None:
         stopper.start()
@@ -1076,14 +1082,40 @@ H4_THRESHOLDS: dict[str, float] = {
 _EPS_KL = 1.0e-12
 
 H4_ARCHS: tuple[str, ...] = ("sparse_dag_ufr", "dense_ufr_x", "random_sparse_mask", "dense_mlp_1216")
-# The registered P3-H4 row compares these with Sparse-DAG "at matched target CE drop", all in the compatible Adam runs.
-H4_MATCHED_ARCHS: tuple[str, ...] = ("dense_ufr_x", "dense_mlp_1216", "random_sparse_mask")
-H4_MATCHED_KILLS: tuple[str, ...] = ("sparse_fails_2x_vs_dense_ufr_adam", "sparse_fails_to_beat_random_sparse_mask")
+# The registered P3-H4 row compares forgetting "at matched target CE drop". Each ratio divides the first run by the second
+# (edit, optimizer, architecture).
+_SPARSE_RUN = ("compatible", "adam", "sparse_dag_ufr")
+H4_MATCHED_PAIRS: dict[str, tuple[tuple[str, str, str], tuple[str, str, str]]] = {
+    "dense_ufr_x": (("compatible", "adam", "dense_ufr_x"), _SPARSE_RUN),
+    "dense_mlp_1216": (("compatible", "adam", "dense_mlp_1216"), _SPARSE_RUN),
+    "random_sparse_mask": (("compatible", "adam", "random_sparse_mask"), _SPARSE_RUN),
+    "adam_over_sgd": (("compatible", "adam", "dense_ufr_x"), ("compatible", "sgd", "dense_ufr_x")),
+    "incompat_over_compat": (("incompatible", "adam", "sparse_dag_ufr"), _SPARSE_RUN),
+}
+H4_MATCHED_KILLS: tuple[str, ...] = (
+    "sparse_fails_2x_vs_dense_ufr_adam", "sparse_fails_to_beat_random_sparse_mask", "adam_fails_1_5x_sgd_dense_ufr", "sparse_stays_low_on_incompat",
+)
+# Both runs of a ratio are read at this share of the smaller fitted CE drop, which must be at least this many times the
+# scatter of the logged drops about their fit. Chosen on toy curves with known ratios before any curve was logged.
+MATCHED_GAIN_SHARE = 0.75
+MATCHED_GAIN_MIN_SNR = 5.0
+MATCHED_GAIN_MIN_POINTS = 11  # a few noisy readings are often monotone by chance and then leave no scatter
 
 
-def h4_needs_curve(regime: str, optimizer: str) -> bool:
-    """Whether P3-H4 reads the per-step curves of this Suite B1 run (every architecture, compatible edit, Adam)."""
-    return regime == "compatible" and optimizer == "adam"
+# Per-step curves that a Suite B1 record keeps.
+B1_CURVE_KEYS: tuple[str, ...] = ("curve_steps", "forget_kl_curve", "ce_drop_curve", "untouched_lift_curve", "target_nll_per_prompt_curve")
+
+
+def per_prompt_nll(logits: torch.Tensor, target_ids: torch.Tensor, valid: torch.Tensor) -> list[float]:
+    """Mean NLL of the target tokens of every prompt; ``logits`` is ``(B, k, V)``, the other two are ``(B, k)``."""
+    lp = F.log_softmax(logits.detach().float(), dim=-1).gather(-1, target_ids.to(logits.device).long().unsqueeze(-1)).squeeze(-1)  # (B, k)
+    m = valid.to(logits.device).float()
+    return [float(v) for v in -(lp * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)]
+
+
+def h4_needs_curve(regime: str, optimizer: str, arch: str) -> bool:
+    """Whether a ratio of P3-H4 (``H4_MATCHED_PAIRS``) reads the per-step curves of this Suite B1 run."""
+    return any((regime, optimizer, arch) in pair for pair in H4_MATCHED_PAIRS.values())
 
 
 def refuse_to_replace(paths: Iterable[Path], overwrite: bool) -> None:
@@ -1103,17 +1135,21 @@ def h4_seed_inputs(cells: Mapping[str, Mapping[str, Any]], *, port_max_diff: flo
 
     Each record must carry ``untouched_forgetting_kl`` and ``probe_ce_drop`` (the drop on training prompts at the end,
     descriptive); the Adam and SGD ``dense_ufr_x`` records must carry ``step1_awakening`` with
-    ``row_j_off_awaken_frac``. The compatible Adam records need ``forget_kl_curve`` and ``ce_drop_curve`` for a verdict
-    (runs before protocol v2 have none).
+    ``row_j_off_awaken_frac``. The records of ``H4_MATCHED_PAIRS`` need ``forget_kl_curve`` and ``ce_drop_curve`` for a
+    verdict; runs before protocol v2 have none, and runs of v2 only those of the compatible Adam edits.
     """
-    out: dict[str, Any] = {"port_max_diff": float(port_max_diff), "fkl": {}, "ce_drop": {}, "curves": {}}
+    out: dict[str, Any] = {"port_max_diff": float(port_max_diff), "fkl": {}, "ce_drop": {}, "curves": {}, "t0_kl_to_base": {}}
     for k, rec in cells.items():
+        out["t0_kl_to_base"][k] = rec.get("untouched_t0_kl_to_base")  # absent before protocol v3
         out["fkl"][k] = float(rec["untouched_forgetting_kl"])
         out["ce_drop"][k] = float(rec.get("probe_ce_drop", rec.get("ce_drop", math.nan)))
         if rec.get("forget_kl_curve") is not None and rec.get("ce_drop_curve") is not None:
             out["curves"][k] = {
-                name: [math.nan if v is None else float(v) for v in rec[f"{name}_curve"]] for name in ("forget_kl", "ce_drop")
+                name: [math.nan if v is None else float(v) for v in rec[f"{name}_curve"]]
+                for name in ("forget_kl", "ce_drop", "untouched_lift") if rec.get(f"{name}_curve") is not None
             }
+            if rec.get("target_nll_per_prompt_curve") is not None:
+                out["curves"][k]["target_nll_per_prompt"] = [[float(v) for v in row] for row in rec["target_nll_per_prompt_curve"]]
     for opt in ("adam", "sgd"):
         aw = (cells.get(b1_cell_key("compatible", opt, "dense_ufr_x"), {}) or {}).get("step1_awakening", {}) or {}
         out[f"step1_row_j_awaken_{opt}"] = float(aw.get("row_j_off_awaken_frac", math.nan))
@@ -1136,36 +1172,92 @@ def _log_paired(num: Sequence[float], den: Sequence[float]) -> dict[str, Any]:
     return res
 
 
-def _ce_drop_points(seed_inputs: Mapping[str, Any], key: str) -> list[dict[str, float]]:
-    r"""Target CE drop and $\sqrt{\mathrm{KL}}$ of one run at its logged steps, the last of which is its end.
+def _isotonic(values: Sequence[float]) -> list[float]:
+    """Least-squares nondecreasing fit of a sequence (pool adjacent violators)."""
+    blocks: list[list[float]] = []  # [mean, length]
+    for v in values:
+        blocks.append([float(v), 1.0])
+        while len(blocks) > 1 and blocks[-2][0] > blocks[-1][0]:
+            m, n = blocks.pop()
+            blocks[-1] = [(blocks[-1][0] * blocks[-1][1] + m * n) / (blocks[-1][1] + n), blocks[-1][1] + n]
+    return [m for m, n in blocks for _ in range(int(n))]
 
-    Interpolation is linear in $\sqrt{\mathrm{KL}}$: for a small edit $\delta$ the KL grows like $\delta^2$ and the CE
-    drop like $\delta$, so a chord in the KL itself would overstate it.
+
+def _gain_curve(seed_inputs: Mapping[str, Any], key: str) -> dict[str, Any]:
+    r"""One run at its logged steps: target CE drop and its fit, $\sqrt{\mathrm{KL}}$ and lift on untouched skills.
+
+    The drop comes from 16 held-out prompts and fluctuates from step to step, whereas the KL is almost free of noise.
+    The drop is therefore replaced by its isotonic fit in the step.
     """
     cv = seed_inputs["curves"][key]
-    return [{"lift": c, "root_kl": math.sqrt(f)} for c, f in zip(cv["ce_drop"], cv["forget_kl"]) if math.isfinite(c) and f >= 0.0]
+    lifts = cv.get("untouched_lift") or [math.nan] * len(cv["ce_drop"])
+    pts = [(c, math.sqrt(f), u) for c, f, u in zip(cv["ce_drop"], cv["forget_kl"], lifts) if math.isfinite(c) and f >= 0.0]
+    return {"drop": [c for c, _, _ in pts], "gain": _isotonic([c for c, _, _ in pts]), "root_kl": [r for _, r, _ in pts], "lift": [u for _, _, u in pts]}
 
 
-def _matched_ce(per_seed: Sequence[Mapping[str, Any]], key_cmp: str, key_sp: str) -> dict[str, Any]:
-    """Comparator over Sparse-DAG forgetting KL per seed, both at the largest target CE drop that both runs reached.
+def _scatter(run: Mapping[str, Any], up_to: float) -> float:
+    """Root mean square of the logged drops about their fit, over the steps at which the fit is at most ``up_to``."""
+    left = [(c - g) ** 2 for c, g in zip(run["drop"], run["gain"]) if g <= up_to]
+    return math.sqrt(sum(left) / len(left)) if left else math.nan
 
-    Drop and KL come from the logged curves only, i.e. from one evaluation on held-out prompts. Both runs are read by
-    one rule, the lowest KL at which a run reaches the drop, so that two equal runs give one whichever of them sets the
-    drop. A seed on which either run ends without a positive drop has no matched ratio (``None``): an edit that did not
-    move its target forgets little by construction.
+
+def _final_drop_over_prompts(seed_inputs: Mapping[str, Any], key: str) -> list[float] | None:
+    """Mean and standard error over the held-out prompts of the CE drop at the last logged step; ``None`` if not logged."""
+    prompts = seed_inputs["curves"][key].get("target_nll_per_prompt")
+    if not prompts or len(prompts[0]) < 2:
+        return None
+    d = [a - b for a, b in zip(prompts[0], prompts[-1])]
+    mean = sum(d) / len(d)
+    return [mean, math.sqrt(sum((x - mean) ** 2 for x in d) / (len(d) - 1) / len(d))]
+
+
+def _read_at_gain(run: Mapping[str, Any], gain: float) -> tuple[float, float]:
+    r"""Forgetting KL, and share of the starting lift kept, where the fitted drop first reaches ``gain``.
+
+    Both are interpolated between the two logged steps around it, the KL linearly in its square root: for a small edit
+    $\delta$ the KL grows like $\delta^2$ and the CE drop like $\delta$, so a chord in the KL itself would overstate it.
     """
-    if any(key not in s.get("curves", {}) for s in per_seed for key in (key_cmp, key_sp)):
+    i = next(j for j, g in enumerate(run["gain"]) if g >= gain)
+    if i == 0:
+        return math.nan, math.nan
+    g0, g1 = run["gain"][i - 1], run["gain"][i]
+    w = (gain - g0) / (g1 - g0)
+    root = run["root_kl"][i - 1] + w * (run["root_kl"][i] - run["root_kl"][i - 1])
+    lift = run["lift"][i - 1] + w * (run["lift"][i] - run["lift"][i - 1])
+    return root**2, (lift / run["lift"][0] if run["lift"][0] > 0.0 else math.nan)
+
+
+def _matched_ce(per_seed: Sequence[Mapping[str, Any]], key_num: str, key_den: str) -> dict[str, Any]:
+    r"""Forgetting KL of one run over that of another per seed, both at one target CE drop.
+
+    With $\hat c_a, \hat c_b$ the fitted drops at the end of the two runs, both are read at
+    $d = \mathrm{MATCHED\_GAIN\_SHARE} \cdot \min(\hat c_a, \hat c_b)$. A seed has no ratio (``None``) unless both runs have
+    ``MATCHED_GAIN_MIN_POINTS`` logged points and $d$ is positive and at least ``MATCHED_GAIN_MIN_SNR`` times the larger
+    scatter of the two runs, taken where their fits are at most $2d$, since what a run does far above $d$ does not enter
+    its reading: an edit that did not measurably move its target forgets little by construction. Reading at the largest
+    single drop of the weaker run instead would take that run at its luckiest step and make the other forget more. The
+    scatter measures noise from step to step; a slow drift of the drop is taken for learning, so the standard error of
+    the final drop over the prompts is reported beside it.
+    """
+    if any(key not in s.get("curves", {}) for s in per_seed for key in (key_num, key_den)):
         return {"possible": False, "reason": "per-step forgetting-KL and CE-drop curves were not logged; CE drops are reported beside the ratios"}
-    ratios: list[float | None] = []
-    drops: list[float | None] = []
+    out: dict[str, list[Any]] = {k: [] for k in ("ratio_at_matched_ce_drop_per_seed", "matched_ce_drop_per_seed", "fitted_ce_drops_per_seed", "scatter_per_seed", "untouched_lift_kept_per_seed", "final_drop_and_se_over_prompts_per_seed")}
     for s in per_seed:
-        runs = [_ce_drop_points(s, key) for key in (key_cmp, key_sp)]
-        moved = all(s["curves"][key]["ce_drop"][-1] > 0.0 for key in (key_cmp, key_sp))
-        d = min(max(p["lift"] for p in run) for run in runs) if moved else math.nan
-        r = _ratio(*(interpolate_at_lift(run, d, metric="root_kl") ** 2 for run in runs)) if moved else math.nan
-        ratios.append(r if math.isfinite(r) else None)
-        drops.append(d if math.isfinite(r) else None)
-    return {"possible": True, "ratio_at_matched_ce_drop_per_seed": ratios, "matched_ce_drop_per_seed": drops}
+        runs = [_gain_curve(s, key) for key in (key_num, key_den)]
+        reach = [r["gain"][-1] if r["gain"] else math.nan for r in runs]
+        d = MATCHED_GAIN_SHARE * min(reach) if all(math.isfinite(v) for v in reach) else math.nan
+        scatter = max(_scatter(r, 2.0 * d) for r in runs) if d > 0.0 else math.nan
+        enough = all(len(r["gain"]) >= MATCHED_GAIN_MIN_POINTS for r in runs)
+        readable = enough and math.isfinite(scatter) and d >= MATCHED_GAIN_MIN_SNR * scatter
+        read = [_read_at_gain(r, d) for r in runs] if readable else [(math.nan, math.nan)] * 2
+        ratio = _ratio(read[0][0], read[1][0]) if all(math.isfinite(kl) for kl, _ in read) else None
+        out["ratio_at_matched_ce_drop_per_seed"].append(ratio)
+        out["matched_ce_drop_per_seed"].append(d if ratio is not None else None)
+        out["fitted_ce_drops_per_seed"].append([v if math.isfinite(v) else None for v in reach])
+        out["scatter_per_seed"].append(scatter if math.isfinite(scatter) else None)
+        out["final_drop_and_se_over_prompts_per_seed"].append([_final_drop_over_prompts(s, key) for key in (key_num, key_den)])
+        out["untouched_lift_kept_per_seed"].append([kept if math.isfinite(kept) else None for _, kept in read])
+    return {"possible": True, **out}
 
 
 def _meets_bar(passes: int, unmatched: int, need: int) -> bool | None:
@@ -1178,9 +1270,9 @@ def _meets_bar(passes: int, unmatched: int, need: int) -> bool | None:
 def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Registered P3-H4 checks and kill rules on one dormancy cell; no verdict string (see ``score_p3_h4``).
 
-    The comparisons of Sparse-DAG with ``H4_MATCHED_ARCHS`` use forgetting at a matched target CE drop
-    (``matched_counts``); such a check or kill is ``None`` when seeds without a matched ratio could decide it.
-    ``counts`` and the ratios under ``per_seed`` compare the ends of training and are descriptive for these arms.
+    Every ratio of ``H4_MATCHED_PAIRS`` uses forgetting at a matched target CE drop (``matched_counts``); a check or
+    kill is ``None`` when seeds without a matched ratio could decide it. ``counts``, ``kills_at_end_of_training`` and the
+    ratios under ``per_seed`` compare the ends of training, whatever was learned until then, and are descriptive.
     """
     n = len(per_seed)
     if n == 0:
@@ -1219,7 +1311,7 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "incompat_over_compat_ge_floor": cnt([r >= th["kill_incompat_floor"] for r in r_incompat]),
     }
 
-    matched = {a: _matched_ce(per_seed, k("compatible", "adam", a), sp) for a in H4_MATCHED_ARCHS}
+    matched = {name: _matched_ce(per_seed, k(*num), k(*den)) for name, (num, den) in H4_MATCHED_PAIRS.items()}
     m_ratio = {a: (m["ratio_at_matched_ce_drop_per_seed"] if m["possible"] else [None] * n) for a, m in matched.items()}
     unmatched = {a: cnt([r is None for r in rs_a]) for a, rs_a in m_ratio.items()}
 
@@ -1231,7 +1323,16 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "ratio_vs_dense_mlp_ge_5": m_cnt("dense_mlp_1216", lambda r: r >= th["go_ratio_vs_dense"]),
         "beats_random_sparse": m_cnt("random_sparse_mask", lambda r: r > 1.0),
         "ratio_vs_dense_ufr_ge_2": m_cnt("dense_ufr_x", lambda r: r >= th["kill_ratio_vs_dense_ufr"]),
+        "adam_over_sgd_ge_3": m_cnt("adam_over_sgd", lambda r: r >= th["go_adam_over_sgd"]),
+        "adam_over_sgd_ge_1_5": m_cnt("adam_over_sgd", lambda r: r >= th["kill_adam_over_sgd"]),
+        "incompat_over_compat_ge_3": m_cnt("incompat_over_compat", lambda r: r >= th["go_incompat_over_compat"]),
+        "incompat_over_compat_ge_floor": m_cnt("incompat_over_compat", lambda r: r >= th["kill_incompat_floor"]),
     }
+
+    def missed(count: str, pair: str) -> bool | None:
+        met = _meets_bar(matched_counts[count], unmatched[pair], need)
+        return None if met is None else not met
+
     beats_2x = _meets_bar(matched_counts["ratio_vs_dense_ufr_ge_2"], unmatched["dense_ufr_x"], need)
     beats_rs = _meets_bar(matched_counts["beats_random_sparse"], unmatched["random_sparse_mask"], need)
     checks: dict[str, bool | None] = {
@@ -1240,12 +1341,18 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "sparse_5x_below_dense_mlp_adam": _meets_bar(matched_counts["ratio_vs_dense_mlp_ge_5"], unmatched["dense_mlp_1216"], need),
         "sparse_beats_random_sparse_mask": beats_rs,
         "adam_step1_awakens_ge_90pct_dense_ufr": counts["step1_awaken_ge_90pct"] >= need,
-        "adam_forgets_3x_sgd_dense_ufr": counts["adam_over_sgd_ge_3"] >= need,
-        "incompat_raises_sparse_forgetting_3x": counts["incompat_over_compat_ge_3"] >= need,
+        "adam_forgets_3x_sgd_dense_ufr": _meets_bar(matched_counts["adam_over_sgd_ge_3"], unmatched["adam_over_sgd"], need),
+        "incompat_raises_sparse_forgetting_3x": _meets_bar(matched_counts["incompat_over_compat_ge_3"], unmatched["incompat_over_compat"], need),
     }
     kills: dict[str, bool | None] = {
         "sparse_fails_2x_vs_dense_ufr_adam": None if beats_2x is None else not beats_2x,
         "sparse_fails_to_beat_random_sparse_mask": None if beats_rs is None else not beats_rs,
+        "adam_fails_1_5x_sgd_dense_ufr": missed("adam_over_sgd_ge_1_5", "adam_over_sgd"),
+        "sparse_stays_low_on_incompat": missed("incompat_over_compat_ge_floor", "incompat_over_compat"),
+    }
+    kills_at_end = {
+        "sparse_fails_2x_vs_dense_ufr_adam": counts["ratio_vs_dense_ufr_ge_2"] < need,
+        "sparse_fails_to_beat_random_sparse_mask": counts["beats_random_sparse"] < need,
         "adam_fails_1_5x_sgd_dense_ufr": counts["adam_over_sgd_ge_1_5"] < need,
         "sparse_stays_low_on_incompat": counts["incompat_over_compat_ge_floor"] < need,
     }
@@ -1257,6 +1364,7 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "unmatched_seeds": unmatched,
         "checks": checks,
         "kills": kills,
+        "kills_at_end_of_training": kills_at_end,
         "all_go": all(v is True for v in checks.values()),
         "any_kill": any(v is True for v in kills.values()),
         "per_seed": {
@@ -1268,6 +1376,7 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "ratio_sparse_incompat_over_compat_adam": r_incompat,
             "step1_row_j_awaken_dense_ufr_adam": aw,
             "step1_all_rows_awaken_dense_ufr_adam": [float(s["step1_all_rows_awaken_adam"]) for s in per_seed],
+            "untouched_t0_kl_to_base": {key: [s.get("t0_kl_to_base", {}).get(key) for s in per_seed] for key in (sp, du, dm, rs)},
             "ce_drop": {key: [float(s["ce_drop"].get(key, math.nan)) for s in per_seed] for key in (sp, du, dm, rs, du_sgd, sp_inc)},
         },
         "paired_log_ratio_tests": {
@@ -1281,6 +1390,8 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "dense_ufr_over_sparse_adam": matched["dense_ufr_x"],
             "dense_mlp_1216_over_sparse_adam": matched["dense_mlp_1216"],
             "random_sparse_over_sparse_adam": matched["random_sparse_mask"],
+            "dense_ufr_adam_over_sgd": matched["adam_over_sgd"],
+            "sparse_incompat_over_compat_adam": matched["incompat_over_compat"],
         },
         "thresholds": dict(H4_THRESHOLDS),
     }
@@ -1298,7 +1409,7 @@ def score_p3_h4(per_seed_by_cell: Mapping[str, Sequence[Mapping[str, Any]]], *, 
 
     NO-GO when any registered kill rule fires; otherwise GO when every registered check holds; PARTIAL otherwise.
     With the headline ``"undecided"`` the function scores every cell's checks but refuses a verdict. While no kill rule
-    fires it also refuses when the comparisons at matched target CE drop are missing: no logged curves, or no positive
+    fires it also refuses when the comparisons at matched target CE drop are missing: no logged curves, or no measurable
     drop on seeds that could decide them. A NO-GO names the comparisons that stayed open in ``not_matched``.
     """
     head = resolve_headline_cell(headline_cell)
@@ -1326,7 +1437,7 @@ def score_p3_h4(per_seed_by_cell: Mapping[str, Sequence[Mapping[str, Any]]], *, 
             {
                 "verdict": VERDICT_NOT_MATCHED,
                 "verdict_refused": True,
-                "reason": missing or f"no positive target CE drop on seeds that could decide the bar (unmatched seeds {hc['unmatched_seeds']})",
+                "reason": missing or f"no measurable target CE drop on seeds that could decide the bar (unmatched seeds {hc['unmatched_seeds']})",
             }
         )
         return out
@@ -1764,7 +1875,8 @@ def protocol_record(
         "clip_schedule": "steps 0 and 1 unclipped only while awakening is measured",
         "nonfinite_step_rule": "skip and count on non-finite logits, softcap excess (softcapped models), non-finite loss or gradient norm",
         "ce_drop": f"fixed {CE_PROBE_SIZE}-prompt training-slice probe before and after training",
-        "matched_ce_drop": "held-out target prompts at every logged update, in the evaluation of the forgetting KL",
+        "matched_ce_drop": "held-out target prompts at every logged update, in the evaluation of the forgetting KL; isotonic fit in the "
+        f"step, read at {MATCHED_GAIN_SHARE} of the smaller final drop, which must be at least {MATCHED_GAIN_MIN_SNR} times the scatter about the fit",
         "guard": guard_policy(fp32_head),
         "b2_lr_grid": {"enabled": bool(lr_grid_enabled), "mults": [float(m) for m in lr_grid_mults], "arms": list(lr_grid_arms), "selection": "ValidationEarlyStopper on each task's val split"},
         "orth_leak_headline": "realized BF16 (h + dh) - h; FP32 design recomputation reported beside it",
@@ -1785,7 +1897,7 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
     if h4.get("verdict_refused") and h4.get("reason"):
         lines.append(f"- P3-H4 has no verdict: {h4['reason']}.")
     elif h4.get("not_matched"):
-        lines.append(f"- The verdict on P3-H4 rests on kill rules that need no matching; not matched and left open: {', '.join(h4['not_matched'])}.")
+        lines.append(f"- Comparisons of P3-H4 without a matched value on seeds that could decide them, left open by the verdict: {', '.join(h4['not_matched'])}.")
     rsc = [r for r in h4.get("random_sparse_control") or [] if "live_params" in r]
     if rsc:
         lines.append(
@@ -1795,6 +1907,7 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
                 for r in rsc
             )
             + f"; `match = {rsc[0].get('match')}`."
+            + (" R2 of its fit to the evolved graph at the start: " + ", ".join(f"`{r['distill_r2']:.2f}`" for r in rsc) + "." if all("distill_r2" in r for r in rsc) else "")
         )
     if h5.get("mean_gain_ratio"):
         lines.append(
@@ -1812,7 +1925,7 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
     if cells:
         lines += [
             "",
-            "| Dormancy cell | Port ok | >=5x vs Dense UFR+X (matched CE drop) | >=5x vs Dense MLP (matched) | beats Random Sparse (matched) | Step-1 awaken >=90% | Adam/SGD >=3x | Incompat >=3x | C1 violations (per seed) |",
+            "| Dormancy cell | Port ok | >=5x vs Dense UFR+X (matched CE drop) | >=5x vs Dense MLP (matched) | beats Random Sparse (matched) | Step-1 awaken >=90% | Adam/SGD >=3x (matched) | Incompat >=3x (matched) | C1 violations (per seed) |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
         c1 = h4.get("n_c1_violations_by_cell", {}) or {}
@@ -1820,22 +1933,51 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
             k = c["counts"]
             n = c["n_seeds"]
             mk, un = c["matched_counts"], c["unmatched_seeds"]
-            m_du, m_dm, m_rs = (
+            m_du, m_dm, m_rs, m_as, m_ic = (
                 f"{mk[key]}/{n}" + (f" ({un[arch]} unmatched)" if un[arch] else "")
                 for key, arch in (
                     ("ratio_vs_dense_ufr_ge_5", "dense_ufr_x"),
                     ("ratio_vs_dense_mlp_ge_5", "dense_mlp_1216"),
                     ("beats_random_sparse", "random_sparse_mask"),
+                    ("adam_over_sgd_ge_3", "adam_over_sgd"),
+                    ("incompat_over_compat_ge_3", "incompat_over_compat"),
                 )
             )
             lines.append(
                 f"| `{name}` | {k['port_ok']}/{n} | {m_du} | {m_dm} | "
-                f"{m_rs} | {k['step1_awaken_ge_90pct']}/{n} | {k['adam_over_sgd_ge_3']}/{n} | "
-                f"{k['incompat_over_compat_ge_3']}/{n} | {c1.get(name, 'n/a')} |"
+                f"{m_rs} | {k['step1_awaken_ge_90pct']}/{n} | {m_as} | "
+                f"{m_ic} | {c1.get(name, 'n/a')} |"
             )
         lines.append("")
         lines.append("Counts are seeds meeting each registered threshold; GO needs every column at the 4/5 bar (port 5/5). Only the headline cell carries the verdict.")
-        lines.append("Matched columns compare forgetting at the largest target CE drop that both runs reached, drop and forgetting measured in one evaluation on held-out prompts; a seed is unmatched when either run ends without a positive drop or no curves were logged.")
+        lines.append(
+            f"Matched columns compare forgetting at one target CE drop, {MATCHED_GAIN_SHARE:g} times the smaller of the two final drops after an isotonic fit; drop and forgetting come from "
+            f"one evaluation on held-out prompts. A seed is unmatched when that drop is not positive or lies below {MATCHED_GAIN_MIN_SNR:g} times the scatter of the logged drops, or when fewer than {MATCHED_GAIN_MIN_POINTS} points were logged."
+        )
+        head = cells.get(str(h4.get("headline_dormancy_cell")))
+        if head is not None:
+            fired = [name for name, v in head["kills_at_end_of_training"].items() if v]
+            lines.append("")
+            lines.append(f"At the end of training, whatever the edits had learned by then, these kill rules would fire: {', '.join(fired) if fired else 'none'} (descriptive).")
+            shown = {name: m for name, m in head["matched_ce_drop"].items() if m["possible"]}
+            if shown:
+                show = lambda v, f: "n/a" if v is None or not math.isfinite(v) else format(v, f)  # noqa: E731
+                lines += ["", "| Ratio (headline cell), per seed | Matched ratio | Matched CE drop | Final CE drops, fitted | Final CE drops, mean and standard error over prompts | Scatter | Untouched lift kept there |", "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"]
+                for name, m in shown.items():
+                    pairs = lambda key, f: ", ".join("/".join(show(v, f) for v in p) for p in m[key])  # noqa: E731, B023
+                    ones = lambda key, f: ", ".join(show(v, f) for v in m[key])  # noqa: E731, B023
+                    lines.append(
+                        f"| `{name}` | {ones('ratio_at_matched_ce_drop_per_seed', '.2f')} | {ones('matched_ce_drop_per_seed', '.4f')} | {pairs('fitted_ce_drops_per_seed', '+.4f')} | "
+                        f"{', '.join('/'.join('n/a' if v is None else f'{v[0]:+.4f}±{v[1]:.4f}' for v in p) for p in m['final_drop_and_se_over_prompts_per_seed'])} | "
+                        f"{ones('scatter_per_seed', '.4f')} | {pairs('untouched_lift_kept_per_seed', '.0%')} |"
+                    )
+            off = {key.split("__")[-1]: v for key, v in head["per_seed"]["untouched_t0_kl_to_base"].items() if None not in v}
+            if off:
+                lines.append("")
+                lines.append(
+                    "Forgetting KL that a graft would score by switching itself off (KL between the starting graft and the unedited model on the untouched prompts), per seed: "
+                    + "; ".join(f"`{a}` " + ", ".join(f"{x:.2e}" for x in v) for a, v in off.items()) + "."
+                )
     if guard_triggers:
         lines.append("")
         lines.append(
@@ -1853,7 +1995,7 @@ def add_protocol_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--b2-lr-grid", dest="b2_lr_grid", action="store_true", default=None, help="Baseline tuning: x1/3, x1, x3 lr grid on val for the Suite B2 trained baselines (default on)")
     parser.add_argument("--no-b2-lr-grid", dest="b2_lr_grid", action="store_false")
     parser.add_argument("--b1-eval-dtype", type=str, choices=sorted(B1_EVAL_DTYPES), default=None, help="Suite B1 evaluation model dtype (YAML suite_b1.eval_dtype, default float32; bfloat16 reproduces the registered BF16 evaluation)")
-    parser.add_argument("--b1-curve-every", type=int, default=None, help="Log forgetting KL and target CE drop (held-out prompts, evaluation model) every N updates of the compatible Adam B1 runs (YAML suite_b1.curve_every, default 1; 0 logs none, as registered, and leaves P3-H4 without a verdict)")
+    parser.add_argument("--b1-curve-every", type=int, default=None, help="Log forgetting KL and target CE drop (held-out prompts, evaluation model) every N updates of the B1 runs that P3-H4 compares (YAML suite_b1.curve_every, default 1; 0 logs none, as registered, and leaves P3-H4 without a verdict)")
     parser.add_argument("--random-sparse-match", type=str, choices=RANDOM_SPARSE_MATCHES, default=None, help="Random sparse control: 'trainable' (default) has the evolved graph's trainable and live parameters, 'edges' is the registered arm (YAML suite_b1.random_sparse_match)")
     parser.add_argument("--t0-lora-selection", type=str, choices=T0_LORA_SELECTIONS, default=None, help="LoRA/O-LoRA T0 warm start: step and learning rate selected on Suite A's val split (default) or the registered fixed budget (YAML suite_b2.t0_lora_selection)")
 
