@@ -2473,6 +2473,11 @@ def main() -> None:
                 flush=True,
             )
 
+    missing_arms = [a for a in ALL_ARMS if not all_runs[a]]
+    if missing_arms:
+        print(f"[Phase 6] Run files written; no summary, because it compares all arms and {missing_arms} were not run.", flush=True)
+        return
+
     # Cross-family held-out transfer audit (Pythia-160M + GPT-2)
     cf_path = out_dir / "cross_family_audit.json"
     cf_fp = hashlib.sha256(

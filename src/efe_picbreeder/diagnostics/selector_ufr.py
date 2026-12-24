@@ -108,6 +108,10 @@ EDIT_LEARNED_MAX_RATIO = 1.0
 # picture, reached at (0, 0, 1). Older audits hold the final error only; one above this value cannot have learned.
 WARM_SHIFT_MAX_INITIAL_MSE = (0.22**2 + 0.12**2 + 0.15**2) / 3.0
 
+# Shares of the initial in-mask error at which forgetting is read, so that networks which learned equally much are
+# compared: the primary reading, the secondary one, and a third for description.
+MATCHED_EDIT_SHARES: tuple[float, ...] = (0.75, 0.5, 0.25)
+
 # Metrics compared between the evolved genome and its twins.
 UFR_METRICS: tuple[str, ...] = (
     "num_novel_maps",
@@ -195,6 +199,27 @@ def edit_learned(metrics: Mapping[str, Any], family: str) -> bool | None:
         return float(ratio) < EDIT_LEARNED_MAX_RATIO  # a NaN did not learn
     final = metrics.get(f"{family}_forget_in_mask_mse_final")
     return None if final is None or float(final) <= WARM_SHIFT_MAX_INITIAL_MSE else False
+
+
+def held_out_mse_at_share(metrics: Mapping[str, Any], share: float) -> float:
+    r"""Held-out error of the dense fine-tuning where the in-mask error has fallen to ``share`` of its start.
+
+    With in-mask error $m_t$ and held-out error $h_t$ after $t$ steps, this is $h_{t^*}$ at
+    $t^* = \min\{t : m_t \le \mathrm{share} \cdot m_0\}$. NaN if the edit never gets that far, or if the record holds
+    no path (audits written before the paths were stored).
+    """
+    inside, outside = metrics.get("dense_forget_in_mask_mse_path"), metrics.get("dense_forget_held_out_mse_path")
+    if not inside or not outside:
+        return math.nan
+    level = float(share) * float(inside[0])
+    return next((float(h) for m, h in zip(inside, outside) if float(m) <= level), math.nan)
+
+
+def matched_forgetting_readings(metrics: Mapping[str, Any]) -> dict[str, float]:
+    """:func:`held_out_mse_at_share` at every :data:`MATCHED_EDIT_SHARES`; empty for a record without paths."""
+    if not metrics.get("dense_forget_in_mask_mse_path"):
+        return {}
+    return {f"dense_forget_held_out_mse_at_{s:g}": held_out_mse_at_share(metrics, s) for s in MATCHED_EDIT_SHARES}
 
 
 def parse_args_with_config(parser: argparse.ArgumentParser, argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -350,7 +375,7 @@ def _structural_metrics(
     forget_lr: float,
     mask_type: str,
     edit_type: str,
-) -> dict[str, float]:
+) -> dict[str, Any]:
     from efe_picbreeder.diagnostics.layerize import (
         extract_layer_maps_and_pca,
         run_layer_column_sweeps,
@@ -404,6 +429,10 @@ def _structural_metrics(
         "dense_forget_in_mask_mse_initial": float(fg.in_mask_mse_initial),
         "dense_forget_in_mask_mse_final": float(fg.in_mask_mse_final),
         "dense_forget_in_mask_adaptation_ratio": float(fg.in_mask_adaptation_ratio),
+        "dense_forget_held_out_dinov2_drift": float(fg.held_out_cosine_drift),
+        # Both errors before training and after every step, read by :func:`held_out_mse_at_share`.
+        "dense_forget_in_mask_mse_path": [float(v) for v in fg.in_mask_mse_path],
+        "dense_forget_held_out_mse_path": [float(v) for v in fg.held_out_mse_path],
     }
 
 

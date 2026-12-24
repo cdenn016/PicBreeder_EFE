@@ -69,7 +69,7 @@ from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
 torch.set_num_threads(2)
 PKG_ROOT = Path(__file__).resolve().parents[1]
-CORRECTED = ("_corrected", "_full_input", "_reserved_null")
+CORRECTED = ("_corrected", "_full_input", "_reserved_null", "native_archives", "random_full_budget")
 
 
 def _script(stem: str) -> ModuleType:
@@ -305,7 +305,7 @@ def test_configurations_name_the_corrected_settings() -> None:
         assert _source(stem).count('.get("register_burst_feedback", False)') == 1
     assert _source("run_phase5b_tier2_and_horizon").count('.get("retry_own_request", False)') == 2
     names = [p for phase in ("2", "3", "3b", "5b", "6") for p in (PKG_ROOT / "configs").glob(f"phase{phase}_*.yaml")]
-    assert sum(p.stem.endswith(CORRECTED) for p in names) == 5
+    assert sum(p.stem.endswith(CORRECTED) for p in names) == 7
     for path in names:
         cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
         new = path.stem.endswith(CORRECTED)
@@ -314,6 +314,23 @@ def test_configurations_name_the_corrected_settings() -> None:
         bursts = path.stem.startswith(("phase3b", "phase5b", "phase6"))
         assert all(e.get("register_burst_feedback") is (True if new and bursts else None) for e in evolutions), path.name
         assert cfg.get("mutator", {}).get("retry_own_request") is (True if new and "5b" in path.stem else None), path.name
+
+
+def _flat(node: Any, prefix: str = "") -> dict[str, Any]:
+    return {k2: v2 for k, v in node.items() for k2, v2 in _flat(v, f"{prefix}{k}.").items()} if isinstance(node, dict) else {prefix[:-1]: node}
+
+
+@pytest.mark.parametrize("name,parent,changed", [
+    ("phase3_sae_eot_ablation_native_archives", "phase3_sae_eot_ablation_corrected",
+     {"audit.common_archive": False, "regimes": ["full_curated_sae_eot", "no_eot_single_view"]}),
+    ("phase6_track2b_dsl_random_full_budget", "phase6_track2b_dsl_full_input", {"evolution.random_null_samples_per_seed": 2176}),
+])
+def test_the_supplementary_runs_differ_from_their_parent_only_as_stated(name: str, parent: str, changed: dict[str, Any]) -> None:
+    new, old = (_flat(yaml.safe_load((PKG_ROOT / "configs" / f"{n}.yaml").read_text(encoding="utf-8"))) for n in (name, parent))
+    folders = {"experiment.output_dir", "naive_zscore_corpus.moments_cache"}
+    differ = {k: new.get(k) for k in new.keys() | old.keys() if new.get(k) != old.get(k)}
+    assert {k: v for k, v in differ.items() if k not in folders} == changed and "experiment.output_dir" in differ
+    assert all(name.split("_ablation_")[-1].split("_dsl_")[-1] in str(new[k]) for k in folders & differ.keys())
 
 
 # ---------------------------------------------------------------------------

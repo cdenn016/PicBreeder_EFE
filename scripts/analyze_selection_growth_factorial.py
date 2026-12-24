@@ -25,6 +25,11 @@ every metric, as in the selector table.
 ``--replace-cells`` reads a second summary that holds only some of the cells, such as the drift cell
 with another crossover rule, and analyzes its cells in place of the same cells of ``--summary``. Both
 runs must have been audited with the same settings and by the same rule for live units.
+
+Runs that store the errors of the masked fine-tuning at every step (Amendment 4) are also compared in
+held-out error where the error inside the mask has fallen to 0.75, 0.5 and 0.25 of its start, because
+after a fixed number of steps the networks have learned different shares of the edit. Networks that
+never reach a share are counted per cell; ``matched_forgetting`` also ranks them last.
 """
 
 from __future__ import annotations
@@ -42,6 +47,7 @@ import numpy as np
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from efe_picbreeder.diagnostics.selector_ufr import MATCHED_EDIT_SHARES, matched_forgetting_readings  # noqa: E402
 from efe_picbreeder.stats import holm_adjust, paired_comparison, paired_t_interval  # noqa: E402
 
 PRIMARY_METRICS: tuple[str, ...] = ("novel_map_fraction_active", "pca_active_hidden_sym_energy")
@@ -52,6 +58,15 @@ SECONDARY_METRICS: tuple[str, ...] = (
     "raw_active_hidden_sym_energy",
     "col_sweep_sym_preservation",
     "dense_forget_held_out_mse",
+)
+# Secondary metrics that only runs with the errors of every fine-tuning step have (Amendment 4).
+MATCHED_METRICS: tuple[str, ...] = ("dense_forget_in_mask_adaptation_ratio", "dense_forget_held_out_dinov2_drift") + tuple(
+    f"dense_forget_held_out_mse_at_{s:g}" for s in MATCHED_EDIT_SHARES
+)
+# Settings that two runs must share before cells of one can stand in for cells of the other.
+SHARED_SETTINGS: tuple[str, ...] = (
+    "color_mode", "generations", "pop_size", "num_parents", "render_size", "genomes_per_cell", "n_hidden", "n_conns",
+    "num_sweeps", "forget_steps", "forget_lr",
 )
 GROWTH_CELLS: tuple[str, ...] = ("G-EFE", "G-FG", "G-DRIFT")
 # Registered superiority family: (name, a, b, hypothesis, size_matched). a is predicted lower.
@@ -128,6 +143,46 @@ def paired_arrays(table: Mapping[str, Mapping[str, float]], a: str, b: str) -> t
     return xa, xb, seeds
 
 
+def matched_forgetting(audits: Mapping[str, Mapping[str, Sequence[Mapping[str, Any]]]]) -> dict[str, Any]:
+    """Held-out error at equal learning: networks that reach each share, and contrasts that rank the others last.
+
+    The contrasts compare, per seed, the medians of two cells with a network that never reaches the share counted as
+    worse than every other. ``wins`` and ``losses`` are seeds on which the first cell is lower or higher; seeds with
+    equal medians, both cells out of reach included, are ties and leave the exact two-sided sign test.
+    """
+    out: dict[str, Any] = {}
+    for share in MATCHED_EDIT_SHARES:
+        m = f"dense_forget_held_out_mse_at_{share:g}"
+        reached: dict[str, dict[str, int]] = {}
+        medians: dict[str, dict[str, float]] = {}
+        for seed, row in audits.items():
+            for cell, al in row.items():
+                vals = [float(a["evolved"].get(m, math.nan)) for a in al if usable(a)]
+                n = reached.setdefault(cell, {"networks": 0, "reached": 0})
+                n["networks"] += len(vals)
+                n["reached"] += sum(math.isfinite(v) for v in vals)
+                if vals:
+                    medians.setdefault(cell, {})[seed] = float(np.median([v if math.isfinite(v) else math.inf for v in vals]))
+        contrasts = {}
+        for name, a, b, _hyp, size_matched in SUPERIORITY:
+            seeds = sorted(set(medians.get(a, {})) & set(medians.get(b, {})))
+            wins = sum(medians[a][s] < medians[b][s] for s in seeds)
+            losses = sum(medians[a][s] > medians[b][s] for s in seeds)
+            k, n = min(wins, losses), wins + losses
+            p = min(1.0, 2.0 * sum(math.comb(n, i) for i in range(k + 1)) / 2.0**n) if n else math.nan
+            contrasts[name] = {"wins": wins, "losses": losses, "ties": len(seeds) - n, "p_sign_two_sided": p, "size_matched": size_matched}
+        out[f"{share:g}"] = {"reached_per_cell": reached, "contrasts_missing_ranked_last": contrasts}
+    return out
+
+
+def refuse_other_settings(summary: Mapping[str, Any], replacement: Mapping[str, Any]) -> None:
+    """Stop when the two runs were made with different settings, apart from their cells and the drift crossover."""
+    a, b = summary.get("protocol") or {}, replacement.get("protocol") or {}
+    differ = {k: (a.get(k), b.get(k)) for k in SHARED_SETTINGS if k in a and k in b and a[k] != b[k]}
+    if differ:
+        raise ValueError(f"the cells of the two runs cannot be compared; settings that differ: {differ}")
+
+
 def equivalence(xa: Sequence[float], xb: Sequence[float], margin: float) -> dict[str, Any]:
     r"""Two one-sided tests as an interval: equivalent iff the 90% paired-t interval of $a-b$ lies in $(-m, m)$."""
     d = np.asarray(xa, dtype=float) - np.asarray(xb, dtype=float)
@@ -171,6 +226,8 @@ def size_regression(per_genome: Sequence[tuple[str, float, float]], cells: Seque
 
 def analyze(summary: Mapping[str, Any], replacement: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The registered analysis of ``summary``, with the cells that ``replacement`` holds taken from it."""
+    if replacement is not None:
+        refuse_other_settings(summary, replacement)
     audits = per_seed_audits(summary["records"])
     other = per_seed_audits(replacement["records"]) if replacement is not None else {}
     if replacement is not None and set(other) != set(audits):
@@ -182,7 +239,14 @@ def analyze(summary: Mapping[str, Any], replacement: Mapping[str, Any] | None = 
         {"seed": s, "cell": c, "genome_id": a.get("genome_id"), "layerize_fp32_sensitivity": a.get("layerize_fp32_sensitivity")}
         for s, row in audits.items() for c, al in row.items() for a in al if not usable(a)
     ]
-    metrics = PRIMARY_METRICS + SECONDARY_METRICS
+    readings = [(a, matched_forgetting_readings(a["evolved"])) for row in audits.values() for al in row.values() for a in al]
+    has_paths = bool(readings) and all(r for _, r in readings)
+    if any(r for _, r in readings) and not has_paths:
+        raise ValueError("only some audits hold the errors of every fine-tuning step, so forgetting cannot be matched across cells")
+    for a, r in readings:
+        a["evolved"].update(r)
+    secondary_metrics = SECONDARY_METRICS + (MATCHED_METRICS if has_paths else ())
+    metrics = PRIMARY_METRICS + secondary_metrics
     tables = {m: {s: {c: cell_seed_mean(al, m) for c, al in row.items()} for s, row in audits.items()} for m in metrics}
     hidden = {s: {c: float(np.mean([a["num_hidden_nodes"] for a in al if usable(a)] or [float("nan")])) for c, al in row.items()} for s, row in audits.items()}
 
@@ -245,7 +309,7 @@ def analyze(summary: Mapping[str, Any], replacement: Mapping[str, Any] | None = 
         regression[m] = size_regression(rows, reg_cells, baseline="R-CONSTRUCT")
 
     secondary: dict[str, Any] = {}
-    for m in SECONDARY_METRICS:
+    for m in secondary_metrics:
         secondary[m] = {}
         for name, a, b, _h, matched in SUPERIORITY:
             xa, xb, seeds = paired_arrays(tables[m], a, b)
@@ -264,6 +328,7 @@ def analyze(summary: Mapping[str, Any], replacement: Mapping[str, Any] | None = 
         "r_matched": matched_null,
         "size_regression": regression,
         "secondary": secondary,
+        **({"matched_forgetting": matched_forgetting(audits)} if has_paths else {}),
         "per_seed_cell_means": tables,
         "per_seed_hidden_nodes": hidden,
         **({"replaced_cells": sorted({c for row in other.values() for c in row})} if other else {}),
@@ -299,6 +364,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             e = v[m]
             print(f"[{m}] {k}: diff={e['mean_diff']:+.4f} ci90=[{e['ci90_low']:+.4f},{e['ci90_high']:+.4f}] margin={e['margin']:.4f} equiv={e['equivalent']}")
         print(f"verdict {k}: {v['equivalent_on_both_primary_metrics']}")
+    for share, block in result.get("matched_forgetting", {}).items():
+        counts = ", ".join(f"{c} {v['reached']}/{v['networks']}" for c, v in sorted(block["reached_per_cell"].items()))
+        print(f"networks whose in-mask error fell to {share} of its start: {counts}")
+        for name, r in block["contrasts_missing_ranked_last"].items():
+            pair = result["secondary"][f"dense_forget_held_out_mse_at_{share}"].get(name)
+            means = (f"diff={pair['mean_diff']:+.5f} lower={pair['a_wins']}/{pair['n']} p={pair['p_two_sided']:.4f}" if pair
+                     else "fewer than two seeds with networks of both cells there")
+            print(f"  held-out error there, {name}: {means}; missing ranked last: lower {r['wins']}, higher {r['losses']}, "
+                  f"equal {r['ties']}, sign-test p={r['p_sign_two_sided']:.4f}")
     for m, res in result["r_matched"].items():
         for k, v in res.items():
             print(f"[{m}] {k}: diff={v['mean_diff']:+.4f} lower={v['a_wins']}/{v['n']} p={v['p_two_sided']:.4f} holm={v['p_holm']:.4f}")

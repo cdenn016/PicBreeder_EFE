@@ -2376,6 +2376,8 @@ def run_suite_b1_for_seed(
         t0_cache[arch] = {
             "unt_logits": ev_unt0["logits"].detach().clone(),
             "unt_lift": float(ev_unt0["mean_logprob_lift"]),
+            # What a graft that switched itself off would score as forgetting.
+            "unt_kl_to_base": float(compute_kl_divergence(ev_unt0["logits"], untouched_pack["base_logits"], untouched_pack["pred_valid"])["mean_kl"]),
             "compat_lift": float(ev_c0["mean_logprob_lift"]),
             "incompat_lift": float(ev_i0["mean_logprob_lift"]),
             "wiki_kl": float(ev_w0["wikitext_kl"]),
@@ -2388,14 +2390,15 @@ def run_suite_b1_for_seed(
     coupled_mask = torch.tensor([s in (1, 2, 3) for s in unt_sk_ids], dtype=torch.bool)
     uncoupled_mask = torch.tensor([s in (4, 5, 6, 7) for s in unt_sk_ids], dtype=torch.bool)
 
-    def _curve_point(mod_now: nn.Module, arch_now: str, target_pack: dict[str, Any]) -> tuple[float, float]:
-        """Untouched-skill forgetting KL and held-out target NLL of a graft in training, evaluated as the reported values."""
+    def _curve_point(mod_now: nn.Module, arch_now: str, target_pack: dict[str, Any]) -> tuple[float, float, float, list[float]]:
+        """Untouched-skill forgetting KL, held-out target NLL, untouched-skill lift and NLL per target prompt of a graft in training, evaluated as the reported values."""
         ev = eval_pair_pack_guarded(
             ev_runner, untouched_pack, mod_now, guard, is_bounded_span=True, ref_prev_logits=t0_cache[arch_now]["unt_logits"],
             chunk_size=56, label=f"b1_curve_{arch_now}_unt",
         )
         target = eval_pair_pack_guarded(ev_runner, target_pack, mod_now, guard, is_bounded_span=True, label=f"b1_curve_{arch_now}_tgt")
-        return float(ev["forgetting_kl"]), float(target["graft_nll"])
+        prompts = P3B.per_prompt_nll(target["logits"], target_pack["target_ids"], target_pack["pred_valid"])
+        return float(ev["forgetting_kl"]), float(target["graft_nll"]), float(ev["mean_logprob_lift"]), prompts
 
     cell_out: dict[str, dict[str, Any]] = {}
     for cell_name in dormancy_cells:
@@ -2410,7 +2413,7 @@ def run_suite_b1_for_seed(
                 lr_use = float(lr_adam) if opt_k == "adam" else float(lr_sgd)
                 for arch in B1_ARCHITECTURES:
                     mod = _clone_graft_fresh(arch, w1, atom_bank, w_hook)
-                    log_curve = int(curve_every) > 0 and P3B.h4_needs_curve(reg, opt_k)
+                    log_curve = int(curve_every) > 0 and P3B.h4_needs_curve(reg, opt_k, arch)
                     tr_info = train_sae_span_task(
                         mod,
                         runner,
@@ -2475,6 +2478,10 @@ def run_suite_b1_for_seed(
                         "untouched_lift_drop": float(t0_cache[arch]["unt_lift"] - ev_unt["mean_logprob_lift"]),
                         "untouched_forgetting_kl": float(ev_unt["forgetting_kl"]),
                         "untouched_forgetting_kl_max": float(ev_unt["forgetting_kl_max"]),
+                        "untouched_t0_kl_to_base": float(t0_cache[arch]["unt_kl_to_base"]),
+                        "untouched_kl_vs_base": float(
+                            compute_kl_divergence(untouched_pack["base_logits"], ev_unt["logits"], untouched_pack["pred_valid"])["mean_kl"]
+                        ),
                         "untouched_s2_s4_forgetting_kl": kl_coupled,
                         "untouched_s5_s8_forgetting_kl": kl_uncoupled,
                         "wikitext_kl_t0": float(t0_cache[arch]["wiki_kl"]),
@@ -2496,7 +2503,7 @@ def run_suite_b1_for_seed(
                         "ste_channels": list(tr_info["ste_channels"]),
                         "probe_ce_drop": float(tr_info["probe_ce_drop"]),
                         "skipped_reasons": dict(tr_info["skipped_reasons"]),
-                        **{k: tr_info[k] for k in ("curve_steps", "forget_kl_curve", "ce_drop_curve") if k in tr_info},
+                        **{k: tr_info[k] for k in P3B.B1_CURVE_KEYS if k in tr_info},
                     }
                     results[reg][opt_k][arch] = rec
 

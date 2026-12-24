@@ -369,6 +369,38 @@ def test_run_layerized_masked_forgetting_both_model_types() -> None:
         assert 0.0 <= rep.dinov2_cosine_drift <= 2.0
         payload = json.dumps(rep.to_dict())
         assert "held_out_mse" in payload
+        # both errors are logged before training and after every step, and the ends are the reported values
+        assert len(rep.in_mask_mse_path) == len(rep.held_out_mse_path) == 51
+        assert rep.in_mask_mse_path[0] == pytest.approx(rep.in_mask_mse_initial, rel=1e-6) and rep.in_mask_mse_path[-1] == rep.in_mask_mse_final
+        assert rep.held_out_mse_path[0] == 0.0 and rep.held_out_mse_path[-1] == rep.held_out_mse
+        assert [rep.in_mask_mse_path[s] for s in range(0, 50, 3)] == rep.loss_history[:17]
+
+
+def test_the_held_out_drift_leaves_out_the_edit_itself() -> None:
+    """A network that changes only inside the mask forgets nothing, although the whole picture drifts."""
+    renderer, _ = _make_complex_neat_genome(color_mode="hsv", seed=55, node_mutations=4, conn_mutations=4)
+
+    class TwoHalves(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shift = torch.nn.Parameter(torch.zeros(2))
+
+        def forward(self, render_size: int) -> torch.Tensor:
+            half = torch.zeros(1, 3, render_size, render_size) + 0.4
+            left, right = half[..., : render_size // 2] + self.shift[0], half[..., render_size // 2 :] + self.shift[1]
+            return torch.cat([left, right], dim=-1)
+
+        def clone_model(self) -> "TwoHalves":
+            other = TwoHalves()
+            other.load_state_dict(self.state_dict())
+            return other
+
+        def num_parameters(self) -> int:
+            return 2
+
+    rep = run_layerized_masked_forgetting(TwoHalves(), renderer, PixelEncoder(target_size=8, device="cpu"), steps=20, lr=1e-2, render_size=16)
+    assert rep.in_mask_mse_final < rep.in_mask_mse_initial and rep.dinov2_cosine_drift > 1e-4
+    assert rep.held_out_mse == 0.0 and rep.held_out_cosine_drift == pytest.approx(0.0, abs=1e-6)
 
 
 def test_layerized_cppn_hero_checkpoints_exact_equivalence() -> None:

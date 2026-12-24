@@ -30,6 +30,8 @@ from efe_picbreeder.diagnostics.selector_ufr import (
     audit_edit_learned,
     audit_genome_against_twins,
     edit_learned,
+    held_out_mse_at_share,
+    matched_forgetting_readings,
     parse_args_with_config,
     twin_spread_summary,
 )
@@ -178,6 +180,18 @@ def test_older_records_are_flagged_only_where_the_final_error_decides() -> None:
     assert edit_learned({key: 0.07, "dense_forget_in_mask_adaptation_ratio": 0.9}, "dense") is True
     assert edit_learned({"dense_forget_in_mask_adaptation_ratio": math.nan}, "dense") is False
     assert audit_edit_learned({"evolved": {key: 0.07}, "twins": [{key: 0.01}]}) == {"dense": {"evolved": False, "twins": [None]}, "sparse": None}
+
+
+def test_forgetting_is_read_where_a_share_of_the_edit_is_learned() -> None:
+    run = {"dense_forget_in_mask_mse_path": [0.02, 0.018, 0.015, 0.011, 0.012], "dense_forget_held_out_mse_path": [0.0, 1e-4, 2e-4, 3e-4, 4e-4]}
+    assert held_out_mse_at_share(run, 0.75) == 2e-4 and held_out_mse_at_share(run, 0.55) == 3e-4
+    assert math.isnan(held_out_mse_at_share(run, 0.5)) and math.isnan(held_out_mse_at_share({}, 0.75))
+    assert matched_forgetting_readings({"dense_forget_held_out_mse": 0.1}) == {}
+    audit = _tiny_audit(GRAYSCALE, 1e-3)
+    paths = [audit["evolved"][f"dense_forget_{k}_mse_path"] for k in ("in_mask", "held_out")]
+    assert [len(p) for p in paths] == [26, 26] and paths[0][-1] == audit["evolved"]["dense_forget_in_mask_mse_final"]
+    assert set(matched_forgetting_readings(audit["evolved"])) == {f"dense_forget_held_out_mse_at_{s}" for s in ("0.75", "0.5", "0.25")}
+    json.dumps(audit)
 
 
 def _record(seed: int, evolved: float, final: float, twin_final: float) -> dict[str, Any]:

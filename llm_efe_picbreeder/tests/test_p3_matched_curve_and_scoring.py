@@ -273,7 +273,7 @@ def test_curve_points_pair_the_drop_and_the_forgetting_of_the_same_weights(name:
     monkeypatch.setattr(tiny.mod, fn, spy)
     cells = tiny.b1(monkeypatch, tmp_path, curve_every=1, steps=3)
     archs = ("sparse_dag_ufr", "random_sparse_mask", "dense_ufr_x", "dense_mlp_1216") if not tiny.g2 else tiny.mod.B1_ARCHITECTURES
-    assert len(seen) == 4 * (3 + 1) * 2 and all(on_eval for _, on_eval, _ in seen)  # one start and three updates per run
+    assert len(seen) == 6 * (3 + 1) * 2 and all(on_eval for _, on_eval, _ in seen)  # one start and three updates per run
 
     def measure(graft: Any) -> tuple[torch.Tensor, float]:
         """Untouched logits and target NLL of a graft, from a pass that does not use the scripts' evaluation functions."""
@@ -301,6 +301,9 @@ def test_curve_points_pair_the_drop_and_the_forgetting_of_the_same_weights(name:
             kl = float(BS.compute_kl_divergence(start_logits, logits, valid)["mean_kl"])
             assert rec["forget_kl_curve"][j] == pytest.approx(kl, abs=2e-7)
             assert rec["ce_drop_curve"][j] == pytest.approx(start_nll - nll, abs=2e-6)
+        # the prompts all have as many scored tokens, so their mean is the pooled value
+        for drop, prompts in zip(rec["ce_drop_curve"], rec["target_nll_per_prompt_curve"]):
+            assert start_nll - sum(prompts) / len(prompts) == pytest.approx(drop, abs=2e-6)
         moved += abs(rec["ce_drop_curve"][-1]) > 1e-5
         # the last point is the end of training, i.e. the reported edit
         assert rec["forget_kl_curve"][-1] == pytest.approx(rec["untouched_forgetting_kl"], abs=1e-9)
@@ -318,9 +321,9 @@ def test_logging_curves_changes_neither_training_nor_random_draws(name: str, mon
 
     (logged, rng_logged), (plain, rng_plain) = run(1), run(0)
     assert torch.equal(rng_logged, rng_plain) and logged.keys() == plain.keys()
-    curve_keys, times = {"curve_steps", "forget_kl_curve", "ce_drop_curve"}, {"wall_time_s"}
+    curve_keys, times = set(P.B1_CURVE_KEYS), {"wall_time_s"}
     for key, rec in plain.items():
-        assert not curve_keys & rec.keys() and (curve_keys <= logged[key].keys()) is key.startswith("compatible__adam")
+        assert not curve_keys & rec.keys() and (curve_keys <= logged[key].keys()) is P.h4_needs_curve(*key.split("__"))
         assert {k: v for k, v in logged[key].items() if k not in curve_keys | times} == {k: v for k, v in rec.items() if k not in times}
 
 
@@ -333,7 +336,7 @@ def _h4_seed(drops: dict[str, tuple[float, float]], kls: dict[str, float]) -> di
                 (probe, held), kl = drops.get(arch, (0.2, 0.2)), kls.get(arch, 0.02) * (5.0 if regime == "incompatible" else 1.0) / (4.0 if opt == "sgd" else 1.0)
                 cells[P.b1_cell_key(regime, opt, arch)] = {
                     "untouched_forgetting_kl": kl, "probe_ce_drop": probe, "step1_awakening": {"row_j_off_awaken_frac": 1.0},
-                    "ce_drop_curve": [0.0, held / 2, held], "forget_kl_curve": [0.0, kl / 4, kl],
+                    "ce_drop_curve": [held * i / 12 for i in range(13)], "forget_kl_curve": [kl * (i / 12) ** 2 for i in range(13)],
                 }
     return P.h4_seed_inputs(cells, port_max_diff=0.0)
 
@@ -345,10 +348,10 @@ def test_the_drop_on_training_prompts_does_not_enter_the_matched_comparison() ->
     ref = score(0.1, 0.1)
     for probe in (-0.3, 0.9):  # below zero, and further than any logged point
         out = score(probe, 0.1)
-        assert out["matched_ce_drop"] == ref["matched_ce_drop"] and out["unmatched_seeds"] == ref["unmatched_seeds"] == dict.fromkeys(P.H4_MATCHED_ARCHS, 0)
-    assert ref["matched_ce_drop"]["dense_ufr_over_sparse_adam"]["matched_ce_drop_per_seed"] == pytest.approx([0.1] * 5)
+        assert out["matched_ce_drop"] == ref["matched_ce_drop"] and out["unmatched_seeds"] == ref["unmatched_seeds"] == dict.fromkeys(P.H4_MATCHED_PAIRS, 0)
+    assert ref["matched_ce_drop"]["dense_ufr_over_sparse_adam"]["matched_ce_drop_per_seed"] == pytest.approx([0.075] * 5)
     # a graft that moved its training prompts only is unmatched
-    assert score(0.1, -0.001)["unmatched_seeds"] == dict.fromkeys(P.H4_MATCHED_ARCHS, 5)
+    assert score(0.1, -0.001)["unmatched_seeds"] == {**dict.fromkeys(P.H4_MATCHED_PAIRS, 5), "adam_over_sgd": 0}
 
 
 # ---------------------------------------------------------------------------

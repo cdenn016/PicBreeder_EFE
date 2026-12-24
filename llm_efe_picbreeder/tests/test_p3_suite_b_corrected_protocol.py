@@ -338,7 +338,7 @@ def test_gemma3_suite_b1_routes_reported_metrics_through_the_eval_model(separate
     safe_eval = g3.SafeTailEvaluator(eval_runner)
 
     def split(tag: str) -> dict[str, Any]:
-        return {"tag": tag, "u": torch.zeros(16, 4, 2), "pv": torch.ones(2, 2, dtype=torch.bool), "cache": SimpleNamespace(base_logits=torch.zeros(2, 2, VOCAB))}
+        return {"tag": tag, "u": torch.zeros(16, 4, 2), "pv": torch.ones(2, 2, dtype=torch.bool), "tgt": torch.zeros(2, 2, dtype=torch.long), "cache": SimpleNamespace(base_logits=torch.zeros(2, 2, VOCAB))}
 
     train_keys = ("t0_evo", "b1_compat_train", "b1_incompat_train", "off_dorm")
     splits = {k: split(f"train:{k}") for k in (*train_keys, *g3.B1_EVAL_SPLIT_KEYS)}
@@ -389,8 +389,11 @@ def test_gemma3_suite_b1_routes_reported_metrics_through_the_eval_model(separate
     assert len(trains) == 16 and all(c[1] is train_runner and c[2].count("train:") == 2 for c in trains)
     assert out["eval_dtype"] == ("float32" if separate_eval_model else "bfloat16")
     cells = out["dormancy_cells"][P.HEADLINE_DORMANCY_CELL_DEFAULT]["cells"]
-    assert sum(curves) == 4 and {k for k, r in cells.items() if "forget_kl_curve" in r} == {f"compatible__adam__{a}" for a in g3.B1_ARCHS}
-    assert P.h4_seed_inputs(cells, port_max_diff=0.0)["curves"].keys() == {f"compatible__adam__{a}" for a in g3.B1_ARCHS}
+    needed = {P.b1_cell_key(*run) for pair in P.H4_MATCHED_PAIRS.values() for run in pair}
+    assert len(needed) == sum(curves) == 6 and {k for k, r in cells.items() if "forget_kl_curve" in r} == needed
+    assert P.h4_seed_inputs(cells, port_max_diff=0.0)["curves"].keys() == needed
+    # every stand-in evaluation returns the same logits, so a graft that switched itself off would forget nothing
+    assert all(r["untouched_t0_kl_to_base"] == pytest.approx(0.0, abs=1e-9) for r in cells.values())
 
 
 def test_gemma2_suite_b1_passes_a_curve_function_only_to_the_matched_runs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -413,7 +416,7 @@ def test_gemma2_suite_b1_passes_a_curve_function_only_to_the_matched_runs(monkey
     monkeypatch.setattr(g2, "eval_off_wikitext_guarded", lambda *a, **k: {"wikitext_kl": 0.0, "wikitext_ppl_ratio": 1.0, "wikitext_exact_zero_frac": 0.0})
     monkeypatch.setattr(g2, "train_sae_span_task", train)
     monkeypatch.setattr(g2, "_clone_graft_fresh", lambda *a, **k: _Graft())
-    pack = {"skill_indices": [1, 2, 4, 5], "base_logits": torch.zeros(4, 2, VOCAB), "pred_valid": torch.ones(4, 2, dtype=torch.bool)}
+    pack = {"skill_indices": [1, 2, 4, 5], "base_logits": torch.zeros(4, 2, VOCAB), "pred_valid": torch.ones(4, 2, dtype=torch.bool), "target_ids": torch.zeros(4, 2, dtype=torch.long)}
     packs = {k: pack for k in ("b1_compat_train", "b1_incompat_train", "off_dorm", *g2.B1_EVAL_PACK_KEYS)}
 
     def run(every: int) -> dict[str, Any]:
@@ -425,8 +428,9 @@ def test_gemma2_suite_b1_passes_a_curve_function_only_to_the_matched_runs(monkey
         return out["dormancy_cells"][P.HEADLINE_DORMANCY_CELL_DEFAULT]["cells"]
 
     cells = run(1)
-    assert {k for k, r in cells.items() if r.get("forget_kl_curve") == [0.0, 0.25]} == {f"compatible__adam__{a}" for a in g2.B1_ARCHITECTURES}
-    assert len(seen) == 16 and sum(c for _, c in seen) == 4
+    needed = {P.b1_cell_key(*run) for pair in P.H4_MATCHED_PAIRS.values() for run in pair}
+    assert {k for k, r in cells.items() if r.get("forget_kl_curve") == [0.0, 0.25]} == needed
+    assert len(seen) == 16 and sum(c for _, c in seen) == len(needed) == 6
     assert not any("forget_kl_curve" in r for r in run(0).values())  # registered: no curves
 
 

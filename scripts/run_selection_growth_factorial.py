@@ -298,6 +298,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
                 a["render_std"] = render_std
                 a["render_non_constant"] = render_std > CONSTANT_RENDER_STD
+                a["genome"] = g.to_dict()  # so that a probe can be repeated without evolving again
                 audits.append(a)
             entry["audit_wall_s"] = float(time.perf_counter() - t1)
             entry["audits"] = audits
