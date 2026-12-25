@@ -156,9 +156,11 @@ The fine-tuning protocol, the depth-blocked graph model and the dense twin are i
 ```
 python scripts/analyze_cyclic_forgetting.py --register
 python scripts/run_cyclic_forgetting.py --stage sweeps --num-threads 8
-python scripts/run_cyclic_forgetting.py --stage forget --workers 8
+python scripts/run_cyclic_forgetting.py --stage forget --workers 8 --allow-zero-weight-tasks
 python scripts/analyze_cyclic_forgetting.py
 ```
+
+The option `--allow-zero-weight-tasks` was added after the run and gives its rule for the tasks. Without it the script takes no link of weight zero as a task and asks for another folder. One of the tasks above moves such a link, that of the rewiring `butterfly_r001`, which its graph cannot learn, because fine-tuning keeps zero weights frozen. `configs/reruns/cyclic_forgetting_live_tasks.yaml` repeats this rewiring alone with another task, and `python scripts/analyze_cyclic_forgetting.py --replace-units outputs/paper1/cyclic_forgetting_live_tasks` then gives all tables with the two new units in place of the stored ones and writes them to that folder.
 
 The sweep stage took 23.5 minutes on 8 threads and the fine-tuning stage 4.3 hours on eight single-thread workers of a CPU that was shared with another job throughout.
 

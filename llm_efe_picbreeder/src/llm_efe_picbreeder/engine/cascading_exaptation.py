@@ -19,8 +19,9 @@ on any specific genome substrate:
    - Runs exact full-depth Tail-Continuation NLL strictly on the Top-``K_cand``
      pre-selection candidates (plus any archive-eligible candidates) BEFORE
      Boltzmann/Woodbury parent selection AND BEFORE archive admission, actively
-     blocking high-PPL gibberish and low-PPL repetition loops without paying
-     full-population tail-layer cost.
+     blocking high-PPL gibberish and low-PPL repetition loops. Where nearly every
+     candidate could enter the archive, as with the template grammar, nearly the
+     whole population passes the tail layers.
 4. **Clean Outer-Only Cross-Concept Cascade Accounting:**
    - Strictly separates:
      * ``outer_cross_concept_cascades`` (``not is_burst_refined`` outer descendants
@@ -40,7 +41,7 @@ from __future__ import annotations
 import inspect
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Callable, Literal, Sequence
 
 import torch
@@ -141,9 +142,12 @@ class Track2CascadingConfig:
     # True repeats the runs stored before 2026-12-23: the novelty pool was rescored in every generation from the mean
     # vectors of its entries, without the noise from the spread over the wrappers, so that older entries outranked new ones.
     rescore_frontier_from_mean: bool = False
-    # False repeats the runs stored before 2026-12-23: the lineage tracker did not know the genomes that a burst adds to the
-    # next generation. Where the hooks copy them under new ids, the copies and their descendants carried no burst tag, except
-    # for the copy of the elite. The setting changes the counts of cascades and of retained bursts, not the search.
+    # False leaves out the registration of the genomes that a burst adds to the next generation, as in the runs stored
+    # before 2026-12-23. Where the hooks copy them under new ids, the copies and their descendants then carry no burst tag,
+    # except for the copy of the elite. The setting changes the counts of cascades and of retained bursts, not the search.
+    # It does not repeat the counts of those runs exactly: two later changes have no setting, namely that an unmutated copy
+    # of a burst elite now counts as burst-refined, and that the hooks for programs no longer make the elite a parent of
+    # every hybrid.
     register_burst_feedback: bool = True
 
     # Symmetric archive hyperparameters (Proposition 5)
@@ -236,6 +240,10 @@ class Track2SubstrateHooks:
 
     Enables zero hard import dependency on ``track2_concept_dag/`` while plugging
     directly into ``ConceptDAG`` + ``DeterministicRealizer`` + ``MacroLibrary``.
+
+    Inside a burst the elites come as ``injected_genomes`` and ``elitism`` is their number. A ``reproduce_burst`` that
+    keeps the injected genomes must therefore not add elites of its own; ``reproduce``, which is used if there is none,
+    does so and puts every elite into the next burst generation twice.
     """
 
     init_population: Callable[[int, random.Random], list[Any]]
@@ -271,8 +279,32 @@ class Track2BatchEval:
     naturalness_config: NaturalnessConfig = field(default_factory=NaturalnessConfig)
 
 
+def _expand_rows(batch: Track2BatchEval, rows: Sequence[int]) -> Track2BatchEval:
+    """The evaluation of a population from that of its distinct texts; individual ``i`` has row ``rows[i]`` of ``batch``."""
+    index = torch.tensor(list(rows), dtype=torch.long)
+    tensors = {f.name: getattr(batch, f.name) for f in fields(batch) if isinstance(getattr(batch, f.name), torch.Tensor)}
+    distinct_nll = batch.tail_nll_fn
+    assert distinct_nll is not None
+
+    def tail_nll(indices: Sequence[int]) -> torch.Tensor:
+        wanted = [rows[int(i)] for i in indices]
+        position = {row: j for j, row in enumerate(dict.fromkeys(wanted))}
+        return distinct_nll(list(position))[torch.tensor([position[row] for row in wanted], dtype=torch.long)]
+
+    return replace(
+        batch,
+        texts=[batch.texts[row] for row in rows],
+        tail_nll_fn=tail_nll,
+        **{name: t.index_select(0, index.to(t.device)) for name, t in tensors.items()},
+    )
+
+
 class FrozenTeacherEoTAdapter:
-    """Zero-boilerplate adapter plugging ``MultiWrapperDiscreteEoT`` + ``CuratedConceptBank`` into the engine."""
+    """Zero-boilerplate adapter plugging ``MultiWrapperDiscreteEoT`` + ``CuratedConceptBank`` into the engine.
+
+    With ``encode_distinct_texts`` a text that occurs more than once in a population passes the model once. The rows keep
+    their padded length, but the model sees fewer of them, so the setting is off by default and in the stored runs.
+    """
 
     def __init__(
         self,
@@ -287,6 +319,7 @@ class FrozenTeacherEoTAdapter:
         max_length: int = 128,
         naturalness_config: NaturalnessConfig | None = None,
         return_dark_matter: bool = False,
+        encode_distinct_texts: bool = False,
     ) -> None:
         if not whitening.is_frozen:
             raise RuntimeError("FrozenWhiteningProjection must be frozen.")
@@ -298,6 +331,7 @@ class FrozenTeacherEoTAdapter:
         self.max_length = int(max_length)
         self.naturalness_config = naturalness_config or eot.naturalness_config
         self.return_dark_matter = bool(return_dark_matter)
+        self.encode_distinct_texts = bool(encode_distinct_texts)
 
         m_total = concept_bank.total_pos_concepts
         if concept_labels is not None:
@@ -333,6 +367,11 @@ class FrozenTeacherEoTAdapter:
             raise ValueError(
                 f"Requested eot_views={eot_views}, but MultiWrapperDiscreteEoT has {self.eot.num_views} views."
             )
+        if self.encode_distinct_texts:
+            row_of = {t: i for i, t in enumerate(dict.fromkeys(str(t) for t in texts))}
+            if len(row_of) < len(texts):
+                distinct = self(list(row_of), eot_views=eot_views, target_concept_idx=target_concept_idx)
+                return _expand_rows(distinct, [row_of[str(t)] for t in texts])
         eot_batch = self.eot.encode_views(
             texts,
             concept_idx=self.concept_bank.all_sae_indices,
@@ -674,11 +713,20 @@ class Track2CascadeLineageTracker:
         archive: SymmetricConceptArchive,
         burst_records: Sequence["Track2BurstRecord"],
     ) -> dict[str, Any]:
-        """Compute clean separated final-archive cascade & retention telemetry."""
+        """Compute clean separated final-archive cascade & retention telemetry.
+
+        The best text of a niche that descends from a burst on another concept is filed under one of three labels. It is
+        an outer cascade if it is not itself the result of a burst. If a burst on the niche refined it, the text from
+        which that burst started decides: a cascade refined in place if this was an outer descendant, and an in-burst
+        shift if it was itself the result of a burst on another concept. A text that a burst on another concept brought
+        into the niche is an in-burst shift, too. ``num_final_top1_niches`` counts the first label only, and
+        ``num_final_top1_niches_refined_in_place`` gives the second beside it.
+        """
         burst_concepts = [r.target_concept for r in burst_records]
         final_top1_outer_cascades: dict[str, dict[str, Any]] = {}
         final_any_outer_cascades: dict[str, dict[str, Any]] = {}
         final_top1_in_burst_shifts: dict[str, dict[str, Any]] = {}
+        final_top1_refined_in_place: dict[str, dict[str, Any]] = {}
 
         for concept in archive.occupied_niches():
             bucket = archive.niches[concept]
@@ -687,24 +735,24 @@ class Track2CascadeLineageTracker:
             top = bucket[0]
             top_rec = self.records.get(top.genome_id)
             top_tags = sorted(top_rec.ancestry_burst_tags) if top_rec is not None else []
-            top_is_burst = bool(top_rec.is_burst_refined) if top_rec is not None else False
             top_cross = [t for t in top_tags if t != concept]
 
-            if top_cross:
-                if top_is_burst:
-                    final_top1_in_burst_shifts[concept] = {
-                        "sources": top_cross,
-                        "genome_id": int(top.genome_id),
-                        "generation": int(top.generation),
-                        "u_detail_eot": float(top.u_detail_eot),
-                    }
+            if top_rec is not None and top_cross:
+                origin = top_rec  # the text before the burst on this niche; the tag of the other burst came from it
+                while origin.is_burst_refined and origin.cascade_source_concept == concept:
+                    origin = self.records[origin.parent_ids[0]]
+                if origin.is_burst_refined:
+                    label = final_top1_in_burst_shifts
+                elif top_rec.is_burst_refined:
+                    label = final_top1_refined_in_place
                 else:
-                    final_top1_outer_cascades[concept] = {
-                        "sources": top_cross,
-                        "genome_id": int(top.genome_id),
-                        "generation": int(top.generation),
-                        "u_detail_eot": float(top.u_detail_eot),
-                    }
+                    label = final_top1_outer_cascades
+                label[concept] = {
+                    "sources": top_cross,
+                    "genome_id": int(top.genome_id),
+                    "generation": int(top.generation),
+                    "u_detail_eot": float(top.u_detail_eot),
+                }
 
             outer_sources_any: set[str] = set()
             for entry in bucket:
@@ -723,11 +771,13 @@ class Track2CascadeLineageTracker:
         return {
             "outer_cross_concept_cascades": {
                 "num_final_top1_niches": len(final_top1_outer_cascades),
+                "num_final_top1_niches_refined_in_place": len(final_top1_refined_in_place),
                 "num_final_any_niches": len(final_any_outer_cascades),
                 "num_all_time_niches": len(all_time_outer_targets),
                 "num_directed_edges": len(self.outer_cross_edges),
                 "total_events": sum(e.outer_cascade_count for e in self.outer_cross_edges.values()),
                 "final_top1_niches": final_top1_outer_cascades,
+                "final_top1_niches_refined_in_place": final_top1_refined_in_place,
                 "final_any_niches": final_any_outer_cascades,
                 "all_time_niches": all_time_outer_targets,
                 "edges": [

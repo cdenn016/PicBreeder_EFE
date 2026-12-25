@@ -289,9 +289,11 @@ def _fake_track3_run(seed: int, rng: np.random.Generator, *, lora_ok: bool) -> d
     return {
         "seed": seed,
         "ports_and_parity": {
-            "sgd_twin_parity": {"mean_concept_r2": 0.995, "psnr": 40.0},
-            "lora_twin_parity": {"mean_concept_r2": 0.995 if lora_ok else 0.96, "psnr": 40.0},
+            "sgd_twin_parity": {"mean_concept_r2": 0.995, "per_concept_r2": [0.995] * 8, "psnr": 40.0},
+            # The twin that misses parity does so on channel 7 alone, which the router has not learned.
+            "lora_twin_parity": {"mean_concept_r2": 0.995 if lora_ok else 0.96, "per_concept_r2": [0.995] * 7 + [0.995 if lora_ok else 0.715], "psnr": 40.0},
         },
+        "evolution": {"efe_modular_router": {"train_r2_per_concept": [0.5] * 7 + [0.0]}},
         "modularity_and_maps": {
             a: {k: float(rng.uniform(0, 1)) for k in ("novel_map_fraction", "q_reach", "q_func", "specialized_1_2_frac", "func_concept_specificity")}
             for a in arms4
@@ -321,6 +323,11 @@ def test_phase7_stage2_block_and_legacy_checkpoint() -> None:
     runs = [_fake_track3_run(s, rng, lora_ok=(s != 3)) for s in (1, 2, 3, 4, 5)]
     out = mod.build_stage2_track3(runs, {"matched_adaptation": {"levels": [0.4]}})
     assert out["port_parity_summary"]["num_ports_excluded"] == 1
+    # Over the learned channels every twin passes; this second reading does not change which seeds enter.
+    assert [p["port_ok"] for p in out["port_parity"]] == [True, True, False, True, True]
+    assert all(p["learned_channels"]["port_ok"] for p in out["port_parity"])
+    second = out["efe_vs_controls_parity_over_learned_channels"]["metrics"]
+    assert second["compat_single_adam_other_channels_forgetting_mse"]["vs"]["direct_multitask_neat"]["n"] == 5 and "q_reach" not in second
     fg = out["efe_vs_controls"]["metrics"]["compat_single_adam_other_channels_forgetting_mse"]
     assert set(fg["vs"]) == set(mod.TRACK3_CONTROLS)
     assert fg["vs"]["direct_multitask_neat"]["seeds_dropped"] == [3] and fg["vs"]["direct_multitask_neat"]["n"] == 4

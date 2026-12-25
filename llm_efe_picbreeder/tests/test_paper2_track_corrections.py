@@ -260,7 +260,7 @@ def test_phase7_report_reads_files_without_the_new_fields(
 def test_only_the_corrected_configuration_sets_the_key() -> None:
     for path in sorted((PKG_ROOT / "configs").glob("phase7*.yaml")):
         audit = yaml.safe_load(path.read_text(encoding="utf-8"))["audit"]
-        expected = False if path.stem.endswith("_learned_edits") else None
+        expected = False if path.stem.endswith(("_learned_edits", "_equal_learning")) else None
         assert audit.get("count_output_nodes_as_hidden") is expected, path.name
     for name in ("tier1_gemma3_1b_track1", "tier1_gemma3_1b_track1_10seed", "track1_random_graphs"):
         audit = yaml.safe_load((PKG_ROOT / "configs" / f"{name}.yaml").read_text(encoding="utf-8"))["audit"]
@@ -344,7 +344,8 @@ def test_symmetry_energy_of_raw_units_and_output_ignores_a_constant() -> None:
     old = analyze_hidden_maps_and_pca(lay, x, symmetry_flip_axes=(0,), center_even_part=False)
     assert old.raw_active_sym_energy > 1.0 and old.output_sym_energy > 1.0
     a, b = old.to_dict(), new.to_dict()
-    assert {k for k in a if a[k] != b[k]} == {"raw_active_sym_energy", "output_sym_energy"}
+    # repr, because the concept purity is undefined without concept fields and NaN does not equal itself
+    assert {k for k in a if repr(a[k]) != repr(b[k])} == {"raw_active_sym_energy", "output_sym_energy"}
     assert new.pca_active_sym_energy == pytest.approx(0.0, abs=1e-6)
 
 

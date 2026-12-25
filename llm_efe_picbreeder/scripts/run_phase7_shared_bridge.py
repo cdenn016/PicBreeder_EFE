@@ -66,8 +66,9 @@ import torch
 import torch.nn.functional as F
 import yaml
 
+from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.provenance import build_provenance
-from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
+from llm_efe_picbreeder.diagnostics.h4_gates import null_pass_rate, required_wins
 from llm_efe_picbreeder.diagnostics.layerize_dag import LayerizedDAG
 from llm_efe_picbreeder.diagnostics.stage2_controls import (
     PARITY_PSNR_MIN_DB,
@@ -92,6 +93,7 @@ from llm_efe_picbreeder.substrates.track3_shared_bridge import (
     build_seed_bridge_dataset,
     compute_per_concept_r2,
     extract_or_load_track3_corpus_cache,
+    outputs_without_input_path,
     run_shared_bridge_adaptation_sweep,
     run_shared_bridge_forgetting_suite,
     run_shared_router_evolution,
@@ -108,7 +110,10 @@ DEFAULT_CONFIG_PATH = PKG_ROOT / "configs" / "phase7_shared_bridge.yaml"
 
 
 def to_repo_rel_posix(path: Path) -> str:
-    return path.resolve().relative_to(REPO_ROOT.resolve()).as_posix()
+    """Path relative to this checkout; for a folder outside it, the last three parts only."""
+    full = path.resolve()
+    root = REPO_ROOT.resolve()
+    return full.relative_to(root).as_posix() if full.is_relative_to(root) else "/".join(full.parts[-3:])
 
 
 def _json_sanitize(obj: Any) -> Any:
@@ -187,8 +192,13 @@ def run_single_seed(
     cfg: dict[str, Any],
     *,
     phase3b_runs_dir: Path,
+    stored_run: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute complete Phase 7 Track-3 shared-weight bridge audit for one seed."""
+    """Execute complete Phase 7 Track-3 shared-weight bridge audit for one seed.
+
+    With ``stored_run``, the record of an earlier run of this seed, both evolved routers are taken from it and
+    only what follows the evolution is done again.
+    """
     t0 = time.perf_counter()
     t_cfg = cfg["teacher"]
     e_cfg = cfg["evolution"]
@@ -232,41 +242,51 @@ def run_single_seed(
         rff_dim=int(e_cfg.get("rff_dim", 256)),
         sigma0_sq=float(e_cfg.get("sigma0_sq", 0.05)),
         alpha_jit=float(e_cfg.get("alpha_jit", 1.5)),
+        outputs_reach_inputs=bool(e_cfg.get("outputs_reach_inputs", False)),
         device="cpu",
     )
 
-    print(
-        f"[seed={seed}] Evolving Arm 1 (efe_modular_router) & Arm 2 (direct_multitask_neat) "
-        f"({evo_cfg.pop_size}x{evo_cfg.num_generations}={evo_cfg.pop_size * evo_cfg.num_generations} evals/arm)...",
-        flush=True,
-    )
-    res_efe = run_shared_router_evolution(ds, arm="efe_modular_router", cfg=evo_cfg, seed=seed)
-    res_dir = run_shared_router_evolution(ds, arm="direct_multitask_neat", cfg=evo_cfg, seed=seed)
-    print(
-        f"  [seed={seed}] EFE: tr_R2={res_efe.train_r2_mean:.3f} val_R2={res_efe.val_r2_mean:.3f} "
-        f"nodes={res_efe.best_genome.num_nodes} conns={res_efe.best_genome.num_enabled_conns} ({res_efe.wall_time_s:.1f}s) | "
-        f"Direct: tr_R2={res_dir.train_r2_mean:.3f} val_R2={res_dir.val_r2_mean:.3f} "
-        f"nodes={res_dir.best_genome.num_nodes} conns={res_dir.best_genome.num_enabled_conns} ({res_dir.wall_time_s:.1f}s)",
-        flush=True,
-    )
+    if stored_run is None:
+        print(
+            f"[seed={seed}] Evolving Arm 1 (efe_modular_router) & Arm 2 (direct_multitask_neat) "
+            f"({evo_cfg.pop_size}x{evo_cfg.num_generations}={evo_cfg.pop_size * evo_cfg.num_generations} evals/arm)...",
+            flush=True,
+        )
+        res_efe = run_shared_router_evolution(ds, arm="efe_modular_router", cfg=evo_cfg, seed=seed)
+        res_dir = run_shared_router_evolution(ds, arm="direct_multitask_neat", cfg=evo_cfg, seed=seed)
+        efe_genome, dir_genome = res_efe.best_genome, res_dir.best_genome
+        evolution = {"efe_modular_router": res_efe.to_summary_dict(), "direct_multitask_neat": res_dir.to_summary_dict()}
+        print(
+            f"  [seed={seed}] EFE: tr_R2={res_efe.train_r2_mean:.3f} val_R2={res_efe.val_r2_mean:.3f} "
+            f"nodes={efe_genome.num_nodes} conns={efe_genome.num_enabled_conns} ({res_efe.wall_time_s:.1f}s) | "
+            f"Direct: tr_R2={res_dir.train_r2_mean:.3f} val_R2={res_dir.val_r2_mean:.3f} "
+            f"nodes={dir_genome.num_nodes} conns={dir_genome.num_enabled_conns} ({res_dir.wall_time_s:.1f}s)",
+            flush=True,
+        )
+    else:
+        if int(stored_run["seed"]) != int(seed):
+            raise ValueError(f"stored run of seed {stored_run['seed']} given for seed {seed}")
+        efe_genome, dir_genome = (Genome.from_dict(stored_run["genomes"][a]) for a in ("efe_modular_router", "direct_multitask_neat"))
+        evolution = stored_run["evolution"]
+        print(f"[seed={seed}] Both evolved routers taken from the stored run.", flush=True)
 
     # Lossless multi-output LayerizedDAG port of Direct NEAT as well
     atol = float(a_cfg.get("layerize_atol", 1e-5))
     ev = Track1CircuitEvaluator(num_inputs=ds.num_inputs, num_outputs=ds.num_concepts, output_mode="sigmoid")
     x_all = torch.cat([ds.x_train, ds.x_val], dim=0)
     lay_dir = LayerizedDAG(
-        res_dir.best_genome,
+        dir_genome,
         num_inputs=ds.num_inputs,
         num_outputs=ds.num_concepts,
         output_mode="sigmoid",
         device="cpu",
     )
-    dir_port_max_diff = lay_dir.verify_equivalence(res_dir.best_genome, ev, x_all, atol=atol, strict=True)
+    dir_port_max_diff = lay_dir.verify_equivalence(dir_genome, ev, x_all, atol=atol, strict=True)
 
     # Lossless port of EFE + train Behavioral-Parity Twins A, B, C
     t_tw = time.perf_counter()
     twins = build_behavioral_parity_twins(
-        res_efe.best_genome,
+        efe_genome,
         ds,
         atol=atol,
         twin_steps=int(a_cfg.get("twin_steps", 2000)),
@@ -311,10 +331,10 @@ def run_single_seed(
     # key count the output nodes in hidden layers of the layered form as hidden units, as the stored runs do.
     count_output_nodes = bool(a_cfg.get("count_output_nodes_as_hidden", True))
     mod_efe = analyze_router_modularity_and_maps(
-        "efe_modular_router", lay_efe, ds.x_train, genome=res_efe.best_genome, count_output_nodes=count_output_nodes
+        "efe_modular_router", lay_efe, ds.x_train, genome=efe_genome, count_output_nodes=count_output_nodes
     )
     mod_dir = analyze_router_modularity_and_maps(
-        "direct_multitask_neat", lay_dir, ds.x_train, genome=res_dir.best_genome, count_output_nodes=count_output_nodes
+        "direct_multitask_neat", lay_dir, ds.x_train, genome=dir_genome, count_output_nodes=count_output_nodes
     )
     mod_sgd = analyze_router_modularity_and_maps(
         "dense_sgd_twin", sgd_twin, ds.x_train, genome=None, count_output_nodes=count_output_nodes
@@ -327,12 +347,14 @@ def run_single_seed(
     # the evolved routers have learned them.
     r2_min_cfg = a_cfg.get("edit_learned_r2_min")
     edit_learned_r2_min = None if r2_min_cfg is None else float(r2_min_cfg)
+    # Without this key the XOR edit takes channels 0 to 3, learned or not.
+    xor_on_learned = bool(a_cfg.get("xor_edit_on_learned_channels", False))
 
     # Full 5-model x 2-optimizer x 3-protocol TRUE shared-weight UFR+X forgetting suite
     t_fg = time.perf_counter()
     forgetting = run_shared_bridge_forgetting_suite(
-        res_efe.best_genome,
-        res_dir.best_genome,
+        efe_genome,
+        dir_genome,
         lay_efe,
         sgd_twin,
         lora_twin,
@@ -346,6 +368,7 @@ def run_single_seed(
         lora_alpha=float(a_cfg.get("lora_alpha", 8.0)),
         seed=seed,
         edit_learned_r2_min=edit_learned_r2_min,
+        xor_on_learned_channels=xor_on_learned,
     )
     fg_time = time.perf_counter() - t_fg
 
@@ -365,8 +388,8 @@ def run_single_seed(
     adaptation_sweep: dict[str, Any] | None = None
     if bool(ma_cfg.get("enabled", False)):
         adaptation_sweep = run_shared_bridge_adaptation_sweep(
-            res_efe.best_genome,
-            res_dir.best_genome,
+            efe_genome,
+            dir_genome,
             lay_efe,
             sgd_twin,
             lora_twin,
@@ -378,6 +401,8 @@ def run_single_seed(
             lora_alpha=float(a_cfg.get("lora_alpha", 8.0)),
             seed=seed,
             edit_learned_r2_min=edit_learned_r2_min,
+            xor_on_learned_channels=xor_on_learned,
+            edits=ma_cfg.get("edits"),  # without the key the single edit under both optimizers
         )
 
     fg_r = forgetting["results"]
@@ -401,13 +426,10 @@ def run_single_seed(
         "n_val": ds.n_val,
         "n_evolved_track2a": int(ds.is_evolved_train.sum().item()),
         "concepts": [c.to_dict() for c in ds.concepts],
-        "evolution": {
-            "efe_modular_router": res_efe.to_summary_dict(),
-            "direct_multitask_neat": res_dir.to_summary_dict(),
-        },
+        "evolution": evolution,
         "genomes": {
-            "efe_modular_router": res_efe.best_genome.to_dict(),
-            "direct_multitask_neat": res_dir.best_genome.to_dict(),
+            "efe_modular_router": efe_genome.to_dict(),
+            "direct_multitask_neat": dir_genome.to_dict(),
         },
         "ports_and_parity": {
             "efe_layerize_max_diff": float(twins["max_port_diff"]),
@@ -446,12 +468,94 @@ TRACK3_FG_MODEL: dict[str, str] = {
 }
 
 
+def learned_channel_parity(run: dict[str, Any], par_cfg: dict[str, Any]) -> dict[str, Any]:
+    r"""Twin parity of one seed with $R^2$ averaged over the channels that the router has learned.
+
+    The registered rule averages $R^2$ over all eight outputs. An output that the router never learned hardly varies,
+    so that a small absolute error of the twin on it gives a low $R^2$ and can exclude a twin that is close
+    everywhere else. The PSNR threshold and the twins required are those of the registered rule.
+    """
+    thr = float(run["forgetting"].get("learned_r2_min", LEARNED_R2_MIN))
+    learned = [c for c, v in enumerate(run["evolution"][TRACK3_REFERENCE]["train_r2_per_concept"]) if float(v) > thr]
+    twins: dict[str, dict[str, Any]] = {}
+    for name in ("sgd", "lora"):
+        rec = run["ports_and_parity"][f"{name}_twin_parity"]
+        r2s = [float(rec["per_concept_r2"][c]) for c in learned]
+        twins[name] = {"r2": sum(r2s) / len(r2s) if r2s else float("nan"), "psnr": rec["psnr"]}
+    return port_parity_record(
+        twins,
+        r2_min=float(par_cfg.get("r2_min", PARITY_R2_MIN)),
+        psnr_min=float(par_cfg.get("psnr_min", PARITY_PSNR_MIN_DB)),
+        required_twins=list(par_cfg.get("required_twins", ["sgd", "lora"])),
+    )
+
+
+SWEEP_INTERFERENCE: tuple[str, ...] = (
+    "interference",
+    "interference_val",
+    "interference_learned",
+    "interference_learned_val",
+    "interference_prev_edited",
+)
+
+
+def track3_matched_adaptation(seed_runs: Sequence[dict[str, Any]], seeds: Sequence[int], ma_cfg: dict[str, Any]) -> dict[str, Any]:
+    """Interference at equal adaptation from the sweeps of ``seed_runs``, per edit, optimizer and set of channels.
+
+    ``comparison`` interpolates linearly, ``comparison_power`` in the logarithms of both quantities; see
+    :func:`interference_at_adaptation`. A seed without a value for a set of channels, or whose sweep was
+    written before that set was recorded, is dropped from its comparisons.
+    """
+    include_origin = bool(ma_cfg.get("include_origin", True))
+    inv = {v: k for k, v in TRACK3_FG_MODEL.items()}
+    out: dict[str, Any] = {"include_origin": include_origin, "conditions": {}}
+    for interf_key in SWEEP_INTERFERENCE:
+        curves: dict[str, dict[str, dict[int, list[list[tuple[float, float]]]]]] = {}
+        for r in seed_runs:
+            per_cond: dict[str, dict[str, list[tuple[float, float]]]] = {}
+            for p in (r.get("adaptation_sweep") or {}).get("points", []):
+                if p.get(interf_key) is not None and p.get("adaptation") is not None:
+                    per_cond.setdefault(f"{p['edit']}_{p['optimizer']}", {}).setdefault(inv[p["model_kind"]], []).append(
+                        (float(p["adaptation"]), float(p[interf_key]))
+                    )
+            for cond, by_arm in per_cond.items():
+                for arm, pts in by_arm.items():
+                    curves.setdefault(cond, {}).setdefault(arm, {}).setdefault(int(r["seed"]), []).append(pts)
+        for cond, cset in curves.items():
+            if TRACK3_REFERENCE not in cset:
+                continue
+            levels = [float(x) for x in ma_cfg.get("levels", [0.25, 0.5, 0.75])]
+            common = common_adaptation_level(cset, fraction=float(ma_cfg.get("common_level_fraction", 0.9)))
+            if math.isfinite(common) and common > 0.0:
+                levels.append(common)
+            readings = {
+                name: matched_adaptation_comparison(
+                    cset,
+                    reference=TRACK3_REFERENCE,
+                    controls=[c for c in TRACK3_CONTROLS if c in cset],
+                    levels=levels,
+                    seeds=seeds,
+                    include_origin=include_origin,
+                    rule=rule,
+                )
+                for name, rule in (("comparison", "linear"), ("comparison_power", "power"))
+            }
+            out["conditions"][f"{cond}:{interf_key}"] = {
+                "common_level": common,
+                **readings,
+                "curves": {arm: {str(s): c for s, c in by_s.items()} for arm, by_s in cset.items()},
+            }
+    return out
+
+
 def build_stage2_track3(seed_runs: list[dict[str, Any]], audit_cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     r"""Stage 2 controls for Track 3: EFE against Direct NEAT and every twin on every metric.
 
     Each seed has one EFE port. When a required twin of that port misses parity (both
     $R^2 \ge 0.99$ and PSNR $\ge 38$ dB by default), the seed's novel-map and forgetting values
-    are set to NaN for every arm, so the seed is dropped from those paired tests and listed.
+    are set to NaN for every arm, so the seed is dropped from those paired tests and listed. If the seeds
+    that pass with $R^2$ over the learned channels only (:func:`learned_channel_parity`) are others, the
+    filtered comparisons are repeated on them as a second reading.
     """
     a_cfg = dict(audit_cfg or {})
     par_cfg = dict(a_cfg.get("parity_exclusion", {}) or {})
@@ -468,45 +572,60 @@ def build_stage2_track3(seed_runs: list[dict[str, Any]], audit_cfg: dict[str, An
                 psnr_min=float(par_cfg.get("psnr_min", PARITY_PSNR_MIN_DB)),
                 required_twins=list(par_cfg.get("required_twins", ["sgd", "lora"])),
             )
-        ports.append({"seed": int(r["seed"]), **rec})
+        ports.append({"seed": int(r["seed"]), **rec, "learned_channels": learned_channel_parity(r, par_cfg)})
         port_ok.append(bool(rec["port_ok"]))
+    port_ok_learned = [bool(p["learned_channels"]["port_ok"]) for p in ports]
 
     nan = float("nan")
-    metric_values: dict[str, dict[str, list[float]]] = {}
     hib: dict[str, bool] = {}
     filtered: dict[str, bool] = {}
 
-    def _add(metric: str, higher: bool, par_f: bool, getter: Any, arms: Sequence[str]) -> None:
-        hib[metric] = higher
-        filtered[metric] = par_f
-        metric_values[metric] = {
-            arm: [
-                (nan if (par_f and not ok) else float(getter(r, arm)))
-                for r, ok in zip(seed_runs, port_ok)
-            ]
-            for arm in arms
-        }
+    def _metric_values(admitted: Sequence[bool]) -> dict[str, dict[str, list[float]]]:
+        values: dict[str, dict[str, list[float]]] = {}
 
-    mod_arms = ("efe_modular_router", "direct_multitask_neat", "dense_sgd_twin", "dense_lora_twin")
-    _add("novel_map_fraction", False, True, lambda r, a: r["modularity_and_maps"][a]["novel_map_fraction"], mod_arms)
-    for key, higher in (("q_reach", True), ("q_func", True), ("specialized_1_2_frac", True), ("func_concept_specificity", True)):
-        _add(key, higher, False, lambda r, a, k=key: r["modularity_and_maps"][a][k], mod_arms)
-    all_arms = (TRACK3_REFERENCE, *TRACK3_CONTROLS)
-    _add("val_r2_mean", True, False, lambda r, a: r["real_generalization"][a]["val_r2_mean"], all_arms)
-    for proto in ("compat_single", "compat_seq3", "incompat_entangled"):
-        for opt in ("adam", "sgd"):
-            base = f"{proto}_{opt}"
-            fields = [("other_channels_forgetting_mse", False), ("other_channels_val_forgetting_mse", False), ("target_adapt_ratio", False)]
-            if proto == "compat_seq3":
-                fields += [("cumulative_untouched5_mse", False), ("prev_edited_forgetting_mse", False)]
-            for fld, higher in fields:
-                _add(
-                    f"{base}_{fld}",
-                    higher,
-                    True,
-                    lambda r, a, b=base, f=fld: r["forgetting"]["results"][f"{b}_{TRACK3_FG_MODEL[a]}"][f],
-                    all_arms,
-                )
+        def _add(metric: str, higher: bool, par_f: bool, getter: Any, arms: Sequence[str]) -> None:
+            hib[metric] = higher
+            filtered[metric] = par_f
+            values[metric] = {
+                arm: [
+                    (nan if (par_f and not ok) else float(getter(r, arm)))
+                    for r, ok in zip(seed_runs, admitted)
+                ]
+                for arm in arms
+            }
+
+        mod_arms = ("efe_modular_router", "direct_multitask_neat", "dense_sgd_twin", "dense_lora_twin")
+        _add("novel_map_fraction", False, True, lambda r, a: r["modularity_and_maps"][a]["novel_map_fraction"], mod_arms)
+        for key, higher in (("q_reach", True), ("q_func", True), ("specialized_1_2_frac", True), ("func_concept_specificity", True)):
+            _add(key, higher, False, lambda r, a, k=key: r["modularity_and_maps"][a][k], mod_arms)
+        all_arms = (TRACK3_REFERENCE, *TRACK3_CONTROLS)
+        _add("val_r2_mean", True, False, lambda r, a: r["real_generalization"][a]["val_r2_mean"], all_arms)
+        for proto in ("compat_single", "compat_seq3", "incompat_entangled"):
+            for opt in ("adam", "sgd"):
+                base = f"{proto}_{opt}"
+                fields = [("other_channels_forgetting_mse", False), ("other_channels_val_forgetting_mse", False), ("target_adapt_ratio", False)]
+                if proto == "compat_seq3":
+                    fields += [("cumulative_untouched5_mse", False), ("prev_edited_forgetting_mse", False)]
+                for fld, higher in fields:
+                    _add(
+                        f"{base}_{fld}",
+                        higher,
+                        True,
+                        lambda r, a, b=base, f=fld: r["forgetting"]["results"][f"{b}_{TRACK3_FG_MODEL[a]}"][f],
+                        all_arms,
+                    )
+        return values
+
+    metric_values = _metric_values(port_ok)
+
+    def _block(values: dict[str, dict[str, list[float]]]) -> dict[str, Any]:
+        return build_control_comparison_block(
+            values, hib, reference=TRACK3_REFERENCE, controls=list(TRACK3_CONTROLS), seeds=seeds, parity_filtered=filtered
+        )
+
+    second = None
+    if port_ok_learned != port_ok:
+        second = _block({m: v for m, v in _metric_values(port_ok_learned).items() if filtered[m]})
 
     out: dict[str, Any] = {
         "parity_criterion": {
@@ -519,51 +638,14 @@ def build_stage2_track3(seed_runs: list[dict[str, Any]], audit_cfg: dict[str, An
         "port_parity": ports,
         "port_parity_summary": summarize_port_parity(ports),
         "seed_metric_values": metric_values,
-        "efe_vs_controls": build_control_comparison_block(
-            metric_values, hib, reference=TRACK3_REFERENCE, controls=list(TRACK3_CONTROLS), seeds=seeds, parity_filtered=filtered
-        ),
+        "efe_vs_controls": _block(metric_values),
+        "efe_vs_controls_parity_over_learned_channels": second,
         "matched_adaptation": None,
     }
 
-    ma_cfg = dict(a_cfg.get("matched_adaptation", {}) or {})
-    sweeps = [(r, ok) for r, ok in zip(seed_runs, port_ok) if r.get("adaptation_sweep")]
-    if sweeps:
-        include_origin = bool(ma_cfg.get("include_origin", True))
-        inv = {v: k for k, v in TRACK3_FG_MODEL.items()}
-        ma_out: dict[str, Any] = {"include_origin": include_origin, "conditions": {}}
-        for interf_key in ("interference", "interference_val"):
-            curves: dict[str, dict[str, dict[int, list[list[tuple[float, float]]]]]] = {}
-            for r, ok in sweeps:
-                if not ok:
-                    continue
-                per_cond: dict[str, dict[str, list[tuple[float, float]]]] = {}
-                for p in r["adaptation_sweep"]["points"]:
-                    per_cond.setdefault(f"{p['edit']}_{p['optimizer']}", {}).setdefault(inv[p["model_kind"]], []).append(
-                        (float(p["adaptation"]), float(p[interf_key]))
-                    )
-                for cond, by_arm in per_cond.items():
-                    for arm, pts in by_arm.items():
-                        curves.setdefault(cond, {}).setdefault(arm, {}).setdefault(int(r["seed"]), []).append(pts)
-            for cond, cset in curves.items():
-                if TRACK3_REFERENCE not in cset:
-                    continue
-                levels = [float(x) for x in ma_cfg.get("levels", [0.25, 0.5, 0.75])]
-                common = common_adaptation_level(cset, fraction=float(ma_cfg.get("common_level_fraction", 0.9)))
-                if math.isfinite(common) and common > 0.0:
-                    levels.append(common)
-                ma_out["conditions"][f"{cond}:{interf_key}"] = {
-                    "common_level": common,
-                    "comparison": matched_adaptation_comparison(
-                        cset,
-                        reference=TRACK3_REFERENCE,
-                        controls=[c for c in TRACK3_CONTROLS if c in cset],
-                        levels=levels,
-                        seeds=seeds,
-                        include_origin=include_origin,
-                    ),
-                    "curves": {arm: {str(s): c for s, c in by_s.items()} for arm, by_s in cset.items()},
-                }
-        out["matched_adaptation"] = ma_out
+    admitted = [r for r, ok in zip(seed_runs, port_ok) if ok and r.get("adaptation_sweep")]
+    if any(r.get("adaptation_sweep") for r in seed_runs):
+        out["matched_adaptation"] = track3_matched_adaptation(admitted, seeds, dict(a_cfg.get("matched_adaptation", {}) or {}))
     return out
 
 
@@ -579,22 +661,37 @@ def render_stage2_track3_markdown(s2: dict[str, Any]) -> list[str]:
         f"Ports `{pps['num_ports']}`, included `{pps['num_ports_included']}`, excluded `{pps['num_ports_excluded']}` "
         "from novel-map and forgetting comparisons.",
         "",
-        "| Seed | Twin R² / PSNR (per twin) | Included |",
-        "| :---: | :--- | :---: |",
+        "| Seed | Twin R² / PSNR (per twin) | Included | R² over the learned channels | Would be included |",
+        "| :---: | :--- | :---: | :--- | :---: |",
     ]
     for port in s2["port_parity"]:
         tw_s = "; ".join(f"{n}: {t['r2']:.4f} / {t['psnr']:.1f} dB" for n, t in port["twins"].items())
-        lines.append(f"| `{port['seed']}` | {tw_s} | `{port['port_ok']}` |")
-    lines.append("")
+        lc = port["learned_channels"]
+        lc_s = "; ".join(f"{n}: {t['r2']:.4f}" for n, t in lc["twins"].items())
+        lines.append(f"| `{port['seed']}` | {tw_s} | `{port['port_ok']}` | {lc_s} | `{lc['port_ok']}` |")
+    lines += [
+        "",
+        "The last two columns average R² over the channels that the router has learned. The output of a channel it never learned hardly varies, "
+        "so that a small error of the twin there lowers R² much. This reading was added after stored runs had been seen; the registered rule decides which seeds enter.",
+        "",
+    ]
     lines.extend(render_control_comparison_markdown(s2["efe_vs_controls"], title="EFE modular router against Direct Multi-Task NEAT and every twin"))
+    if s2.get("efe_vs_controls_parity_over_learned_channels"):
+        lines.extend(
+            render_control_comparison_markdown(
+                s2["efe_vs_controls_parity_over_learned_channels"], title="Second reading: the same comparisons on the seeds that pass over the learned channels"
+            )
+        )
     ma = s2.get("matched_adaptation")
     if ma:
         for cond, cd in ma["conditions"].items():
-            lines.extend(
-                render_matched_adaptation_markdown(
-                    cd["comparison"], title=f"`{cond}`: interference at matched target adaptation (common level `{cd['common_level']:.4g}`)"
-                )
-            )
+            for key, name in (("comparison", "linear"), ("comparison_power", "power-law")):
+                if key in cd:
+                    lines.extend(
+                        render_matched_adaptation_markdown(
+                            cd[key], title=f"`{cond}`: interference at matched target adaptation, {name} reading (common level `{cd['common_level']:.4g}`)"
+                        )
+                    )
     else:
         lines.append("Matched-adaptation sweep not run (`audit.matched_adaptation.enabled` false and `--matched-adaptation` not given).")
         lines.append("")
@@ -625,6 +722,21 @@ def summarize_learned_channels(seed_runs: Sequence[dict[str, Any]]) -> dict[str,
     return out
 
 
+def constant_outputs_per_seed(seed_runs: Sequence[dict[str, Any]]) -> dict[str, list[list[int]]]:
+    """Channels of each evolved router that no enabled path joins to an input, per seed, from the stored genomes."""
+    out: dict[str, list[list[int]]] = {}
+    for arm in ("efe_modular_router", "direct_multitask_neat"):
+        out[arm] = []
+        for r in seed_runs:
+            stored = r.get("genomes", {}).get(arm)
+            if stored is None:
+                continue
+            g = Genome.from_dict(stored)
+            order = {oid: c for c, oid in enumerate(g.output_ids())}
+            out[arm].append([order[oid] for oid in outputs_without_input_path(g)])
+    return out
+
+
 # Off-support weights of dense_ufr_plus_x at the first two steps of the single edit: report label, share
 # moved by more than half the step size, share with a nonzero gradient.
 PROP6_ROWS: tuple[tuple[str, str, str], ...] = (
@@ -638,15 +750,74 @@ GATE_NOTES: dict[str, str] = {
 }
 
 
+# Per gate that counts seeds: its paired statistics, and the metric and control of the parity-filtered comparison.
+GATE_COMPARISONS: dict[str, tuple[tuple[str, str | None, str | None], ...]] = {
+    "novel_maps_leaner_vs_sgd_twin": (("novel_maps_efe_vs_sgd_twin", "novel_map_fraction", "dense_sgd_twin"),),
+    "higher_modularity_q_reach_vs_direct_neat": (("q_reach_efe_vs_direct_neat", "q_reach", "direct_multitask_neat"),),
+    "compat_adam_beats_dense_ufrx": (
+        ("compat_adam_other7_efe_sparse_vs_dense_ufrx", "compat_single_adam_other_channels_forgetting_mse", "dense_ufr_plus_x"),),
+    "compat_adam_beats_dense_sgd_twin": (
+        ("compat_adam_other7_efe_sparse_vs_dense_sgd_twin", "compat_single_adam_other_channels_forgetting_mse", "dense_sgd_twin"),),
+    "compat_adam_beats_dense_lora_twin": (
+        ("compat_adam_other7_efe_sparse_vs_dense_lora_twin", "compat_single_adam_other_channels_forgetting_mse", "dense_lora_twin"),),
+    "compat_adam_beats_direct_neat": (
+        ("compat_adam_other7_efe_sparse_vs_direct_neat", "compat_single_adam_other_channels_forgetting_mse", "direct_multitask_neat"),),
+    "seq3_beats_dense_and_lora": (
+        ("seq3_adam_untouched5_efe_sparse_vs_dense_sgd_twin", "compat_seq3_adam_cumulative_untouched5_mse", "dense_sgd_twin"),
+        ("seq3_adam_untouched5_efe_sparse_vs_dense_lora_twin", "compat_seq3_adam_cumulative_untouched5_mse", "dense_lora_twin"),),
+    "incompat_double_dissociation_confirmed": (
+        ("dissociation_efe_sparse_adapt_incompat_vs_compat", None, None),
+        ("dissociation_efe_sparse_forget_incompat_vs_compat", None, None),),
+}
+
+
+def gate_evidence_lines(agg: dict[str, Any]) -> list[str]:
+    """Table of what stands behind each gate that counts seeds; the gates themselves are unchanged.
+
+    Every gate reads all seeds and asks only for a number of wins. The table adds the means, the sign-flip p,
+    the same comparison on the seeds whose twins pass the parity rule, and the share of the edit error that
+    each network has left after the fixed number of steps.
+    """
+    n = int(agg["n_seeds"])
+    k = required_wins(n)
+    s2 = agg.get("stage2_controls") or {}
+    metrics = (s2.get("efe_vs_controls") or {}).get("metrics", {})
+    lines = [
+        "",
+        f"A gate that counts seeds passes at `{k}/{n}` wins. Without any difference between two networks this happens in "
+        f"`{100 * null_pass_rate(n):.1f}%` of comparisons, so the number of gates passed is not a measure of evidence. The forgetting gates compare "
+        "networks after a fixed number of steps, at which they have learned different shares of the edit; a network that changes less also forgets less.",
+        "",
+        "| Gate | Result | Router vs control, all seeds | Wins | p two-sided | On seeds that pass parity | Wins | p two-sided | Edit error left, router / control |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for gate, comparisons in GATE_COMPARISONS.items():
+        for paired_name, metric, control in comparisons:
+            st = agg["paired_stats"][paired_name]
+            f = metrics.get(metric, {}).get("vs", {}).get(control) if metric else None
+            left = "—"
+            if metric is not None and metric.startswith("compat_"):
+                edit = "_".join(metric.split("_")[:3])
+                arms = [agg["forgetting_summary"][f"{edit}_{TRACK3_FG_MODEL[a]}"]["target_adapt_ratio"]["mean"] for a in (TRACK3_REFERENCE, control)]
+                left = f"`{arms[0]:.3f}` / `{arms[1]:.3f}`"
+            cells = ["—", "—", "—"]
+            if f and f.get("status") == "ok" and s2["efe_vs_controls"]["metrics"][metric]["parity_filtered"]:
+                cells = [f"`{f['mean_a']:.4g}` / `{f['mean_b']:.4g}`", f"`{f['a_wins']}/{f['n']}`", f"`{f['p_two_sided']:.4f}`"]
+            label = f"`{gate}`" + (f" ({paired_name.rsplit('_vs_', 1)[-1]})" if gate == "seq3_beats_dense_and_lora" else "")
+            if gate == "incompat_double_dissociation_confirmed":
+                label += f" (router only, XOR edit / single edit: {'edit error left' if 'adapt' in paired_name else 'change of the channels not edited'})"
+            lines.append(
+                f"| {label} | **{'PASS' if agg['gates'][gate] else 'FAIL'}** | `{st['a_mean']:.4g}` / `{st['b_mean']:.4g}` | `{st['a_wins']}/{st['n']}` "
+                f"| `{st['p_two_sided']:.4f}` | {cells[0]} | {cells[1]} | {cells[2]} | {left} |"
+            )
+    lines.append("")
+    return lines
+
+
 def aggregate_5seed_results(
     seed_runs: list[dict[str, Any]],
-    *,
-    n_bootstrap: int = 10_000,
 ) -> dict[str, Any]:
-    """Compute ddof=1 stats, ratios, k/n wins, exact 2^n sign-flip p and paired-t 95% intervals over the n seeds.
-
-    ``n_bootstrap`` is accepted for old callers and ignored.
-    """
+    """Compute ddof=1 stats, ratios, k/n wins, exact 2^n sign-flip p and paired-t 95% intervals over the n seeds."""
     seeds = [int(r["seed"]) for r in seed_runs]
     n = len(seed_runs)
 
@@ -861,7 +1032,7 @@ def aggregate_5seed_results(
 
     paired: dict[str, dict[str, Any]] = {}
     for name, va, vb, hib in paired_specs:
-        paired[name] = paired_seed_stats(va, vb, higher_is_better=hib, n_bootstrap=n_bootstrap, seed=42).to_dict()
+        paired[name] = paired_seed_stats(va, vb, higher_is_better=hib).to_dict()
 
     # Honest programmatic Go/No-Go gate evaluation (ZERO fudging!)
     min_wins_strong = required_wins(n)  # ceil(0.8 n): 4 of 5, 8 of 10
@@ -931,6 +1102,7 @@ def aggregate_5seed_results(
             "lora_twin_min_concept_r2": _desc(lora_par_min),
         },
         "learned_channels": summarize_learned_channels(seed_runs),
+        "constant_outputs": constant_outputs_per_seed(seed_runs),
         "modularity_and_generalization": mod_summary,
         "forgetting_summary": fg_summary,
         "paired_stats": paired,
@@ -1368,6 +1540,12 @@ def write_markdown_report(
         f"(per seed `{lc_dir['learned_per_seed']}`). A channel that was never learned has a near-constant output, so it "
         "lowers the means over all other channels in the table above."
     )
+    constant = {a: sum(len(c) for c in per_seed) for a, per_seed in agg.get("constant_outputs", {}).items()}
+    if any(constant.values()):
+        lines.append(
+            f"- **Outputs that no path joins to an input:** EFE router `{constant['efe_modular_router']}` (channels per seed "
+            f"`{agg['constant_outputs']['efe_modular_router']}`), Direct NEAT `{constant['direct_multitask_neat']}`. Such an output is constant and cannot drift in the evolved network."
+        )
     lrows = [
         (label, fg[f"compat_single_adam_{mk}"].get("other_learned_forgetting_mse"), fg[f"compat_seq3_adam_{mk}"].get("cumulative_untouched_learned_mse"))
         for mk, label in fg_display
@@ -1459,20 +1637,30 @@ def write_markdown_report(
             "",
             "## 6. Brutally Honest Go / No-Go Audit & Scientific Caveats",
             "",
-            f"- **Verdict:** **`{agg['verdict']}`** (`{agg['gates_passed']}/{agg['gates_total']}` gates passed)",
+            f"- **Verdict:** **`{agg['verdict']}`** (`{agg['gates_passed']}/{agg['gates_total']}` gates passed; the forgetting gates at fixed steps, not at equal learning)",
             "- **Gate-by-Gate Breakdown:**",
         ]
     )
     for gname, gok in gates.items():
         note = f" ({GATE_NOTES[gname]})" if gname in GATE_NOTES else ""
         lines.append(f"  - `{gname}`: **{'PASS' if gok else 'FAIL'}**{note}")
+    lines.extend(gate_evidence_lines(agg))
 
+    def _r2(arm: str) -> str:
+        d = ms[arm]["val_r2_mean"]
+        return f"{d['mean']:.3f}"
+
+    adapt = {m: fg[f"compat_single_adam_{m}"]["target_adapt_ratio"]["mean"] for m in ("efe_sparse_dag", "dense_ufr_plus_x", "dense_sgd_twin", "dense_lora_twin")}
     lines.extend(
         [
             "",
             "### Honest Scientific Interpretation & Caveats",
             "- **True Shared-Weight Bridge (Zero Separate-String Trickery):** Unlike Track 2A's Phase 5B library of separate proposition strings (which achieved `0.0000` drift by string isolation), Track 3 trains ONE unified `LayerizedDAG` / `DifferentiableDAG` weight network (`R^8 -> (0, 1)^8`) on 8 autonomously discovered Gemma-3-1B concepts; the number each router has learned is given in Section 3A. Every cross-concept forgetting measurement directly tests weight-space interference inside the same network.",
-            "- **Input Subspace Transparency:** Frozen `Gemma-3-1B L17` mean-pooled residuals (`d=1152`) are linearly projected onto the 8 frozen Gemma Scope 2 encoder directions and ZCA-whitened strictly on the training corpus (`Cov(X_train) = I_8`) to obtain compact isotropic inputs `X in R^{N x 8}` without exposing token-level JumpReLU thresholds, biases, or top-q span pooling. Because all architectures (EFE Router, Direct NEAT, Dense UFR+X, Dense SGD Twin, Rank-4 LoRA Twin) receive the exact same `X -> Y` dataset and match behavioral parity (`R² >= 0.95`), any difference in modularity or continual-edit forgetting is strictly attributable to evolutionary inductive bias vs. dense gradient optimization.",
+            "- **Input Subspace Transparency:** Frozen `Gemma-3-1B L17` mean-pooled residuals (`d=1152`) are linearly projected onto the 8 frozen Gemma Scope 2 encoder directions and ZCA-whitened strictly on the training corpus (`Cov(X_train) = I_8`) to obtain compact isotropic inputs `X in R^{N x 8}` without exposing token-level JumpReLU thresholds, biases, or top-q span pooling. All networks receive the same `X -> Y` dataset.",
+            f"- **What Is Matched:** The dense port computes the function of the EFE router, and the SGD and LoRA twins are trained to reproduce it (mean `R² = {pp['sgd_twin_mean_r2']['mean']:.4f}` and `{pp['lora_twin_mean_r2']['mean']:.4f}`). "
+            f"Direct NEAT is a router of its own (held-out `R²` `{_r2('direct_multitask_neat')}` against `{_r2('efe_modular_router')}`) and is not matched to it. Nor have the networks learned the same share of an edit: after the single Adam edit "
+            f"the EFE router has `{adapt['efe_sparse_dag']:.3f}` of the edit error left, the dense port `{adapt['dense_ufr_plus_x']:.3f}`, the SGD twin `{adapt['dense_sgd_twin']:.3f}` and the LoRA twin `{adapt['dense_lora_twin']:.3f}`. "
+            "A difference in forgetting at these steps can therefore come from the unequal learning and is not attributed to evolution.",
             "- **Modularity-vs-Accuracy Pareto Tradeoff (Candid Observation):** Comparing Arm 1 (`efe_modular_router`, with incremental concept recruitment + BALD + connection-cost parsimony) vs. Arm 2 (`direct_multitask_neat`, unconstrained joint MSE from Gen 0) directly measures the Clune-Mouret-Lipson modularity-accuracy Pareto frontier: "
             f"`efe_modular_router` achieves held-out unseen WikiText `R² = {ms['efe_modular_router']['val_r2_mean']['mean']:.3f}` (vs. `direct_multitask_neat` `{ms['direct_multitask_neat']['val_r2_mean']['mean']:.3f}`) with `{ms['efe_modular_router']['enabled_conns']['mean']:.1f}` vs `{ms['direct_multitask_neat']['enabled_conns']['mean']:.1f}` edges, structural `Q_reach = {ms['efe_modular_router']['q_reach']['mean']:.3f}` vs `{ms['direct_multitask_neat']['q_reach']['mean']:.3f}` (`{ps['q_reach_efe_vs_direct_neat']['a_wins']}/{agg['n_seeds']}` wins), and single-step Adam Other-7 forgetting `{fg['compat_single_adam_efe_sparse_dag']['other_channels_forgetting_mse']['mean']:.2e}` vs `{fg['compat_single_adam_direct_neat_sparse']['other_channels_forgetting_mse']['mean']:.2e}` (`{ps['compat_adam_other7_efe_sparse_vs_direct_neat']['a_wins']}/{agg['n_seeds']}` wins).",
             "- **Honest Limitations:** Evolution operates in an `8`-dim whitened concept bottleneck rather than directly over the full `1,152`-dim transformer residual stream, and held-out unseen WikiText `R²` reflects the genuine information gap between passage-mean residuals and token-level JumpReLU top-q SAE activations.",
@@ -1617,10 +1805,7 @@ def main() -> None:
 
     cum_seed_wall = float(sum(float(r.get("wall_time_s", 0.0)) for r in seed_runs))
     total_wall = cum_seed_wall if (args.rebuild_report_only or args.resume) else float(time.perf_counter() - t_start)
-    agg = aggregate_5seed_results(
-        seed_runs,
-        n_bootstrap=int(a_cfg.get("bootstrap_resamples", 10_000)),
-    )
+    agg = aggregate_5seed_results(seed_runs)
     agg["stage2_controls"] = build_stage2_track3(seed_runs, a_cfg)
 
     summary_payload = {

@@ -25,7 +25,7 @@ The Phase 0, Suite A and Suite B tables, ratios, hypothesis scorecard and Pareto
 
 ## 2. Running the scripts
 
-All commands run from the repository root (`EFE_Picbreeder/`) on the CPU; the language models load in BF16. Thread counts come from the YAML (`experiment.num_threads`, 6) unless `--num-threads` is given. The scripts take their protocol settings from [`configs/p3_phase0_sanity.yaml`](configs/p3_phase0_sanity.yaml), [`configs/p3_gemma3_1b_full.yaml`](configs/p3_gemma3_1b_full.yaml) and [`configs/p3_gemma2_2b_full.yaml`](configs/p3_gemma2_2b_full.yaml) (`*_full_10seed.yaml` for ten seeds); the commands below are the registered invocations and pass no protocol overrides.
+All commands run from the repository root (`EFE_Picbreeder/`) on the CPU; the language models load in BF16. Thread counts come from the YAML (`experiment.num_threads`, 6) unless `--num-threads` is given. The suite scripts take their protocol settings from [`configs/p3_gemma3_1b_full.yaml`](configs/p3_gemma3_1b_full.yaml) and [`configs/p3_gemma2_2b_full.yaml`](configs/p3_gemma2_2b_full.yaml) (`*_full_10seed.yaml` for ten seeds). Phase 0 reads only the seed and the thread count from [`configs/p3_phase0_sanity.yaml`](configs/p3_phase0_sanity.yaml); its other settings are fixed in the script. The commands below are the registered invocations and pass no protocol overrides.
 
 ```bash
 export USE_TF=0
@@ -41,11 +41,15 @@ python llm_efe_picbreeder/scripts/run_p3_suite_a_gemma3.py --num-threads 6
 python llm_efe_picbreeder/scripts/run_p3_suite_a_gemma2.py --num-threads 6
 
 # Suite B1 and B2 (P3-H4, P3-H5), warm-started from the Suite A checkpoints of the same model
-python llm_efe_picbreeder/scripts/run_p3_suite_b_gemma3.py --num-threads 6 --config llm_efe_picbreeder/configs/p3_gemma3_1b_suite_b_v5.yaml
-python llm_efe_picbreeder/scripts/run_p3_suite_b_gemma2.py --num-threads 6 --config llm_efe_picbreeder/configs/p3_gemma2_2b_suite_b_v6.yaml
+python llm_efe_picbreeder/scripts/run_p3_suite_b_gemma3.py --num-threads 6
+python llm_efe_picbreeder/scripts/run_p3_suite_b_gemma2.py --num-threads 6
 ```
 
-`--resume` reuses a per-seed result only when its stored config, commit and hyperparameter fingerprint match (`--resume-force` and `--resume-allow-commit-mismatch` relax this). The Suite B scripts stop before a stored seed file is replaced, unless `--overwrite-stored` is given. Both Suite B scripts take `--stage` to run part of the suite (the Gemma-2 script also has `--finalize` and `--reaggregate-only`), `--b1-dormancy-cells` and `--headline-dormancy-cell` for the dormancy ablation, and `--no-eval-fp32-lm-head` to turn off the default FP32 output head in evaluation. Stage 2 controls, all off by default: `--pareto-sweep` (one training run per grid point and arm), `--val-early-stop-all` and `--dataset-seed-follows-run-seed`. The no-adapter arm and the beyond-hash leakage report are always on. See each script's `--help` for the remaining options.
+The corrected reruns of Suite B use [`configs/p3_gemma3_1b_suite_b_v5.yaml`](configs/p3_gemma3_1b_suite_b_v5.yaml) and [`configs/p3_gemma2_2b_suite_b_v6.yaml`](configs/p3_gemma2_2b_suite_b_v6.yaml). They are partial: they run one dormancy cell and three or four arms and take the other arms from the stored registered runs in `outputs/paper3/p3_suite_b_*/runs`, which are not in the repository, so that they stop on a fresh checkout. The commands are in [`docs/rerun-manifest_2026-12-09.md`](../docs/rerun-manifest_2026-12-09.md).
+
+`--resume` reuses a per-seed result only when its stored config, commit and hyperparameter fingerprint match. `--resume-allow-commit-mismatch` also accepts a result that differs in nothing but the commit or uncommitted code, on all four scripts; `--resume-force` (not on the Gemma-2 Suite B script) accepts any. The commit is that of the start of the script. All four scripts stop before a stored seed file or checkpoint is replaced, unless `--overwrite-stored` is given. Both Suite B scripts take `--stage` to run part of the suite (the Gemma-2 script also has `--finalize` and `--reaggregate-only`), `--b1-dormancy-cells` and `--headline-dormancy-cell` for the dormancy ablation, and `--no-eval-fp32-lm-head` to turn off the default FP32 output head in evaluation. Stage 2 controls, all off by default: `--pareto-sweep` (one training run per grid point and arm), `--val-early-stop-all` and `--dataset-seed-follows-run-seed`. The no-adapter arm and the beyond-hash leakage report are always on. See each script's `--help` for the remaining options.
+
+Two scripts make single measurements beside the suites and write to folders of their own. [`scripts/run_p3_cast_gain.py`](scripts/run_p3_cast_gain.py) runs conditional steering of Suite B2 on Gemma-2-2B at the gain of Suite A and, as a check, at the gain of the stored run. [`scripts/measure_p3_loader_properties.py`](scripts/measure_p3_loader_properties.py) measures what the missing attention soft cap and the rounded rotary frequencies do to the unedited models. Both take `--paper3-root` for the stored inputs, `--output-dir`, and `--dry-run`, and both reuse finished units. `scripts/replot_merged_figures.py --suite-b-runs <model>=<folder>` draws the Suite B2 figure from another run folder.
 
 ## 3. Reproduction through the orchestrator
 
@@ -65,4 +69,4 @@ python scripts/run_all_reruns.py --status --state-file runs/rerun_campaign/state
 | Suite A, Gemma-2-2B | `p3_suite_a_gemma2` | `run_p3_suite_a_gemma2.py` | `p3_suite_a_gemma2_2b` | `summary.json`, `summary.csv`, `blind_gen_audit.json`, `P3_SUITE_A_GEMMA2_REPORT.md` |
 | Suite B1 and B2, Gemma-2-2B | `p3_suite_b_gemma2` | `run_p3_suite_b_gemma2.py` | `p3_suite_b_gemma2_2b` | `summary.json`, `summary.csv`, `P3_SUITE_B_GEMMA2_REPORT.md` |
 
-With `--with-controls` the four Suite steps receive `--pareto-sweep --val-early-stop-all --dataset-seed-follows-run-seed`. Ten-seed runs (`--seed-preset dev5_plus_fresh5`) use the `*_full_10seed.yaml` configs and overwrite the five-seed output folders.
+With `--with-controls` the four Suite steps receive `--pareto-sweep --val-early-stop-all --dataset-seed-follows-run-seed`. Ten-seed runs (`--seed-preset dev5_plus_fresh5`) use the `*_full_10seed.yaml` configs, which write to `p3_suite_a_<model>_10seed` and `p3_suite_b_<model>_10seed` and start Suite B from the ten-seed Suite A checkpoints. They use the corrected settings of Suite B ([`docs/p3-protocol-differences.md`](../docs/p3-protocol-differences.md)), without which P3-H4 cannot be scored; the five-seed `*_full.yaml` configs name the registered ones.

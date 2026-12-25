@@ -1,6 +1,8 @@
-# Stage 2 preset: identical to p3_gemma3_1b_full.yaml except for 10 seeds (and the experiment name).
-# The four P3 scripts write to their hardcoded output directories, so a 10-seed run overwrites the
-# 5-seed outputs unless they are moved first. Suite B needs Suite A checkpoints for all 10 seeds.
+# Stage 2 preset: identical to p3_gemma3_1b_full.yaml except for 10 seeds, the experiment name, the folders and four
+# settings of Suite B, which have their corrected values here (docs/p3-protocol-differences.md). At the registered
+# value of curve_every no curves are logged, and P3-H4 gets no verdict.
+# Suite A and Suite B write to folders of their own, and Suite B reads the Suite A checkpoints of all ten
+# seeds from the ten-seed folder. The registered five-seed runs stay as they are.
 
 # Paper 3 Tier-1 Primary Full 5-Seed Configuration:
 # google/gemma-3-1b-pt (L17 -> L18..L25) + Gemma Scope 2 (16k, apply_b_dec=False)
@@ -8,6 +10,9 @@
 
 experiment:
   name: p3_gemma3_1b_full_10seed
+  suite_a_output_dir: llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma3_1b_10seed
+  suite_b_output_dir: llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma3_1b_10seed
+  suite_a_checkpoints_dir: llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma3_1b_10seed/checkpoints
   seeds: [42, 137, 256, 512, 1024, 2048, 3141, 4096, 5555, 8192]
   output_dir: llm_efe_picbreeder/outputs/paper3/p3_gemma3_1b_full
   phase0_artifacts: llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/gemma3_1b_artifacts.pt
@@ -104,6 +109,9 @@ suite_a:
 
 suite_b1:
   headline_dormancy_cell: margin_per_channel__ste_selective
+  eval_dtype: float32  # registered: bfloat16
+  curve_every: 1  # registered: 0
+  random_sparse_match: trainable  # registered: edges
   steps: 60
   batch_size: 16
   max_length: 32
@@ -114,6 +122,7 @@ suite_b1:
   twin_distill_steps: 1800
 
 suite_b2:
+  t0_lora_selection: val  # registered: fixed_budget
   t0_warmstart_steps: 120
   steps_per_task: 50
   batch_size: 16

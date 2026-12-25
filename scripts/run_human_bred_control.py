@@ -19,7 +19,9 @@ symmetry energy, straightness and jitter. Refuted if the upper 95% limit of the 
 against the growths; otherwise the lead is reported as "registers growth".
 
 Every network is one file under ``<output-dir>/units``. ``--resume`` reuses files whose fingerprint matches, so that
-``--n 300 --resume`` extends a finished run of 150, whose networks are the first 150 of the larger sample.
+``--n 300 --resume`` extends a finished run of 150, whose networks are the first 150 of the larger sample. Units also
+state how they count live units (``LIVE_UNIT_RULE``); those of the stored run of 22 December do not and used an earlier
+rule, so that they can be analyzed again, but no new units are added to them.
 ``--dry-run`` checks the inputs and prints the plan. A failed check 1, 2 or 3 stops the run before the audit of the
 sample unless ``--go-on`` is given; the verdict line then names it.
 
@@ -100,6 +102,9 @@ from efe_picbreeder.provenance import build_provenance, config_hash, file_sha256
 from efe_picbreeder.stats import holm_adjust, paired_t_interval, sample_sd  # noqa: E402
 
 EXPERIMENT = "human_bred_control"
+# How the audits count the novel-map share over live units. Units without this entry used one variance threshold for the
+# novel maps and another for the live units.
+LIVE_UNIT_RULE = "novel maps and live units by one variance threshold"
 STAGES: tuple[str, ...] = ("sample", "audit", "analyze")
 PROXIES: tuple[str, ...] = tuple(m for m, _ in PRIMARY)  # two novel-map shares, symmetry energy, straightness, jitter
 SIGNS = np.array([-1.0 if lower else 1.0 for _, lower in PRIMARY])  # toward reuse
@@ -480,6 +485,15 @@ def _unit(path: Path, fingerprint: str, make: Callable[[], dict[str, Any]]) -> t
     return _json(path), True
 
 
+def refuse_mixed_rules(unit_dir: Path, wanted: Sequence[str]) -> None:
+    """Stop before new units join stored ones that count live units by the earlier rule."""
+    stored = {name: _json(unit_dir / f"{name}.json") for name in wanted if (unit_dir / f"{name}.json").exists()}
+    earlier = [name for name, unit in stored.items() if unit.get("live_unit_rule") != LIVE_UNIT_RULE]
+    if earlier and len(stored) < len(wanted):
+        raise SystemExit(f"{len(earlier)} units in {unit_dir} count live units by an earlier rule, and {len(wanted) - len(stored)} are to be added; "
+                         "choose another --output-dir, so that one rule holds for the whole sample.")
+
+
 def released_unit(args: argparse.Namespace, auditor: Auditor, unit_dir: Path, found: Mapping[str, Sequence[str]]) -> dict[str, Any]:
     """Check 1: the released networks pass the importer and return their stored proxies.
 
@@ -503,7 +517,7 @@ def released_unit(args: argparse.Namespace, auditor: Auditor, unit_dir: Path, fo
 def network_unit(network: Mapping[str, Any], auditor: Auditor, unit_dir: Path) -> tuple[dict[str, Any], bool]:
     genomes = {"network": [network["genome"]], **{arm: network[arm] for arm in ARMS}}
     return _unit(unit_dir / f"{network['id']}.json", auditor.fingerprint(genomes),
-                 lambda: {"id": network["id"], "audits": {arm: [auditor(g) for g in graphs] for arm, graphs in genomes.items()}})
+                 lambda: {"id": network["id"], "live_unit_rule": LIVE_UNIT_RULE, "audits": {arm: [auditor(g) for g in graphs] for arm, graphs in genomes.items()}})
 
 
 def arrays(units: Sequence[Mapping[str, Any]], measure: Callable[[Mapping[str, Any]], np.ndarray]) -> dict[str, np.ndarray]:
@@ -756,6 +770,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if "audit" in stages:
         _gate(2, report["thumbnails"])
         _gate(3, report["depth"])
+        refuse_mixed_rules(unit_dir, [n["id"] for n in sample["networks"]])
         _gate(1, released_unit(args, auditor, unit_dir, report["released_in_archive"]))
         t0, made, units = time.perf_counter(), 0, []
         for i, network in enumerate(sample["networks"], start=1):

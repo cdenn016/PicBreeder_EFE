@@ -1139,8 +1139,13 @@ def mutate_op(
     tracker: ProgramInnovationTracker | None = None,
     max_nodes: int = 24,
     max_depth: int = 6,
+    guard_operands: bool = False,
 ) -> bool:
-    """Mutate an active node's mathematical op within compatible arity (or articulate IDENTITY)."""
+    """Mutate an active node's mathematical op within compatible arity (or articulate IDENTITY).
+
+    With ``guard_operands`` an addition or a multiplication that has lost one input is not turned into a
+    subtraction or a modulus, which need both.
+    """
     active = ast.active_node_ids()
     oid = ast.output_id
 
@@ -1188,6 +1193,10 @@ def mutate_op(
 
     if node.op in BINARY_OPS:
         alts = [op for op in BINARY_OPS if op != node.op]
+        if guard_operands and _lacks_input(ast, node.node_id):
+            alts = [op for op in alts if op in COMMUTATIVE_OPS]
+            if not alts:
+                return False
         node.op = rng.choice(alts)
         return True
 
@@ -1204,13 +1213,39 @@ def mutate_op(
     return False
 
 
+def _lacks_input(ast: ProgramAST, node_id: int) -> bool:
+    """An argument slot of the operation is empty; for a macro call, a slot for which it stores an edge."""
+    node = ast.nodes[node_id]
+    filled = {e.role for e in ast.incoming_edges(node_id)}
+    if node.op == ProgramOp.MACRO_CALL:
+        return any(e.role not in filled for e in ast.incoming_edges(node_id, enabled_only=False))
+    return len(filled) < OP_ARITY[node.op]
+
+
+def _part_lacks_input(ast: ProgramAST, node_id: int) -> bool:
+    """An operation in the enabled subgraph behind ``node_id``, itself included, lacks an input."""
+    part, stack = {node_id}, [node_id]
+    while stack:
+        for e in ast.incoming_edges(stack.pop()):
+            if e.in_id not in part:
+                part.add(e.in_id)
+                stack.append(e.in_id)
+    return any(_lacks_input(ast, nid) for nid in part)
+
+
 def mutate_toggle_or_prune(
     ast: ProgramAST,
     rng: random.Random,
     *,
     min_active_nodes: int = 5,
+    guard_operands: bool = False,
 ) -> bool:
-    """Prune unreachable dead nodes or toggle an optional edge cleanly."""
+    """Prune unreachable dead nodes or toggle an optional edge cleanly.
+
+    The input of an addition or a multiplication may be switched off; those of a subtraction, a modulus, a
+    conditional and a macro call may not. With ``guard_operands`` an edge is switched on only if every
+    operation behind it has all of its inputs, since pruning can leave an inactive operation without one.
+    """
     active = ast.active_node_ids()
     oid = ast.output_id
     inactive = [nid for nid in ast.nodes if nid not in active and nid != oid]
@@ -1228,7 +1263,7 @@ def mutate_toggle_or_prune(
 
     for edge in all_edges:
         if not edge.enabled:
-            if _can_enable_edge_ast(ast, edge):
+            if _can_enable_edge_ast(ast, edge) and not (guard_operands and _part_lacks_input(ast, edge.in_id)):
                 edge.enabled = True
                 return True
             continue
@@ -2050,6 +2085,11 @@ class ProgramASTConfig:
     # whenever the other parent has disabled the same gene, and can give a node the operation of
     # one parent and the inputs of the other.
     crossover_keeps_fitter_inputs: bool = True
+    # True keeps mutation and crossover from leaving a subtraction or a modulus with one input, and from joining
+    # a part of the graph in which an operation has lost its input; an addition or a multiplication may still
+    # lose one. See mutate_op, mutate_toggle_or_prune and crossover_program_ast, where it acts only together
+    # with crossover_keeps_fitter_inputs.
+    guard_operands: bool = False
 
 
 def mutate_program_ast(
@@ -2077,7 +2117,12 @@ def mutate_program_ast(
     if rng.random() < cfg.op_mutate_rate:
         changed = (
             mutate_op(
-                ast, rng, tracker=tracker, max_nodes=cfg.max_nodes, max_depth=cfg.max_depth
+                ast,
+                rng,
+                tracker=tracker,
+                max_nodes=cfg.max_nodes,
+                max_depth=cfg.max_depth,
+                guard_operands=cfg.guard_operands,
             )
             or changed
         )
@@ -2112,26 +2157,38 @@ def mutate_program_ast(
         )
 
     if rng.random() < cfg.toggle_or_prune_rate:
-        changed = mutate_toggle_or_prune(ast, rng) or changed
+        changed = mutate_toggle_or_prune(ast, rng, guard_operands=cfg.guard_operands) or changed
 
     if not changed:
-        mutate_op(ast, rng, tracker=tracker, max_nodes=cfg.max_nodes, max_depth=cfg.max_depth)
+        mutate_op(
+            ast,
+            rng,
+            tracker=tracker,
+            max_nodes=cfg.max_nodes,
+            max_depth=cfg.max_depth,
+            guard_operands=cfg.guard_operands,
+        )
 
     return ast
 
 
-def _node_for_inputs_of(parent: ProgramAST, node: ProgramNode) -> ProgramNode:
-    """``node``, or the node of ``parent`` with the same id if the two take different inputs (arity or macro)."""
+def _node_for_inputs_of(parent: ProgramAST, node: ProgramNode, *, guard_operands: bool = False) -> ProgramNode:
+    """``node``, or the node of ``parent`` with the same id if the two take different inputs (arity or macro).
+
+    With ``guard_operands`` also if the node of ``parent`` lacks an input, which another operation may need.
+    """
     own = parent.nodes.get(node.node_id)
-    if own is None or (OP_ARITY[own.op], own.macro_id) == (OP_ARITY[node.op], node.macro_id):
+    if own is None:
         return node
-    return own
+    same_inputs = (OP_ARITY[own.op], own.macro_id) == (OP_ARITY[node.op], node.macro_id)
+    return node if same_inputs and not (guard_operands and _lacks_input(parent, node.node_id)) else own
 
 
 def _disable_incomplete_additions(child: ProgramAST, p1: ProgramAST, p2: ProgramAST) -> None:
-    """Disable what ``child`` took from ``p2`` on a tie if an operation in it lacks an input.
+    """Disable what is active in ``child`` and not in ``p1`` if an operation in it lacks an input.
 
-    The limits on nodes and depth can cut off an input of such a part. A part is the subgraph behind an edge that
+    This is what ``child`` took from ``p2`` on a tie, whose inputs the limits on nodes and depth can cut off, or
+    what a gene of ``p1`` joins that crossover switched on again. A part is the subgraph behind an edge that
     enters the active graph of ``p1`` and is not enabled in ``p1``. The arguments of a macro call are the roles that
     the parents store for it.
     """
@@ -2171,6 +2228,7 @@ def crossover_program_ast(
     max_nodes: int = 24,
     max_depth: int = 6,
     keep_fitter_inputs: bool = True,
+    guard_operands: bool = False,
 ) -> ProgramAST:
     """NEAT innovation-aligned crossover preserving strict DAG acyclicity & bounds.
 
@@ -2178,8 +2236,12 @@ def crossover_program_ast(
     keeps that parent's source, target and argument role, and a node that takes different inputs in the two
     parents (arity or macro) is the fitter parent's. No argument slot of the fitter parent loses its input,
     and at equal scores a part of the other parent stays disabled if one of its operations lacks an input.
-    A child of two complete parents is therefore complete. With ``False`` a gene is disabled when the other
-    parent has disabled it, and end nodes come from the parent whose gene was drawn (registered behavior).
+    A child of two complete parents is therefore complete. If ``guard_operands`` is set as well, a node that
+    lacks an input in the fitter parent also keeps that parent's operation, so that a one-input addition does
+    not become a subtraction, and parts that lack an input are disabled at unequal scores too, since a gene that
+    is switched on again can join an incomplete part of the fitter parent. With ``keep_fitter_inputs=False`` a
+    gene is disabled when the other parent has disabled it, and end nodes come from the parent whose gene was
+    drawn (registered behavior).
     """
     if score_b > score_a:
         p1, p2 = parent_b, parent_a
@@ -2251,8 +2313,8 @@ def crossover_program_ast(
         if u_nd is None or v_nd is None:
             continue
         if keep_fitter_inputs:
-            u_nd = _node_for_inputs_of(p1, u_nd)
-            v_nd = _node_for_inputs_of(p1, v_nd)
+            u_nd = _node_for_inputs_of(p1, u_nd, guard_operands=guard_operands)
+            v_nd = _node_for_inputs_of(p1, v_nd, guard_operands=guard_operands)
         eff_u = child.nodes.get(chosen.in_id, u_nd)
         eff_v = child.nodes.get(chosen.out_id, v_nd)
         if eff_u.op == ProgramOp.OUTPUT or eff_v.op in LEAF_OPS:
@@ -2282,7 +2344,7 @@ def crossover_program_ast(
             chosen.enabled = False
         child.edges[innov] = chosen
 
-    if keep_fitter_inputs and tie:
+    if keep_fitter_inputs and (tie or guard_operands):
         _disable_incomplete_additions(child, p1, p2)
 
     if not child.incoming_edges(oid, enabled_only=True):
@@ -2474,6 +2536,7 @@ def reproduce_program_population(
                 max_nodes=cfg.max_nodes,
                 max_depth=cfg.max_depth,
                 keep_fitter_inputs=cfg.crossover_keeps_fitter_inputs,
+                guard_operands=cfg.guard_operands,
             )
         else:
             child = p1.clone(

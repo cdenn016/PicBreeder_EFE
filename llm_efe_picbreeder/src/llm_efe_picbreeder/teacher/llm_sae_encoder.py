@@ -10,8 +10,10 @@ Key architectural guarantees:
      (matches ``Gemma Scope 1/2`` and ``chanind`` Matryoshka ``resid_post``).
 2. Tail layers (``num_prefix_layers .. L-1`` + final norm + ``lm_head``) remain
    callable separately via ``compute_tail_nll()`` on the already-computed
-   ``hidden_at_hook`` of only the top-K candidates, giving bit-exact full-depth NLL
-   with zero redundant prefix recomputation.
+   ``hidden_at_hook`` of any subset of the batch, giving bit-exact full-depth NLL
+   with zero redundant prefix recomputation. The search engine passes the top-K
+   candidates and every other text that could enter the archive, which with the
+   template grammar is nearly the whole population.
 3. Precomputed wrapper prefix KV caches (``precompute_prefix_kv``) are stored
    immutably and cloned per batch so repeated generations never mutate the cache.
 4. Strict BOS + wrapper + padding masking ensures pooling and SAE encoding operate
@@ -26,7 +28,7 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 import torch
 import torch.nn as nn
@@ -226,14 +228,19 @@ class LLMTeacherSAEEncoder:
                 raise ValueError(
                     f"SAE d_model ({sae.d_model}) != LLM d_model ({self.d_model})."
                 )
-            # nn.Module.to() converts in place; copy first so the caller's SAE keeps its dtype and device.
+            # nn.Module.to() converts in place; copy first so the caller's SAE keeps its dtype and device. The weights are
+            # buffers and not parameters.
             needs_cast = any(
-                prm.dtype != self.dtype or prm.device != torch.device(self.device) for prm in sae.parameters()
+                t.is_floating_point() and (t.dtype != self.dtype or t.device != self.device)
+                for t in (*sae.parameters(), *sae.buffers())
             )
             self.sae = (copy.deepcopy(sae) if needs_cast else sae).to(device=self.device, dtype=self.dtype)
             self.sae.eval()
 
         self._prefix_cache: dict[str, PrefixKVCache] = {}
+        # Token positions that compute_tail_nll projects onto the vocabulary at once; None projects all of them together,
+        # as in the stored runs. A few hundred keep the memory of a large batch small.
+        self.tail_nll_block_rows: int | None = None
 
     @classmethod
     def from_pretrained(
@@ -593,6 +600,12 @@ class LLMTeacherSAEEncoder:
             logits = logits * float(softcap)
         return logits
 
+    def _token_losses(self, hidden: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        """Cross-entropy of ``targets`` ``(N,)`` under the logits of ``hidden`` ``(N, d_model)``, in blocks of rows."""
+        rows = self.tail_nll_block_rows or max(1, int(hidden.shape[0]))
+        blocks = zip(hidden.split(rows), targets.split(rows))
+        return torch.cat([F.cross_entropy(self._project_logits(h).float(), t, reduction="none") for h, t in blocks])
+
     @torch.inference_mode()
     def encode_batch(
         self,
@@ -781,8 +794,7 @@ class LLMTeacherSAEEncoder:
                     # hidden position t predicts target token t+1
                     src_h = tail_hidden[:, :-1, :][sub_mask]  # (N_valid, d_model)
                     src_tgt = suf_ids[:, 1:][sub_mask]  # (N_valid,)
-                    src_logits = self._project_logits(src_h).float()  # (N_valid, V)
-                    src_loss = F.cross_entropy(src_logits, src_tgt, reduction="none")
+                    src_loss = self._token_losses(src_h, src_tgt)  # (N_valid,)
                     row_ids = torch.nonzero(sub_mask, as_tuple=False)[:, 0]
                     loss_sum.index_add_(0, row_ids, src_loss)
                     tok_cnt.index_add_(0, row_ids, torch.ones_like(src_loss))
@@ -798,8 +810,7 @@ class LLMTeacherSAEEncoder:
             return nll.detach().cpu()
         src_h = tail_hidden[:, :-1, :][sub_mask]
         src_tgt = suf_ids[:, 1:][sub_mask]
-        src_logits = self._project_logits(src_h).float()
-        src_loss = F.cross_entropy(src_logits, src_tgt, reduction="none")
+        src_loss = self._token_losses(src_h, src_tgt)
         row_ids = torch.nonzero(sub_mask, as_tuple=False)[:, 0]
         loss_sum = torch.zeros((k_cand,), dtype=torch.float32, device=self.device)
         tok_cnt = torch.zeros((k_cand,), dtype=torch.float32, device=self.device)

@@ -468,6 +468,11 @@ class MaskedForgettingReport:
     dinov2_cosine_drift: float
     dinov2_cosine_similarity: float
     loss_history: list[float]
+    # Error inside and outside the mask before training and after every step (``steps + 1`` values each).
+    in_mask_mse_path: list[float]
+    held_out_mse_path: list[float]
+    # Encoder drift of the picture that keeps the starting pixels inside the mask, i.e. without the edit itself.
+    held_out_cosine_drift: float
     finetuned_genome: Genome | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -484,6 +489,9 @@ class MaskedForgettingReport:
             "dinov2_cosine_drift": self.dinov2_cosine_drift,
             "dinov2_cosine_similarity": self.dinov2_cosine_similarity,
             "loss_history": self.loss_history,
+            "in_mask_mse_path": self.in_mask_mse_path,
+            "held_out_mse_path": self.held_out_mse_path,
+            "held_out_cosine_drift": self.held_out_cosine_drift,
         }
 
 
@@ -561,8 +569,11 @@ def run_masked_finetuning_forgetting(
     STRICTLY inside spatial mask ``M`` toward a mild target edit. The unmasked
     region ``~M`` receives ZERO gradient supervision. Afterwards, measures:
       - **Held-out Pixel MSE on ``~M``** (catastrophic forgetting on unsupervised region)
-      - **Full-image DINOv2 Cosine Drift** ``1 - cos(z_after, z_before)``
+      - **Full-image DINOv2 Cosine Drift** ``1 - cos(z_after, z_before)``, which contains the requested edit
+      - **Held-out DINOv2 Cosine Drift**, the same with the starting pixels put back inside ``M``
       - **In-mask Adaptation Loss** (final MSE inside ``M``)
+
+    Networks learn at different speeds, so the report also holds both errors at every step.
     """
     size = renderer.cfg.render_size if render_size is None else render_size
     device = renderer.device
@@ -583,6 +594,8 @@ def run_masked_finetuning_forgetting(
 
     optimizer = torch.optim.Adam(model.parameters(), lr=lr)
     loss_history: list[float] = []
+    in_mask_path: list[float] = []
+    held_out_path: list[float] = []
 
     for step in range(steps):
         optimizer.zero_grad(set_to_none=True)
@@ -590,6 +603,8 @@ def run_masked_finetuning_forgetting(
         # Loss is computed STRICTLY inside spatial mask M
         loss = (((pred - target_img) ** 2) * mask).sum() / mask_denom
         loss_val = float(loss.item())
+        in_mask_path.append(loss_val)
+        held_out_path.append(float((((pred.detach() - base_img) ** 2) * inv_mask).sum().item() / inv_mask_denom))
         if step % max(1, steps // 15) == 0 or step == steps - 1:
             loss_history.append(loss_val)
         loss.backward()
@@ -607,6 +622,11 @@ def run_masked_finetuning_forgetting(
         z_after = F.normalize(encoder.encode(after_img).detach().float().cpu(), p=2, dim=-1)[0]
         cos_sim = float(torch.dot(z_before, z_after).clamp(-1.0, 1.0).item())
         cos_drift = float(1.0 - cos_sim)
+        held_out_img = mask * base_img + inv_mask * after_img  # (1, 3, H, W)
+        z_held_out = F.normalize(encoder.encode(held_out_img).detach().float().cpu(), p=2, dim=-1)[0]
+        held_out_drift = float(1.0 - torch.dot(z_before, z_held_out).clamp(-1.0, 1.0).item())
+    in_mask_path.append(in_mask_mse_final)
+    held_out_path.append(held_out_mse)
 
     adapt_ratio = in_mask_mse_final / max(in_mask_mse_initial, 1e-12)
 
@@ -623,5 +643,8 @@ def run_masked_finetuning_forgetting(
         dinov2_cosine_drift=cos_drift,
         dinov2_cosine_similarity=cos_sim,
         loss_history=loss_history,
+        in_mask_mse_path=in_mask_path,
+        held_out_mse_path=held_out_path,
+        held_out_cosine_drift=held_out_drift,
         finetuned_genome=finetuned_genome,
     )

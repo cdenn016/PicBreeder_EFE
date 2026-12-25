@@ -7,9 +7,12 @@ whose splits pass it is a clean diagnostic, one that fails it is marked supersed
 anchor rows come from the registered Paper 3 Suite B rerun (seed 42). ``--rerender`` redraws the
 report, CSV and figure of a completed run from its ``summary.json``.
 
-The stored run scored padding after short WikiText-2 passages as next tokens of the perplexity ratio and
-replaced evaluations over the outlier limits by the float32 head even where a second pass reproduced them.
-Without options the script repeats it; ``--corrected`` does neither and writes to a folder of its own.
+The stored run scored padding after short WikiText-2 passages as next tokens of the perplexity ratio,
+replaced evaluations over the outlier limits by the float32 head even where a second pass reproduced them,
+and measured the edits of the deeper sites of a multi-layer arm (norm and dark-matter audit) on the states of
+the unedited model, which these sites never receive. Without options the script repeats it; ``--corrected``
+does none of this and writes to a folder of its own. A folder that holds results of another version of this
+script or of other settings stops the run; ``--overwrite`` replaces them.
 
 Disentangles the exact physical cause of Paper 3's 25.5% bounded-span plasticity ceiling
 on ``google/gemma-3-1b-pt`` across the exact Paper 3 Suite B2 6-task sequential continual
@@ -119,6 +122,7 @@ from llm_efe_picbreeder.plasticity.dark_matter_audit import (
     SafeTailEvaluator,
     compute_dark_matter_audit as _shared_compute_dark_matter_audit,
 )
+from llm_efe_picbreeder.plasticity.kv_residual_graft import MultiLayerGraftEnsemble
 from llm_efe_picbreeder.plasticity.p4_runner_core import _off_ppl_ratio
 from llm_efe_picbreeder.teacher.pure_sae import PureTorchSAE, load_gemma_scope2_sae
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
@@ -1233,26 +1237,49 @@ def _legacy_dark_matter_stats(shared: dict[str, Any]) -> dict[str, Any]:
 
 
 @torch.no_grad()
+def deployed_site_states(
+    runner: CachedTailRunner, banks_by_layer: dict[int, nn.Module], pack: dict[str, Any]
+) -> dict[int, torch.Tensor]:
+    """State that enters every site of a multi-layer arm in evaluation, behind the edits of the earlier sites."""
+    states: dict[int, torch.Tensor] = {}
+    ensemble = MultiLayerGraftEnsemble(banks_by_layer)
+    ensemble.forward_piecewise_tail(
+        runner,
+        pack["h_layers"][ensemble.layer_indices[0]],
+        pack["cache"],
+        on_site=lambda layer, h: states.update({layer: h.detach()}),
+        stop_at_last_site=True,
+    )
+    return states
+
+
+@torch.no_grad()
 def compute_dark_matter_audit(
     sae_by_layer: dict[int, PureTorchSAE],
     recruited_atoms_by_layer: dict[int, dict[int, dict[int, torch.Tensor]]],
     banks_by_layer: dict[int, ModularTriggerGraftBank],
     task_test_packs: list[dict[str, Any]],
+    runner: CachedTailRunner | None = None,
 ) -> dict[str, Any]:
     """Adapter over the SHARED ``plasticity.dark_matter_audit.compute_dark_matter_audit``.
 
     Collects, per layer, the prediction-position residuals and the bank edit deltas for each task
     test pack, then delegates the SVD rank-revealing decomposition, the active-SAE-support
     projection and the Engels dark-matter ratios to the shared implementation (no private QR copy).
+
+    With ``runner`` every site is read on the state that it receives behind the edits of the earlier sites.
+    Without it the cached state of the unedited model is used, as in the stored run; for the first site the
+    two are the same.
     """
     per_layer_stats: dict[str, Any] = {}
+    states = [pack["h_layers"] if runner is None else deployed_site_states(runner, dict(banks_by_layer), pack) for pack in task_test_packs]
     for l_idx, bank in banks_by_layer.items():
         h_by_task: list[torch.Tensor] = []
         dh_by_task: list[torch.Tensor] = []
         atoms_by_task: list[dict[int, torch.Tensor]] = []
         for t_i, pack in enumerate(task_test_packs):
             c: CachedPrefixBatch = pack["cache"]
-            h_l = pack["h_layers"][l_idx]
+            h_l = states[t_i][l_idx]
             dh = bank.forward_delta(h_l, c.content_mask).float()
             # Prediction positions pp where pv is True (where the edit drives target logits).
             pp, pv = pack["pp"], pack["pv"]
@@ -1811,8 +1838,12 @@ def evaluate_continual_arm(
     get_eval_handles_fn: Callable[[], tuple[nn.Module | None, dict[int, nn.Module] | None, int]],
     compute_step6_extras_fn: Callable[[], dict[str, Any]] | None = None,
     use_base_step0: bool = True,
+    deployed_states: bool = False,
 ) -> dict[str, Any]:
-    """Execute T_0 -> T_1..T_6 with exact Paper 3 B2 metrics (CurT1, CurLift, BWT, FgtKL, WikiKL, Int-32)."""
+    """Execute T_0 -> T_1..T_6 with exact Paper 3 B2 metrics (CurT1, CurLift, BWT, FgtKL, WikiKL, Int-32).
+
+    ``deployed_states`` measures the relative norm of a multi-layer edit at L17 on the state behind the L13 edit.
+    """
     t_arm = time.perf_counter()
     all_test_packs = [splits["t0_test"]] + [splits[f"t{i}_test"] for i in range(1, 7)]
 
@@ -1929,9 +1960,14 @@ def evaluate_continual_arm(
     single_mod, layer_grafts, active_params = get_eval_handles_fn()
     with torch.no_grad():
         c1 = splits["t1_test"]["cache"]
+        h1_norm = c1.h_norm.squeeze(-1).float()
         if layer_grafts is not None:
             m17 = layer_grafts[17]
-            dh1 = m17.forward_delta(splits["t1_test"]["h_layers"][17], c1.content_mask) if hasattr(m17, "forward_delta") else (m17(splits["t1_test"]["h_layers"][17], c1.content_mask) - splits["t1_test"]["h_layers"][17])
+            h17 = splits["t1_test"]["h_layers"][17]
+            if deployed_states:
+                h17 = deployed_site_states(runner, layer_grafts, splits["t1_test"])[17]
+                h1_norm = h17.float().norm(dim=-1)
+            dh1 = m17.forward_delta(h17, c1.content_mask) if hasattr(m17, "forward_delta") else (m17(h17, c1.content_mask) - h17)
         elif isinstance(single_mod, TriggerGatedRadiusGraft):
             _, dh1, _ = single_mod.forward_detailed(c1.hidden_at_hook, c1.content_mask, u_coords=splits["t1_test"]["u"], h_norm=c1.h_norm, leaky_ste_eps=0.0)
         elif isinstance(single_mod, SharedBankPlasticityRouter):
@@ -1945,7 +1981,7 @@ def evaluate_continual_arm(
         pp1, pv1 = splits["t1_test"]["pp"], splits["t1_test"]["pv"]
         d = int(c1.hidden_at_hook.shape[-1])
         dh_pp = torch.gather(dh1.float(), 1, pp1.unsqueeze(-1).expand(-1, -1, d))[pv1]
-        hn_pp = torch.gather(c1.h_norm.squeeze(-1).float(), 1, pp1)[pv1]
+        hn_pp = torch.gather(h1_norm, 1, pp1)[pv1]
         t1_mean_rel_norm = float((dh_pp.norm(dim=-1) / (hn_pp + 1e-8)).mean().item())
 
     extras = compute_step6_extras_fn() if compute_step6_extras_fn is not None else {}
@@ -2608,6 +2644,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--gen-max-new-tokens", type=int, default=48)
     ap.add_argument("--resume", action="store_true", help="Reuse cached per-arm JSON checkpoints (fingerprint-verified)")
     ap.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace the stored arms, summary and report of the output folder. Without this flag they stop the run.",
+    )
+    ap.add_argument(
         "--allow-pre-fix-p3-reference",
         action="store_true",
         help="Kept for compatibility; no longer required now that the anchors come from the registered rerun.",
@@ -2621,11 +2662,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--corrected",
         action="store_true",
         help=(
-            "Leave padding out of the WikiText-2 perplexity ratio, keep outliers that a second pass reproduces, and "
-            f"write to {CORRECTED_OUT_DIR.name}. Without it the run repeats the stored one."
+            "Leave padding out of the WikiText-2 perplexity ratio, keep outliers that a second pass reproduces, measure the "
+            f"deeper sites of the multi-layer arms on the states they receive, and write to {CORRECTED_OUT_DIR.name}. "
+            "Without it the run repeats the stored one."
         ),
     )
     return ap.parse_args(argv)
+
+
+def stop_before_overwriting(out_dir: Path, run_fp: str, *, resume: bool) -> None:
+    """Stop if the run would replace a finished run, or arms that ``--resume`` cannot use.
+
+    The fingerprint of an arm covers this script, so that arms of an earlier version of it always count as others.
+    """
+    summary = out_dir / "summary.json"
+    if summary.exists():
+        raise SystemExit(
+            f"{out_dir.name} holds a finished run, which is not overwritten. --rerender redraws its report, table and "
+            "figure without running anything; --overwrite computes the run again and replaces it."
+        )
+    stored = sorted((out_dir / "arms").glob("*.json"))
+    others = [p.name for p in stored if not resume or not fingerprint_matches(json.loads(p.read_text(encoding="utf-8")), run_fp)]
+    if others:
+        raise SystemExit(
+            f"{out_dir.name}/arms holds {len(others)} stored arms that this command would replace, e.g. {others[0]}. "
+            "--resume keeps arms made by this version of the script under the same settings; --overwrite replaces the others."
+        )
 
 
 def rerender_from_summary(out_dir: Path) -> None:
@@ -2668,8 +2730,6 @@ def main() -> None:
 
     arms_dir = out_dir / "arms"
     fig_dir = out_dir / "figures"
-    arms_dir.mkdir(parents=True, exist_ok=True)
-    fig_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Load Paper 3 read-only artifacts and Seed-42 reference anchors
     art = torch.load(PHASE0_ARTIFACT_PATH, map_location="cpu", weights_only=False)
@@ -2693,6 +2753,10 @@ def main() -> None:
         },
         SEED,
     )
+    if not args.overwrite:
+        stop_before_overwriting(out_dir, run_fp, resume=bool(args.resume))
+    arms_dir.mkdir(parents=True, exist_ok=True)
+    fig_dir.mkdir(parents=True, exist_ok=True)
 
     # 2. Build exact Paper 3 datasets and verify SHA-256 zero-leakage
     ds = build_suite_a_dataset(seed=SEED, use_wikitext=True)
@@ -3196,6 +3260,7 @@ def main() -> None:
             ),
             compute_step6_extras_fn=lambda: {"orth_leak_own_span": 0.0},
             use_base_step0=True,
+            deployed_states=bool(args.corrected),
         )
         _save_arm(arm_3a, res_3a, ml_m=banks_3a)
         live_gen_handles[arm_3a] = (None, banks_3a)
@@ -3287,7 +3352,9 @@ def main() -> None:
             )
 
         def _dm_ml_kv(_bs: dict[int, ModularTriggerGraftBank] = banks_kv) -> dict[str, Any]:
-            dm = compute_dark_matter_audit(sae_by_layer, recruited_atoms, _bs, all_t_test_packs)
+            dm = compute_dark_matter_audit(
+                sae_by_layer, recruited_atoms, _bs, all_t_test_packs, runner=runner if args.corrected else None
+            )
             return {"dark_matter": dm, "orth_leak_own_span": float(dm["primary"]["dark_matter_outside_m256"])}
 
         res_ml_kv = evaluate_continual_arm(
@@ -3310,6 +3377,7 @@ def main() -> None:
             ),
             compute_step6_extras_fn=_dm_ml_kv,
             use_base_step0=True,
+            deployed_states=bool(args.corrected),
         )
         _save_arm(arm_name, res_ml_kv, ml_m=banks_kv)
         dark_matter_summary[arm_name] = res_ml_kv["extras"]["dark_matter"]

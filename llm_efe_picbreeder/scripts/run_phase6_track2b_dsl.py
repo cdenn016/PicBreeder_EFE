@@ -35,6 +35,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import argparse
 import csv
+import dataclasses
 import hashlib
 import json
 import math
@@ -43,7 +44,7 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import matplotlib
 
@@ -60,6 +61,7 @@ from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     split_null_reference_texts,
     ista_sparse_code_check,
 )
+from llm_efe_picbreeder.diagnostics.h4_gates import null_pass_rate, required_wins
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     compute_diversity_suite,
     lag_revisit_rate,
@@ -67,6 +69,7 @@ from llm_efe_picbreeder.diagnostics.diversity_metrics import (
     paired_seed_stats,
     summarize_seeds,
 )
+from llm_efe_picbreeder.diagnostics.run_records import code_line, code_record, group_by_code
 from llm_efe_picbreeder.diagnostics.ufr_suite import compute_fact_r
 from llm_efe_picbreeder.engine.branching_archive import SymmetricConceptArchive
 from llm_efe_picbreeder.engine.cascading_exaptation import (
@@ -79,6 +82,7 @@ from llm_efe_picbreeder.engine.cascading_exaptation import (
 from llm_efe_picbreeder.observer.rff_blr_batch import WhitenedBatchRffBlrObserver
 from llm_efe_picbreeder.substrates.track2b_dsl import (
     ASTMacroLibrary,
+    DEFAULT_SEED_SHIFTS_V5,
     ExecValidityConfig,
     ProgramAST,
     ProgramASTConfig,
@@ -299,57 +303,31 @@ def filter_subword_concepts(
 
 def load_reference_corpus(n_ref: int = 320, seed: int = 42) -> tuple[list[str], str]:
     clean_re = re.compile(r"\s+")
-    try:
-        from datasets import load_dataset
+    from datasets import load_dataset
 
-        ds = load_dataset(
-            "Salesforce/wikitext",
-            "wikitext-2-raw-v1",
-            split="train",
-            download_mode="reuse_dataset_if_exists",
-        )
-        candidates: list[str] = []
-        seen: set[str] = set()
-        for row in ds:
-            txt = row["text"].strip()
-            if not txt or txt.startswith("="):
-                continue
-            txt = txt.replace(" @-@ ", "-").replace(" @,@ ", ",").replace(" @.@ ", ".")
-            txt = clean_re.sub(" ", txt).strip()
-            if 90 <= len(txt) <= 340 and sum(c.isalpha() for c in txt) / max(1, len(txt)) > 0.72:
-                key = txt[:60].lower()
-                if key not in seen:
-                    seen.add(key)
-                    candidates.append(txt)
-        if len(candidates) >= n_ref:
-            rng = random.Random(seed)
-            return rng.sample(candidates, n_ref), "Salesforce/wikitext:wikitext-2-raw-v1 (cached)"
-    except Exception:
-        pass
-
-    domains = [
-        "Mathematics", "Physics", "Computation", "Geometry", "Biology", "Economics",
-        "Acoustics", "Architecture", "Chemistry", "Statistics", "Astronomy", "Logic",
-    ]
-    verbs = [
-        "analyzes", "quantifies", "models", "demonstrates", "reveals", "transforms",
-        "connects", "compares", "stabilizes", "characterizes",
-    ]
-    objs = [
-        "periodic wave interference and discrete lattice symmetries",
-        "iterative modular recurrences with bounded numeric invariants",
-        "compositional hierarchies built from reusable algorithmic primitives",
-        "smooth continuous parameter shifts across structured state spaces",
-        "statistical distributions of residual trajectories under perturbations",
-        "error bounds and convergence properties in nonlinear dynamical maps",
-    ]
-    rng = random.Random(seed)
-    out = [
-        f"Studies in {domains[i % len(domains)]} {verbs[(i // len(domains)) % len(verbs)]} "
-        f"{objs[rng.randrange(len(objs))]} during experiment {i + 1}."
-        for i in range(n_ref)
-    ]
-    return out, "deterministic_multidomain_fallback"
+    ds = load_dataset(
+        "Salesforce/wikitext",
+        "wikitext-2-raw-v1",
+        split="train",
+        download_mode="reuse_dataset_if_exists",
+    )
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for row in ds:
+        txt = row["text"].strip()
+        if not txt or txt.startswith("="):
+            continue
+        txt = txt.replace(" @-@ ", "-").replace(" @,@ ", ",").replace(" @.@ ", ".")
+        txt = clean_re.sub(" ", txt).strip()
+        if 90 <= len(txt) <= 340 and sum(c.isalpha() for c in txt) / max(1, len(txt)) > 0.72:
+            key = txt[:60].lower()
+            if key not in seen:
+                seen.add(key)
+                candidates.append(txt)
+    if len(candidates) >= n_ref:
+        rng = random.Random(seed)
+        return rng.sample(candidates, n_ref), "Salesforce/wikitext:wikitext-2-raw-v1 (cached)"
+    raise RuntimeError(f"WikiText-2 gives {len(candidates)} passages, but {n_ref} are needed")
 
 
 # ---------------------------------------------------------------------------
@@ -367,11 +345,33 @@ def build_program_ast_hooks(
     stitch_min_nodes: int = 2,
     stitch_max_macro_nodes: int = 8,
     last_population_holder: list[ProgramAST] | None = None,
+    configured_burst_operators: bool = False,
 ) -> tuple[Track2SubstrateHooks, ASTMacroLibrary, dict[str, Any]]:
-    """Build decoupled ``Track2SubstrateHooks`` for Track-2B ``ProgramAST`` evolution."""
+    """Build decoupled ``Track2SubstrateHooks`` for Track-2B ``ProgramAST`` evolution.
+
+    With ``configured_burst_operators`` a burst reproduces with its own mutation rates and its own
+    species in every generation and carries each elite over once, and the hybrids that it adds to the
+    next generation mutate at the rates of ``ast_cfg``. ``False`` keeps the registered behavior: the
+    burst rates act on the first burst generation only, the later ones reproduce as the outer search
+    does and hold every elite twice, and the hybrids use the default rates of the edge weights.
+    """
     tracker = ProgramInnovationTracker()
     speciator = ProgramSpeciator(ast_cfg)
     macro_lib = ASTMacroLibrary()
+    # Inside bursts emphasize smooth continuous theta_const refinement + controlled structural tweaks
+    burst_cfg = dataclasses.replace(
+        ast_cfg,
+        const_mutate_rate=0.75,
+        const_sigma=0.35,
+        op_mutate_rate=0.35,
+        split_edge_rate=0.20,
+        add_branch_rate=0.25,
+        insert_macro_rate=0.25 if enable_stitch else 0.0,
+        toggle_or_prune_rate=0.15,
+        crossover_rate=0.50,
+        elitism=2,
+    )
+    burst_species: list[ProgramSpeciator] = []  # that of the running burst
     stitch_log: dict[str, Any] = {
         "extractions": [],
         "lossless_checks_passed": 0,
@@ -405,16 +405,18 @@ def build_program_ast_hooks(
             return rw
         return ast
 
-    def reproduce(
+    def _next_population(
         parents: Sequence[ProgramAST],
         parent_scores: Sequence[float],
         pop_size: int,
         rng: random.Random,
         *,
-        generation: int = 1,
-        elitism: int = 2,
-        branch_parents: Sequence[ProgramAST] | None = None,
-        injected_genomes: Sequence[ProgramAST] | None = None,
+        cfg: ProgramASTConfig,
+        species: ProgramSpeciator,
+        generation: int,
+        elitism: int,
+        branch_parents: Sequence[ProgramAST] | None,
+        injected_genomes: Sequence[ProgramAST] | None,
     ) -> list[ProgramAST]:
         pool = list(parents)
         scores = [float(s) for s in parent_scores]
@@ -442,27 +444,14 @@ def build_program_ast_hooks(
                     generation=generation,
                     is_burst_refined=False,
                 )
-                mutate_program_ast(c, rng, tracker, macro_library=active_lib, config=ast_cfg)
+                mutate_program_ast(c, rng, tracker, macro_library=active_lib, config=cfg)
                 injected.append(c)
                 pool.append(bp)
                 scores.append(min_s)
 
         rem = max(0, int(pop_size) - len(injected))
-        lcfg = ProgramASTConfig(
-            max_nodes=ast_cfg.max_nodes,
-            max_depth=ast_cfg.max_depth,
-            const_mutate_rate=ast_cfg.const_mutate_rate,
-            const_sigma=ast_cfg.const_sigma,
-            weight_mutate_rate=ast_cfg.weight_mutate_rate,
-            weight_sigma=ast_cfg.weight_sigma,
-            op_mutate_rate=ast_cfg.op_mutate_rate,
-            split_edge_rate=ast_cfg.split_edge_rate,
-            add_branch_rate=ast_cfg.add_branch_rate,
-            insert_macro_rate=ast_cfg.insert_macro_rate if enable_stitch else 0.0,
-            toggle_or_prune_rate=ast_cfg.toggle_or_prune_rate,
-            crossover_rate=ast_cfg.crossover_rate,
-            elitism=min(int(elitism), rem),
-            crossover_keeps_fitter_inputs=ast_cfg.crossover_keeps_fitter_inputs,
+        lcfg = dataclasses.replace(
+            cfg, insert_macro_rate=cfg.insert_macro_rate if enable_stitch else 0.0, elitism=min(int(elitism), rem)
         )
         offspring = (
             reproduce_program_population(
@@ -481,10 +470,44 @@ def build_program_ast_hooks(
             else []
         )
         next_pop = (injected + offspring)[:pop_size]
-        speciator.speciate(next_pop, rng)
+        species.speciate(next_pop, rng)
+        return next_pop
+
+    def reproduce(
+        parents: Sequence[ProgramAST],
+        parent_scores: Sequence[float],
+        pop_size: int,
+        rng: random.Random,
+        *,
+        generation: int = 1,
+        elitism: int = 2,
+        branch_parents: Sequence[ProgramAST] | None = None,
+        injected_genomes: Sequence[ProgramAST] | None = None,
+    ) -> list[ProgramAST]:
+        next_pop = _next_population(
+            parents, parent_scores, pop_size, rng, cfg=ast_cfg, species=speciator, generation=generation,
+            elitism=elitism, branch_parents=branch_parents, injected_genomes=injected_genomes,
+        )
         if last_population_holder is not None:
             last_population_holder[:] = [g.clone() for g in next_pop]
         return next_pop
+
+    def reproduce_burst(
+        parents: Sequence[ProgramAST],
+        parent_scores: Sequence[float],
+        pop_size: int,
+        rng: random.Random,
+        *,
+        generation: int = 1,
+        elitism: int = 2,
+        branch_parents: Sequence[ProgramAST] | None = None,
+        injected_genomes: Sequence[ProgramAST] | None = None,
+    ) -> list[ProgramAST]:
+        # The engine passes the elites as injected genomes and their number as ``elitism``.
+        return _next_population(
+            parents, parent_scores, pop_size, rng, cfg=burst_cfg, species=burst_species[0], generation=generation,
+            elitism=0 if injected_genomes else elitism, branch_parents=branch_parents, injected_genomes=injected_genomes,
+        )
 
     def mutate_burst(
         src: ProgramAST,
@@ -495,6 +518,7 @@ def build_program_ast_hooks(
         burst_id: int = 0,
     ) -> list[ProgramAST]:
         active_lib = macro_lib if enable_stitch else None
+        burst_species[:] = [ProgramSpeciator(burst_cfg)]
         out = [
             src.clone(
                 new_genome_id=tracker.next_genome_id(),
@@ -502,22 +526,6 @@ def build_program_ast_hooks(
                 generation=generation,
             )
         ]
-        # Inside bursts emphasize smooth continuous theta_const refinement + controlled structural tweaks
-        burst_cfg = ProgramASTConfig(
-            max_nodes=ast_cfg.max_nodes,
-            max_depth=ast_cfg.max_depth,
-            const_mutate_rate=0.75,
-            const_sigma=0.35,
-            weight_mutate_rate=ast_cfg.weight_mutate_rate,
-            weight_sigma=ast_cfg.weight_sigma,
-            op_mutate_rate=0.35,
-            split_edge_rate=0.20,
-            add_branch_rate=0.25,
-            insert_macro_rate=0.25 if enable_stitch else 0.0,
-            toggle_or_prune_rate=0.15,
-            crossover_rate=0.50,
-            elitism=2,
-        )
         for _ in range(max(0, n - 1)):
             c = src.clone(
                 new_genome_id=tracker.next_genome_id(),
@@ -593,6 +601,18 @@ def build_program_ast_hooks(
         if n_crossovers > 0 and outer_winners:
             pool = [base_for_children] + list(outer_winners)
             scores = [1.0] * len(pool)
+            hybrid = {"elitism": 0, "crossover_rate": 0.90, "insert_macro_rate": 0.35 if enable_stitch else 0.0}
+            hybrid_cfg = (
+                dataclasses.replace(ast_cfg, **hybrid)
+                if configured_burst_operators
+                else ProgramASTConfig(
+                    max_nodes=ast_cfg.max_nodes,
+                    max_depth=ast_cfg.max_depth,
+                    crossover_keeps_fitter_inputs=ast_cfg.crossover_keeps_fitter_inputs,
+                    guard_operands=ast_cfg.guard_operands,
+                    **hybrid,
+                )
+            )
             hyb = reproduce_program_population(
                 pool,
                 scores,
@@ -601,14 +621,7 @@ def build_program_ast_hooks(
                 tracker,
                 rng,
                 macro_library=active_lib,
-                config=ProgramASTConfig(
-                    max_nodes=ast_cfg.max_nodes,
-                    max_depth=ast_cfg.max_depth,
-                    elitism=0,
-                    crossover_rate=0.90,
-                    insert_macro_rate=0.35 if enable_stitch else 0.0,
-                    crossover_keeps_fitter_inputs=ast_cfg.crossover_keeps_fitter_inputs,
-                ),
+                config=hybrid_cfg,
                 generation=generation,
                 reset_tracker=False,
             )
@@ -620,6 +633,7 @@ def build_program_ast_hooks(
     hooks = Track2SubstrateHooks(
         init_population=init_population,
         reproduce=reproduce,
+        reproduce_burst=reproduce_burst if configured_burst_operators else None,
         realize_batch=lambda pop: evaluator.register_and_realize_batch(
             pop, macro_library=macro_lib if enable_stitch else None
         ),
@@ -675,6 +689,30 @@ def make_direct_goal_evaluator(
 # ---------------------------------------------------------------------------
 
 
+def constant_sweeps(
+    ast: ProgramAST, deltas: Sequence[float], *, max_params: int, macro_library: ASTMacroLibrary | None = None
+) -> Iterator[tuple[Any, list[ProgramAST], list[float], list[Any], bool]]:
+    """Sweeps of one program: swept constant, programs and values at all steps, their executions, and whether the output changes.
+
+    Constants come before edge weights. A sweep whose output does not change is inactive and is not scored.
+    """
+    params = ast.active_const_params(include_edge_weights=True)
+    const_first = [p for p in params if p.kind == "const_node"]
+    weight_rest = [p for p in params if p.kind != "const_node"]
+    for p_ref in (const_first + weight_rest)[: int(max_params)]:
+        step_asts = [ast.with_param_value(p_ref, float(p_ref.value) + float(d)) for d in deltas]
+        step_vals = [
+            round(float(p.nodes[p_ref.target_id].const_val if p_ref.kind == "const_node" else p.edges[p_ref.target_id].weight), 3)
+            for p in step_asts
+        ]
+        step_execs = [execute_program_ast(p, macro_library=macro_library, delta_s=0) for p in step_asts]
+        # Strictly active-filtered: verify executed output actually varies across sweep
+        seq_mat = np.stack([ex.seq_16 for ex in step_execs], axis=0)
+        grid_mat = np.stack([ex.grid_8x8.reshape(-1) for ex in step_execs], axis=0)
+        change = max(float(np.max(np.abs(seq_mat - seq_mat[0:1]))), float(np.max(np.abs(grid_mat - grid_mat[0:1]))))
+        yield p_ref, step_asts, step_vals, step_execs, not change <= 1e-4
+
+
 @torch.inference_mode()
 def run_theta_const_sweeps(
     elites: Sequence[ProgramAST],
@@ -691,6 +729,11 @@ def run_theta_const_sweeps(
 
     Computes active-only Eq. (M9) ``Fact(r)``, Hoyer sparsity, monotonicity, valid
     sweep fraction, whitened path straightness, local curvature, and V=2 RKHS jitter.
+
+    A sweep counts as 0 in ``mean_fact_r`` if one of its steps has ``R_exec`` below -0.05. With the length
+    counted before the cut, two printed tokens above ``len_max`` are enough, whatever the program
+    computes. ``mean_fact_r_by_execution`` therefore reads the same sweeps without the length term, and
+    ``per_sweep`` names the reason for every zero.
 
     With ``fixed_view_names`` all steps of a sweep use the register names and operand order of the
     unswept program, so that only the swept constant and the trace change between steps. ``False``
@@ -710,6 +753,7 @@ def run_theta_const_sweeps(
     active_sweeps = 0
     valid_fact_count = 0
     facts: list[float] = []
+    records: list[dict[str, Any]] = []
     hoyers: list[float] = []
     monos: list[float] = []
     straights: list[float] = []
@@ -719,31 +763,13 @@ def run_theta_const_sweeps(
     best_trajectory: dict[str, Any] | None = None
 
     for e_idx, ast in enumerate(elites):
-        params = ast.active_const_params(include_edge_weights=True)
-        # Prioritize CONST nodes first, then enabled edge weights
-        const_first = [p for p in params if p.kind == "const_node"]
-        weight_rest = [p for p in params if p.kind != "const_node"]
-        chosen_params = (const_first + weight_rest)[: int(max_params_per_elite)]
         view_seed = structural_view_seed(ast) if fixed_view_names else None
 
-        for p_ref in chosen_params:
+        for p_ref, step_asts, step_vals, step_execs, active in constant_sweeps(
+            ast, deltas, max_params=max_params_per_elite, macro_library=macro_library
+        ):
             total_sweeps += 1
-            step_asts: list[ProgramAST] = []
-            step_vals: list[float] = []
-            step_execs = []
-            for d in deltas:
-                new_val = float(p_ref.value) + float(d)
-                p_ast = ast.with_param_value(p_ref, new_val)
-                step_asts.append(p_ast)
-                step_vals.append(round(float(p_ast.nodes[p_ref.target_id].const_val if p_ref.kind == "const_node" else p_ast.edges[p_ref.target_id].weight), 3))
-                step_execs.append(execute_program_ast(p_ast, macro_library=macro_library, delta_s=0))
-
-            # Strictly active-filtered: verify executed output actually varies across sweep
-            seq_mat = np.stack([ex.seq_16 for ex in step_execs], axis=0)
-            grid_mat = np.stack([ex.grid_8x8.reshape(-1) for ex in step_execs], axis=0)
-            max_seq_change = float(np.max(np.abs(seq_mat - seq_mat[0:1])))
-            max_grid_change = float(np.max(np.abs(grid_mat - grid_mat[0:1])))
-            if max(max_seq_change, max_grid_change) <= 1e-4:
+            if not active:
                 continue
 
             active_sweeps += 1
@@ -763,6 +789,20 @@ def run_theta_const_sweeps(
             )
             if is_val:
                 valid_fact_count += 1
+            run_traj = ev["r_exec_without_length"].cpu()  # (S,)
+            fact_run, _, _, run_val = compute_fact_r(sae_traj, run_traj, eps_nat=0.05, eps_sae=1e-3)
+            records.append(
+                {
+                    "elite_index": int(e_idx),
+                    "genome_id": int(ast.genome_id),
+                    "param_kind": p_ref.kind,
+                    "param_target_id": int(p_ref.target_id),
+                    "fact_r": float(fact_r),
+                    "fact_r_by_execution": float(fact_run),
+                    "zero_because": None if is_val else "length" if run_val else "execution" if float(run_traj.min()) < -0.05 else "no change of the scores",
+                    "max_tokens": int(ev["content_lengths"].max().item()),
+                }
+            )
 
             z_mean = F.normalize(ev["z_white"].mean(dim=1).cpu().float(), p=2, dim=-1, eps=1e-12)
             chord = float(torch.linalg.vector_norm(z_mean[-1] - z_mean[0]).item())
@@ -838,6 +878,10 @@ def run_theta_const_sweeps(
         "mean_semantic_range": _avg(ranges),
         "mean_rkhs_jitter": _avg(jits),
         "per_sweep_fact_r": [float(x) for x in facts],
+        "mean_fact_r_by_execution": _avg([r["fact_r_by_execution"] for r in records]),
+        "mean_fact_r_valid_sweeps": _avg([f for f, r in zip(facts, records) if r["zero_because"] is None]),
+        "sweeps_zero_for_length": sum(r["zero_because"] == "length" for r in records),
+        "per_sweep": records,
         "example_trajectory": best_trajectory,
     }
 
@@ -868,6 +912,11 @@ def audit_single_run(
     # 1. Final population degeneracy rate (unfiltered live population health)
     pop_execs = [execute_program_ast(a, macro_library=macro_library, delta_s=0) for a in final_population]
     pop_degen_rate = float(sum(1 for ex in pop_execs if ex.is_degenerate) / max(1, len(pop_execs)))
+    # The archive refuses a program that is degenerate at any of the five audit shifts; the same rule here.
+    pop_degen_5 = sum(
+        any(execute_program_ast(a, macro_library=macro_library, delta_s=int(ds)).is_degenerate for ds in DEFAULT_SEED_SHIFTS_V5)
+        for a in final_population
+    ) / max(1, len(final_population))
 
     # Zero-template / zero-English-word check across all #1 archive elites
     zero_english_pass = True
@@ -878,12 +927,13 @@ def audit_single_run(
             break
 
     # 2. Out-of-sample V_audit=5 AST alpha-renaming + seed-jitter verification (ast_and_trace)
+    niche_concepts = [int(e.concept_idx) for e in top1_entries]
     v5_full = evaluator.audit_multiview_v5(
-        top1_asts, render_mode="ast_and_trace", macro_library=macro_library
+        top1_asts, render_mode="ast_and_trace", macro_library=macro_library, concept_idx=niche_concepts
     )
     # 3. Execution-trace-ONLY V_audit=5 verification (AST stripped completely!)
     v5_trace = evaluator.audit_multiview_v5(
-        top1_asts, render_mode="trace_only", macro_library=macro_library
+        top1_asts, render_mode="trace_only", macro_library=macro_library, concept_idx=niche_concepts
     )
 
     valid_niche_indices = [
@@ -908,6 +958,10 @@ def audit_single_run(
 
     def _top_k(xs: list[float], k: int) -> float:
         return float(sum(xs[: min(k, len(xs))]) / max(1, min(k, len(xs)))) if xs else 0.0
+
+    def _niche_count(audit: dict[str, Any]) -> int:
+        """Niche heads whose score on the concept of their niche stays positive at five views."""
+        return sum(1 for d, u in zip(audit.get("is_degenerate", []), audit["v5_u_detail_of_concept"]) if not d and u > 0.0)
 
     # 4. Whitened Diversity Suite on final #1 elites + Lag-10 revisit over winner history
     if top1_asts:
@@ -1017,6 +1071,11 @@ def audit_single_run(
                 "v5_margin": float(v5_full["v5_margins"][i]),
                 "v5_trace_only_u_detail": float(v5_trace["v5_u_detail"][i]),
                 "v5_trace_only_margin": float(v5_trace["v5_margins"][i]),
+                # The two margins above belong to the concept that is highest in the audit; these, to the niche.
+                "v5_audited_concept_idx": int(v5_full["best_concept_idx"][i]),
+                "v5_trace_only_audited_concept_idx": int(v5_trace["best_concept_idx"][i]),
+                "v5_u_detail_niche_concept": float(v5_full["v5_u_detail_of_concept"][i]),
+                "v5_trace_only_u_detail_niche_concept": float(v5_trace["v5_u_detail_of_concept"][i]),
                 "v5_r_exec": float(v5_full["r_exec"][i]),
                 "dark_matter": float(v5_full["dark_matter"][i]),
                 "is_degenerate": bool(v5_full["is_degenerate"][i]),
@@ -1045,6 +1104,9 @@ def audit_single_run(
         "v5_mean_margin_drop": float(fp_rep["mean_margin_drop"]),
         "archive_degenerate_rate": float(v5_full["degenerate_rate"]),
         "final_pop_degenerate_rate": float(pop_degen_rate),
+        "final_pop_degenerate_rate_five_shifts": float(pop_degen_5),
+        "valid_niches_on_niche_concept": _niche_count(v5_full),
+        "trace_only_niches_on_niche_concept": _niche_count(v5_trace),
         "mean_dark_matter": float(sum(v5_full["dark_matter"]) / max(1, len(v5_full["dark_matter"]))),
         "zero_english_and_literals_pass": bool(zero_english_pass),
         "mean_active_nodes": float(
@@ -1060,6 +1122,8 @@ def audit_single_run(
         "theta_sweep_hoyer": float(sweep_report["mean_hoyer_sparsity"]),
         "theta_sweep_monotonicity": float(sweep_report["mean_monotonicity"]),
         "theta_sweep_valid_frac": float(sweep_report["valid_fact_fraction"]),
+        "theta_sweep_fact_r_by_execution": float(sweep_report["mean_fact_r_by_execution"]),
+        "theta_sweeps_zero_for_length": float(sweep_report["sweeps_zero_for_length"]),
         "theta_sweep_straightness": float(sweep_report["mean_path_straightness"]),
         "theta_sweep_curvature": float(sweep_report["mean_local_curvature"]),
         "theta_sweep_rkhs_jitter": float(sweep_report["mean_rkhs_jitter"]),
@@ -1097,6 +1161,8 @@ def audit_single_run(
             **evaluator.input_stats,
         },
         "top1_elites": serialized_elites,
+        "swept_programs_json": [json.dumps(a.to_dict(), separators=(",", ":")) for a in sweep_asts[:top_k_sw]],
+        "final_population_json": [json.dumps(a.to_dict(), separators=(",", ":")) for a in final_population],
         **extra_meta,
     }
 
@@ -1275,7 +1341,7 @@ def run_cross_family_transfer_audits(
 
             per_arm_res: dict[str, Any] = {}
             for arm, pairs in arm_elites.items():
-                rep = auditor.audit_elites(pairs, seed=42)
+                rep = auditor.audit_elites(pairs, seed=42, zscore_null=str(cfg["audits"].get("cross_family_zscore_null", "fit")))
                 per_arm_res[arm] = {
                     "num_elites": rep.num_elites,
                     "num_concepts_tested": rep.num_concepts_tested,
@@ -1285,6 +1351,8 @@ def run_cross_family_transfer_audits(
                     "mean_auroc": rep.mean_auroc,
                     "p_value_two_sided": rep.p_value_two_sided,
                     "p_value_one_sided_gt0": rep.p_value_one_sided_gt0,
+                    "zscore_null": rep.zscore_null,
+                    "zscore_by_null": rep.zscore_by_null,
                 }
             out_models[m_name] = {
                 "status": "ok",
@@ -1308,6 +1376,25 @@ def run_cross_family_transfer_audits(
 # ---------------------------------------------------------------------------
 # Aggregation, Publication Figure, Summary CSV/JSON & Phase 6 Report
 # ---------------------------------------------------------------------------
+
+
+# Descriptive readings beside the registered metrics. Runs written before they were recorded lack them.
+OPTIONAL_METRICS: tuple[str, ...] = (
+    "final_pop_degenerate_rate_five_shifts",
+    "valid_niches_on_niche_concept",
+    "trace_only_niches_on_niche_concept",
+    "theta_sweep_fact_r_by_execution",
+    "theta_sweeps_zero_for_length",
+)
+
+
+def derived_run_metrics(run: dict[str, Any]) -> dict[str, float]:
+    """Readings that every stored run file contains but does not list among its metrics."""
+    heads = max(1, len(run.get("top1_elites", [])))
+    return {
+        "programs_in_top8_mean": float(min(8, int(run["metrics"]["valid_occupied_niches_v5"]))),
+        "mean_expanded_nodes": float(run.get("mdl_live", {}).get("raw_total_nodes", float("nan"))) / heads,
+    }
 
 
 def aggregate_benchmark(
@@ -1365,6 +1452,13 @@ def aggregate_benchmark(
         for k in metric_keys:
             vals = [float(r["metrics"][k]) for r in runs]
             stats_map[k] = summarize_seeds(vals)
+        for k in OPTIONAL_METRICS:
+            if runs and all(k in r["metrics"] for r in runs):
+                stats_map[k] = summarize_seeds([float(r["metrics"][k]) for r in runs])
+        derived = [derived_run_metrics(r) for r in runs]
+        for k in derived[0] if derived else ():
+            if all(math.isfinite(d[k]) for d in derived):
+                stats_map[k] = summarize_seeds([d[k] for d in derived])
 
         # Extra cascading telemetry
         casc_extra: dict[str, Any] = {}
@@ -1385,6 +1479,9 @@ def aggregate_benchmark(
                 "in_burst_shifts_events": summarize_seeds(in_burst),
                 "burst_to_burst_chains": summarize_seeds(chains),
             }
+            refined = [r["cascades"]["outer_cross_concept_cascades"].get("num_final_top1_niches_refined_in_place") for r in runs]
+            if None not in refined:
+                casc_extra["outer_cascades_final_top1_refined_in_place"] = summarize_seeds([float(x) for x in refined])
 
         arm_summaries[arm] = {
             "display_name": ARM_DISPLAY[arm],
@@ -1441,6 +1538,7 @@ def aggregate_benchmark(
         },
         "casc_vs_direct": {
             "valid_occupied_niches_v5": _pair(casc_runs, direct_runs, "valid_occupied_niches_v5", True),
+            "v5_max_u_detail_eot": _pair(casc_runs, direct_runs, "v5_max_u_detail_eot", True),
             "v5_top8_u_detail_eot": _pair(casc_runs, direct_runs, "v5_top8_u_detail_eot", True),
             "theta_sweep_fact_r": _pair(casc_runs, direct_runs, "theta_sweep_fact_r", True),
             "theta_sweep_straightness": _pair(casc_runs, direct_runs, "theta_sweep_straightness", True),
@@ -1456,6 +1554,11 @@ def aggregate_benchmark(
             "archive_degenerate_rate": _pair(casc_runs, null_runs, "archive_degenerate_rate", False),
         },
     }
+    for comp, runs_b in (("casc_vs_flat", flat_runs), ("casc_vs_direct", direct_runs), ("casc_vs_null", null_runs)):
+        if all("theta_sweep_fact_r_by_execution" in r["metrics"] for r in (*casc_runs, *runs_b)):
+            paired_comparisons[comp]["theta_sweep_fact_r_by_execution"] = _pair(
+                casc_runs, runs_b, "theta_sweep_fact_r_by_execution", True
+            )
 
     # Phase 6 Go/No-Go Gate Evaluation (00_MASTER_RESEARCH_PLAN.md §5.2 Phase 6):
     # GO iff:
@@ -1498,8 +1601,12 @@ def aggregate_benchmark(
     else:
         verdict = "NO_GO"
 
+    evals = {a: arm_summaries[a]["total_evals_per_seed"] for a in ("cascading_ast_stitch", "random_ast_null")}
     go_nogo = {
         "verdict": verdict,
+        # GO needs every gate; CONDITIONAL_GO accepts either of the two Fact(r) gates and is not in the plan.
+        "all_registered_clauses_met": all_go,
+        "random_null_has_equal_budget": evals["cascading_ast_stitch"] == evals["random_ast_null"],
         "gates": {
             "positive_alpha_eot_emergence_gt_null": bool(g_positive_emergence),
             "degenerate_loop_rate_under_10pct": bool(g_degen_under_10pct),
@@ -1529,7 +1636,7 @@ def aggregate_benchmark(
         "arms": arm_summaries,
         "paired_comparisons": paired_comparisons,
         "cross_family_transfer": cross_family,
-        "go_nogo": go_nogo,
+        "go_nogo": {**go_nogo, "failed_gates": [g for g, ok in go_nogo["gates"].items() if not ok]},
     }
 
 
@@ -1558,6 +1665,7 @@ def write_summary_csv(summary: dict[str, Any], csv_path: Path) -> None:
         "ista_verified_rate_mean",
         "stitch_library_size_mean",
         "stitch_compressed_compression_ratio_mean",
+        "evals_per_seed_mean",
     ]
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fields)
@@ -1591,6 +1699,7 @@ def write_summary_csv(summary: dict[str, Any], csv_path: Path) -> None:
                     "stitch_compressed_compression_ratio_mean": round(
                         m["stitch_compressed_compression_ratio"]["mean"], 4
                     ),
+                    "evals_per_seed_mean": round(float(np.mean(a["total_evals_per_seed"])), 1),
                 }
             )
 
@@ -1709,7 +1818,7 @@ def generate_publication_figure(
     ax.set_xticks(x_pos)
     ax.set_xticklabels(short_labels)
     ax.set_ylabel("Rate (%)")
-    ax.set_title("B. Anti-Hacking & Degenerate-Loop Audit (0% Arch Degen & 0% FP)")
+    ax.set_title("B. Degenerate Programs and V_audit=5 FP Rate")
     ax.grid(axis="y", alpha=0.25, linestyle="--")
     ax.legend(loc="upper left", fontsize=8, frameon=True, framealpha=0.92)
 
@@ -1823,6 +1932,69 @@ def input_length_report_lines(summary: dict[str, Any]) -> list[str]:
     return ["**Teacher input length** (tokens of the longest view, before the cut at `max_length`):", "", *out, ""]
 
 
+def gate_evidence(summary: dict[str, Any], comparison: str, metric: str) -> str:
+    """Wins, exact p and interval behind a gate that compares two means; the gate itself tests none of them."""
+    st = summary["paired_comparisons"][comparison][metric]
+    return (
+        f"ahead on `{st['a_wins']}/{st['n']}` seeds, two-sided `p={st['p_two_sided']:.4f}`, "
+        f"difference `{st['diff_mean']:+.4f}` `[{st['ci95_diff_lo']:+.4f}, {st['ci95_diff_hi']:+.4f}]`"
+    )
+
+
+def descriptive_gate_lines(summary: dict[str, Any]) -> list[str]:
+    """Readings beside the registered gates; they decide nothing. A line is left out where the runs lack its data."""
+    go = summary["go_nogo"]
+    arms = summary["arms"]
+    casc, null = arms["cascading_ast_stitch"], arms["random_ast_null"]
+    n = int(casc["num_seeds"])
+    out: list[str] = []
+    if go["failed_gates"]:
+        out.append(
+            f"- The plan asks for every gate. Not met: {', '.join(f'`{g}`' for g in go['failed_gates'])}. "
+            "`CONDITIONAL_GO` accepts either of the two `Fact(r)` gates and is not part of the plan."
+        )
+    out.append(
+        f"- The gates that compare two arms compare bare means. A lead on at least {required_wins(n)} of {n} seeds, which none of them asks "
+        f"for, is itself reached in {100 * null_pass_rate(n):.0f}% of comparisons without a difference."
+    )
+    if not go["random_null_has_equal_budget"]:
+        out.append(
+            f"- The random null evaluated `{null['total_evals_per_seed'][0]}` programs per seed and Cascading `{casc['total_evals_per_seed'][0]}`. "
+            "The number of niches and the Top-8 margins grow with the number of programs drawn, so the emergence gate and every row against the "
+            "null compare samples of unequal size."
+        )
+    if "theta_sweep_fact_r_by_execution" in casc["metrics"]:
+        for comp, name in (("casc_vs_null", "random null"), ("casc_vs_direct", "Direct-Goal")):
+            st = summary["paired_comparisons"][comp].get("theta_sweep_fact_r_by_execution")
+            if st:
+                out.append(
+                    f"- `Fact(r)` with sweeps judged by execution only, not by the length of the text: Cascading `{st['a_mean']:.4f}` against "
+                    f"{name} `{st['b_mean']:.4f}` ({gate_evidence(summary, comp, 'theta_sweep_fact_r_by_execution')})."
+                )
+        out.append(
+            "- Sweeps that count as zero for their length alone, per seed: "
+            + ", ".join(f"`{a}` `{arms[a]['metrics']['theta_sweeps_zero_for_length']['mean']:.1f}`" for a in ALL_ARMS if "theta_sweeps_zero_for_length" in arms[a]["metrics"])
+            + "."
+        )
+    if "final_pop_degenerate_rate_five_shifts" in casc["metrics"]:
+        out.append(
+            "- Final population degenerate at any of the five shifts at which the archive screens (the gate uses one shift): "
+            + ", ".join(f"`{a}` `{100 * arms[a]['metrics']['final_pop_degenerate_rate_five_shifts']['mean']:.1f}%`" for a in ALL_ARMS if "final_pop_degenerate_rate_five_shifts" in arms[a]["metrics"])
+            + "."
+        )
+    if "trace_only_niches_on_niche_concept" in casc["metrics"]:
+        out.append(
+            "- The margins of the audit belong to whichever concept is highest. Niches whose own concept stays positive, on source and trace / on "
+            "the trace alone: "
+            + ", ".join(
+                f"`{a}` `{arms[a]['metrics']['valid_niches_on_niche_concept']['mean']:.1f}` / `{arms[a]['metrics']['trace_only_niches_on_niche_concept']['mean']:.1f}`"
+                for a in ALL_ARMS if "trace_only_niches_on_niche_concept" in arms[a]["metrics"]
+            )
+            + "."
+        )
+    return ["**Beside the gates (descriptive):**", "", *out, ""]
+
+
 def write_phase6_report(
     summary: dict[str, Any],
     all_runs: dict[str, list[dict[str, Any]]],
@@ -1838,8 +2010,13 @@ def write_phase6_report(
     n_parity = sum(p["exact_eval_parity"] and p["exact_fwd_parity"] for p in parity)
 
     def _pm(arm: str, key: str, fmt: str = ".3f") -> str:
-        st = summary["arms"][arm]["metrics"][key]
-        return f"{st['mean']:{fmt}} ± {st['sd_ddof1']:{fmt}}"
+        st = summary["arms"][arm]["metrics"].get(key)
+        return f"{st['mean']:{fmt}} ± {st['sd_ddof1']:{fmt}}" if st else "—"
+
+    def _row(label: str, key: str, fmt: str) -> list[str]:
+        """Table row of a reading that older runs may lack; no row if no arm has it."""
+        cells = [_pm(a, key, fmt) for a in ALL_ARMS]
+        return [f"| **{label}** | {' | '.join(cells)} |"] if set(cells) != {"—"} else []
 
     lines: list[str] = [
         "# Phase 6 / Track 2B (`Substrate B2`) Report: Zero-Template Executable Program AST-DAG in Frozen LLM+SAE Space",
@@ -1848,6 +2025,7 @@ def write_phase6_report(
         f"**Frozen Teacher:** `google/gemma-3-1b-pt` (`L17`, Trunc 18L, BF16, 6 physical CPU threads) + `google/gemma-scope-2-1b-pt` (`16k` JumpReLU, `apply_b_dec_to_input=False`)  ",
         f"**Read-Only Phase-0 Artifact:** `llm_efe_picbreeder/outputs/shared/phase0_sanity_gemma3_1b/whitening_and_concepts.pt`  ",
         f"**Concept Bank Filtering (in-script):** `{b_info['raw_pos_concepts']} -> {b_info['filtered_pos_concepts']}` semantic concepts (`{b_info['dropped_count']}` BPE suffix/fragment features filtered; `12` SAE negative controls retained)  ",
+        *([f"**Config:** `{summary['config_path']}`  ", code_line(summary["code_of_runs"])[2:] + "  "] if "code_of_runs" in summary else []),
         f"**Matched Seeds:** `{sorted({int(x) for a_s in summary['arms'].values() for x in a_s.get('seeds', [])})}` (`ddof=1` across seeds; `ddof=0` inside `u_EoT^sd`)  ",
         f"**Total Wall-Clock Time:** `{summary['total_wall_time_s']:.1f} s` (`{summary['total_wall_time_s'] / 60.0:.2f} min`)  ",
         f"**Phase 6 Go / No-Go Verdict:** **`{go['verdict']}`**",
@@ -1858,13 +2036,15 @@ def write_phase6_report(
         "",
         "| Gate Criterion | Status | Observed Value |",
         "| :--- | :---: | :--- |",
-        f"| Zero natural-language string literals / English words / comments | **{'PASS' if go['gates']['zero_english_and_literals_verified'] else 'FAIL'}** | `100%` of archive elites passed `check_zero_english_and_literals` |",
+        f"| Zero natural-language string literals / English words / comments | **{'PASS' if go['gates']['zero_english_and_literals_verified'] else 'FAIL'}** | {'every niche head' if go['gates']['zero_english_and_literals_verified'] else 'not every niche head'} passed `check_zero_english_and_literals` |",
         f"| Exact Eval & `V=2` Forward-Pass Parity (`Cascading == Flat == Direct`) | **{'PASS' if go['gates']['exact_eval_and_v2_forward_parity'] else 'FAIL'}** | `{n_parity}/{len(parity)}` seeds exact match (`{parity[0]['casc_evals']}` evals / `{parity[0]['casc_fwd']}` passes) |",
-        f"| Positive Concept Emergence under `V_audit=5` AST $\\alpha$-Renaming + Seed-Jitter EoT (`> Random Null`) | **{'PASS' if go['gates']['positive_alpha_eot_emergence_gt_null'] else 'FAIL'}** | Cascading `{go['observed']['casc_valid_niches_v5']:.2f}` vs. Null `{go['observed']['null_valid_niches_v5']:.2f}` valid niches (Trace-Only: `{go['observed']['casc_trace_only_niches_v5']:.2f}`) |",
+        f"| Positive Concept Emergence under `V_audit=5` AST $\\alpha$-Renaming + Seed-Jitter EoT (`> Random Null`) | **{'PASS' if go['gates']['positive_alpha_eot_emergence_gt_null'] else 'FAIL'}** | Cascading `{go['observed']['casc_valid_niches_v5']:.2f}` vs. Null `{go['observed']['null_valid_niches_v5']:.2f}` valid niches (Trace-Only: `{go['observed']['casc_trace_only_niches_v5']:.2f}`); {gate_evidence(summary, 'casc_vs_null', 'valid_occupied_niches_v5')}; "
+        f"evaluations per seed `{summary['arms']['cascading_ast_stitch']['total_evals_per_seed'][0]}` against `{summary['arms']['random_ast_null']['total_evals_per_seed'][0]}` |",
         f"| Degenerate / Constant-Loop Rate `< 10%` | **{'PASS' if go['gates']['degenerate_loop_rate_under_10pct'] else 'FAIL'}** | Archive `{100*go['observed']['casc_archive_degen_rate']:.2f}%`, Final Pop `{100*go['observed']['casc_final_pop_degen_rate']:.2f}%` |",
-        f"| Smooth Continuous $\\theta_{{\\text{{const}}}}$ $\\mathrm{{Fact}}(r)$ > Random AST Null | **{'PASS' if go['gates']['fact_r_strictly_exceeds_random_ast'] else 'FAIL'}** | Cascading `{go['observed']['casc_fact_r']:.4f}` vs. Random Null `{go['observed']['null_fact_r']:.4f}` |",
-        f"| Smooth Continuous $\\theta_{{\\text{{const}}}}$ $\\mathrm{{Fact}}(r)$ > Direct-Goal AST | **{'PASS' if go['gates']['fact_r_strictly_exceeds_direct_ast'] else 'FAIL'}** | Cascading `{go['observed']['casc_fact_r']:.4f}` vs. Direct-Goal `{go['observed']['direct_fact_r']:.4f}` |",
+        f"| Smooth Continuous $\\theta_{{\\text{{const}}}}$ $\\mathrm{{Fact}}(r)$ > Random AST Null | **{'PASS' if go['gates']['fact_r_strictly_exceeds_random_ast'] else 'FAIL'}** | Cascading `{go['observed']['casc_fact_r']:.4f}` vs. Random Null `{go['observed']['null_fact_r']:.4f}`; {gate_evidence(summary, 'casc_vs_null', 'theta_sweep_fact_r')} |",
+        f"| Smooth Continuous $\\theta_{{\\text{{const}}}}$ $\\mathrm{{Fact}}(r)$ > Direct-Goal AST | **{'PASS' if go['gates']['fact_r_strictly_exceeds_direct_ast'] else 'FAIL'}** | Cascading `{go['observed']['casc_fact_r']:.4f}` vs. Direct-Goal `{go['observed']['direct_fact_r']:.4f}`; {gate_evidence(summary, 'casc_vs_direct', 'theta_sweep_fact_r')} |",
         "",
+        *descriptive_gate_lines(summary),
         f"![Phase 6 Track 2B Overview](figures/{fig_path.name})",
         "",
         "---",
@@ -1873,6 +2053,7 @@ def write_phase6_report(
         "",
         "| Metric | Cascading AST + Stitch | Flat Branching AST | Direct-Goal AST | Random AST Null |",
         "| :--- | :---: | :---: | :---: | :---: |",
+        "| **Evaluations per seed** | " + " | ".join(", ".join(str(x) for x in sorted(set(summary["arms"][a]["total_evals_per_seed"]))) for a in ALL_ARMS) + " |",
         f"| **Valid Occupied Niches (`V_audit=5`)** | **{_pm('cascading_ast_stitch', 'valid_occupied_niches_v5', '.2f')}** | {_pm('flat_ast_branching', 'valid_occupied_niches_v5', '.2f')} | {_pm('direct_goal_ast', 'valid_occupied_niches_v5', '.2f')} | {_pm('random_ast_null', 'valid_occupied_niches_v5', '.2f')} |",
         f"| **Execution-Trace-Only Valid Niches (`V_audit=5`)** | **{_pm('cascading_ast_stitch', 'trace_only_valid_niches_v5', '.2f')}** | {_pm('flat_ast_branching', 'trace_only_valid_niches_v5', '.2f')} | {_pm('direct_goal_ast', 'trace_only_valid_niches_v5', '.2f')} | {_pm('random_ast_null', 'trace_only_valid_niches_v5', '.2f')} |",
         f"| **Archive Max $u_{{\\text{{detail,EoT}}}}$ (`V=2`)** | **{_pm('cascading_ast_stitch', 'archive_max_u_detail_eot')}** | {_pm('flat_ast_branching', 'archive_max_u_detail_eot')} | {_pm('direct_goal_ast', 'archive_max_u_detail_eot')} | {_pm('random_ast_null', 'archive_max_u_detail_eot')} |",
@@ -1880,6 +2061,9 @@ def write_phase6_report(
         f"| **Verified Max $u_{{\\text{{detail,EoT}}}}$ (`V_audit=5`)** | **{_pm('cascading_ast_stitch', 'v5_max_u_detail_eot')}** | {_pm('flat_ast_branching', 'v5_max_u_detail_eot')} | {_pm('direct_goal_ast', 'v5_max_u_detail_eot')} | {_pm('random_ast_null', 'v5_max_u_detail_eot')} |",
         f"| **Verified Top-8 $u_{{\\text{{detail,EoT}}}}$ (`V_audit=5`)** | **{_pm('cascading_ast_stitch', 'v5_top8_u_detail_eot')}** | {_pm('flat_ast_branching', 'v5_top8_u_detail_eot')} | {_pm('direct_goal_ast', 'v5_top8_u_detail_eot')} | {_pm('random_ast_null', 'v5_top8_u_detail_eot')} |",
         f"| **Trace-Only Top-8 $u_{{\\text{{detail}}}}$ (`V_audit=5`)** | **{_pm('cascading_ast_stitch', 'v5_trace_only_top8_u_detail')}** | {_pm('flat_ast_branching', 'v5_trace_only_top8_u_detail')} | {_pm('direct_goal_ast', 'v5_trace_only_top8_u_detail')} | {_pm('random_ast_null', 'v5_trace_only_top8_u_detail')} |",
+        *_row("Programs behind each Top-8 mean", "programs_in_top8_mean", ".1f"),
+        *_row("Nodes per niche head, as printed", "mean_active_nodes", ".1f"),
+        *_row("Nodes per niche head, macros expanded", "mean_expanded_nodes", ".1f"),
         f"| **Multi-View `V_audit=5` FP Rate** | {_pm('cascading_ast_stitch', 'v5_fp_rate')} | {_pm('flat_ast_branching', 'v5_fp_rate')} | {_pm('direct_goal_ast', 'v5_fp_rate')} | {_pm('random_ast_null', 'v5_fp_rate')} |",
         f"| **Archive Degenerate/Constant-Loop Rate** | **{_pm('cascading_ast_stitch', 'archive_degenerate_rate')}** | {_pm('flat_ast_branching', 'archive_degenerate_rate')} | {_pm('direct_goal_ast', 'archive_degenerate_rate')} | {_pm('random_ast_null', 'archive_degenerate_rate')} |",
         f"| **Final Pop Degenerate/Constant-Loop Rate** | **{_pm('cascading_ast_stitch', 'final_pop_degenerate_rate')}** | {_pm('flat_ast_branching', 'final_pop_degenerate_rate')} | {_pm('direct_goal_ast', 'final_pop_degenerate_rate')} | {_pm('random_ast_null', 'final_pop_degenerate_rate')} |",
@@ -1888,6 +2072,7 @@ def write_phase6_report(
         f"| **KoLeo Entropy** | {_pm('cascading_ast_stitch', 'koleo_entropy')} | {_pm('flat_ast_branching', 'koleo_entropy')} | {_pm('direct_goal_ast', 'koleo_entropy')} | {_pm('random_ast_null', 'koleo_entropy')} |",
         f"| **Lag-10 Revisit Rate** | {_pm('cascading_ast_stitch', 'lag10_revisit_rate')} | {_pm('flat_ast_branching', 'lag10_revisit_rate')} | {_pm('direct_goal_ast', 'lag10_revisit_rate')} | {_pm('random_ast_null', 'lag10_revisit_rate')} |",
         f"| **Continuous $\\theta_{{\\text{{const}}}}$ $\\mathrm{{Fact}}(r)$ (Eq. M9)** | **{_pm('cascading_ast_stitch', 'theta_sweep_fact_r', '.4f')}** | {_pm('flat_ast_branching', 'theta_sweep_fact_r', '.4f')} | {_pm('direct_goal_ast', 'theta_sweep_fact_r', '.4f')} | {_pm('random_ast_null', 'theta_sweep_fact_r', '.4f')} |",
+        *_row("$\\mathrm{Fact}(r)$, sweeps judged by execution only", "theta_sweep_fact_r_by_execution", ".4f"),
         f"| **$\\theta_{{\\text{{const}}}}$ Path Straightness** | {_pm('cascading_ast_stitch', 'theta_sweep_straightness')} | {_pm('flat_ast_branching', 'theta_sweep_straightness')} | {_pm('direct_goal_ast', 'theta_sweep_straightness')} | {_pm('random_ast_null', 'theta_sweep_straightness')} |",
         f"| **$\\theta_{{\\text{{const}}}}$ Valid Sweep Fraction** | {_pm('cascading_ast_stitch', 'theta_sweep_valid_frac')} | {_pm('flat_ast_branching', 'theta_sweep_valid_frac')} | {_pm('direct_goal_ast', 'theta_sweep_valid_frac')} | {_pm('random_ast_null', 'theta_sweep_valid_frac')} |",
         f"| **5-Step ISTA Verified Concept Rate** | {_pm('cascading_ast_stitch', 'ista_verified_rate')} | {_pm('flat_ast_branching', 'ista_verified_rate')} | {_pm('direct_goal_ast', 'ista_verified_rate')} | {_pm('random_ast_null', 'ista_verified_rate')} |",
@@ -1918,7 +2103,12 @@ def write_phase6_report(
             "",
             f"- **Bursts Executed / Seed:** `{ct['num_bursts']['mean']:.2f} ± {ct['num_bursts']['sd_ddof1']:.2f}`",
             f"- **Burst `#1` Retention:** `{100.0 * ct['burst_top1_retention']['mean']:.1f}% ± {100.0 * ct['burst_top1_retention']['sd_ddof1']:.1f}%`",
-            f"- **True Outer-Only Cross-Concept Cascades:** `{ct['outer_cascades_final_top1']['mean']:.2f} ± {ct['outer_cascades_final_top1']['sd_ddof1']:.2f}` final `#1` niches (`{ct['outer_cascades_all_time']['mean']:.2f}` all-time niches, `{ct['outer_cascades_total_events']['mean']:.1f}` total events)",
+            f"- **True Outer-Only Cross-Concept Cascades:** `{ct['outer_cascades_final_top1']['mean']:.2f} ± {ct['outer_cascades_final_top1']['sd_ddof1']:.2f}` final `#1` niches (`{ct['outer_cascades_all_time']['mean']:.2f}` all-time niches, `{ct['outer_cascades_total_events']['mean']:.1f}` total events)"
+            + (
+                f"; `{ct['outer_cascades_final_top1_refined_in_place']['mean']:.2f}` further final `#1` niches were won by an outer cascade and then refined in place by a burst"
+                if "outer_cascades_final_top1_refined_in_place" in ct
+                else ""
+            ),
             f"- **In-Burst Concept Shifts (Cleanly Separated):** `{ct['in_burst_shifts_events']['mean']:.2f} ± {ct['in_burst_shifts_events']['sd_ddof1']:.2f}` events",
             f"- **Multi-Hop Burst-to-Burst Chains:** `{ct['burst_to_burst_chains']['mean']:.2f} ± {ct['burst_to_burst_chains']['sd_ddof1']:.2f}`",
             f"- **`Stitch` Macro Library Size:** `{cm['stitch_library_size']['mean']:.2f} ± {cm['stitch_library_size']['sd_ddof1']:.2f}` extracted sub-AST macros/seed",
@@ -2002,7 +2192,9 @@ def write_phase6_report(
             "",
             "## 6. Scientific Diagnosis (Computed Dynamically)",
             "",
-            f"- **Overall Phase 6 Verdict:** `{go['verdict']}` (`{sum(go['gates'].values())}/{len(go['gates'])}` gates passed).",
+            f"- **Overall Phase 6 Verdict:** `{go['verdict']}` (`{sum(go['gates'].values())}/{len(go['gates'])}` gates passed)"
+            + (f"; not met: {', '.join(f'`{g}`' for g in go['failed_gates'])}" if go["failed_gates"] else "")
+            + ".",
             f"- **Zero-Template Niche Discovery (`V_audit=5`):** `cascading_ast_stitch` = `{_pm('cascading_ast_stitch', 'valid_occupied_niches_v5', '.2f')}` "
             f"vs. `flat_ast_branching` = `{_pm('flat_ast_branching', 'valid_occupied_niches_v5', '.2f')}`, "
             f"`direct_goal_ast` = `{_pm('direct_goal_ast', 'valid_occupied_niches_v5', '.2f')}`, "
@@ -2025,42 +2217,11 @@ def write_phase6_report(
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Phase 6 / Track 2B Executable Program AST-DAG Benchmark")
-    parser.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
-    parser.add_argument("--resume", action="store_true", help="Resume from completed per-run JSON checkpoints")
-    parser.add_argument("--seeds", type=int, nargs="*", default=None, help="Optional subset of seeds")
-    parser.add_argument("--arms", type=str, nargs="*", default=None, help="Optional subset of arms")
-    args = parser.parse_args()
-
-    with open(args.config, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-
+def load_evaluator(cfg: dict[str, Any], phase0_path: Path) -> tuple[Track2BAlphaEoTEvaluator, CuratedConceptBank, dict[str, Any]]:
+    """Load the frozen language model, its SAE, the whitening and the concept bank; return the evaluator, the bank it reads and its filter record."""
     n_threads = int(cfg["experiment"].get("num_threads", 6))
-    n_interop = int(cfg["experiment"].get("num_interop_threads", 1))
-    torch.set_num_threads(n_threads)
-    torch.set_num_interop_threads(n_interop)
-
-    out_dir = PKG_ROOT / str(cfg["experiment"]["output_dir"])
-    runs_dir = out_dir / "runs"
-    fig_dir = out_dir / "figures"
-    runs_dir.mkdir(parents=True, exist_ok=True)
-    fig_dir.mkdir(parents=True, exist_ok=True)
-
-    seeds = [int(s) for s in (args.seeds if args.seeds else cfg["experiment"]["seeds"])]
-    arms = [str(a) for a in (args.arms if args.arms else ALL_ARMS)]
     local_only = bool(cfg["experiment"].get("local_files_only", True))
-
-    t_global = time.perf_counter()
-    print(
-        f"[Phase 6 Track 2B] Starting benchmark: seeds={seeds}, arms={arms}, "
-        f"threads={n_threads}, resume={args.resume}",
-        flush=True,
-    )
-
-    # 1. Load read-only Phase-0 whitening & concept bank + frozen Gemma-3-1B & Gemma Scope 2
-    p0_path = PKG_ROOT / str(cfg["experiment"]["phase0_artifact"])
-    whitening, raw_bank, p0_meta = load_phase0_whitening_and_bank(p0_path)
+    whitening, raw_bank, _ = load_phase0_whitening_and_bank(phase0_path)
 
     t_load = time.perf_counter()
     sae = load_gemma_scope2_sae(
@@ -2092,7 +2253,6 @@ def main() -> None:
             "dropped_count": 0,
             "dropped_features": [],
         }
-    concept_labels = make_clean_concept_labels(clean_bank)
     print(
         f"[Phase 6] Concept bank ready: {bank_info['filtered_pos_concepts']}/{bank_info['raw_pos_concepts']} "
         f"semantic concepts (+ {clean_bank.num_neg_sae} SAE neg controls)",
@@ -2112,9 +2272,49 @@ def main() -> None:
         # after the cut at max_length, and the default execution-validity limits.
         length_before_truncation=bool(cfg["teacher"].get("length_before_truncation", False)),
         exec_validity_config=ExecValidityConfig(**(cfg.get("exec_validity") or {})),
-        concept_labels=concept_labels,
+        concept_labels=make_clean_concept_labels(clean_bank),
         use_neg_diffmean=bool(cfg["teacher"].get("use_neg_diffmean", False)),
     )
+    return evaluator, clean_bank, bank_info
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Phase 6 / Track 2B Executable Program AST-DAG Benchmark")
+    parser.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--resume", action="store_true", help="Resume from completed per-run JSON checkpoints")
+    parser.add_argument("--seeds", type=int, nargs="*", default=None, help="Optional subset of seeds")
+    parser.add_argument("--arms", type=str, nargs="*", default=None, help="Optional subset of arms")
+    args = parser.parse_args()
+
+    with open(args.config, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+
+    n_threads = int(cfg["experiment"].get("num_threads", 6))
+    n_interop = int(cfg["experiment"].get("num_interop_threads", 1))
+    torch.set_num_threads(n_threads)
+    torch.set_num_interop_threads(n_interop)
+
+    out_dir = PKG_ROOT / str(cfg["experiment"]["output_dir"])
+    runs_dir = out_dir / "runs"
+    fig_dir = out_dir / "figures"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    fig_dir.mkdir(parents=True, exist_ok=True)
+
+    seeds = [int(s) for s in (args.seeds if args.seeds else cfg["experiment"]["seeds"])]
+    arms = [str(a) for a in (args.arms if args.arms else ALL_ARMS)]
+
+    t_global = time.perf_counter()
+    print(
+        f"[Phase 6 Track 2B] Starting benchmark: seeds={seeds}, arms={arms}, "
+        f"threads={n_threads}, resume={args.resume}",
+        flush=True,
+    )
+
+    # 1. Load read-only Phase-0 whitening & concept bank + frozen Gemma-3-1B & Gemma Scope 2
+    artifact_path = PKG_ROOT / str(cfg["experiment"]["phase0_artifact"])
+    record = code_record(REPO_ROOT, artifact_path)
+    evaluator, clean_bank, bank_info = load_evaluator(cfg, artifact_path)
+    encoder, whitening, concept_labels = evaluator.encoder, evaluator.whitening, evaluator.concept_labels
 
     sub_c = cfg["substrate"]
     ast_cfg = ProgramASTConfig(
@@ -2132,6 +2332,7 @@ def main() -> None:
         crossover_rate=float(sub_c["crossover_rate"]),
         target_species=int(sub_c["target_species"]),
         crossover_keeps_fitter_inputs=bool(sub_c.get("crossover_keeps_fitter_inputs", False)),
+        guard_operands=bool(sub_c.get("guard_operands", False)),
     )
 
     ev_c = cfg["evolution"]
@@ -2295,6 +2496,7 @@ def main() -> None:
                     stitch_min_nodes=int(ev_c["stitch_min_nodes"]),
                     stitch_max_macro_nodes=int(ev_c["stitch_max_macro_nodes"]),
                     last_population_holder=last_pop,
+                    configured_burst_operators=bool(ev_c.get("configured_burst_operators", False)),
                 )
                 evaluator.macro_library = macro_lib if enable_stitch else None
                 observer = WhitenedBatchRffBlrObserver(whitening=whitening, seed=seed)
@@ -2459,6 +2661,7 @@ def main() -> None:
                     paired_mean_nodes = max(10, int(round(payload["metrics"]["mean_active_nodes"])))
 
             payload["config_fingerprint"] = expected_fp
+            payload["code_record"] = record
             any_run_executed = True
             atomic_write_json(ckpt_path, payload)
             all_runs[arm].append(payload)
@@ -2511,6 +2714,11 @@ def main() -> None:
     )
     total_wall = max(time.perf_counter() - t_global, run_wall_sum + cf_wall_sum)
     summary = aggregate_benchmark(all_runs, cross_family, bank_info, cfg, total_wall)
+    config_file = Path(args.config).resolve()
+    summary["config_path"] = to_repo_rel_posix(config_file) if config_file.is_relative_to(REPO_ROOT.resolve()) else config_file.name
+    summary["config"] = cfg
+    summary["code_of_runs"] = group_by_code({arm: {int(r["seed"]): r for r in runs} for arm, runs in all_runs.items()})
+    print(f"[Phase 6] {code_line(summary['code_of_runs'])}", flush=True)
 
     summary_json_path = out_dir / "summary.json"
     summary_csv_path = out_dir / "summary.csv"

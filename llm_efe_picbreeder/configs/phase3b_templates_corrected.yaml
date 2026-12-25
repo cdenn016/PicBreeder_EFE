@@ -5,7 +5,9 @@
 # evolution.rescore_frontier_from_mean (the novelty pool is rescored with the noise of the accepted scores). The two
 # settings of bursts have no effect on the template arms, which have no bursts.
 # The language-model arms do not use the graph operators. Copy their ten run files from phase3b_deepity_cure_l8/runs
-# into the runs folder of this output first; the report and the validation audits then compare all four arms.
+# into the runs folder of this output first; the report and the validation audits then compare all four arms. The copied
+# runs keep the settings with which they were made, those of bursts included; the report names them and their configuration
+# and recounts the share of retained bursts from their records.
 # Option C / Track 2A: Phase 3B Deepity-Cure, Cascading Exaptation & Phase 5 Compositional UFR
 # Directly cures Phase 3 (#297) 100% Mad-Libs Deepity via 3 principled fixes:
 #   1. Subword/Format/Morphological SAE Scrubber (M=256 -> M_clean~128)

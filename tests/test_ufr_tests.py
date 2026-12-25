@@ -182,6 +182,17 @@ def test_masked_finetuning_forgetting_adapts_in_mask_and_measures_heldout(
     assert report.held_out_mse >= 0.0
     assert 0.0 <= report.dinov2_cosine_drift <= 2.0
 
+    # Both errors before training and after every step; the last ones are those of the genome that is written back
+    assert len(report.in_mask_mse_path) == len(report.held_out_mse_path) == 61
+    assert report.in_mask_mse_path[0] == pytest.approx(report.in_mask_mse_initial, rel=1e-3) and report.in_mask_mse_path[-1] == report.in_mask_mse_final
+    assert report.held_out_mse_path[0] < 1e-8 and report.held_out_mse_path[-1] == report.held_out_mse
+    assert report.in_mask_mse_path[0] == report.loss_history[0]
+
+    # The held-out drift compares the picture that keeps its starting pixels inside the mask
+    after = renderer.render_batch([report.finetuned_genome], render_size=32)
+    z = [torch.nn.functional.normalize(encoder.encode(x).float(), dim=-1)[0] for x in (base, mask * base + (1.0 - mask) * after)]
+    assert report.held_out_cosine_drift == pytest.approx(1.0 - float(z[0] @ z[1]), abs=1e-6)
+
     # JSON serializable
     payload = json.dumps(report.to_dict())
     assert "held_out_mse" in payload

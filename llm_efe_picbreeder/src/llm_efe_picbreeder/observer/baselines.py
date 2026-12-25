@@ -1218,6 +1218,12 @@ class LlmAsJudgeObserver:
     of prior elites without Bayesian precision contraction, it faithfully tests the
     context-growth stalling & auto-sycophancy dynamics reported in Earle et al.
     (GECCO 2026, VLM-Picbreeder) and Bradley et al. (ICLR 2024, QDAIF).
+
+    The prompt is the rubric, the numbered history and a closing question. By default its last ``max_history_tokens``
+    tokens are kept, as in the stored runs, so that a long history pushes out the rubric first and may cut an item in
+    two. With ``whole_history_items`` the oldest items are left out until rubric, question and the remaining items fit.
+    ``project_last_position`` computes the logits at the last position of each text only; the default computes them at
+    every position, as in the stored runs, and reads the same row.
     """
 
     # Every score is a pass of the model over the text, so the engine does not rescore its novelty pool with this observer.
@@ -1242,6 +1248,8 @@ class LlmAsJudgeObserver:
         negative_labels: Sequence[str] = (" No", " no", " Low", " Boring"),
         rubric_header: str | None = None,
         device: str | torch.device | None = None,
+        whole_history_items: bool = False,
+        project_last_position: bool = False,
     ) -> None:
         if teacher is not None:
             self.model = teacher.model
@@ -1263,6 +1271,8 @@ class LlmAsJudgeObserver:
         self.max_history_tokens = max(32, int(max_history_tokens))
         self.max_candidate_tokens = max(8, int(max_candidate_tokens))
         self.rubric_header = rubric_header or self.DEFAULT_SYSTEM_PROMPT
+        self.whole_history_items = bool(whole_history_items)
+        self.project_last_position = bool(project_last_position)
 
         if self.tokenizer.pad_token_id is None:
             if self.tokenizer.eos_token_id is not None:
@@ -1293,11 +1303,11 @@ class LlmAsJudgeObserver:
             ids = [min(fallback_idx, max(0, vocab_size - 1))]
         return ids
 
-    def _build_history_prefix_text(self) -> str:
+    def _build_history_prefix_text(self, items: Sequence[str]) -> str:
         lines = [self.rubric_header]
-        if self.history_texts:
+        if items:
             lines.append("Previously discovered ideas:")
-            for idx, txt in enumerate(self.history_texts, start=1):
+            for idx, txt in enumerate(items, start=1):
                 lines.append(f"{idx}. {txt.strip()}")
         else:
             lines.append("Previously discovered ideas: (none yet)")
@@ -1305,11 +1315,16 @@ class LlmAsJudgeObserver:
         return "\n".join(lines) + "\n"
 
     def _history_prefix_ids(self) -> list[int]:
-        """Token ids of the current history prefix (tail-truncated, BOS-prepended)."""
-        prefix_str = self._build_history_prefix_text()
-        p_ids = [int(t) for t in self.tokenizer.encode(prefix_str, add_special_tokens=False)]
+        """Token ids of the current history prefix (cut to ``max_history_tokens``, BOS-prepended)."""
+        items = list(self.history_texts)
+        while True:
+            prefix_str = self._build_history_prefix_text(items)
+            p_ids = [int(t) for t in self.tokenizer.encode(prefix_str, add_special_tokens=False)]
+            if not self.whole_history_items or not items or len(p_ids) <= self.max_history_tokens:
+                break
+            items.pop(0)  # the oldest
         # Respect max_history_tokens by keeping the tail (most recent elites + question)
-        if len(p_ids) > self.max_history_tokens:
+        if not self.whole_history_items and len(p_ids) > self.max_history_tokens:
             p_ids = p_ids[-self.max_history_tokens :]
         bos = getattr(self.tokenizer, "bos_token_id", None)
         if bos is not None:
@@ -1317,6 +1332,23 @@ class LlmAsJudgeObserver:
         if not p_ids:
             p_ids = [int(self.tokenizer.pad_token_id)]
         return p_ids
+
+    def prompt_contents(self) -> dict[str, Any]:
+        """What the prompt for the current history holds after the cut to ``max_history_tokens``."""
+        prompt = " ".join(self.tokenizer.decode(self._history_prefix_ids(), skip_special_tokens=True).split())
+        return {
+            "history_items": len(self.history_texts),
+            "whole_items_in_prompt": sum(" ".join(t.split()) in prompt for t in self.history_texts),
+            "rubric_in_prompt": " ".join(self.rubric_header.split()) in prompt,
+        }
+
+    def _last_position_logits(self, inputs: dict[str, Any], positions: torch.Tensor) -> torch.Tensor:
+        """Logits ``(B, V)`` at one position per row; the vocabulary projection sees only these rows."""
+        backbone = next(m for m in (getattr(self.model, n, None) for n in ("model", "transformer", "gpt_neox")) if m is not None)
+        hidden = backbone(**inputs).last_hidden_state  # (B, S, d), after the final norm
+        logits = self.model.get_output_embeddings()(hidden[torch.arange(len(positions), device=hidden.device), positions])
+        softcap = getattr(self.model.config, "final_logit_softcapping", None)
+        return logits if softcap is None else torch.tanh(logits / softcap) * softcap
 
     @torch.inference_mode()
     def _get_history_prefix_kv(self) -> tuple[DynamicCache, int]:
@@ -1374,26 +1406,25 @@ class LlmAsJudgeObserver:
 
         # Ensure cache_position is consistent with prefix_len across GPT-2 / Gemma / Llama
         cache_pos = torch.arange(prefix_len, prefix_len + max_s, dtype=torch.long, device=self.device)
-        try:
-            out = self.model(
-                input_ids=suf_ids,
-                attention_mask=full_attn,
-                past_key_values=pkv_work,
-                cache_position=cache_pos,
-                use_cache=False,
-            )
-        except TypeError:
-            out = self.model(
-                input_ids=suf_ids,
-                attention_mask=full_attn,
-                past_key_values=pkv_work,
-                use_cache=False,
-            )
-
-        logits = out.logits.float()  # (B, max_s, V)
         row_idx = torch.arange(b_size, device=self.device)
         pos_idx = torch.tensor(last_positions, dtype=torch.long, device=self.device)
-        final_logits = logits[row_idx, pos_idx, :]  # (B, V)
+        inputs = {
+            "input_ids": suf_ids,
+            "attention_mask": full_attn,
+            "past_key_values": pkv_work,
+            "cache_position": cache_pos,
+            "use_cache": False,
+        }
+        if self.project_last_position:
+            final_logits = self._last_position_logits(inputs, pos_idx).float()  # (B, V)
+        else:
+            try:
+                out = self.model(**inputs)
+            except TypeError:
+                del inputs["cache_position"]
+                out = self.model(**inputs)
+            logits = out.logits.float()  # (B, max_s, V)
+            final_logits = logits[row_idx, pos_idx, :]  # (B, V)
         log_probs = F.log_softmax(final_logits, dim=-1)
 
         pos_idx_t = torch.tensor(self.pos_token_ids, dtype=torch.long, device=self.device)

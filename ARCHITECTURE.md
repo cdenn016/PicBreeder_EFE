@@ -70,12 +70,12 @@ The tree shows the core design. Later phases added, among others, `observer/exac
 
 ### Dependencies & Execution Environment
 No JAX or `neat-python` is required:
-- **Core:** `torch` (`pyproject.toml` requires `>=2.5`; a `+cpu` build or a CUDA build), `torchvision`, `transformers` (`>=4.45` in `pyproject.toml`, loads both `facebook/dinov2-small` and `openai/clip-vit-base-patch32` directly without needing `timm` or `open_clip`), `numpy`, `scipy`, `pillow`, `pyyaml`.
+- **Core:** `torch` (`pyproject.toml` requires `>=2.5`; a `+cpu` build or a CUDA build), `transformers` (`>=4.45` in `pyproject.toml`, loads both `facebook/dinov2-small` and `openai/clip-vit-base-patch32` directly without needing `timm` or `open_clip`), `numpy`, `scipy`, `pillow`, `pyyaml`.
 - **Diagnostics & Visualization:** `matplotlib`, `networkx`.
 - **Device & Precision Policy (`device: "auto"`):**
   - Resolves `"cuda"` if `torch.cuda.is_available()` else `"cpu"`.
   - On CPU, the execution environment of the development machine (AMD Ryzen 9 9900X, 12 cores, no NVIDIA GPU): the frozen perceptual encoders run under `torch.amp.autocast("cpu", dtype=torch.bfloat16)` when `cpu_bf16` is true (the default), and rendering and observers run in `float32` (observer precision matrices in `float64`); runs use `112x112` DINOv2 resolution.
-  - On CUDA: enables `torch.amp.autocast("cuda", dtype=torch.bfloat16)` for the frozen perceptual encoder (FP16 autocast on GPUs without BF16) while keeping observer precision matrices ($\Lambda_t, \Sigma_t$) in `float64` or `float32` for numerical stability. This path exists in the code but is not exercised on the development machine; the Colab notebook `notebooks/Rerun_All_Colab.ipynb` runs the Paper 1 re-run steps on a GPU.
+  - On CUDA: enables `torch.amp.autocast("cuda", dtype=torch.bfloat16)` for the frozen perceptual encoder (a GPU without native BF16 is refused by the orchestrator unless `--allow-fp16-autocast` is given) while keeping observer precision matrices ($\Lambda_t, \Sigma_t$) in `float64` or `float32` for numerical stability. This path exists in the code but is not exercised on the development machine; the Colab notebook `notebooks/Rerun_All_Colab.ipynb` runs the Paper 1 re-run steps on a GPU.
 
 
 ## 2. CPPN-NEAT Engine (`src/efe_picbreeder/cppn/`)
@@ -113,7 +113,7 @@ Exactly 7 vectorized PyTorch primitives in `activations.py`, indexed `0..6`:
   - Strict **feedforward DAG invariant**: `add_connection` rejects any edge creating a cycle (checked via reachability from `out_id` to `in_id`).
 - **Global `InnovationTracker`:** Tracks `(in_id, out_id) -> innovation_id` and split-edge `(conn_innov) -> (new_node_id, innov_in, innov_out)` within each generation so identical structural innovations receive matching IDs.
 - **Mutations:**
-  - Weight perturbation (`p=0.8`: Gaussian jitter $\sigma_w=0.3$, or reset with `p=0.1`), bias perturbation (`p=0.5`), activation mutation on hidden/output nodes (`p=0.15`), `add_connection` (`p=0.15`), `add_node` (`p=0.08`, splits an enabled edge with weights `1.0` and `old_w` to preserve initial phenotype), connection enable/disable toggle (`p=0.05`).
+  - Weight perturbation (`p=0.8`: Gaussian jitter $\sigma_w=0.3$, or reset with `p=0.1`), bias perturbation (`p=0.5`), activation mutation on hidden/output nodes (`p=0.15`), `add_connection` (`p=0.15`), `add_node` (`p=0.08`, splits an enabled edge with weights `1.0` and `old_w` and gives the new node a random activation and bias `0`, so the image changes unless that activation is `identity`), connection enable/disable toggle (`p=0.05`).
 - **Crossover:** Standard NEAT gene alignment by `innovation_id`; matching genes inherited randomly, disjoint/excess genes inherited from the higher-scoring parent (or both on ties).
 - **Speciation:** Compatibility distance
   $$\delta(g_1, g_2) = \frac{c_1 E}{N_{\text{genes}}} + \frac{c_2 D}{N_{\text{genes}}} + c_3 \bar{W}$$

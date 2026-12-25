@@ -12,6 +12,11 @@ $3\times10^{-3}$, up to three restarts toward 40 dB, the same fit floor).
 Statistics reuse :func:`aggregate_selector_ufr` with two arms: the RFF-BLR genomes of the retrained
 selector table (reference) and the R-CONSTRUCT networks, so that both the evolved-versus-twin effect
 within each arm and the difference of effects between arms are paired by seed.
+
+The probe settings (render size, sweeps, steps and learning rate of the fine-tuning) are those of the
+factorial and must be those of the selector table too. Stored audits are reused with ``--resume`` and only
+if they were made with the present settings; the statistics then keep the fit rule of the stored summary.
+The weights of the twins are stored beside each audit.
 """
 
 from __future__ import annotations
@@ -35,7 +40,8 @@ from efe_picbreeder.config import load_config  # noqa: E402
 from efe_picbreeder.cppn import CPPNRenderer, Genome, InnovationTracker  # noqa: E402
 from efe_picbreeder.diagnostics.selection_growth_factorial import random_sparse_dag  # noqa: E402
 from efe_picbreeder.diagnostics.selector_ufr import aggregate_selector_ufr, audit_genome_against_twins  # noqa: E402
-from efe_picbreeder.provenance import build_provenance, write_provenance  # noqa: E402
+from efe_picbreeder.diagnostics.twin_parity import PSNR_MIN, R2_MIN  # noqa: E402
+from efe_picbreeder.provenance import build_provenance, config_matches_ignoring_code, read_provenance, write_provenance  # noqa: E402
 
 BASE_CONFIG = "configs/default_rff_dinov2.yaml"
 FACTORIAL_SUMMARY = "outputs/paper1/selection_growth_factorial/summary.json"
@@ -44,6 +50,11 @@ REFERENCE_ARM = "efe_rff_blr"
 ARM = "r_construct"
 # Metrics that identify a regenerated genome with the one the factorial audited (deterministic in the genome).
 IDENTITY_METRICS: tuple[str, ...] = ("num_novel_maps", "num_structural_novel", "raw_hidden_sym_energy")
+# Settings of the audit that the reference arm must share.
+SHARED_WITH_SELECTOR: tuple[str, ...] = (
+    "num_twins", "dense_twin_steps", "dense_twin_lr", "dense_twin_target_psnr", "dense_twin_max_restarts", "render_size", "num_sweeps",
+    "forget_steps", "forget_lr",
+)
 
 
 def regenerate_r_construct(cppn_cfg: Any, seed: int, n_hidden: int, n_conns: int, count: int) -> list[Genome]:
@@ -84,6 +95,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--factorial-summary", type=str, default=FACTORIAL_SUMMARY)
     p.add_argument("--selector-summary", type=str, default=SELECTOR_SUMMARY)
     p.add_argument("--output-dir", type=str, default="outputs/paper1/rconstruct_twins")
+    p.add_argument("--resume", action="store_true", help="Reuse the audits that were made with these settings and write summary.json again.")
     args = p.parse_args(argv)
     torch.set_num_threads(int(args.num_threads))
 
@@ -109,9 +121,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         "dense_twin_max_restarts": int(args.twin_max_restarts),
         "include_sparse": False,
     }
-    for k in ("num_twins", "dense_twin_steps", "dense_twin_lr", "dense_twin_target_psnr", "dense_twin_max_restarts", "render_size"):
+    for k in SHARED_WITH_SELECTOR:
         if float(sel_audit[k]) != float(audit_kw[k]):
             raise SystemExit(f"audit setting {k}={audit_kw[k]} differs from the selector table's {sel_audit[k]}")
+    out = out_dir / "summary.json"
+    rule = {"r2_min": R2_MIN, "psnr_min_db": PSNR_MIN}
+    if out.exists():
+        before = json.loads(out.read_text(encoding="utf-8"))
+        if before["audit"] != audit_kw:
+            raise SystemExit(f"{out} was made with other audit settings; choose another --output-dir")
+        if not args.resume:
+            raise SystemExit(f"{out} exists; pass --resume or choose another --output-dir")
+        rule = before["statistics"]["parity"]
 
     from efe_picbreeder.encoder import DINOv2Encoder
 
@@ -131,6 +152,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         for rank in range(int(args.genomes_per_seed)):
             path = out_dir / "audits" / f"r_construct_seed{seed}_g{rank}.json"
             if path.exists():
+                if not args.resume:
+                    raise SystemExit(f"{path} exists; pass --resume or choose another --output-dir")
+                if not config_matches_ignoring_code(read_provenance(path), prov):
+                    raise SystemExit(f"{path} was made with other settings; choose another --output-dir")
                 audit = json.loads(path.read_text(encoding="utf-8"))
                 print(f"[rconstruct-twins] reuse seed={seed} rank={rank}", flush=True)
             else:
@@ -138,7 +163,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 print(f"[rconstruct-twins] audit seed={seed} rank={rank} hidden={len(genomes[rank].hidden_ids())}", flush=True)
                 audit = audit_genome_against_twins(
                     genomes[rank], renderer, dino,
-                    twin_seed_base=int(seed) * 100 + rank, sweep_seed=1000 + int(seed), **audit_kw,
+                    twin_seed_base=int(seed) * 100 + rank, sweep_seed=1000 + int(seed), twin_dir=path.with_suffix(""), **audit_kw,
                 )
                 audit["wall_s"] = float(time.perf_counter() - t0)
                 path.write_text(json.dumps(audit, indent=2), encoding="utf-8")
@@ -152,7 +177,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             records.append({"seed": int(seed), "rank": rank, "audit": audit})
 
     ref_records = [r for r in sel["records"][REFERENCE_ARM] if int(r["seed"]) in set(args.seeds)]
-    stats = aggregate_selector_ufr({REFERENCE_ARM: ref_records, ARM: records}, list(args.seeds), reference_arm=REFERENCE_ARM)
+    stats = aggregate_selector_ufr({REFERENCE_ARM: ref_records, ARM: records}, list(args.seeds), reference_arm=REFERENCE_ARM,
+                                   r2_min=rule["r2_min"], psnr_min=rule["psnr_min_db"])
     summary = {
         "experiment": "rconstruct_twins",
         "design": "docs/prereg-selection-vs-growth-factorial_2026-12-15.md (secondary check: twins of R-CONSTRUCT)",
@@ -165,7 +191,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         "records": {ARM: records},
         "wall_time_s": float(time.perf_counter() - t_all),
     }
-    out = out_dir / "summary.json"
     out.write_text(json.dumps(summary, indent=2, default=float), encoding="utf-8")
     write_provenance(out, prov)
 

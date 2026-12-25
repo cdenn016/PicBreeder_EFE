@@ -10,6 +10,8 @@
 # where a second pass reproduces an outlier, of which the registered run logs none. These arms are copied from the
 # stored registered run, whose five seeds they share; empty the lists to train them again. num_threads is that of the
 # stored run, because the unedited model must score the same in both runs.
+# The copied radius-only arm is the stored one, whose cap was raised while its gain stayed at the calibrated value;
+# p4_gemma2_2b_radius_control.yaml trains it with a gain that follows the radius.
 
 # Paper 4 Cross-Architecture & Cross-SAE Configuration:
 # google/gemma-2-2b (L20 -> L21..L25, final_logit_softcapping=30.0) +

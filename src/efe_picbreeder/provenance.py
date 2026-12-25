@@ -4,8 +4,12 @@ Every experiment script that reuses results from disk should build a provenance 
 run it is about to perform, store it beside the result, and reuse a cached result only when the
 stored record matches. A record is a SHA-256 over the canonical JSON of the resolved configuration,
 the upstream artifacts the run consumes, and (by default) the git commit together with a hash of any
-uncommitted change to tracked code. The output trees are left out of that hash because runs rewrite
-the tracked results inside them.
+uncommitted code: changes to tracked files and new Python or YAML files. The output trees and Markdown
+texts are left out of that hash, because runs rewrite the tracked results and no run reads a text.
+
+The code state of a started script is read once, when the package is imported, so a record written
+hours later names the code that ran. A script of one checkout that would run with the package of
+another one is stopped (:func:`check_checkout`).
 
 Typical use::
 
@@ -20,9 +24,13 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import importlib.util
 import json
 import math
+import os
 import subprocess
+import sys
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -120,26 +128,122 @@ def git_commit(repo_root: str | Path) -> str:
     return out.decode("ascii", errors="replace") if out and len(out) >= 7 else "unknown"
 
 
+# Tracked trees the runs rewrite; an uncommitted change there is a result, not a code change.
+CODE_DIFF_EXCLUDED_TREES: tuple[str, ...] = ("outputs", "llm_efe_picbreeder/outputs")
+# Texts; no run reads them.
+CODE_DIFF_EXCLUDED_FILES: tuple[str, ...] = ("*.md",)
+# New files of these kinds count as code before they are added to git.
+UNTRACKED_CODE_FILES: tuple[str, ...] = ("*.py", "*.yaml", "*.yml")
+
+
+def _code_excludes() -> list[str]:
+    return [f":(exclude){t}" for t in (*CODE_DIFF_EXCLUDED_TREES, *CODE_DIFF_EXCLUDED_FILES)]
+
+
 def git_is_dirty(repo_root: str | Path) -> bool | None:
-    """Whether tracked files differ from ``HEAD``; ``None`` if git is unavailable."""
-    out = _git(repo_root, "status", "--porcelain", "--untracked-files=no")
+    """Whether tracked files outside the output trees and texts differ from ``HEAD``; ``None`` if git is unavailable."""
+    out = _git(repo_root, "status", "--porcelain", "--untracked-files=no", "--", ".", *_code_excludes())
     return None if out is None else bool(out)
 
 
-# Tracked trees the runs rewrite; an uncommitted change there is a result, not a code change.
-CODE_DIFF_EXCLUDED_TREES: tuple[str, ...] = ("outputs", "llm_efe_picbreeder/outputs")
-
-
 def code_diff_sha256(repo_root: str | Path) -> str | None:
-    """SHA-256 of ``git diff HEAD`` over tracked code (output trees excluded); ``None`` when clean.
+    """SHA-256 of the uncommitted code (output trees and texts excluded); ``None`` when clean.
 
-    Returns ``"unknown"`` if git is unavailable.
+    The hash covers ``git diff HEAD`` and, if there are any, the names and contents of the new
+    Python and YAML files that git does not ignore. Without new files it is the hash of the diff
+    alone. Returns ``"unknown"`` if git is unavailable.
     """
-    excludes = [f":(exclude){t}" for t in CODE_DIFF_EXCLUDED_TREES]
-    out = _git(repo_root, "diff", "HEAD", "--no-color", "--", ".", *excludes)
-    if out is None:
+    diff = _git(repo_root, "diff", "HEAD", "--no-color", "--", ".", *_code_excludes())
+    listed = _git(repo_root, "ls-files", "-z", "--others", "--exclude-standard", "--", *UNTRACKED_CODE_FILES, *_code_excludes())
+    if diff is None or listed is None:
         return "unknown"
-    return hashlib.sha256(out).hexdigest() if out else None
+    new_files = sorted(name for name in listed.split(b"\0") if name)
+    if not diff and not new_files:
+        return None
+    h = hashlib.sha256(diff)
+    for name in new_files:
+        try:
+            content = (Path(repo_root) / os.fsdecode(name)).read_bytes().replace(b"\r\n", b"\n")
+        except OSError:  # removed after it was listed
+            continue
+        h.update(b"\0" + name + b"\0" + content)
+    return h.hexdigest()
+
+
+# Folders of the two packages inside a checkout.
+_PACKAGE_FOLDERS: dict[str, str] = {
+    "efe_picbreeder": "src/efe_picbreeder",
+    "llm_efe_picbreeder": "llm_efe_picbreeder/src/llm_efe_picbreeder",
+}
+# Checkout, "src" and package folder, for example "EFE_Picbreeder/src/efe_picbreeder"; names the checkout without its place on disk.
+PACKAGE_FOLDER: str = "/".join(Path(__file__).resolve().parent.parts[-3:])
+# ``_read_code_state`` of the checkout of the started script, read when the script started.
+_STATE_AT_START: dict[Path, dict[str, Any]] = {}
+
+
+def checkout_of(path: str | Path) -> Path | None:
+    """Nearest parent folder of ``path`` that is a checkout of this repository; ``None`` if there is none."""
+    for folder in Path(path).resolve().parents:
+        if (folder / _PACKAGE_FOLDERS["efe_picbreeder"] / "__init__.py").is_file():
+            return folder
+    return None
+
+
+def check_checkout(repo_root: str | Path, *, before_import: Collection[str] = ()) -> None:
+    """Stop unless the packages in this process were loaded from the checkout ``repo_root``.
+
+    A package that is not loaded yet is checked only if ``before_import`` names it; the folder is then
+    the one an import would find now.
+
+    An installed package points to one checkout. A script of another checkout that does not put its
+    own ``src`` folders on the path would run that package's code, while its record names the commit
+    of its own checkout. A folder that is no checkout is not checked.
+    """
+    root = Path(repo_root).resolve()
+    for name, folder in _PACKAGE_FOLDERS.items():
+        origin = getattr(sys.modules.get(name), "__file__", None)
+        if name in before_import and name not in sys.modules:
+            origin = getattr(importlib.util.find_spec(name), "origin", None)
+        if origin is None or not (root / folder / "__init__.py").is_file():
+            continue
+        loaded = Path(origin).resolve().parent
+        if not os.path.samefile(loaded, root / folder):
+            raise SystemExit(
+                f"{name} {'was' if name in sys.modules else 'would be'} loaded from {loaded}, but this script belongs to the checkout {root}. "
+                f"Set PYTHONPATH to {root / 'src'}{os.pathsep}{root / 'llm_efe_picbreeder' / 'src'} "
+                "(python -I ignores PYTHONPATH), or start the script of the checkout the package is installed from."
+            )
+
+
+def _read_code_state(repo_root: str | Path) -> dict[str, Any]:
+    return {"git_commit": git_commit(repo_root), "git_dirty": git_is_dirty(repo_root), "code_diff_sha256": code_diff_sha256(repo_root)}
+
+
+def code_state(repo_root: str | Path) -> dict[str, Any]:
+    """``git_commit``, ``git_dirty`` and ``code_diff_sha256`` of a checkout.
+
+    For the checkout of the started script the values are those of its start: the process keeps the
+    modules it imported then, even if the checkout is updated while it runs. Otherwise they are read now.
+    """
+    at_start = _STATE_AT_START.get(Path(repo_root).resolve())
+    return dict(at_start) if at_start is not None else _read_code_state(repo_root)
+
+
+def note_started_script() -> None:
+    """Check the checkout of the started script and keep its code state for the records.
+
+    Called when the package is imported. Nothing happens in an interactive session, for ``-c`` and
+    ``-m``, in a worker process, and for a script outside a checkout, such as a test runner. A script
+    in the folder of the second package is also checked for that package before it imports it, because
+    its record is often built only after the runs.
+    """
+    started = getattr(sys.modules.get("__main__"), "__file__", None)
+    root = checkout_of(started) if started else None
+    if root is None:
+        return
+    second = "llm_efe_picbreeder"
+    check_checkout(root, before_import=(second,) if (root / second) in Path(started).resolve().parents else ())
+    _STATE_AT_START[root] = _read_code_state(root)
 
 
 def build_provenance(
@@ -156,7 +260,8 @@ def build_provenance(
         config: Everything that determines the result: resolved config objects, CLI overrides,
             seeds, budgets. Dataclasses, ``argparse.Namespace`` and nested containers are accepted.
         repo_root: Checkout used to read the git commit. Required unless ``commit`` is given or
-            ``include_commit`` is False.
+            ``include_commit`` is False. The process stops if it is a checkout of this repository and the
+            package was loaded from another one. The code state is that of :func:`code_state`.
         upstream: Identities of artifacts the run consumes (for example ``{"suite_a_ckpt": sha}``).
             A change upstream makes the record stale.
         include_commit: Hash the git commit and any uncommitted code change. With True, results from
@@ -164,10 +269,13 @@ def build_provenance(
             is what a single-commit set of tables requires. A clean checkout hashes exactly as before.
         commit: Override the commit (tests, or a commit recorded elsewhere).
     """
-    commit_given = commit is not None
+    state: dict[str, Any] = {"git_commit": "unknown", "git_dirty": None, "code_diff_sha256": None}
+    if repo_root is not None:
+        check_checkout(repo_root)
+        state = code_state(repo_root)
+    code_diff = state["code_diff_sha256"] if commit is None else None
     if commit is None:
-        commit = git_commit(repo_root) if repo_root is not None else "unknown"
-    code_diff = code_diff_sha256(repo_root) if (repo_root is not None and not commit_given) else None
+        commit = state["git_commit"]
     cfg_json = _to_jsonable(config)
     up_json = _to_jsonable(upstream or {})
     body = {
@@ -184,8 +292,9 @@ def build_provenance(
         "sha256": hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest(),
         "git_commit": commit,
         "commit_in_hash": bool(include_commit),
-        "git_dirty": git_is_dirty(repo_root) if repo_root is not None else None,
+        "git_dirty": state["git_dirty"],
         "code_diff_sha256": code_diff,
+        "package_folder": PACKAGE_FOLDER,
         "config": cfg_json,
         "upstream": up_json,
     }

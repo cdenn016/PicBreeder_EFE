@@ -70,7 +70,7 @@ from efe_picbreeder.cppn.supersample import SupersampledRenderer  # noqa: E402
 from efe_picbreeder.diagnostics import effective_rank  # noqa: E402
 from efe_picbreeder.diagnostics.logger import safe_load_checkpoint  # noqa: E402
 from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder  # noqa: E402
-from efe_picbreeder.provenance import build_provenance, write_provenance  # noqa: E402
+from efe_picbreeder.provenance import build_provenance, file_sha256, write_provenance  # noqa: E402
 from efe_picbreeder.stats import holm_adjust, paired_comparison, sample_sd  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -199,6 +199,21 @@ def run_logs(run_dir: Path) -> dict[str, float]:
     return {"n_eff_late": sum(late) / len(late), "mean_nodes": float(rows[-1]["mean_nodes"]), "wall_time_s": float(rows[-1]["wall_time_s"])}
 
 
+CACHE_AA_FACTOR_BEFORE_INPUTS: int = 4  # factor of the cached records that were written without their inputs
+
+
+def cached_measures(record: dict[str, Any] | None, inputs: dict[str, Any]) -> dict[str, float] | None:
+    """Measures of a cached record if it was made from ``inputs`` (factor and file hashes), else ``None``.
+
+    A record without ``inputs`` predates them; it was computed at a factor of ``CACHE_AA_FACTOR_BEFORE_INPUTS``.
+    """
+    if record is None:
+        return None
+    if "inputs" not in record:
+        return record if inputs["aa_factor"] == CACHE_AA_FACTOR_BEFORE_INPUTS else None
+    return record["measures"] if record["inputs"] == inputs else None
+
+
 def mean_sd(values: list[float]) -> dict[str, float]:
     return {"mean": sum(values) / len(values), "sd": sample_sd(values), "min": min(values), "max": max(values)}
 
@@ -226,7 +241,7 @@ def main() -> None:
     per_run: dict[str, dict[int, dict[str, float]]] = {}
     missing: list[str] = []
     per_run_cache = run_root / "analysis_per_run_cache.json"
-    cached: dict[str, dict[str, dict[str, float]]] = json.loads(per_run_cache.read_text(encoding="utf-8")) if per_run_cache.exists() else {}
+    cached: dict[str, dict[str, dict[str, Any]]] = json.loads(per_run_cache.read_text(encoding="utf-8")) if per_run_cache.exists() else {}
     for arm in list(CELL_ARMS.values()) + EXTRA_ARMS:
         for seed in seeds:
             run_dir = run_root / "runs" / f"{arm}_seed{seed}"
@@ -234,10 +249,16 @@ def main() -> None:
                 if arm in CELL_ARMS.values():
                     missing.append(f"{arm}_seed{seed}")
                 continue
-            if arm in cached and str(seed) in cached[arm]:
-                per_run.setdefault(arm, {})[seed] = cached[arm][str(seed)]
-                continue
             summary = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
+            inputs = {
+                "aa_factor": int(args.aa_factor),
+                "checkpoint_sha256": file_sha256(run_dir / "checkpoints" / f"gen_{int(summary['generations']) - 1:04d}.pt"),
+                "winner_genomes_sha256": file_sha256(run_dir / "winner_genomes.json.gz"),
+            }
+            known = cached_measures(cached.get(arm, {}).get(str(seed)), inputs)
+            if known is not None:
+                per_run.setdefault(arm, {})[seed] = known
+                continue
             cfg = load_config(REPO_ROOT / summary["base_config"])
             cfg.cppn.render_size = int(summary["config"]["cppn"]["render_size"])
             renderer = CPPNRenderer(cfg.cppn, device=torch.device("cpu"))
@@ -256,7 +277,7 @@ def main() -> None:
             m.update(run_logs(run_dir))
             m["clone_winners"] = float(summary["clone_winners_total"])
             per_run.setdefault(arm, {})[seed] = m
-            cached.setdefault(arm, {})[str(seed)] = m
+            cached.setdefault(arm, {})[str(seed)] = {"inputs": inputs, "measures": m}
             per_run_cache.write_text(json.dumps(cached, indent=1), encoding="utf-8")
             print(
                 f"{arm} seed={seed}: spacing point {m['spacing_point']:.4f} aa {m['spacing_aa']:.4f} | sens point {m['sens_point']:.5f} "

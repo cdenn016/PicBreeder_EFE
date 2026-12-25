@@ -8,7 +8,8 @@ The experiment scripts keep their own ``--device`` flags. This module serves the
 * :func:`configure_cuda_determinism` applies the settings that make CUDA kernels repeat bit for bit
   (``torch.use_deterministic_algorithms(True)``, ``CUBLAS_WORKSPACE_CONFIG=:4096:8``, cuDNN
   benchmarking off). It must run in the process that does the computation, before any CUDA work.
-* :func:`describe_runtime` records what the run executed on (torch version, CPU model, GPU name, BF16
+* :func:`cuda_has_native_bf16` tells GPUs that compute in BF16 from those that only emulate it.
+* :func:`describe_runtime` records what the run executed on (torch version, CPU model, GPU name, native BF16
   support) for the state file.
 """
 
@@ -85,6 +86,20 @@ def configure_cuda_determinism(*, warn_only: bool = False) -> dict[str, Any]:
     }
 
 
+def cuda_has_native_bf16() -> bool:
+    """Whether the current GPU computes in BF16 itself.
+
+    ``torch.cuda.is_bf16_supported()`` is also true for a GPU that only emulates BF16, such as a T4, unless
+    ``including_emulation=False`` is passed. PyTorch builds whose function has no such parameter are asked without it.
+    """
+    import torch
+
+    try:
+        return bool(torch.cuda.is_bf16_supported(including_emulation=False))
+    except TypeError:
+        return bool(torch.cuda.is_bf16_supported())
+
+
 def _cpu_model() -> str:
     try:
         with open("/proc/cpuinfo", encoding="utf-8") as fh:
@@ -132,7 +147,7 @@ def describe_runtime(device: str = "cpu") -> dict[str, Any]:
                 "gpu_memory_gb": round(props.total_memory / 1024**3, 1),
                 "cuda_version": torch.version.cuda,
                 "cudnn_version": torch.backends.cudnn.version(),
-                "cuda_bf16_supported": bool(torch.cuda.is_bf16_supported()),
+                "cuda_bf16_supported": cuda_has_native_bf16(),
             }
         )
     return info

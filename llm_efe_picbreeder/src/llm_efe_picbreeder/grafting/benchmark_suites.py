@@ -1689,8 +1689,13 @@ def compute_kl_divergence(
     base_logits: torch.Tensor,
     graft_logits: torch.Tensor,
     mask: torch.Tensor | None = None,
+    *,
+    log_probs: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
-    """Compute exact forward ``KL(p_base || p_graft)`` with bitwise ``0.0`` identity check."""
+    """Compute exact forward ``KL(p_base || p_graft)`` with bitwise ``0.0`` identity check.
+
+    ``log_probs``: the float32 log-softmax of the two logit tensors, when the caller has them already.
+    """
     b_f = base_logits.detach().float()
     g_f = graft_logits.detach().to(device=b_f.device, dtype=torch.float32)
 
@@ -1705,8 +1710,7 @@ def compute_kl_divergence(
             "exact_zero_frac": 1.0,
         }
 
-    b_lp = F.log_softmax(b_f, dim=-1)
-    g_lp = F.log_softmax(g_f, dim=-1)
+    b_lp, g_lp = log_probs if log_probs is not None else (F.log_softmax(b_f, dim=-1), F.log_softmax(g_f, dim=-1))
     kl_tok = (b_lp.exp() * (b_lp - g_lp)).sum(dim=-1).clamp_min(0.0)
     # Force exact 0.0 on any token row where logits match bitwise
     exact_row = (b_f == g_f).all(dim=-1)
@@ -1899,19 +1903,31 @@ def compute_me_ppl_and_repetition(
 
 
 @torch.no_grad()
+def base_left_svd(cache: dict[str, tuple[torch.Tensor, torch.Tensor]] | None, name: str, base_weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Left singular vectors and singular values of a frozen weight, computed once per layer ``name`` of ``cache``."""
+    if cache is None:
+        return None
+    if name not in cache:
+        u, sv, _ = torch.linalg.svd(base_weight.detach().cpu().float(), full_matrices=False)
+        cache[name] = (u, sv)
+    return cache[name]
+
+
+@torch.no_grad()
 def compute_intruder_dimension_svd(
     base_weight: torch.Tensor,
     adapted_weight: torch.Tensor,
     *,
     top_k: int = 8,
     intruder_cos_threshold: float = 0.50,
+    base_svd: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> dict[str, float]:
     """Compute Shuttleworth et al. (2024) intruder-dimension SVD misalignment metrics.
 
     Compares the top-``k`` left singular vectors of ``W_adapted`` against the top-``k``
     subspace of ``W_base``. A singular vector whose maximum absolute cosine with all
     base singular vectors falls below ``intruder_cos_threshold`` is flagged as an
-    intruder dimension!
+    intruder dimension! ``base_svd`` passes the factors of ``base_weight`` from ``base_left_svd``.
     """
     wb = base_weight.detach().cpu().float()
     wa = adapted_weight.detach().cpu().float()
@@ -1919,7 +1935,7 @@ def compute_intruder_dimension_svd(
         raise ValueError(f"Expected matching 2D matrices, got {tuple(wb.shape)} vs {tuple(wa.shape)}.")
 
     k = max(1, min(int(top_k), min(int(wb.shape[0]), int(wb.shape[1]))))
-    ub, sb, _ = torch.linalg.svd(wb, full_matrices=False)
+    ub, sb = base_svd if base_svd is not None else torch.linalg.svd(wb, full_matrices=False)[:2]
     ua, sa, _ = torch.linalg.svd(wa, full_matrices=False)
 
     ub_k = ub[:, :k]  # (m, k)
@@ -1952,6 +1968,7 @@ __all__ = [
     "SuiteADataset",
     "SuiteB1Dataset",
     "SuiteB2Stream",
+    "base_left_svd",
     "build_suite_a_dataset",
     "build_suite_b1_dataset",
     "build_suite_b2_stream",

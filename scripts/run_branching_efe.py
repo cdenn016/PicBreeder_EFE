@@ -46,6 +46,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jitter-views", type=int, default=None, help="Number of spatial jitter views.")
     parser.add_argument("--branch-interval", type=int, default=None, help="Generations between niche branching.")
     parser.add_argument("--branch-inject-count", type=int, default=None, help="Stepping-stone parents injected per branch.")
+    parser.add_argument("--epistemic-kernel", choices=("rff", "exact"), default=None,
+                        help="Epistemic term from random features (stored runs) or from the exact kernel, whose memory grows with the "
+                             "square of the number of winners (observer.epistemic_kernel).")
+    parser.add_argument("--bar-elite-copies", action="store_true",
+                        help="Keep the unmutated copies that NEAT carries forward from being selected again (stored runs: selectable).")
     parser.add_argument("--tile-size", type=int, default=None, help="Showcase grid tile resolution (default 512).")
     parser.add_argument("--threads", type=int, default=None, help="Optional PyTorch CPU thread count.")
     parser.add_argument("--resume", action="store_true", help="Resume from latest checkpoint in output-dir.")
@@ -86,6 +91,8 @@ def main() -> None:
         cfg.observer.gamma_amb = float(args.gamma_amb)
     if args.tau is not None:
         cfg.observer.tau = float(args.tau)
+    if args.epistemic_kernel is not None:
+        cfg.observer.epistemic_kernel = str(args.epistemic_kernel)
     if args.jitter_views is not None:
         cfg.encoder.jitter_views = int(args.jitter_views)
     if args.branch_interval is not None:
@@ -110,6 +117,7 @@ def main() -> None:
         branch_inject_count=cfg.branching.branch_inject_count,
         branch_children_per_parent=cfg.branching.branch_children_per_parent,
         resume=bool(args.resume),
+        bar_elite_copies=bool(args.bar_elite_copies),
     )
 
     summary = runner.run(
@@ -141,6 +149,8 @@ def main() -> None:
         f"mean_conns={cs['final_mean_conns']:.1f} (max={cs['final_max_conns']})"
     )
     print(f"Showcase image  : {summary['showcase_path']}")
+    if args.bar_elite_copies:
+        print(f"Elite copies    : {summary['elite_copies_barred_total']} barred from selection")
 
 
 if __name__ == "__main__":

@@ -448,6 +448,10 @@ class _RecordingAuditor:
         mean = {"mean_nodes": sum(d.num_nodes for d in kw["archive_dags"]) / n, "mean_depth": sum(d.max_depth for d in kw["archive_dags"]) / n, "mean_words": 12.0}
         return {"regime": kw["regime"], "metrics": mean, "texts": list(kw["archive_texts"]), "extra_meta": kw["extra_meta"]}
 
+    def read_archive(self, texts: Sequence[str], seed: int) -> dict[str, float]:
+        return {"num_archive_elites": len(texts), "valid_niches_v5": len(texts), "positive_yield_archive_v5_pct": 100.0, "fp_rate_v5_vs_v1_raw_pct": 0.0,
+                "fp_rate_ho3_vs_v1_raw_pct": 0.0}
+
 
 def _phase3_cfg(common: bool) -> dict[str, Any]:
     cfg = _config("phase3_sae_eot_ablation_corrected" if common else "phase3_sae_eot_ablation")
@@ -587,6 +591,19 @@ def test_retention_is_recounted_from_stored_records(keys: tuple[str, str], tmp_p
     assert "folder, x: 1/4 -> 2/4" in capsys.readouterr().out
 
 
+def test_a_text_without_content_words_enters_no_mean_of_the_gain() -> None:
+    rescore = _script("rescore_paper2_stored_runs")
+    elite = {"rank": 0, "sae_feature_id": 5, "realized_text": "What is here is near.", "leaves": [],
+             **{f"{k}_{v}": x for v in ("v2", "v5") for k, x in (("composed_s_pos", 0.8), ("delta_comp", 0.8), ("max_leaf_s_pos", 0.0))}}
+    other = {**elite, "realized_text": "A porous magnet."}
+    rows = rescore.rescore_elites([elite, other], extract_content_words, lambda word, fid: (0.5, 0.5))
+    assert rows[0]["words"] == [] and rows[0]["top_word_v2"] is None and rows[0]["delta_comp_v2"] is None
+    assert rows[0]["delta_comp_v2_stored"] == 0.8 and rows[0]["leaf_check_v5"] == 0.0
+    assert rescore.mean_of_defined(rows, "delta_comp_v2") == pytest.approx(0.3)
+    assert rescore.mean_of_defined(rows, "delta_comp_v2_stored") == pytest.approx(0.8)
+    assert math.isnan(rescore.mean_of_defined(rows[:1], "delta_comp_v2"))
+
+
 def test_the_gain_from_composition_is_rescored_into_a_new_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     rescore = _script("rescore_paper2_stored_runs")
     elite = {"rank": 1, "sae_feature_id": 9, "realized_text": "A porous magnet stabilizes a current.", "leaves": ["porous", "current"],
@@ -613,6 +630,7 @@ def test_the_gain_from_composition_is_rescored_into_a_new_folder(tmp_path: Path,
     assert not out.exists() and "10 texts of 10 runs, 4 distinct words" in capsys.readouterr().out
     rescore.main(["--root", str(tmp_path), "composition"])
     result = json.loads(out.read_text(encoding="utf-8"))
+    assert result["texts_without_content_words"] == [] and result["provenance"]["git_commit"]
     assert result["summary"][rescore.FULL]["delta_comp_v2"]["mean"] == pytest.approx(0.25)
     assert result["summary"][rescore.FULL]["delta_comp_v2_stored"]["mean"] == pytest.approx(0.75)
     assert result["summary"][rescore.NULL]["delta_comp_v2"]["mean"] == pytest.approx(0.75)

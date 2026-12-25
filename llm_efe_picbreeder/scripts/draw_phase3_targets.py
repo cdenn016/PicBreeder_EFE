@@ -1,17 +1,19 @@
 r"""Draw the Phase 3 ``fixed_single_concept`` targets for the seeds of the 10-seed preset that lack one.
 
 Rule (stage 2 cross-paper decision, ``docs/stage2-decisions_2026-12-09.md``): the new targets are drawn
-uniformly without replacement from the curated concept-bank indices $\{0, \dots, N-1\}$ that no
+uniformly without replacement from the positions $\{0, \dots, N-1\}$ of the curated concept bank that no
 existing target uses, with ``numpy.random.default_rng(20261209)``, one per new seed in increasing seed
-order. $N$ is the number of positive (SAE) concepts in the Phase 0 bank, ``len(concept_bank["pos_sae_indices"])``;
-``run_phase3_sae_eot_ablation.py`` reads a target as an index into ``make_concept_labels(bank)``, whose
-first $N$ entries are these concepts (the diff-mean probe labels that follow are never drawn).
+order. $N$ is the number of positive (SAE) concepts in the Phase 0 bank, ``len(concept_bank["pos_sae_indices"])``.
 
-The draw depends only on $N$, the existing targets and the seed list, so it is reproducible from the
-config alone; the Phase 0 artifact is read for $N$ and for the printed labels. After the Phase 0
-artifact is rebuilt, rerun this script: if $N$ is unchanged the drawn indices are the same, but the
-concept at each index (for the five original targets as well) can differ, so check the printed labels.
-``--check`` exits non-zero when the config's targets for the new seeds differ from the draw.
+The preset records each target as the SAE feature id at the drawn position, and
+``run_phase3_sae_eot_ablation.py`` looks that id up in whatever bank it loads. The registered draw was made on
+the bank of 2026-12-06. Its positions depend only on $N$, the five earlier positions and the seed list, but the
+bank was rebuilt on 2026-12-09 in another order and no copy of the first is kept, so that the same positions
+name other features today. ``REGISTERED_POSITIONS`` therefore holds the
+position and the feature of every registered target, as the preset listed them while the first bank was in use.
+
+``--check`` repeats the registered draw over positions and compares it and the preset with that record; it exits
+non-zero on a difference and needs no artifact. Without it the script draws from the bank it is given, for a new preset.
 
 Usage::
 
@@ -32,6 +34,21 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = REPO_ROOT / "llm_efe_picbreeder" / "configs" / "phase3_sae_eot_ablation_10seed.yaml"
 DRAW_RNG_SEED = 20261209
+# Bank of 2026-12-06: its size, and per seed the position and the SAE feature id of the target. The first five were
+# chosen by hand, the others drawn.
+REGISTERED_BANK_SIZE = 256
+REGISTERED_POSITIONS: dict[int, tuple[int, int]] = {
+    42: (7, 731),
+    137: (54, 3394),
+    256: (170, 1455),
+    512: (29, 1489),
+    1024: (110, 10231),
+    2048: (33, 2306),
+    3141: (191, 6730),
+    4096: (4, 1152),
+    5555: (68, 10939),
+    7777: (190, 2225),
+}
 
 
 def existing_targets(cfg: Mapping[str, Any]) -> dict[int, int]:
@@ -70,6 +87,20 @@ def draw_targets(
     return {s: int(i) for s, i in zip(seeds, picks)}
 
 
+def check_registered_draw(targets: Mapping[int, int], original_seeds: Sequence[int], *, rng_seed: int = DRAW_RNG_SEED) -> list[str]:
+    """Differences between the registered draw, repeated over positions, and the targets of a preset; empty if none."""
+    used = {s: REGISTERED_POSITIONS[s][0] for s in original_seeds}
+    new = [s for s in REGISTERED_POSITIONS if s not in used]
+    out = []
+    for s, pos in draw_targets(REGISTERED_BANK_SIZE, used, new, rng_seed=rng_seed).items():
+        if pos != REGISTERED_POSITIONS[s][0]:
+            out.append(f"seed {s}: the draw gives position {pos}, recorded is {REGISTERED_POSITIONS[s][0]}")
+    for s, (pos, fid) in REGISTERED_POSITIONS.items():
+        if targets.get(s) != fid:
+            out.append(f"seed {s}: the preset has feature {targets.get(s)}, position {pos} of the first bank held {fid}")
+    return out
+
+
 def load_bank(pt_path: Path) -> dict[str, Any]:
     """Read the concept bank of the Phase 0 artifact (tensors, lists and dicts; no model)."""
     import torch
@@ -101,7 +132,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[42, 137, 256, 512, 1024],
         help="Seeds whose targets predate the draw; every other seed of the preset is drawn.",
     )
-    p.add_argument("--check", action="store_true", help="Fail if the config's new-seed targets differ from the draw.")
+    p.add_argument("--check", action="store_true", help="Repeat the registered draw over positions; fail if it or the config differs from the record.")
     args = p.parse_args(argv)
 
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -113,8 +144,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit(f"original seeds without a target in {args.config}: {missing_orig}")
     new_seeds = [s for s in seeds if s not in original_ids]
 
-    # The draw is over bank positions, so it reproduces only against the bank it was made on (the
-    # 2026-12-06 artifact for the registered ten-seed targets); the YAML records the drawn SAE ids.
+    if args.check:
+        differences = check_registered_draw(targets, args.original_seeds, rng_seed=args.rng_seed)
+        for line in differences:
+            print(f"MISMATCH {line}", file=sys.stderr)
+        if not differences:
+            print(f"Config matches the registered draw: positions {({s: REGISTERED_POSITIONS[s][0] for s in new_seeds if s in REGISTERED_POSITIONS})}.")
+        return int(bool(differences))
+
     pt_path = args.pt or (REPO_ROOT / cfg["teacher"]["whitening_and_concepts_pt"])
     bank = load_bank(pt_path)
     n = int(len(bank["pos_sae_indices"]))
@@ -133,13 +170,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("YAML (fixed_single_concept_target_sae_ids):")
     for s, i in drawn.items():
         print(f"  {s}: {i}")
-
-    if args.check:
-        diff = {s: (targets.get(s), i) for s, i in drawn.items() if targets.get(s) != i}
-        if diff:
-            print(f"MISMATCH (config, draw): {diff}", file=sys.stderr)
-            return 1
-        print("Config matches the draw.")
     return 0
 
 

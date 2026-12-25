@@ -9,9 +9,10 @@ first; on correct hardware at a fixed thread count all passes are bit-identical:
 
 On CUDA it first applies ``torch.use_deterministic_algorithms(True)``,
 ``CUBLAS_WORKSPACE_CONFIG=:4096:8`` and ``torch.backends.cudnn.benchmark = False``
-(:func:`efe_picbreeder.device.configure_cuda_determinism`). BF16 is skipped on a GPU without BF16
-support. Prints one JSON object; exit code 0 when no repeat pass differs from the first, 1 otherwise,
-2 when a cell ran no repeat pass (inconclusive).
+(:func:`efe_picbreeder.device.configure_cuda_determinism`). BF16 is skipped on a GPU without native
+BF16 support. A pass with a NaN or an infinity counts as differing, and if the first pass has one, every
+repeat pass does. Prints one JSON object; exit code 0 when no repeat pass differs from the first, 1
+otherwise, 2 when a cell ran no repeat pass (inconclusive).
 """
 
 from __future__ import annotations
@@ -71,21 +72,28 @@ def forward(stack: dict[str, Any], dtype: Any) -> Any:
 
 
 def run_cell(stack: dict[str, Any], dtype_name: str, passes: int, time_budget_s: float) -> dict[str, Any]:
-    """Run ``passes`` forward passes (or until the time budget ends) and compare each with the first."""
+    """Run ``passes`` forward passes (or until the time budget ends) and compare each with the first.
+
+    A comparison with a non-finite value counts as a difference (``inf``): the difference would be NaN, which no
+    threshold below would count.
+    """
     import torch
 
     dtype = {"fp32": torch.float32, "bf16": torch.bfloat16}[dtype_name]
     ref = forward(stack, dtype)
+    ref_finite = bool(torch.isfinite(ref).all())
     diffs: list[float] = []
     t0 = time.perf_counter()
     while len(diffs) < passes - 1 and (time.perf_counter() - t0) < time_budget_s:
         cur = forward(stack, dtype)
-        diffs.append(float((cur - ref).abs().max()) if bool(torch.isfinite(cur).all()) else float("inf"))
+        finite = ref_finite and bool(torch.isfinite(cur).all())
+        diffs.append(float((cur - ref).abs().max()) if finite else float("inf"))
     elapsed = time.perf_counter() - t0
     return {
         "dtype": dtype_name,
         "repeat_passes": len(diffs),
         "ref_max_abs": float(ref.abs().max()),
+        "ref_finite": ref_finite,
         "n_nonzero": sum(x > 0 for x in diffs),
         "n_gt_1e-3": sum(x > 1e-3 for x in diffs),
         "n_gt_1": sum(x > 1 for x in diffs),
@@ -106,16 +114,16 @@ def run_check(
     """Run the check and return the result record (``passed`` is True only for zero differing passes)."""
     import torch
 
-    from efe_picbreeder.device import configure_cuda_determinism, describe_runtime
+    from efe_picbreeder.device import configure_cuda_determinism, cuda_has_native_bf16, describe_runtime
 
     torch.set_num_threads(int(threads))
     det_settings: dict[str, Any] | None = None
     skipped: list[dict[str, str]] = []
     if device == "cuda":
         det_settings = configure_cuda_determinism(warn_only=warn_only)
-        if "bf16" in dtypes and not torch.cuda.is_bf16_supported():
+        if "bf16" in dtypes and not cuda_has_native_bf16():
             dtypes = [d for d in dtypes if d != "bf16"]
-            skipped.append({"dtype": "bf16", "reason": "GPU has no BF16 support"})
+            skipped.append({"dtype": "bf16", "reason": "GPU has no native BF16 support"})
     stack = build_stack(device, seed=0)
     cells = [run_cell(stack, name, passes, time_budget_s) for name in dtypes]
     differing = sum(int(c["n_nonzero"]) for c in cells)

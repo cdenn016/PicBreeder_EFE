@@ -11,9 +11,19 @@ the gate they are evaluated with have their own config and folder:
 
   --config llm_efe_picbreeder/configs/p4_gemma2_2b_deployed_gate.yaml
 
+The fixed eight-atom graft with a gain that follows the larger radius is trained alone and then reported beside the
+verdicts of that run, which keep the stored arm:
+
+  --config llm_efe_picbreeder/configs/p4_gemma2_2b_radius_control.yaml --suite c1 --resume
+  --config llm_efe_picbreeder/configs/p4_gemma2_2b_deployed_gate.yaml --suite aggregate
+      --radius-control llm_efe_picbreeder/configs/p4_gemma2_2b_radius_control.yaml --summary-dir <new folder>
+
+From a checkout that does not hold the stored results, ``--data-root <checkout with the results>`` is added.
+
 BF16 consensus flags (every continuation, off-topic and base pass runs the 2-pass BF16 consensus check):
 
-  --force-consensus-evals       also run the final norm and lm_head of every continuation eval in FP32.
+  --force-consensus-evals       run the final norm and lm_head of every continuation eval in FP32, for the
+                                unedited and the edited model; not together with arms taken from a stored run.
   --verify-consensus-seed INT   re-run that one seed's continuation evals with
                                 force_consensus=True and eval_fp32_lm_head=True and
                                 report any mismatch against the standard pass.

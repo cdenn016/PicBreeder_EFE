@@ -16,8 +16,9 @@ the genes that only one parent has from both parents (``neat.tie_inherits_both``
 For each rule the script prints the size of the final population (mean over the population, then mean and sample SD over
 seeds) and the size and generation of the genomes that the factorial would audit: per seed the five distinct winners
 closest to 23 hidden nodes, chosen by the code of the factorial script. Where a run with pictures exists below
-``--stored-dir``, its logged mean sizes of every generation are compared with the replay. Ten seeds take about half a
-minute under ``one_parent`` and about two minutes under ``both``, whose networks grow to the limit of 64 nodes.
+``--stored-dir``, its logged mean sizes of every generation are compared with the replay; a run whose log holds another
+number of generations is named and not compared. Ten seeds take about half a minute under ``one_parent`` and about two
+minutes under ``both``, whose networks grow to the limit of 64 nodes.
 
     python scripts/replay_random_parents.py --output outputs/paper1/replay_random_parents.json    # 2.5 minutes
     python scripts/replay_random_parents.py --rules one_parent                                    # half a minute
@@ -100,15 +101,20 @@ def replay(cfg: ExperimentConfig, bar_copies: bool) -> tuple[list[tuple[float, f
     return sizes, pool
 
 
-def largest_difference(sizes: Sequence[tuple[float, float]], run_dir: Path) -> float | None:
-    """Largest difference of the replayed mean sizes from those a run logged, over all generations; ``None`` without a run."""
+def comparison_with_run(sizes: Sequence[tuple[float, float]], run_dir: Path) -> dict[str, Any]:
+    """Largest difference of the replayed mean sizes from those a run logged, over all generations.
+
+    The value is ``None`` without a run, and for a log that holds another number of generations than the replay, which is
+    then stated in ``generations_logged``.
+    """
     path = run_dir / "metrics.jsonl"
     if not path.exists():
-        return None
+        return {"largest_difference_from_run": None}
     logged = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     if len(logged) != len(sizes):
-        raise SystemExit(f"{path} holds {len(logged)} generations and the replay {len(sizes)}")
-    return max(max(abs(m["mean_nodes"] - s[0]), abs(m["mean_conns"] - s[1])) for m, s in zip(logged, sizes))
+        print(f"{path} holds {len(logged)} generations and the replay {len(sizes)}; not compared", flush=True)
+        return {"largest_difference_from_run": None, "generations_logged": len(logged)}
+    return {"largest_difference_from_run": max(max(abs(m["mean_nodes"] - s[0]), abs(m["mean_conns"] - s[1])) for m, s in zip(logged, sizes))}
 
 
 def _mean_sd(values: Sequence[float]) -> dict[str, float]:
@@ -152,7 +158,7 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
                     "matched_hidden": sum(len(g.hidden_ids()) for g in picked) / len(picked),
                     "matched_connections": sum(len(g.enabled_connections()) for g in picked) / len(picked),
                     "matched_generation": sum(report["primary"]["generations"]) / len(picked),
-                    "largest_difference_from_run": largest_difference(sizes, args.stored_dir / STORED_RUNS[copies, rule].format(seed=seed)),
+                    **comparison_with_run(sizes, args.stored_dir / STORED_RUNS[copies, rule].format(seed=seed)),
                 })
             compared = [r["largest_difference_from_run"] for r in per_seed if r["largest_difference_from_run"] is not None]
             keys = ("final_nodes", "final_connections", "matched_hidden", "matched_connections", "matched_generation")

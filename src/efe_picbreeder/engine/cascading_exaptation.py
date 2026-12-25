@@ -792,6 +792,7 @@ class CascadingExaptationRunner:
                 lambda_epi=float(cfg.observer.lambda_epi),
                 lambda_prag=self.lambda_prag,
                 use_eot=bool(cfg.observer.use_eot),
+                epistemic_kernel=cfg.observer.epistemic_kernel,
                 tau=self.tau,
                 gamma_amb=self.gamma_amb,
                 num_features=cfg.observer.rff_dim,
@@ -1097,6 +1098,7 @@ class CascadingExaptationRunner:
             seed=burst_seed,
             max_nodes=self.cfg.neat.max_nodes,
             max_conns=self.cfg.neat.max_conns,
+            tie_inherits_both=self.cfg.neat.tie_inherits_both,
         )
 
         critic = self._get_or_create_critic(target_concept)
@@ -1518,6 +1520,7 @@ class CascadingExaptationRunner:
             else showcase_max_items
         )
 
+        self.logger.start_fresh()
         t_run_start = time.perf_counter()
         last_record: dict[str, Any] = {}
 
@@ -1602,6 +1605,7 @@ class CascadingExaptationRunner:
             else:
                 bald_z_t = torch.zeros_like(raw_bald_t)
 
+            species = self.speciator.speciate(self.population, self.rng) if self.cfg.branching.speciate_before_archive else None
             new_concepts_this_gen = 0
             cascade_events_this_gen = 0
             for idx in cand_list:
@@ -1677,7 +1681,8 @@ class CascadingExaptationRunner:
                     triggered_event = event
 
             # 9. Speciation & telemetry
-            species = self.speciator.speciate(self.population, self.rng)
+            if species is None:
+                species = self.speciator.speciate(self.population, self.rng)
             complexity = compute_cppn_complexity(self.population)
 
             score_t = scores.score.detach().float().cpu()

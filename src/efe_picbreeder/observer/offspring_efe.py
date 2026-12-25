@@ -49,7 +49,9 @@ is the mean leverage of the pairs absorbed so far. $C$ is $\hat S/(1 + \bar\ell)
 toward isotropic, less the view noise the measured displacements carry. Each observed child's own
 scale is the plug-in $\hat\tau_n^2 = (1 + \bar\ell) r_n^\top \hat S^{-1} r_n / d - \ell_n$, the
 $\tau_k^2$ are quantiles of the past $\hat\tau_n^2$, and the weight of a child in $\Sigma_t$ uses
-$\hat\tau_n^2$ clamped to the range of the mixture. $\ln\sigma_{a,i}^2$ is the conditional mean of the
+$\hat\tau_n^2$ clamped to the range of the mixture. The view noise in $\hat S$ pulls these plug-ins toward
+one; with ``single_view_noise`` the $\tau_k^2$ of $G$ are corrected for it (:meth:`absorb_pairs`).
+$\ln\sigma_{a,i}^2$ is the conditional mean of the
 child's log shift variance given the parent's, from a regression centered within generation; shift
 variances are floored at the reproducibility noise of the encoder, measured on exact copies, because
 an image whose views coincide would otherwise have no view noise and an unbounded information gain.
@@ -121,7 +123,8 @@ class OffspringEfeObserver(BaseObserver):
     which leaves the leverage as the only policy-dependent quantity. ``bar_clones`` gives the
     unmutated elitism clones a score of minus infinity; they are still used as possible parents of
     the next generation's pairs. ``single_view_noise`` (``observer.offspring_single_view_noise`` of a
-    config) selects the view noise that :meth:`content_spectrum` takes off.
+    config) selects the view noise that :meth:`content_spectrum` takes off, and takes the same noise out of
+    the scales $\tau_k^2$.
     """
 
     def __init__(
@@ -173,6 +176,9 @@ class OffspringEfeObserver(BaseObserver):
         self.num_pairs: int = 0
         self.leverage_sum: float = 0.0
         self.scale_history: list[torch.Tensor] = []
+        self.content_scale_history: list[torch.Tensor] = []  # the same scales without the view noise; single_view_noise only
+        self._chol: tuple[torch.Tensor, torch.Tensor] | None = None  # (precision, its Cholesky factor)
+        self._moment_evals: tuple[tuple[Any, ...], torch.Tensor] | None = None  # (state, eigenvalues of the second moment)
         self.jitter_cp: float = 0.0
         self.jitter_pp: float = 0.0
         self.num_jitter_pairs: int = 0
@@ -198,7 +204,18 @@ class OffspringEfeObserver(BaseObserver):
         return self._rff.features(embeddings).cpu()
 
     def _cholesky(self) -> torch.Tensor:
-        return torch.linalg.cholesky(0.5 * (self.precision + self.precision.T))
+        """Factor of the precision, kept until :meth:`absorb_pairs` replaces the precision."""
+        if self._chol is None or self._chol[0] is not self.precision:
+            self._chol = (self.precision, torch.linalg.cholesky(0.5 * (self.precision + self.precision.T)))
+        return self._chol[1]
+
+    def _second_moment_eigenvalues(self) -> torch.Tensor:
+        """Eigenvalues of :meth:`displacement_covariance`, kept until the pairs behind it change."""
+        old = self._moment_evals
+        if old is None or old[0][0] is not self.second or old[0][1:] != (self.sum_sq, self.num_pairs):
+            old = ((self.second, self.sum_sq, self.num_pairs), torch.linalg.eigvalsh(self.displacement_covariance()))
+            self._moment_evals = old
+        return old[1]
 
     def leverage(self, psi: torch.Tensor) -> torch.Tensor:
         r"""$\ell_i = \psi_i^\top\Sigma_t\psi_i$ for rows of ``psi`` ``(N, p)``, shape ``(N,)``."""
@@ -217,9 +234,12 @@ class OffspringEfeObserver(BaseObserver):
 
     def mixture_scales(self) -> torch.Tensor:
         r"""The $\tau_k^2$: ``num_scales`` quantiles of the past plug-in scales, or one unit scale."""
-        if not self.scale_history:
+        return self._quantile_scales(self.content_scale_history if self.single_view_noise else self.scale_history)
+
+    def _quantile_scales(self, history: list[torch.Tensor]) -> torch.Tensor:
+        if not history:
             return torch.ones(1, dtype=torch.float64)
-        hist = torch.cat(self.scale_history)
+        hist = torch.cat(history)
         if hist.numel() < self.num_scales:
             return torch.ones(1, dtype=torch.float64)
         k = self.num_scales
@@ -250,7 +270,7 @@ class OffspringEfeObserver(BaseObserver):
         ``single_view_noise`` the eigenvalues are $(s_j - 2\bar\sigma_a^2) / (1 + \bar\ell)$. Otherwise, as in the stored
         runs, they are $s_j / (1 + \bar\ell) - 2\bar\sigma_a^2 / V$, which takes off about half as much for $V = 2$.
         """
-        evals = torch.linalg.eigvalsh(self.displacement_covariance())
+        evals = self._second_moment_eigenvalues()
         noise = 2.0 * self.mean_view_noise()
         if self.single_view_noise:
             return ((evals - noise) / self.leverage_normalizer()).clamp_min(0.0)
@@ -284,10 +304,19 @@ class OffspringEfeObserver(BaseObserver):
         log_jitter_parent: torch.Tensor | None = None,
         scales: torch.Tensor | None = None,
     ) -> None:
-        """Update the model with ``m`` parent-child pairs.
+        r"""Update the model with ``m`` parent-child pairs.
 
         ``psi_parent`` has shape ``(m, p)`` and ``delta`` (child minus parent embedding) ``(m, d)``.
         ``scales`` overrides the plug-in scale of each child, shape ``(m,)``.
+
+        A measured residual has covariance $(\ell_n + \tau_n^2) C + 2\bar\sigma_a^2 I$. With
+        $S = (1 + \bar\ell) C + 2\bar\sigma_a^2 I$ and $\rho = 2\bar\sigma_a^2 \operatorname{tr}(S^{-1})/d$,
+
+        $$ \mathbb{E}\, r_n^\top S^{-1} r_n / d = (1 - \rho) \frac{\ell_n + \tau_n^2}{1 + \bar\ell} + \rho , $$
+
+        so the plug-in scale of the module text is compressed toward one by $1 - \rho$. It is right for the
+        weight in $\Sigma_t$ and for the predictive check, which concern the measured displacement. With
+        ``single_view_noise`` the scales of the content, which enter $G$, solve this equation for $\tau_n^2$.
         """
         psi, dlt = psi_parent.double(), delta.double()
         m, d = dlt.shape
@@ -302,7 +331,7 @@ class OffspringEfeObserver(BaseObserver):
         maha = ((resid @ evecs) ** 2 / evals).sum(dim=1)  # (m,)
         norm = self.leverage_normalizer()
         size = (norm * maha / d - lev).clamp_min(self.min_scale)  # (m,) plug-in tau_n^2
-        tau2 = self.mixture_scales()
+        tau2 = self._quantile_scales(self.scale_history)
         has_mixture = tau2.numel() > 1
         if self.num_pairs >= d and has_mixture:
             # prequential check of the predictive N(drift, (lev + tau_k^2) C) on these children,
@@ -326,6 +355,10 @@ class OffspringEfeObserver(BaseObserver):
         self.rhs = self.rhs + weighted.T @ dlt
         if self.num_pairs >= d:
             self.scale_history.append(size)
+            if self.single_view_noise:
+                # at most 0.95: where the noise makes up all of S the residuals say nothing about the content
+                rho = min(2.0 * self.mean_view_noise() * float((1.0 / evals).mean()), 0.95)
+                self.content_scale_history.append((norm * (maha / d - rho) / (1.0 - rho) - lev).clamp_min(self.min_scale))
         self.second = self.second + resid.T @ resid
         self.sum_sq += float((resid * resid).sum())
         self.num_pairs += m
@@ -416,7 +449,7 @@ class OffspringEfeObserver(BaseObserver):
         score = torch.where(eligible, score, torch.full_like(score, float("-inf")))
 
         spectrum = self.content_spectrum()
-        cov_evals = torch.linalg.eigvalsh(self.displacement_covariance()).clamp_min(0.0)
+        cov_evals = self._second_moment_eigenvalues().clamp_min(0.0)
         fin = eligible
         stats: dict[str, float] = {
             "efe_num_pairs": float(self.num_pairs),
@@ -485,6 +518,7 @@ class OffspringEfeObserver(BaseObserver):
             "num_pairs": self.num_pairs,
             "leverage_sum": self.leverage_sum,
             "scale_history": torch.cat(self.scale_history) if self.scale_history else torch.zeros(0, dtype=torch.float64),
+            **({"content_scale_history": torch.cat(self.content_scale_history)} if self.content_scale_history else {}),
             "jitter_cp": self.jitter_cp,
             "jitter_pp": self.jitter_pp,
             "num_jitter_pairs": self.num_jitter_pairs,
@@ -505,6 +539,7 @@ class OffspringEfeObserver(BaseObserver):
         self.leverage_sum = float(state["leverage_sum"])
         hist = state["scale_history"].to(dtype=torch.float64)
         self.scale_history = [hist.clone()] if hist.numel() else []
+        self.content_scale_history = [state["content_scale_history"].to(dtype=torch.float64).clone()] if "content_scale_history" in state else []
         self.jitter_cp = float(state["jitter_cp"])
         self.jitter_pp = float(state["jitter_pp"])
         self.num_jitter_pairs = int(state["num_jitter_pairs"])

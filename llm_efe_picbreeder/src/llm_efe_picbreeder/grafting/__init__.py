@@ -32,6 +32,7 @@ from llm_efe_picbreeder.grafting.benchmark_suites import (
     SuiteADataset,
     SuiteB1Dataset,
     SuiteB2Stream,
+    base_left_svd,
     build_suite_a_dataset,
     build_suite_b1_dataset,
     build_suite_b2_stream,
@@ -40,6 +41,7 @@ from llm_efe_picbreeder.grafting.benchmark_suites import (
     compute_intruder_dimension_svd,
     compute_kl_divergence,
     compute_me_ppl_and_repetition,
+    constant_answer_floor,
     verify_zero_leakage,
 )
 from llm_efe_picbreeder.grafting.null_anchor_efe import (
@@ -144,7 +146,9 @@ __all__ = [
     "compute_exact_on_trigger_preactivation",
     "compute_graft_p_nat",
     "compute_graft_pragmatic_utility",
+    "base_left_svd",
     "compute_intruder_dimension_svd",
+    "constant_answer_floor",
     "compute_kl_divergence",
     "compute_me_ppl_and_repetition",
     "compute_mutual_coherence",

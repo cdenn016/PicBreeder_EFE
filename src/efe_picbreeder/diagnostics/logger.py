@@ -166,6 +166,16 @@ class RunLogger:
         os.replace(tmp_path, path)
         return path
 
+    def start_fresh(self) -> None:
+        """Drop the metrics rows and generation checkpoints that an earlier run left in this directory.
+
+        Called by a runner that starts at generation 0: :meth:`log_generation` appends, so the rows of both
+        runs would be averaged, and a checkpoint of a longer earlier run would pass for this run's last one.
+        """
+        self.truncate_from_gen(0)
+        for stale in sorted(self.checkpoints_dir.glob("gen_*.pt")):
+            stale.unlink()
+
     def load_metrics(self) -> list[dict[str, Any]]:
         """Read all valid logged generation records from ``metrics.jsonl`` (VE-17 / B2)."""
         if not self.metrics_path.exists():

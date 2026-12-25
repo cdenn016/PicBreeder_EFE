@@ -30,7 +30,7 @@ from efe_picbreeder.config import (
     SelectionConfig,
     load_config,
 )
-from efe_picbreeder.cppn import CPPNRenderer, InnovationTracker, create_initial_genome
+from efe_picbreeder.cppn import CPPNRenderer, Genome, InnovationTracker, create_initial_genome
 from efe_picbreeder.encoder import PixelEncoder
 from efe_picbreeder.encoder.base import (
     EncodedBatch,
@@ -506,8 +506,8 @@ def test_twin_spread_and_seed_level_aggregation() -> None:
     assert "p_holm" in between["knn_novelty"]["effect_vs_twin"]
 
 
-def test_audit_genome_against_twins_tiny() -> None:
-    from efe_picbreeder.diagnostics.selector_ufr import audit_genome_against_twins
+def test_audit_genome_against_twins_tiny(tmp_path: Path) -> None:
+    from efe_picbreeder.diagnostics.selector_ufr import audit_genome_against_twins, canonicalize_for_renderer
 
     torch.manual_seed(0)
     g = _random_genomes(1, 5, hidden=2)[0]
@@ -516,12 +516,26 @@ def test_audit_genome_against_twins_tiny() -> None:
     out = audit_genome_against_twins(
         g, renderer, enc, num_twins=2, twin_seed_base=11, render_size=16, num_sweeps=2, sweep_steps=3,
         forget_steps=2, dense_twin_steps=3, dense_twin_max_restarts=1, sparse_twin_steps=3, sparse_twin_max_restarts=1,
+        twin_dir=tmp_path / "twins",
     )
     assert len(out["twins"]) == 2
     assert out["twins"][0]["twin_seed"] != out["twins"][1]["twin_seed"]
     sp = out["twin_spread"]["dense_forget_held_out_mse"]
     assert sp["num_twins"] == 2 and math.isfinite(sp["twin_sd"])
     assert "sparse_forget_held_out_mse" in out["twin_spread"]
+    # The sparse probe reports the drift outside the mask and both errors before the first step and after every step.
+    for run in (out["evolved"], *out["twins"]):
+        assert 0.0 <= run["sparse_forget_held_out_dinov2_drift"] <= 2.0
+        inside, outside = run["sparse_forget_in_mask_mse_path"], run["sparse_forget_held_out_mse_path"]
+        assert len(inside) == len(outside) == 3 and outside[0] == 0.0
+        assert inside[0] == pytest.approx(run["sparse_forget_in_mask_mse_initial"]) and outside[-1] == run["sparse_forget_held_out_mse"]
+    # The stored sparse twin draws the picture whose fit the audit states.
+    target = renderer.render_batch([canonicalize_for_renderer(g)], render_size=16)
+    for k, twin in enumerate(out["twins"]):
+        assert (tmp_path / "twins" / f"dense_twin_{k}.pt").exists()
+        stored = Genome.from_dict(json.loads((tmp_path / "twins" / f"sparse_twin_{k}.json").read_text(encoding="utf-8")))
+        error = float(((renderer.render_batch([stored], render_size=16) - target) ** 2).mean())
+        assert 1.0 - error / float(target.var(unbiased=False)) == pytest.approx(twin["sparse_twin_r2"], abs=1e-3)
 
 
 def test_selector_ablated_script_end_to_end_tiny_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -541,6 +555,7 @@ def test_selector_ablated_script_end_to_end_tiny_and_resume(tmp_path: Path, monk
     assert (tmp_path / "out" / "summary.json.provenance.json").exists()
     for arm in summary["arms"]:
         assert len(summary["records"][arm]) == 1
+        assert {p.name for p in (tmp_path / "out" / "audits" / f"{arm}_seed1_g0").iterdir()} == {"dense_twin_0.pt", "dense_twin_1.pt", "sparse_twin_0.json", "sparse_twin_1.json"}
     assert "efe_rff_blr" in summary["statistics"]["per_arm"]
     # Same NEAT/CPPN settings in every arm
     base = load_config(REPO_ROOT / "configs" / "default_rff_dinov2.yaml")

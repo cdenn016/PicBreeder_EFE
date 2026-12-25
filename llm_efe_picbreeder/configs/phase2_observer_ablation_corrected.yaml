@@ -37,6 +37,9 @@ teacher:
   top_q: 0.20
   max_length: 96
   eot_views: 2
+  # Optional, absent in every stored run because either may change the last digits:
+  #   encode_distinct_texts: true   a text that occurs more than once in a population passes the model once
+  #   tail_nll_block_rows: 256      token positions projected onto the vocabulary at once, which saves memory
 
 naturalness:
   nu_lo: 1.5
@@ -113,6 +116,9 @@ observers:
   llm_judge_max_history_items: 16
   llm_judge_max_history_tokens: 384
   llm_judge_max_candidate_tokens: 64
+  # Optional, absent in every stored run:
+  #   llm_judge_whole_history_items: true     drops whole old entries instead of cutting the prompt from the front
+  #   llm_judge_project_last_position: true   logits at the last position only, which is faster
 
 diagnostics:
   lag_revisit: 10

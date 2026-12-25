@@ -2126,6 +2126,7 @@ def main() -> None:
                         lambda_epi=regime.lambda_epi,
                         lambda_prag=regime.lambda_prag,
                         use_eot=regime.use_eot,
+                        epistemic_kernel=cfg.observer.epistemic_kernel,
                         tau=cfg.observer.tau,
                         gamma_amb=regime.gamma_amb,
                         num_features=cfg.observer.rff_dim,

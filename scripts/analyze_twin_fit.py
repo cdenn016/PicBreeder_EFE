@@ -6,7 +6,11 @@ reports all ten hero genomes and all three objects with no limit, and uses $R^2 
 against failed fits for the selector and random-network comparisons
 (:mod:`efe_picbreeder.diagnostics.twin_parity`). This script computes those numbers, repeats every
 comparison over a range of $R^2$ limits so that no result rests on the choice, and first checks that
-the earlier rule reproduces the stored statistics.
+every stored summary is reproduced under the fit rule that it states.
+
+Fine-tuning that did not lower the error inside the mask measures no forgetting. For every limit the
+forgetting comparisons are therefore also given without the genomes for which this is known, with the
+number of failed runs (``without_failed_edits``).
 
 Nothing is evolved, trained or encoded. Hero and object networks are rebuilt from their checkpoints and
 cached twins, and their novel maps are recounted with every hidden unit of a twin counted (the cached
@@ -15,6 +19,10 @@ cached twins, and their novel maps are recounted with every hidden unit of a twi
 Usage::
 
     python scripts/analyze_twin_fit.py [--output-dir outputs/paper1/twin_fit] [--num-threads 4]
+        [--selector-summary SUMMARY] [--random-summary SUMMARY] [--root CHECKOUT]
+
+``--root`` names the checkout whose ``outputs/paper1`` holds the stored runs, if it is not the one of this script. All
+default paths, the output folder included, then lie there.
 """
 
 from __future__ import annotations
@@ -36,24 +44,20 @@ sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from efe_picbreeder.diagnostics.layerize import LayerizedCPPN, ReLUCPPN, extract_layer_maps_and_pca  # noqa: E402
 from efe_picbreeder.diagnostics.selector_ufr import aggregate_selector_ufr  # noqa: E402
-from efe_picbreeder.diagnostics.twin_parity import (  # noqa: E402
-    R2_MIN,
-    REGISTERED_PSNR_MIN,
-    REGISTERED_R2_MIN,
-    compute_image_psnr,
-    compute_image_r2,
-)
+from efe_picbreeder.diagnostics.twin_parity import R2_MIN, compute_image_psnr, compute_image_r2  # noqa: E402
 from efe_picbreeder.provenance import build_provenance, write_provenance  # noqa: E402
 from efe_picbreeder.stats import paired_comparison  # noqa: E402
 
-PAPER1 = REPO_ROOT / "outputs" / "paper1"
+# Folders under the root of a checkout.
+PAPER1 = Path("outputs") / "paper1"
 KUMAR_DIR = PAPER1 / "kumar_alignment_10seed"
 OBJECT_DIR = PAPER1 / "phase12_object_ufr"
 SELECTOR_SUMMARY = PAPER1 / "selector_ablated_ufr_dense_v2" / "summary.json"
 RANDOM_SUMMARY = PAPER1 / "rconstruct_twins" / "summary.json"
 
 R2_LIMITS: tuple[float | None, ...] = (None, 0.80, 0.90, 0.95, 0.98, 0.99)
-OLD_RULE = {"r2_min": REGISTERED_R2_MIN, "psnr_min": REGISTERED_PSNR_MIN}
+# Settings of the probes that the selector table and the random networks must share to be compared.
+PROBE_SETTINGS: tuple[str, ...] = ("num_twins", "render_size", "num_sweeps", "forget_steps", "forget_lr")
 DETAIL_SIGMA_PX = 4.0
 TWINS: tuple[str, ...] = ("layerized_sgd", "relu_mlp")
 WIDE_TWINS: tuple[str, ...] = ("relu_mlp_w2", "relu_mlp_w4")
@@ -149,13 +153,14 @@ def recount(
     return out, images
 
 
-def analyze_heroes() -> tuple[dict[str, Any], dict[str, dict[str, np.ndarray]]]:
+def analyze_heroes(root: Path) -> tuple[dict[str, Any], dict[str, dict[str, np.ndarray]]]:
     """All ten heroes, then the same comparisons with the poorer twin above each R^2 limit."""
     import run_kumar_alignment as rka
 
-    rka.UFR_RUNS_DIR = PAPER1 / "ufr_forgetting_10seed" / "runs"
-    rka.HERO_CHECKPOINTS = {42: (PAPER1 / "hero_run", rka.MATCHED_CKPT_NAME)}
-    summary = json.loads((KUMAR_DIR / "summary.json").read_text(encoding="utf-8"))
+    rka.ROOT = root
+    rka.UFR_RUNS_DIR = root / PAPER1 / "ufr_forgetting_10seed" / "runs"
+    rka.HERO_CHECKPOINTS = {42: (root / PAPER1 / "hero_run", rka.MATCHED_CKPT_NAME)}
+    summary = json.loads((root / KUMAR_DIR / "summary.json").read_text(encoding="utf-8"))
     rows: dict[str, dict[str, Any]] = {}
     images: dict[str, dict[str, np.ndarray]] = {}
     for seed in summary["seeds"]:
@@ -165,7 +170,7 @@ def analyze_heroes() -> tuple[dict[str, Any], dict[str, dict[str, np.ndarray]]]:
             raise RuntimeError(f"seed {seed}: checkpoint winner {meta['genome_id']} is not the audited genome")
         stored = {**stored, **stored["wide_control"].get("twins", {})}
         rows[str(seed)], images[str(seed)] = recount(
-            genome, renderer, KUMAR_DIR / "models", f"seed_{seed}", stored, [*TWINS, *WIDE_TWINS]
+            genome, renderer, root / KUMAR_DIR / "models", f"seed_{seed}", stored, [*TWINS, *WIDE_TWINS]
         )
         wide = summary["wide_control"]["per_genome"][str(seed)]
         for name in WIDE_TWINS:
@@ -186,16 +191,18 @@ def analyze_heroes() -> tuple[dict[str, Any], dict[str, dict[str, np.ndarray]]]:
     return {"genomes": rows, "all_genomes": table, "r2_sweep": sweep}, images
 
 
-def analyze_objects() -> dict[str, Any]:
+def analyze_objects(root: Path) -> dict[str, Any]:
     """The three refined objects, no limit."""
     import run_object_ufr_showdown as ros
 
-    summary = json.loads((OBJECT_DIR / "summary.json").read_text(encoding="utf-8"))
+    ros.ROOT = root
+    ros.BURSTS_DIR = root / PAPER1 / "phase11_exaptation" / "bursts"
+    summary = json.loads((root / OBJECT_DIR / "summary.json").read_text(encoding="utf-8"))
     rows: dict[str, Any] = {}
     for name in ros.OBJECTS:
         stored = summary["per_object"][name]
         genome, renderer, _ = ros.load_phase11_object(name, torch.device("cpu"))
-        rows[name], _ = recount(genome, renderer, OBJECT_DIR / "models", name, stored, TWINS)
+        rows[name], _ = recount(genome, renderer, root / OBJECT_DIR / "models", name, stored, TWINS)
         rows[name]["sparse_graph"] = {
             m: float(stored["sparse_dag_efe_forgetting"][fld]) for m, _, fld, _ in STORED_METRICS
         }
@@ -209,14 +216,20 @@ def _slim(entry: Mapping[str, Any]) -> dict[str, Any]:
 
 def analyze_audits(records: Mapping[str, Sequence[Mapping[str, Any]]], seeds: Sequence[int]) -> dict[str, Any]:
     """Every arm against its own twins, and RFF-BLR against every arm, for each R^2 limit."""
+    def tables(agg: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "arms": {arm: {m: _slim(v[m]) for m in SELECTOR_METRICS if m in v} for arm, v in agg["per_arm"].items()},
+            "reference_vs_arm": {m: agg["reference_vs_arm"].get(m, {}) for m in SELECTOR_METRICS},
+        }
+
     out: dict[str, Any] = {"by_limit": []}
     for limit in R2_LIMITS:
         agg = aggregate_selector_ufr(records, seeds, r2_min=limit, psnr_min=None)
-        out["by_limit"].append({
-            "r2_min": limit,
-            "arms": {arm: {m: _slim(v[m]) for m in SELECTOR_METRICS if m in v} for arm, v in agg["per_arm"].items()},
-            "reference_vs_arm": {m: agg["reference_vs_arm"].get(m, {}) for m in SELECTOR_METRICS},
-        })
+        edits = agg["edit_learned"]
+        without = {"runs": {arm: fams.get("dense") for arm, fams in edits["per_arm"].items()}}
+        if "dense" in edits["comparisons"]:
+            without |= tables(edits["comparisons"]["dense"])
+        out["by_limit"].append({"r2_min": limit, **tables(agg), "without_failed_edits": without})
     out["lowest_twin_r2"] = {
         arm: min(float(t["dense_twin_r2"]) for r in recs for t in r["audit"]["twins"]) for arm, recs in records.items()
     }
@@ -252,9 +265,10 @@ def fit_dependence(records: Mapping[str, Sequence[Mapping[str, Any]]]) -> dict[s
     }
 
 
-def check_old_rule(records: Mapping[str, Any], seeds: Sequence[int], stored: Mapping[str, Any]) -> None:
-    """The earlier rule must reproduce the stored statistics before any other limit is trusted."""
-    agg = aggregate_selector_ufr(records, seeds, **OLD_RULE)
+def check_stored_rule(records: Mapping[str, Any], seeds: Sequence[int], stored: Mapping[str, Any]) -> str:
+    """The fit rule that stored statistics state must reproduce them before any other limit is trusted; returns the rule."""
+    r2_min, psnr_min = stored["parity"]["r2_min"], stored["parity"]["psnr_min_db"]
+    agg = aggregate_selector_ufr(records, seeds, r2_min=r2_min, psnr_min=psnr_min)
     for arm, metrics in stored["per_arm"].items():
         for m in SELECTOR_METRICS:
             if m not in metrics:
@@ -263,6 +277,7 @@ def check_old_rule(records: Mapping[str, Any], seeds: Sequence[int], stored: Map
             for key in ("n", "a_wins", "mean_a", "mean_b", "p_two_sided"):
                 if not math.isclose(float(a[key]), float(b[key]), rel_tol=1e-9, abs_tol=1e-12):
                     raise RuntimeError(f"{arm}/{m}/{key}: recomputed {a[key]} but stored {b[key]}")
+    return f"R^2 >= {r2_min}" + ("" if psnr_min is None else f" and PSNR >= {psnr_min:g} dB")
 
 
 def draw_hero_twins(rows: Mapping[str, Any], images: Mapping[str, Mapping[str, np.ndarray]], path: Path) -> None:
@@ -301,29 +316,39 @@ def _line(label: str, c: Mapping[str, Any]) -> str:
 
 def main(argv: Sequence[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    p.add_argument("--output-dir", type=Path, default=PAPER1 / "twin_fit")
+    p.add_argument("--root", type=Path, default=REPO_ROOT, help="Checkout whose outputs/paper1 holds the stored runs.")
+    p.add_argument("--output-dir", type=Path, default=None, help="Default: outputs/paper1/twin_fit under --root.")
     p.add_argument("--num-threads", type=int, default=4)
+    p.add_argument("--selector-summary", type=Path, default=None, help="Output of scripts/run_selector_ablated_ufr.py.")
+    p.add_argument("--random-summary", type=Path, default=None, help="Output of scripts/run_rconstruct_twins.py with the same probe settings.")
     args = p.parse_args(argv)
+    root = args.root.resolve()
+    args.output_dir = args.output_dir or root / PAPER1 / "twin_fit"
+    args.selector_summary = args.selector_summary or root / SELECTOR_SUMMARY
+    args.random_summary = args.random_summary or root / RANDOM_SUMMARY
     torch.set_num_threads(int(args.num_threads))
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    selector = json.loads(SELECTOR_SUMMARY.read_text(encoding="utf-8"))
-    random_nets = json.loads(RANDOM_SUMMARY.read_text(encoding="utf-8"))
+    selector = json.loads(args.selector_summary.read_text(encoding="utf-8"))
+    random_nets = json.loads(args.random_summary.read_text(encoding="utf-8"))
+    one, two = selector["protocol"]["audit"], random_nets["audit"]
+    if other := {k: (one[k], two[k]) for k in PROBE_SETTINGS if one[k] != two[k]}:
+        raise SystemExit(f"the selector table and the random networks were probed with other settings: {other}")
     seeds = [int(s) for s in selector["seeds"]]
-    check_old_rule(selector["records"], seeds, selector["statistics"])
     pair = {"efe_rff_blr": selector["records"]["efe_rff_blr"], **random_nets["records"]}
-    check_old_rule(pair, seeds, random_nets["statistics"])
-    print("The earlier rule (R^2 >= 0.99 and PSNR >= 38 dB) reproduces the stored statistics.")
+    for path, records, stored in ((args.selector_summary, selector["records"], selector["statistics"]), (args.random_summary, pair, random_nets["statistics"])):
+        print(f"{path}: the stated rule ({check_stored_rule(records, seeds, stored)}) reproduces the stored statistics.")
 
-    heroes, images = analyze_heroes()
+    heroes, images = analyze_heroes(root)
     result = {
         "experiment": "twin_fit",
         "floor_r2": R2_MIN,
         "r2_limits": list(R2_LIMITS),
         "detail_sigma_px": DETAIL_SIGMA_PX,
+        "sources": {"selectors": args.selector_summary.as_posix(), "random_networks": args.random_summary.as_posix(), "probe": {k: one[k] for k in PROBE_SETTINGS}},
         "heroes": heroes,
-        "objects": analyze_objects(),
+        "objects": analyze_objects(root),
         "selectors": analyze_audits(selector["records"], seeds),
         "random_networks": analyze_audits(pair, seeds),
         "fit_dependence": fit_dependence({**selector["records"], **random_nets["records"]}),
@@ -351,6 +376,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             for arm, metrics in entry["arms"].items():
                 for m, c in metrics.items():
                     print(_line(f"{arm} {m} ({c['genomes_included']} genomes)", c))
+                runs = entry["without_failed_edits"]["runs"].get(arm)
+                if runs and runs["num_not_learned"]:
+                    print(f"  {arm}: the edit is known to have failed in {runs['num_not_learned']} of {runs['num_runs']} runs ({runs['num_unknown']} cannot be told); without them")
+                    for m, c in entry["without_failed_edits"].get("arms", {}).get(arm, {}).items():
+                        print(_line(f"{arm} {m} ({c['genomes_included']} genomes)", c))
     print("\nTWIN NOVEL-MAP FRACTION BY FIT")
     for b in result["fit_dependence"]["by_range"]:
         print(f"  R^2 from {b['r2_from']} to below {b['r2_below']}: {b['mean_novel_map_fraction']:.3f} ({b['n_twins']} twins)")

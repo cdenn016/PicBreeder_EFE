@@ -17,8 +17,10 @@ where the last session stopped::
 Guarantees:
 
 * **One commit.** The state file stores the git commit it was created at. A later session at
-  another commit is refused (``--allow-commit-mismatch`` overrides and is recorded). A new campaign
-  also refuses a working tree whose tracked code differs from ``HEAD`` (``--allow-dirty``).
+  another commit is refused (``--allow-commit-mismatch`` overrides and is recorded). A session with
+  steps to run also refuses a working tree whose tracked files differ from ``HEAD`` (``--allow-dirty``),
+  and every step records the files that differed when it started. A campaign in which no step has
+  started yet is not bound to the commit and the settings of an earlier session.
 * **One device.** The device, the processors (GPU model, CPU model and its instruction-set flags) and
   the PyTorch version are locked the same
   way (``--allow-device-change``). Papers 2 to 4 are CPU-only; with ``--device cuda`` only the
@@ -29,27 +31,38 @@ Guarantees:
 * **Fresh outputs.** A step whose output folders hold untracked files older than the campaign is
   refused, because several scripts silently reuse such files as caches (``--allow-stale-outputs``).
 * **Step-level resume.** Completed steps are skipped. A step that was running when a session died
-  reruns from scratch. With ``--resume-interrupted`` the retry passes the script's own ``--resume``
-  for the scripts whose resume is checked against a fingerprint that includes the git commit
-  (Paper 1 ``run_phase5_experiments.py`` and ``run_selector_ablated_ufr.py``, Paper 3 Suite A and
-  Suite B on both models, and the factorial ``run_factorial_ufr.py``); all other scripts always
-  rerun from scratch.
+  reruns from scratch. Scripts that refuse to replace stored files are then told to replace them, but only
+  when every file in the step's output folders was written by an earlier attempt of the step in this
+  campaign. ``run_selector_ablated_ufr.py`` has no such option: every repeated attempt keeps its stored runs
+  that match, and the script stops at one that does not.
+  With ``--resume-interrupted`` the retry of an interrupted or failed step passes the script's own
+  ``--resume``, which keeps the runs whose stored fingerprint matches; the others are replaced under the same
+  condition on the output folders. The fingerprint includes the git
+  commit in ``run_phase5_experiments.py``, ``run_selector_ablated_ufr.py``, ``run_factorial_ufr.py`` and
+  Paper 3 Suites A and B. In Paper 2 phases 2, 3 and 5b it covers the configuration and in Paper 4 the
+  configuration and the input files, but not the commit, so there a resume after a change of commit mixes
+  code versions; the provenance check then names the step. All other scripts rerun from scratch, except that
+  ``run_ufr_forgetting.py`` reuses the heroes it evolved under the same settings.
+* **Reruns.** ``--rerun`` marks the named steps and every completed step that depends on them pending. Steps of
+  another campaign that depend on them are not marked; the provenance check of that campaign reports them.
 * **Persistence.** ``--output-root DIR`` keeps ``outputs/`` and ``llm_efe_picbreeder/outputs/``
   mirrored in ``DIR`` (Google Drive on Colab): restored into the checkout at start, mirrored after
   every step and every ``--sync-every-min`` minutes while a step runs, and not by a session that was
-  refused before its first step. The scripts keep writing to
+  refused before its first step, the determinism check included. The scripts keep writing to
   their repo-relative folders; symlinking those folders out of the checkout is not possible because
   several scripts refuse or fail on output paths that resolve outside the repository root.
 * **Ten-seed folders.** Under a ten-seed preset every Paper 1 step that takes seeds, the stage 2 controls
   included, writes to its own ``*_10seed`` folder (``*_fresh10`` for ``fresh10``) or is refused; it never writes
-  into the registered five-seed folders.
+  into the registered five-seed folders. The ten-seed configs of Papers 2 to 4 name ``*_10seed`` folders as well.
 * **Dependencies of another campaign.** ``--deps-from-state`` accepts dependencies completed in another
   campaign's state file (the supplementary campaign, ``scripts/launch_supplementary.ps1``). If they ran at
   another commit or on another device or processor, the session prints a warning and is refused
   (``--allow-external-mismatch`` overrides and is recorded).
 * **Provenance check.** After the steps, every completed step's output files are hashed into a
-  per-step manifest, checked for files not written by that step (older than its start) and for
-  script-level provenance records at another commit; a summary is written beside the state file.
+  per-step manifest, checked for files not written by that step (older than its start), for
+  script-level provenance records at another commit, for uncommitted code, also in an earlier attempt whose files
+  the step kept, and for steps that started before a step they depend on had ended, also when that step belongs to
+  the campaign of ``--deps-from-state``; a summary is written beside the state file.
 """
 
 from __future__ import annotations
@@ -67,7 +80,7 @@ import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -110,11 +123,6 @@ LLM = "llm_efe_picbreeder/scripts"
 LLM_OUT = "llm_efe_picbreeder/outputs"
 LLM_CFG = "llm_efe_picbreeder/configs"
 DEV5_ARGS: tuple[str, ...] = ("--seeds", "42", "137", "256", "512", "1024")
-
-P1_CUDA_PRECISION = (
-    "existing CUDA path: DINOv2/CLIP encoders under BF16 autocast (use_amp_bf16; FP16 on GPUs "
-    "without BF16, refused unless --allow-fp16-autocast); CPPN rendering, observers and twins FP32"
-)
 
 
 @dataclass(frozen=True)
@@ -165,6 +173,10 @@ class Step:
     # Flags that make a script that reuses results by default start from scratch. They are passed on
     # every attempt except a ``--resume-interrupted`` retry.
     fresh_args: tuple[str, ...] = ()
+    # Flags with which a script that refuses to replace its stored files runs again over those of an earlier
+    # attempt, with ``resume_args`` over those that do not match. They are passed only when the output folders hold
+    # nothing else (:func:`holds_only_own_files`).
+    overwrite_args: tuple[str, ...] = ()
     needs_network: bool = False
     in_manifest: bool = True
     notes: str = ""
@@ -318,8 +330,9 @@ def default_steps() -> list[Step]:
              outputs=("outputs/paper1/selector_ablated_ufr",), thread_flag="--num-threads", seed_mode="preset",
              outputs_10seed=("outputs/paper1/selector_ablated_ufr_10seed",),
              args_10seed=("--output-dir", "outputs/paper1/selector_ablated_ufr_10seed"),
-             control_only=True, resume_args=("--resume",),
-             notes="cost not measured; the ten-seed run of December 2026 lies in outputs/paper1/selector_ablated_ufr", **p1),
+             control_only=True, resume_args=("--resume",), overwrite_args=("--resume",),
+             notes="cost not measured; the script keeps the runs that match and never replaces one, so every repeated "
+                   "attempt resumes; the ten-seed run of December 2026 lies in outputs/paper1/selector_ablated_ufr", **p1),
         Step("p1c_exaptation_budget_matched", title="Stage 2 control: budget-matched exaptation controls",
              script=f"{P1}/run_exaptation_bursts.py", args=("--budget-matched-controls",), needs=("p1_branching_2000",),
              outputs=("outputs/paper1/phase11_exaptation/budget_matched",), seed_mode="preset", control_only=True,
@@ -389,37 +402,45 @@ def default_steps() -> list[Step]:
         Step("p3_suite_a_gemma3", "p3", "Suite A, Gemma-3-1B", f"{LLM}/run_p3_suite_a_gemma3.py",
              needs=("s0_p3_phase0",), outputs=(f"{LLM_OUT}/paper3/p3_suite_a_gemma3_1b",), estimate_h=5.1, estimate_upper_h=7.9,
              thread_flag="--num-threads", seed_mode="config10", config_10seed=f"{LLM_CFG}/p3_gemma3_1b_full_10seed.yaml",
+             outputs_10seed=(f"{LLM_OUT}/paper3/p3_suite_a_gemma3_1b_10seed",),
              control_args=("--pareto-sweep", "--val-early-stop-all", "--dataset-seed-follows-run-seed"),
-             resume_args=("--resume",), notes="reads p3_phase0_sanity/gemma3_1b_artifacts.pt"),
+             resume_args=("--resume",), overwrite_args=("--overwrite-stored",),
+             notes="reads p3_phase0_sanity/gemma3_1b_artifacts.pt"),
         Step("p3_suite_b_gemma3", "p3", "Suite B1/B2, Gemma-3-1B", f"{LLM}/run_p3_suite_b_gemma3.py",
              needs=("s0_p3_phase0", "p3_suite_a_gemma3"), outputs=(f"{LLM_OUT}/paper3/p3_suite_b_gemma3_1b",),
              estimate_h=11.0, thread_flag="--num-threads", seed_mode="config10",
              config_10seed=f"{LLM_CFG}/p3_gemma3_1b_full_10seed.yaml",
+             outputs_10seed=(f"{LLM_OUT}/paper3/p3_suite_b_gemma3_1b_10seed",),
              control_args=("--pareto-sweep", "--val-early-stop-all", "--dataset-seed-follows-run-seed"),
-             resume_args=("--resume",), notes="warm-starts from p3_suite_a_gemma3_1b/checkpoints; estimate is an upper bound"),
+             resume_args=("--resume",), overwrite_args=("--overwrite-stored",),
+             notes="warm-starts from p3_suite_a_gemma3_1b/checkpoints; estimate is an upper bound"),
         Step("p3_suite_a_gemma2", "p3", "Suite A, Gemma-2-2B", f"{LLM}/run_p3_suite_a_gemma2.py",
              needs=("s0_p3_phase0",), outputs=(f"{LLM_OUT}/paper3/p3_suite_a_gemma2_2b",), estimate_h=4.0, estimate_upper_h=6.0,
              thread_flag="--num-threads", seed_mode="config10", config_10seed=f"{LLM_CFG}/p3_gemma2_2b_full_10seed.yaml",
+             outputs_10seed=(f"{LLM_OUT}/paper3/p3_suite_a_gemma2_2b_10seed",),
              control_args=("--pareto-sweep", "--val-early-stop-all", "--dataset-seed-follows-run-seed"),
-             resume_args=("--resume",), notes="reads p3_phase0_sanity/gemma2_2b_artifacts.pt"),
+             resume_args=("--resume",), overwrite_args=("--overwrite-stored",),
+             notes="reads p3_phase0_sanity/gemma2_2b_artifacts.pt"),
         Step("p3_suite_b_gemma2", "p3", "Suite B1/B2, Gemma-2-2B", f"{LLM}/run_p3_suite_b_gemma2.py",
              needs=("s0_p3_phase0", "p3_suite_a_gemma2"), outputs=(f"{LLM_OUT}/paper3/p3_suite_b_gemma2_2b",),
              estimate_h=10.7, thread_flag="--num-threads", seed_mode="config10",
              config_10seed=f"{LLM_CFG}/p3_gemma2_2b_full_10seed.yaml",
+             outputs_10seed=(f"{LLM_OUT}/paper3/p3_suite_b_gemma2_2b_10seed",),
              control_args=("--pareto-sweep", "--val-early-stop-all", "--dataset-seed-follows-run-seed"),
-             resume_args=("--resume",), notes="warm-starts from p3_suite_a_gemma2_2b/checkpoints; estimate is an upper bound"),
+             resume_args=("--resume",), overwrite_args=("--overwrite-stored",),
+             notes="warm-starts from p3_suite_a_gemma2_2b/checkpoints; estimate is an upper bound"),
         # Paper 4 (CPU-only).
         Step("p4_gemma3", "p4", "Suites C1 to C3, Gemma-3-1B", f"{LLM}/run_p4_all_gemma3.py",
              needs=("s0_p3_phase0", "s0_p4_preflight", "p3_suite_b_gemma3"), outputs=(f"{LLM_OUT}/paper4/p4_gemma3_1b",),
              estimate_h=10.2, thread_flag="--num-threads", seed_mode="config10",
              config_10seed=f"{LLM_CFG}/p4_gemma3_1b_10seed.yaml", outputs_10seed=(f"{LLM_OUT}/paper4/p4_gemma3_1b_10seed",),
-             control_args=("--controls",), resume_args=("--resume",),
+             control_args=("--controls",), resume_args=("--resume",), overwrite_args=("--overwrite",),
              notes="config reads p3_suite_b_runs_dir, p3_phase0_artifacts and preflight_dir; stops before a stored seed file is replaced"),
         Step("p4_gemma2", "p4", "Suites C1 to C3, Gemma-2-2B", f"{LLM}/run_p4_all_gemma2.py",
              needs=("s0_p3_phase0", "s0_p4_preflight", "p3_suite_b_gemma2"), outputs=(f"{LLM_OUT}/paper4/p4_gemma2_2b",),
              estimate_h=11.0, thread_flag="--num-threads", seed_mode="config10",
              config_10seed=f"{LLM_CFG}/p4_gemma2_2b_10seed.yaml", outputs_10seed=(f"{LLM_OUT}/paper4/p4_gemma2_2b_10seed",),
-             control_args=("--controls",), resume_args=("--resume",),
+             control_args=("--controls",), resume_args=("--resume",), overwrite_args=("--overwrite",),
              notes="config reads p3_suite_b_runs_dir, p3_phase0_artifacts and preflight_dir; stops before a stored seed file is replaced"),
     ]
     return [dataclasses.replace(s, threads_pin=KNOWN_THREAD_PINS[s.id]) if s.id in KNOWN_THREAD_PINS else s for s in steps]
@@ -590,6 +611,19 @@ def step_needs(step: Step, cfg: RunConfig) -> tuple[str, ...]:
     return step.needs
 
 
+def steps_to_rerun(ids: Iterable[str], steps: Sequence[Step], cfg: RunConfig) -> list[str]:
+    """``ids`` and every step that depends on one of them, directly or through other steps, in run order."""
+    known = {s.id for s in steps}
+    unknown = sorted(set(ids) - known)
+    if unknown:
+        raise ValueError(f"--rerun: unknown step ids {unknown}")
+    out = set(ids)
+    for s in steps:  # dependencies precede their dependents
+        if out & set(step_needs(s, cfg)):
+            out.add(s.id)
+    return [s.id for s in steps if s.id in out]
+
+
 def _ten_seed_paths(items: Iterable[str], suffix: str) -> tuple[str, ...]:
     return tuple(x.replace("_10seed", suffix) for x in items)
 
@@ -603,8 +637,12 @@ def step_outputs(step: Step, cfg: RunConfig) -> tuple[str, ...]:
     return step.outputs
 
 
-def build_command(step: Step, cfg: RunConfig, *, resume: bool = False) -> list[str]:
-    """Exact argv for a step under ``cfg``. ``resume`` adds the script's own resume flag."""
+def build_command(step: Step, cfg: RunConfig, *, resume: bool = False, overwrite: bool = False) -> list[str]:
+    """Exact argv for a step under ``cfg``.
+
+    ``resume`` adds the script's own resume flag. ``overwrite`` adds the flags with which the script replaces the files
+    of an earlier attempt; with ``resume`` it replaces only those that it does not keep.
+    """
     if step.raw_command is not None:
         return list(step.raw_command)
     assert step.script is not None, step.id
@@ -651,6 +689,8 @@ def build_command(step: Step, cfg: RunConfig, *, resume: bool = False) -> list[s
         args += list(step.resume_args)
     if step.fresh_args and not resume:
         args += list(step.fresh_args)
+    if overwrite:
+        args += [a for a in step.overwrite_args if a not in args]
     dev = effective_device(step, cfg)
     if step.cuda_capable:
         args += ["--device", dev]
@@ -1028,6 +1068,17 @@ def owned_exclusions(step_id: str, steps: Sequence[Step], cfg: RunConfig) -> lis
     return out
 
 
+def holds_only_own_files(step: Step, steps: Sequence[Step], cfg: RunConfig, rec: Mapping[str, Any], repo_root: Path) -> bool:
+    """Whether ``step`` ran before in this campaign and no file in its output folders is older than its first attempt.
+
+    ``rec`` is the step's record in the state file, empty for a step that never ran.
+    """
+    attempts = [*(rec.get("previous_attempts") or ()), rec]
+    first = _parse_time(attempts[0].get("started_at"))
+    return first is not None and not stale_files(repo_root, step_outputs(step, cfg), first, set(),
+                                                 exclude=owned_exclusions(step.id, steps, cfg))
+
+
 def write_step_manifest(step: Step, steps: Sequence[Step], cfg: RunConfig, rec: Mapping[str, Any],
                         repo_root: Path, manifest_dir: Path) -> dict[str, Any]:
     """Hash every file a completed step left in its outputs; flag files older than the step's start."""
@@ -1047,8 +1098,7 @@ def write_step_manifest(step: Step, steps: Sequence[Step], cfg: RunConfig, rec: 
                 for att in rec.get("previous_attempts") or ():
                     a0, a1 = _parse_time(att.get("started_at")), _parse_time(att.get("ended_at"))
                     if a0 is not None and st.st_mtime >= a0 - 2.0 and (a1 is None or st.st_mtime <= a1 + 2.0):
-                        files[rel]["written_by_attempt"] = {"started_at": att.get("started_at"),
-                                                            "git_commit": att.get("git_commit")}
+                        files[rel]["written_by_attempt"] = {k: att.get(k) for k in ("started_at", "git_commit", "uncommitted_code")}
                         break
     man = {"step": step.id, "git_commit": rec.get("git_commit"), "device": rec.get("device"),
            "started_at": rec.get("started_at"), "ended_at": rec.get("ended_at"), "command": rec.get("command"),
@@ -1056,6 +1106,34 @@ def write_step_manifest(step: Step, steps: Sequence[Step], cfg: RunConfig, rec: 
     manifest_dir.mkdir(parents=True, exist_ok=True)
     save_state(manifest_dir / f"{step.id}.json", man)
     return man
+
+
+def dependency_issues(state: Mapping[str, Any], step: Step, cfg: RunConfig, repo_root: Path) -> list[str]:
+    """Dependencies of a completed step that ran again after the step had started, so that it read earlier files.
+
+    A dependency taken from another campaign is looked up in that campaign's state file, if the file still exists, and
+    is also reported when it is no longer completed there.
+    """
+    started = _parse_time(state["steps"][step.id].get("started_at"))
+    if started is None:
+        return []
+    issues: list[str] = []
+    for d in step_needs(step, cfg):
+        dep, where = state["steps"].get(d) or {}, ""
+        if dep.get("status") != "completed":
+            taken = [e["state_file"] for e in state.get("external_dependencies") or ()
+                     if d in e["steps"] and (_parse_time(e["at"]) or 0.0) <= started]
+            other = load_state(repo_root / taken[-1]) if taken else None
+            if other is None:
+                continue
+            dep, where = (other.get("steps") or {}).get(d) or {}, f" in {taken[-1]}"
+            if dep.get("status") != "completed":
+                issues.append(f"{d}, which it depends on, is no longer completed{where}")
+                continue
+        ended = _parse_time(dep.get("ended_at"))
+        if ended is not None and started < ended:
+            issues.append(f"started before the present run of {d}{where}, which it depends on, had ended")
+    return issues
 
 
 def provenance_check(state: Mapping[str, Any], steps: Sequence[Step], cfg: RunConfig, repo_root: Path,
@@ -1071,6 +1149,10 @@ def provenance_check(state: Mapping[str, Any], steps: Sequence[Step], cfg: RunCo
         issues: list[str] = []
         if not _commit_matches(str(rec.get("git_commit")), commit):
             issues.append(f"step ran at {rec.get('git_commit')}")
+        if rec.get("uncommitted_code"):
+            issues.append(f"started with uncommitted changes in {', '.join(rec['uncommitted_code'][:5])}"
+                          + (" ..." if len(rec["uncommitted_code"]) > 5 else ""))
+        issues += dependency_issues(state, step, cfg, repo_root)
         mpath = manifest_dir / f"{sid}.json"
         man = load_state(mpath)
         if man is None:
@@ -1086,6 +1168,7 @@ def provenance_check(state: Mapping[str, Any], steps: Sequence[Step], cfg: RunCo
         # resume the script verified); otherwise, or when no attempt can be named, it is reported.
         stale = [k for k, v in man["files"].items() if not v.get("written_by_step")
                  and not _commit_matches(str((v.get("written_by_attempt") or {}).get("git_commit")), commit)]
+        uncommitted = [k for k, v in man["files"].items() if (v.get("written_by_attempt") or {}).get("uncommitted_code")]
         missing = [k for k in man["files"] if k not in current]
         unrecorded = [k for k in current if k not in man["files"]]
         changed = [k for k, v in man["files"].items() if k in current and current[k].stat().st_size != v["size"]]
@@ -1101,7 +1184,9 @@ def provenance_check(state: Mapping[str, Any], steps: Sequence[Step], cfg: RunCo
                 commits = _embedded_commits(obj)
                 if any(not _commit_matches(c, commit) for c in commits):
                     foreign.append(k)
-        for name, lst in (("files older than the step (not written by it)", stale), ("files missing since the step", missing),
+        for name, lst in (("files older than the step (not written by it)", stale),
+                          ("files kept from an attempt that started with uncommitted changes", uncommitted),
+                          ("files missing since the step", missing),
                           ("files added after the step", unrecorded), ("files changed after the step", changed),
                           ("provenance records at another commit", foreign)):
             if lst:
@@ -1203,8 +1288,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--sync-every-min", type=float, default=60.0)
     ap.add_argument("--online", action="store_true", help="Do not set HF_HUB_OFFLINE for the steps.")
     ap.add_argument("--resume-interrupted", action="store_true",
-                    help="On retry, pass the script's own commit-checked --resume (Paper 3 Suite A/B, phase 5, selector control).")
-    ap.add_argument("--rerun", nargs="+", default=None, metavar="STEP", help="Mark completed steps pending again.")
+                    help="On retry, pass the script's own --resume, which keeps runs whose fingerprint matches (Paper 1 phase 5, "
+                         "selector control and factorial, Paper 2 phases 2, 3 and 5b, Papers 3 and 4) and computes the others "
+                         "again, except the selector control, which stops at a stored run that does not match. The "
+                         "fingerprints of Papers 2 and 4 do not include the commit.")
+    ap.add_argument("--rerun", nargs="+", default=None, metavar="STEP",
+                    help="Mark these steps, and the completed steps of this campaign that depend on them, pending again. "
+                         "p1c_selector_ablated_ufr then keeps its stored runs that match; move its output folder away to "
+                         "compute them again.")
     ap.add_argument("--determinism-passes", type=int, default=120)
     ap.add_argument("--determinism-threads", type=int, default=None)
     ap.add_argument("--deterministic-warn-only", action="store_true",
@@ -1218,13 +1309,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
                          "above this (default 16).")
     for flag, helptext in (
         ("--allow-commit-mismatch", "continue a state file written at another commit"),
-        ("--allow-dirty", "start a campaign with tracked code changes"),
+        ("--allow-dirty", "run steps although tracked files differ from HEAD"),
         ("--allow-device-change", "continue a state file on another device or processor"),
         ("--allow-external-mismatch", "accept dependencies of --deps-from-state that ran at another commit, device or processor"),
         ("--allow-settings-change", "continue with other seed preset, controls, threads or extra args"),
         ("--allow-nondeterminism", "run although the determinism check found differing passes"),
         ("--allow-stale-outputs", "run although output folders hold files from before the campaign"),
-        ("--allow-fp16-autocast", "run Paper 1 on a GPU without BF16 (its autocast falls back to FP16)"),
+        ("--allow-fp16-autocast", "run Paper 1 on a GPU without native BF16 (its autocast uses FP16 or emulated BF16)"),
         ("--break-lock", "ignore another orchestrator's lock on the state file"),
     ):
         ap.add_argument(flag, action="store_true", help=helptext + " (recorded in the state file)")
@@ -1289,6 +1380,7 @@ def run(
                                 with_controls=args.with_controls, seed_preset=args.seed_preset)
         for s in selected:
             build_command(s, cfg)  # raises early on impossible seed-preset combinations
+        rerun = steps_to_rerun(args.rerun or (), all_steps, cfg)
     except ValueError as exc:
         print(f"REFUSED: {exc}", file=sys.stderr, flush=True)
         return EXIT_REFUSED
@@ -1336,26 +1428,26 @@ def run(
     processors = runtime_lock(runtime)
     if device == "cuda" and not runtime.get("cuda_bf16_supported", False):
         if not args.allow_fp16_autocast:
-            return refuse(f"{accel} has no BF16; Paper 1's CUDA autocast would fall back to FP16. "
+            return refuse(f"{accel} has no native BF16; Paper 1's CUDA autocast would use FP16 or emulated BF16. "
                           "Use a BF16 GPU (L4, A100) or pass --allow-fp16-autocast.")
         fp16_override = True
     else:
         fp16_override = False
 
-    new_campaign = state is None
-    if new_campaign:
-        dirty = git.dirty_code_paths()
-        if dirty and not args.allow_dirty:
-            return refuse(f"tracked code differs from HEAD {commit[:10]}: {dirty[:8]}. Commit first or pass --allow-dirty.")
+    old_steps = (state or {}).get("steps") or {}
+    to_run = [s.id for s in selected if old_steps.get(s.id, {}).get("status") != "completed" or s.id in rerun]
+    dirty = git.dirty_code_paths() if to_run else []
+    if dirty and not args.allow_dirty:
+        return refuse(f"tracked files differ from HEAD {commit[:10]}: {dirty[:8]}. Commit first or pass --allow-dirty.")
+    if state is None or not old_steps:  # no step has started yet: nothing binds the campaign to an earlier session
+        earlier = state or {}
         state = {
             "schema": STATE_SCHEMA, "created_at": _now(), "campaign_started_at": _now(), "git_commit": commit,
             "settings": cfg.locked_settings(), "accelerator": accel, "processors": processors,
-            "runtime_at_start": runtime, "overrides": [], "determinism_checks": [], "sessions": [], "steps": {},
+            "runtime_at_start": runtime, "overrides": [], "determinism_checks": list(earlier.get("determinism_checks") or ()),
+            "sessions": list(earlier.get("sessions") or ()), "steps": {},
         }
-        if dirty:
-            record_override(state, "--allow-dirty", {"dirty_paths": dirty})
     else:
-        assert state is not None
         if state.get("schema") != STATE_SCHEMA:
             return refuse(f"state schema {state.get('schema')} != {STATE_SCHEMA}")
         if state.get("git_commit") != commit:
@@ -1378,6 +1470,8 @@ def run(
                 return refuse(f"settings differ from the state file: {diff}. Pass --allow-settings-change to continue.")
             record_override(state, "--allow-settings-change", diff)
 
+    if dirty:
+        record_override(state, "--allow-dirty", {"dirty_paths": dirty})
     if fp16_override:
         record_override(state, "--allow-fp16-autocast", {"gpu": accel})
     lock = StateLock(state_path)
@@ -1389,10 +1483,10 @@ def run(
         record_override(state, "--break-lock", {})
 
     mirror = OutputMirror(repo_root, args.output_root)
-    # Nothing is written to state.json until every pre-flight refusal has passed: a refused session must
-    # not fix a new campaign's commit and settings, or turn the next session into a continuation that
-    # skips the dirty-code guard.
-    session_committed = False
+    # Nothing is written to state.json until every pre-flight refusal has passed; only the determinism check
+    # comes later, and its result is kept. The output trees are mirrored back only once a step has started or
+    # nothing was left to run.
+    session_committed = mirror_at_end = False
     try:
         if args.output_root is not None:
             print(f"[sync] restoring output trees from {args.output_root}", flush=True)
@@ -1405,10 +1499,12 @@ def run(
             if rec.get("status") == "running":
                 rec["status"] = "interrupted"
                 rec["note"] = "session ended while the step ran"
-        for sid in args.rerun or ():
+        for sid in rerun:
             if sid in recs:
                 recs[sid]["status"] = "pending"
-                recs[sid]["note"] = "marked for rerun"
+                recs[sid]["note"] = "marked for rerun" if sid in args.rerun else "marked for rerun with a step it depends on"
+                print(f"[rerun] {sid}: {recs[sid]['note']}" + ("" if sid in {s.id for s in selected} else " (not selected in this session)"),
+                      flush=True)
 
         pending = [s for s in selected if recs.get(s.id, {}).get("status") != "completed"]
         completed = {sid for sid, r in recs.items() if r.get("status") == "completed"}
@@ -1433,7 +1529,7 @@ def run(
                 record_override(state, "--allow-external-mismatch", {"state_file": str(args.deps_from_state), "differences": mismatch})
             completed |= set(used)
             state.setdefault("external_dependencies", []).append({
-                "at": _now(), "state_file": str(args.deps_from_state), "git_commit": ext_state.get("git_commit"),
+                "at": _now(), "state_file": str(args.deps_from_state.absolute()), "git_commit": ext_state.get("git_commit"),
                 "settings": ext_state.get("settings"), "steps": used})
         missing_deps = sorted({f"{s.id} needs {d}" for s in pending for d in needs_of[s.id]
                                if d not in completed and d not in selected_ids})
@@ -1446,7 +1542,7 @@ def run(
                 return refuse(f"steps use more threads than --thread-budget {args.thread_budget}: {over}. "
                               "Raise the budget, lower --threads, or run them with --jobs 1.")
         if not pending:
-            session_committed = True
+            session_committed = mirror_at_end = True
             print("Nothing to run: every selected step is completed.", flush=True)
         else:
             campaign_ts = _parse_time(state["campaign_started_at"]) or 0.0
@@ -1504,25 +1600,30 @@ def run(
                 return f"running [{body}] {used_threads()}" + (f"/{budget}" if budget is not None else "") + " threads"
 
             def start(s: Step) -> None:
+                nonlocal mirror_at_end
+                mirror_at_end = True
                 prev = recs.get(s.id, {})
                 # A failed step also resumes: its scripts reuse only per-run checkpoints whose config fingerprint matches.
                 retry_resume = bool(args.resume_interrupted and (s.resume_args or s.fresh_args)
                                     and prev.get("status") in ("interrupted", "failed"))
-                cmd = build_command(s, cfg, resume=retry_resume)
+                cmd = build_command(s, cfg, resume=retry_resume, overwrite=holds_only_own_files(s, all_steps, cfg, prev, repo_root))
                 dev = effective_device(s, cfg)
                 thr, thr_src = step_thr[s.id]
                 log_path = log_dir / f"{s.id}.attempt{int(prev.get('attempts', 0)) + 1}.log"
                 # The checkout can move during a long campaign; record the commit each step actually ran.
                 step_commit = git.commit()
+                uncommitted = [p for p in git.dirty_code_paths() if not p.endswith(".md")]
                 rec = {
                     "status": "running", "attempts": int(prev.get("attempts", 0)) + 1, "started_at": _now(), "ended_at": None,
-                    "exit_code": None, "log_path": str(log_path), "git_commit": step_commit, "device": dev,
+                    "exit_code": None, "log_path": str(log_path), "git_commit": step_commit,
+                    "uncommitted_code": uncommitted, "device": dev,
                     "accelerator": accel if dev == cfg.device else probe_cpu_name(runtime),
                     "torch_version": runtime.get("torch"), "determinism_check": det_by_device.get(dev),
                     "command": cmd, "script_resume_used": retry_resume, "host": socket.gethostname(),
                     "threads": thr, "threads_source": thr_src,
                     "previous_attempts": prev.get("previous_attempts", []) + ([{k: prev.get(k) for k in
-                                                                                ("status", "started_at", "ended_at", "exit_code", "log_path", "git_commit")}]
+                                                                                ("status", "started_at", "ended_at", "exit_code", "log_path", "git_commit",
+                                                                                 "uncommitted_code")}]
                                                                               if prev else []),
                 }
                 recs[s.id] = rec
@@ -1638,7 +1739,7 @@ def run(
             if session_committed:
                 save_state(state_path, state)
         finally:
-            if args.output_root is not None and session_committed:
+            if args.output_root is not None and mirror_at_end:
                 mirror.mirror()
             lock.release()
 

@@ -291,9 +291,11 @@ def test_the_selector_audit_refuses_a_folder_with_a_finished_run(tmp_path: Path)
 def test_the_positive_control_takes_the_learning_rate_and_replaces_no_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     mod = _load("run_picbreeder_positive_control")
     rates: list[float] = []
+    folders: list[Path | None] = []
 
     def _fake_audit(genome: Genome, renderer: Any, encoder: Any, **settings: Any) -> dict[str, Any]:
         rates.append(settings["forget_lr"])
+        folders.append(settings.get("twin_dir"))
         return {"evolved": {"novel_map_fraction": 0.5, "novel_map_fraction_active": 0.5, "pca_active_hidden_sym_energy": 1.0},
                 "layerize_fp32_determined": True}
 
@@ -323,6 +325,9 @@ def test_the_positive_control_takes_the_learning_rate_and_replaces_no_unit(tmp_p
         _run("--output-dir", str(tmp_path / "stored"))
     _run("--output-dir", str(tmp_path / "stored"), "--resume")
     assert unit.read_bytes() == before and len(rates) == 6
+    # Only the twins have weights to keep, in a folder beside their unit.
+    _run("--stage", "twins", "--output-dir", str(tmp_path / "twins"))
+    assert folders == [None] * 6 + [tmp_path / "twins" / "units" / "skull" / "picbreeder_twins"]
 
 
 # --- recount of stored genomes ----------------------------------------------------------------------------------------

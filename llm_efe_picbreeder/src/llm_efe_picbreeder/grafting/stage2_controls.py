@@ -172,10 +172,14 @@ def pareto_frontier(
 
 
 def interpolate_at_lift(
-    points: Iterable[Mapping[str, Any]], target_lift: float, *, metric: str, lift_key: str = "lift"
+    points: Iterable[Mapping[str, Any]], target_lift: float, *, metric: str, lift_key: str = "lift", power_law: bool = False
 ) -> float:
     r"""Metric on the Pareto frontier at ``target_lift`` by linear interpolation in lift.
 
+    ``power_law`` takes the metric as a power of the lift between two swept points, i.e. interpolates $\ln m$ linearly in
+    $\ln\ell$, where both ends are positive. For a small edit $\delta$ the lift grows like $\delta$ and a KL like
+    $\delta^2$, so the straight chord in the KL lies above the curve. Where the metric grows more slowly than the lift, as
+    on a plateau of rounding, the chord lies below it.
     Returns NaN when ``target_lift`` lies outside the lift range the frontier covers: no extrapolation.
     """
     front = pareto_frontier(points, metric=metric, lift_key=lift_key)
@@ -187,6 +191,8 @@ def interpolate_at_lift(
             if l1 == l0:
                 return float(min(m0, m1))
             w = (t - l0) / (l1 - l0)
+            if power_law and min(l0, m0, m1) > 0.0:
+                return float(m0 * (t / l0) ** (math.log(m1 / m0) / math.log(l1 / l0)))
             return float(m0 + w * (m1 - m0))
     return float(front[0][1])  # single-point frontier with t == its lift
 

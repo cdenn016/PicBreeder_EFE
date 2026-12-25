@@ -22,8 +22,10 @@ Implements ``00_MASTER_RESEARCH_PLAN.md`` (§2.3, §5.2 Phase 5, H5) and
    Fits clean DiffMean linear concept probes on a held-out external model family
    (e.g., ``GPT-2``, ``Pythia-160M``, ``Qwen2.5-1.5B``, or ``Llama-3.2-1B`` +
    optional external ``PureTorchSAE``) using the same curated concept reference
-   examples and tests whether ``Gemma``-evolved elites transfer with statistically
-   significant positive z-score and AUROC onto the unseen model family.
+   examples and scores ``Gemma``-evolved elites by probe z-score and AUROC. A z-score
+   standardized by the null texts of the probe fit is positive in expectation for any
+   unseen text; the z-score against the held-out null texts has no such offset for
+   texts drawn like them.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ from typing import Any, Callable, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from efe_picbreeder.stats import paired_t_interval
 
 from llm_efe_picbreeder.diagnostics.diversity_metrics import exact_sign_flip_pvalue
 from llm_efe_picbreeder.teacher.concept_curator import (
@@ -492,6 +495,8 @@ class ContinualMethodSummary:
     mean_delta_unrel: float
     max_delta_unrel: float
     mean_prev_edited_forgetting: float  # over the edits that follow an edit of another concept; NaN if there is none
+    # Under ``nll_protocol="unified_mean"`` the next two average the NLL of the edited text with that of the held-out
+    # corpus, so they move even if the model does not; ``extra`` of each step holds the two apart.
     mean_held_out_nll_after: float
     mean_held_out_nll_drift: float
     selectivity_ratio: float  # mean_delta_target / (mean_delta_unrel + 1e-4); NaN if the drift cannot be nonzero
@@ -614,6 +619,14 @@ def _compute_concept_drifts(
         prev_forget = 0.0
 
     return delta_tgt, unrel_mean, unrel_max, prev_forget
+
+
+def _target_scores(scores_before: torch.Tensor, scores_after: torch.Tensor, target_idx: int) -> dict[str, float]:
+    """Activation of the target before and after an edit; a method that starts near the ceiling of 1 cannot gain."""
+    b, a = (s.detach().cpu().float().reshape(-1) for s in (scores_before, scores_after))
+    if not 0 <= target_idx < int(b.numel()):
+        return {}
+    return {"target_score_before": float(b[target_idx].item()), "target_score_after": float(a[target_idx].item())}
 
 
 def _compute_causal_lm_nll(
@@ -770,6 +783,7 @@ class ContinualEditRetentionBenchmark:
                         held_out_nll_drift=float(nll_after - nll_before),
                         wall_time_s=float(time.perf_counter() - t0),
                         extra={
+                            **_target_scores(before_scores, after_scores, c_t),
                             "substrate_mode": "shared_single_dag",
                             "artifact_offdiag_unrel_mean": d_unrel_m,
                             "artifact_offdiag_unrel_max": d_unrel_x,
@@ -855,6 +869,7 @@ class ContinualEditRetentionBenchmark:
                     held_out_nll_drift=float(nll_after - nll_before),
                     wall_time_s=float(time.perf_counter() - t0),
                     extra={
+                        **_target_scores(edited_before, edited_after, c_t),
                         "substrate_mode": "modular_library_offdiag_and_shared",
                         "drift_zero_by_construction": True,
                         "artifact_offdiag_unrel_mean": art_unrel_m,
@@ -1050,6 +1065,7 @@ class ContinualEditRetentionBenchmark:
                         held_out_nll_drift=float(nll_after - nll_before),
                         wall_time_s=float(time.perf_counter() - t0),
                         extra={
+                            **_target_scores(before_scores, after_scores, c_t),
                             "lora_rank": int(lora_rank),
                             "lora_trainable_params": sum(int(p.numel()) for p in lora_params),
                             "final_sft_loss": final_loss,
@@ -1198,6 +1214,7 @@ class ContinualEditRetentionBenchmark:
                     held_out_nll_drift=float(nll_after - nll_before),
                     wall_time_s=float(time.perf_counter() - t0),
                     extra={
+                        **_target_scores(before_scores, after_scores, c_t),
                         "swaps_accepted": swaps_accepted,
                         "edited_text": after_text,
                         "edited_artifact_nll_before": art_nll_b,
@@ -1299,6 +1316,7 @@ class ContinualEditRetentionBenchmark:
                     held_out_nll_drift=float(nll_after - nll_before),
                     wall_time_s=float(time.perf_counter() - t0),
                     extra={
+                        **_target_scores(before_scores, after_scores, c_t),
                         "edited_text": after_text,
                         "edited_artifact_nll_before": art_nll_b,
                         "edited_artifact_nll_after": art_nll_a,
@@ -1356,6 +1374,8 @@ class CrossFamilyTransferReport:
     p_value_one_sided_gt0: float
     per_elite_results: list[dict[str, Any]]
     per_concept_summary: dict[str, dict[str, float]]
+    zscore_null: str = "fit"  # null texts that standardize the z-scores of the fields above
+    zscore_by_null: dict[str, dict[str, Any]] = field(default_factory=dict)  # both readings, see ``_zscore_summary``
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1370,12 +1390,61 @@ class CrossFamilyTransferReport:
             "p_value_one_sided_gt0": float(self.p_value_one_sided_gt0),
             "per_elite_results": list(self.per_elite_results),
             "per_concept_summary": dict(self.per_concept_summary),
+            "zscore_null": str(self.zscore_null),
+            "zscore_by_null": dict(self.zscore_by_null),
         }
 
 
+def _concept_statistics(values: Sequence[float], *, max_exact_n: int, n_mc_perms: int, seed: int) -> dict[str, Any]:
+    """Mean over concepts with its 95% t interval and sign-flip p-values; each concept counts once."""
+    if not values:
+        return {"n": 0}
+    mean = sum(values) / len(values)
+    p_two, p_one = exact_sign_flip_pvalue(values, max_exact_n=max_exact_n, n_mc_perms=n_mc_perms, seed=seed)
+    finite = all(math.isfinite(v) for v in values)
+    lo, hi = paired_t_interval(values) if finite else (math.nan, math.nan)
+    return {"n": len(values), "mean": mean, "ci95_lo": lo, "ci95_hi": hi, "p_value_two_sided": p_two, "p_value_one_sided_gt0": p_one}
+
+
+def _zscore_summary(
+    z: torch.Tensor, concept_idx: Sequence[int], *, max_exact_n: int, n_mc_perms: int, seed: int
+) -> dict[str, Any]:
+    r"""Target z-scores of ``E`` texts read by text and by concept.
+
+    ``z`` has shape (E, K_probe) and ``concept_idx`` holds the probe index of each text. ``concepts`` takes the mean
+    over the texts of a concept as the unit. ``concepts_minus_other_texts`` subtracts from it the mean score that the
+    texts of the other concepts have on the same probe, i.e. what a text of this kind scores without the concept.
+    """
+    targets = [float(z[i, c].item()) for i, c in enumerate(concept_idx)]
+    n = len(targets)
+    mean = float(sum(targets) / n)
+    sd = float(math.sqrt(sum((v - mean) ** 2 for v in targets) / (n - 1))) if n > 1 else 0.0
+    p_two, p_one = exact_sign_flip_pvalue(
+        targets, higher_is_better=True, max_exact_n=max_exact_n, n_mc_perms=n_mc_perms, seed=seed
+    )
+    idx = torch.tensor(list(concept_idx), dtype=torch.long)
+    means: list[float] = []
+    excess: list[float] = []
+    for c in sorted(set(int(k) for k in concept_idx)):
+        own = idx == c
+        means.append(float(z[own, c].mean().item()))
+        if not bool(own.all().item()):
+            excess.append(means[-1] - float(z[~own, c].mean().item()))
+    stats = {"max_exact_n": max_exact_n, "n_mc_perms": n_mc_perms, "seed": seed}
+    return {
+        "mean_target_zscore": mean,
+        "sd_target_zscore": sd,
+        "positive_z_fraction": float(sum(1 for v in targets if v > 0.0) / n),
+        "p_value_two_sided": p_two,
+        "p_value_one_sided_gt0": p_one,
+        "concepts": _concept_statistics(means, **stats),
+        "concepts_minus_other_texts": _concept_statistics(excess, **stats),
+    }
+
+
 # Amendment 2026-12-15 (audit L8): the cross-family audit holds out half of the null reference texts.
-# Probe standardization (and any whitener a caller fits) uses one half; AUROC negatives and the null
-# z-scores use the other, so the elites are compared with null texts the probes never saw.
+# Probe standardization (and any whitener a caller fits) uses one half; AUROC negatives and the second
+# reading of the z-scores use the other, so the elites are compared with null texts the probes never saw.
 CROSS_FAMILY_HELDOUT_NULL_FRACTION: float = 0.5
 CROSS_FAMILY_NULL_SPLIT_SEED: int = 0
 
@@ -1435,6 +1504,7 @@ class CrossFamilyTransferAuditor:
         self.probe_bank: DiffMeanProbeBank | None = None
         self._null_z: torch.Tensor | None = None
         self.null_split: dict[str, Any] | None = None
+        self._null_is_heldout = False
 
     @torch.inference_mode()
     def _encode_texts(self, texts: Sequence[str]) -> torch.Tensor:
@@ -1476,6 +1546,7 @@ class CrossFamilyTransferAuditor:
         )
         self.null_split = {"num_fit": len(fit_texts), "num_heldout": len(held_texts),
                            "heldout_fraction": float(heldout_null_fraction), "seed": int(null_split_seed)}
+        self._null_is_heldout = held_texts != fit_texts
         ref_z = self._encode_texts(fit_texts)
         pos_z_map: dict[str, torch.Tensor] = {}
         for name, exs in concept_reference_texts.items():
@@ -1498,6 +1569,20 @@ class CrossFamilyTransferAuditor:
         return (proj - mu) / sd
 
     @torch.inference_mode()
+    def zscores_by_null(self, texts: Sequence[str]) -> dict[str, torch.Tensor]:
+        """Scores (N, K_probe) of ``texts`` on every probe, standardized by the null texts of the fit and by the held-out ones."""
+        fit = self._standardized_probe_zscores(self._encode_texts(texts))
+        mean, sd = self._heldout_moments()
+        return {"fit": fit, "heldout": (fit - mean) / sd}
+
+    def _heldout_moments(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Mean and SD (K_probe,) of the held-out null texts in units of the fit; the mean is the offset of an unseen text."""
+        if self._null_z is None:
+            raise RuntimeError("Call fit_probes() before auditing elites.")
+        null = self._standardized_probe_zscores(self._null_z)  # (N_null, K_probe)
+        return null.mean(dim=0), null.std(dim=0).clamp_min(1e-6)
+
+    @torch.inference_mode()
     def audit_elites(
         self,
         elites: Sequence[tuple[str, str]],
@@ -1505,10 +1590,24 @@ class CrossFamilyTransferAuditor:
         n_perm_max_exact: int = 14,
         n_mc_perms: int = 10_000,
         seed: int = 42,
+        zscore_null: str = "fit",
     ) -> CrossFamilyTransferReport:
-        """Evaluate ``(claimed_concept_label, text)`` elites on the held-out model family."""
+        r"""Evaluate ``(claimed_concept_label, text)`` elites on the held-out model family.
+
+        ``zscore_null`` names the null texts whose mean and SD standardize the z-scores of the main fields. With
+        ``"fit"``, the protocol of the stored runs, they are the texts on which the probes were fitted. The direction
+        of a probe is $\bar x_c - \bar x_{fit}$, so sampling error makes the mean of those texts low on it, and an
+        unseen text without the concept has a positive expected z-score. With ``"heldout"`` they are the null texts
+        that took no part in the fit, and that expectation is zero for a text drawn like them. If the caller removed the
+        texts highest on the concepts from the null texts, an unselected text scores above zero in both readings.
+        ``zscore_by_null`` always holds both; the AUROC uses the held-out texts in either case.
+        """
         if self.probe_bank is None or self._null_z is None:
             raise RuntimeError("Call fit_probes() before audit_elites().")
+        if zscore_null not in ("fit", "heldout"):
+            raise ValueError(f"zscore_null must be 'fit' or 'heldout', got {zscore_null!r}")
+        if zscore_null == "heldout" and not self._null_is_heldout:
+            raise ValueError("zscore_null='heldout' needs null texts that were held out from the probe fit")
 
         name_to_idx = {name: i for i, name in enumerate(self.probe_bank.names)}
         valid_elites = [
@@ -1527,35 +1626,36 @@ class CrossFamilyTransferAuditor:
                 p_value_one_sided_gt0=1.0,
                 per_elite_results=[],
                 per_concept_summary={},
+                zscore_null=zscore_null,
             )
 
-        elite_texts = [txt for _, txt in valid_elites]
-        z_elites = self._encode_texts(elite_texts)
-        z_scores_mat = self._standardized_probe_zscores(z_elites)  # (E, K_probe)
+        z_by_null = self.zscores_by_null([txt for _, txt in valid_elites])
+        z_scores_mat, z_heldout = z_by_null["fit"], z_by_null["heldout"]  # (E, K_probe)
         null_z_scores = self._standardized_probe_zscores(self._null_z)  # (N_ref, K_probe)
+        held_mean, held_sd = self._heldout_moments()
+        z_main = z_by_null[zscore_null]
 
         per_elite: list[dict[str, Any]] = []
-        target_zs: list[float] = []
         concept_groups: dict[str, list[int]] = {}
 
         for row_i, (lbl, txt) in enumerate(valid_elites):
             c_idx = name_to_idx[lbl]
-            z_tgt = float(z_scores_mat[row_i, c_idx].item())
             # Also evaluate AUROC of this elite's target probe score vs null distribution
             null_col = null_z_scores[:, c_idx]
-            elite_vs_null_auroc = compute_exact_auroc([z_tgt], null_col)
+            elite_vs_null_auroc = compute_exact_auroc([float(z_scores_mat[row_i, c_idx].item())], null_col)
             # And rank among all K probes for this elite
+            z_tgt = float(z_main[row_i, c_idx].item())
             other_cols = [j for j in range(len(self.probe_bank.names)) if j != c_idx]
-            other_vals = z_scores_mat[row_i, other_cols] if other_cols else null_col
+            other_vals = z_main[row_i, other_cols] if other_cols else null_col
             within_auroc = compute_exact_auroc([z_tgt], other_vals)
 
-            target_zs.append(z_tgt)
             concept_groups.setdefault(lbl, []).append(row_i)
             per_elite.append(
                 {
                     "concept_label": lbl,
                     "text": txt,
                     "target_zscore": z_tgt,
+                    "target_zscore_heldout_null": float(z_heldout[row_i, c_idx].item()),
                     "auroc_vs_null": elite_vs_null_auroc,
                     "auroc_vs_other_concepts": within_auroc,
                 }
@@ -1576,46 +1676,48 @@ class CrossFamilyTransferAuditor:
                 neg_vals = null_z_scores[:, c_idx]
             c_auroc = compute_exact_auroc(pos_vals, neg_vals)
             concept_aurocs.append(c_auroc)
-            c_mean_z = float(pos_vals.mean().item())
             per_concept_summary[lbl] = {
                 "num_elites": float(len(rows)),
-                "mean_target_zscore": c_mean_z,
+                "mean_target_zscore": float(z_main[rows, c_idx].mean().item()),
+                "mean_target_zscore_heldout_null": float(z_heldout[rows, c_idx].mean().item()),
+                "heldout_null_mean": float(held_mean[c_idx].item()),
+                "heldout_null_sd": float(held_sd[c_idx].item()),
                 "auroc": float(c_auroc),
             }
 
-        n_e = len(target_zs)
-        mean_z = float(sum(target_zs) / n_e)
-        sd_z = (
-            float(math.sqrt(sum((z - mean_z) ** 2 for z in target_zs) / (n_e - 1)))
-            if n_e > 1
-            else 0.0
-        )
-        pos_frac = float(sum(1 for z in target_zs if z > 0.0) / n_e)
         mean_auroc = float(sum(concept_aurocs) / len(concept_aurocs)) if concept_aurocs else 0.5
 
         # Exact 2^n sign-flip test if n <= n_perm_max_exact, else a seeded Monte Carlo sign-flip test. The
         # shared helper returns NaN for a non-finite z instead of letting every comparison fail and the p-value
         # fall to its floor (audit L8); for finite input it computes exactly what this block did before.
-        p_two, p_one = exact_sign_flip_pvalue(
-            target_zs,
-            higher_is_better=True,
-            max_exact_n=int(n_perm_max_exact),
-            n_mc_perms=int(n_mc_perms),
-            seed=int(seed),
-        )
+        targets = [name_to_idx[lbl] for lbl, _ in valid_elites]
+        stats = {"max_exact_n": int(n_perm_max_exact), "n_mc_perms": int(n_mc_perms), "seed": int(seed)}
+        tested = [name_to_idx[lbl] for lbl in per_concept_summary]
+        by_null = {
+            "fit": _zscore_summary(z_scores_mat, targets, **stats),
+            "heldout": {
+                **_zscore_summary(z_heldout, targets, **stats),
+                "disjoint_from_fit": bool(self._null_is_heldout),
+                "num_null_texts": int(null_z_scores.shape[0]),
+                "mean_offset_in_fit_units": float(held_mean[tested].mean().item()),
+            },
+        }
+        main = by_null[zscore_null]
 
         return CrossFamilyTransferReport(
             external_model_name=self.external_model_name,
-            num_elites=n_e,
+            num_elites=len(valid_elites),
             num_concepts_tested=len(per_concept_summary),
-            mean_target_zscore=mean_z,
-            sd_target_zscore=sd_z,
-            positive_z_fraction=pos_frac,
+            mean_target_zscore=main["mean_target_zscore"],
+            sd_target_zscore=main["sd_target_zscore"],
+            positive_z_fraction=main["positive_z_fraction"],
             mean_auroc=mean_auroc,
-            p_value_two_sided=p_two,
-            p_value_one_sided_gt0=p_one,
+            p_value_two_sided=main["p_value_two_sided"],
+            p_value_one_sided_gt0=main["p_value_one_sided_gt0"],
             per_elite_results=per_elite,
             per_concept_summary=per_concept_summary,
+            zscore_null=zscore_null,
+            zscore_by_null=by_null,
         )
 
 

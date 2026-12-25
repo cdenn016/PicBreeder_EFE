@@ -48,6 +48,7 @@ import re
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -61,11 +62,20 @@ import torch.nn.functional as F
 import yaml
 from efe_picbreeder.stats import paired_t_interval
 from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
+from llm_efe_picbreeder.diagnostics.run_records import (
+    code_line,
+    code_record,
+    group_by_code,
+    load_archive_vectors,
+    save_archive_vectors,
+)
 from llm_efe_picbreeder.diagnostics.stage2_controls import export_blinded_audit
 
 from llm_efe_picbreeder.diagnostics.diversity_metrics import (
+    compare_archives_at_equal_size,
     compute_diversity_suite,
     count_distinct_text_clusters,
+    equal_size_markdown,
     exact_sign_flip_pvalue,
     lag_revisit_rate,
     multi_view_fp_report,
@@ -206,63 +216,37 @@ def check_zero_leaks(paths: Sequence[Path]) -> dict[str, Any]:
 
 
 def load_reference_corpus(n_ref: int = 1024, n_val: int = 512, seed: int = 42) -> tuple[list[str], str]:
-    """Load exact same deterministic WikiText-2 reference corpus used in Phase 0."""
+    """Load exact same deterministic WikiText-2 reference corpus used in Phase 0.
+
+    Fails if the corpus cannot be read or is too small: a corpus of other sentences would give other moments.
+    """
+    from datasets import load_dataset
+
     clean_re = re.compile(r"\s+")
-    try:
-        from datasets import load_dataset
-
-        ds = load_dataset(
-            "Salesforce/wikitext",
-            "wikitext-2-raw-v1",
-            split="train",
-            download_mode="reuse_dataset_if_exists",
-        )
-        candidates: list[str] = []
-        seen: set[str] = set()
-        for row in ds:
-            txt = row["text"].strip()
-            if not txt or txt.startswith("="):
-                continue
-            txt = txt.replace(" @-@ ", "-").replace(" @,@ ", ",").replace(" @.@ ", ".")
-            txt = clean_re.sub(" ", txt).strip()
-            if 90 <= len(txt) <= 340 and sum(c.isalpha() for c in txt) / max(1, len(txt)) > 0.72:
-                key = txt[:60].lower()
-                if key not in seen:
-                    seen.add(key)
-                    candidates.append(txt)
-        if len(candidates) >= n_ref + n_val:
-            rng = random.Random(seed)
-            chosen = rng.sample(candidates, n_ref + n_val)
-            return chosen[:n_ref], "Salesforce/wikitext:wikitext-2-raw-v1 (cached)"
-    except Exception:
-        pass
-
-    domains = [
-        "Astronomy", "Biology", "Chemistry", "Economics", "Geology", "History",
-        "Literature", "Mathematics", "Medicine", "Music", "Physics", "Architecture",
-    ]
-    verbs = [
-        "investigates", "demonstrates", "explains", "quantifies", "reveals",
-        "characterizes", "connects", "compares", "transforms", "illuminates",
-    ]
-    objects = [
-        "coupled feedback oscillations across multiscale networks",
-        "long-term structural adaptation under environmental constraints",
-        "emergent symmetry breaking in dissipative open systems",
-        "historical divergence between competing institutional designs",
-        "spatial resource allocation across heterogeneous landscapes",
-        "compositional hierarchies linking elementary units to global patterns",
-        "stochastic equilibrium shifts triggered by boundary perturbations",
-        "information flow across modular interacting subsystems",
-    ]
+    ds = load_dataset(
+        "Salesforce/wikitext",
+        "wikitext-2-raw-v1",
+        split="train",
+        download_mode="reuse_dataset_if_exists",
+    )
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for row in ds:
+        txt = row["text"].strip()
+        if not txt or txt.startswith("="):
+            continue
+        txt = txt.replace(" @-@ ", "-").replace(" @,@ ", ",").replace(" @.@ ", ".")
+        txt = clean_re.sub(" ", txt).strip()
+        if 90 <= len(txt) <= 340 and sum(c.isalpha() for c in txt) / max(1, len(txt)) > 0.72:
+            key = txt[:60].lower()
+            if key not in seen:
+                seen.add(key)
+                candidates.append(txt)
+    if len(candidates) < n_ref + n_val:
+        raise RuntimeError(f"WikiText-2 gives {len(candidates)} passages, but {n_ref + n_val} are needed")
     rng = random.Random(seed)
-    synth: list[str] = []
-    for i in range(n_ref + n_val):
-        d = domains[i % len(domains)]
-        v = verbs[(i // len(domains)) % len(verbs)]
-        o = objects[rng.randrange(len(objects))]
-        synth.append(f"Research in {d} {v} {o}, providing testable predictions for experiment {i + 1}.")
-    return synth[:n_ref], "deterministic_multidomain_fallback"
+    chosen = rng.sample(candidates, n_ref + n_val)
+    return chosen[:n_ref], "Salesforce/wikitext:wikitext-2-raw-v1 (cached)"
 
 
 def load_phase0_whitening_and_bank(pt_path: Path) -> tuple[FrozenWhiteningProjection, CuratedConceptBank, dict[str, Any]]:
@@ -343,6 +327,7 @@ def load_or_fit_naive_zscore_scorer(
     encoder: LLMTeacherSAEEncoder,
     cache_path: Path,
     *,
+    teacher: dict[str, Any],
     tau: float = 15.0,
     top_q: float = 0.20,
     n_ref: int = 1024,
@@ -351,9 +336,13 @@ def load_or_fit_naive_zscore_scorer(
     batch_size: int = 32,
     max_length: int = 96,
 ) -> tuple[NaiveZScoreSaeScorer, dict[str, Any]]:
-    """Load cached or fit unconditional corpus (mu, sigma, doc_freq) across all 16,384 SAE latents."""
-    cache_config = {
-        "model_id": str(getattr(encoder, "model_id", "")),
+    """Load cached or fit unconditional corpus (mu, sigma, doc_freq) across all 16,384 SAE latents.
+
+    ``teacher`` is that section of the configuration; its model and SAE are part of the key of the cache. Caches written
+    before the key named them are still read, with a note.
+    """
+    names = {k: str(teacher[k]) for k in ("model_id", "sae_repo_id", "width", "l0")}
+    settings = {
         "hook_layer": int(getattr(encoder, "hook_layer", -1)),
         "hook_site": str(getattr(encoder, "hook_site", "")),
         "d_sae": int(getattr(getattr(encoder, "sae", None), "d_sae", -1)),
@@ -363,9 +352,13 @@ def load_or_fit_naive_zscore_scorer(
         "corpus_seed": int(corpus_seed),
         "max_length": int(max_length),
     }
+    cache_config = {**names, **settings}
     if cache_path.exists():
         saved = torch.load(cache_path, map_location="cpu", weights_only=False)
-        if saved.get("cache_config") == cache_config:
+        unnamed = saved.get("cache_config") == {"model_id": "", **settings}
+        if unnamed:
+            print(f"[Phase 3] {cache_path.name} does not name the teacher it was made with; it is used as it is.", flush=True)
+        if unnamed or saved.get("cache_config") == cache_config:
             scorer = NaiveZScoreSaeScorer.from_moments(saved["mu"], saved["sigma"], tau=tau)
             return scorer, dict(saved.get("meta", {}))
 
@@ -657,7 +650,7 @@ class SharedCuratedTeacherCache:
                 vb_re = self.eot_v2.encoder.encode_batch(
                     re_texts,
                     prefix_kv=self.eot_v2.prefix_caches[0],
-                    concept_idx=None,
+                    concept_idx=self.bank.all_sae_indices,  # only the hidden states are used; None would encode all features
                     top_q=self.top_q,
                     max_length=self.max_length,
                     return_hidden_at_hook=True,
@@ -1406,6 +1399,19 @@ class UniformPhase3Auditor:
                 self._leaf_cache_v5[lf] = s_v5_eot[i]
                 self._leaf_cache_det5[lf] = det_v5_eot[i]
 
+    def read_archive(self, texts: Sequence[str], seed: int) -> dict[str, float]:
+        """Number of texts, valid niches, yield and false-positive rates of archived texts, as ``audit_regime_run`` defines them."""
+        a = self.score_texts_full_audit(texts, audit_seed_offset=seed * 31)
+        valid = (a["u_detail_v5"] > 0.0) & (a["r_nat"] >= -1e-6)
+        fp = {k: multi_view_fp_report(a["u_detail_v1_raw"], a[f"u_detail_{k}"], threshold=0.0)["fp_rate"] for k in ("v5", "ho3")}
+        return {
+            "num_archive_elites": len(texts),
+            "valid_niches_v5": len(set(a["best_concept_idx"][valid].tolist())),
+            "positive_yield_archive_v5_pct": 100.0 * int(valid.sum()) / max(1, len(texts)),
+            "fp_rate_v5_vs_v1_raw_pct": 100.0 * float(fp["v5"]),
+            "fp_rate_ho3_vs_v1_raw_pct": 100.0 * float(fp["ho3"]),
+        }
+
     def audit_regime_run(
         self,
         *,
@@ -1563,7 +1569,7 @@ class UniformPhase3Auditor:
                         "nll": round(float(nll[idx].item()), 4),
                         "dark_matter": round(float(dm[idx].item()), 4),
                         "r_nat": round(float(rn[idx].item()), 4),
-                        "lemma_unique": bool(check_lemma_uniqueness(txt_i)),
+                        "lemma_unique": check_lemma_uniqueness(txt_i)[0],
                     }
                 )
 
@@ -1666,8 +1672,13 @@ class UniformPhase3Auditor:
             "mean_depth": float(sum(d.max_depth for d in archive_dags) / max(1, n_arch)),
             "mean_words": float(sum(count_words(t) for t in archive_texts) / max(1, n_arch)),
             "lemma_unique_pct": float(
-                sum(1 for t in archive_texts if check_lemma_uniqueness(t)) / max(1, n_arch) * 100.0
+                sum(1 for t in archive_texts if check_lemma_uniqueness(t)[0]) / max(1, n_arch) * 100.0
             ),
+            # Nodes that reach the root, and content words: of the archived texts, and of the best ones, whose most active
+            # word Delta_comp subtracts. More words mean a larger maximum.
+            "mean_active_nodes": float(sum(len(d.active_node_ids()) for d in archive_dags) / max(1, n_arch)),
+            "mean_content_words": float(sum(len(extract_content_words(t)) for t in archive_texts) / max(1, n_arch)),
+            "delta_comp_mean_words": _mean([float(len(leaves_per_idx[i])) for i in top_dc_indices]),
             "audit_wall_time_s": round(time.perf_counter() - t0, 2),
         }
 
@@ -1677,6 +1688,13 @@ class UniformPhase3Auditor:
             "metrics": metrics,
             "top_elites": top_elite_records,
             "extra_meta": extra_meta or {},
+            # The caller stores these beside the run file.
+            "archive_vectors": {
+                "z_white": z_arch,
+                "concept_idx": bc,
+                "generation": torch.tensor([int(g) for g in archive_gens], dtype=torch.long),
+                "texts": [str(t) for t in archive_texts],
+            },
         }
 
 
@@ -1985,12 +2003,13 @@ def run_single_evolved_regime_seed(
     evo_wall = time.perf_counter() - t0
 
     common_archive = bool(aud_cfg.get("common_archive", False))  # absent in the stored runs
+    arch_dags, arch_texts, arch_gens = collect_native_archive_elites(regime, res, realizer, final_population=last_pop_holder)
+    native_reading: dict[str, float] = {}
     if common_archive:
+        # The common rule reads every text behind both wrappers before it is audited, so that only the texts that an arm
+        # admitted by its own rule can show what the second wrapper does to the false positives.
+        native_reading = auditor.read_archive(arch_texts, seed)
         arch_dags, arch_texts, arch_gens = file_in_common_archive(evaluated, shared_cache, ev_cfg)
-    else:
-        arch_dags, arch_texts, arch_gens = collect_native_archive_elites(
-            regime, res, realizer, final_population=last_pop_holder
-        )
 
     # Summarize naive SAE trap telemetry if applicable
     naive_diag: dict[str, Any] = {}
@@ -2042,6 +2061,7 @@ def run_single_evolved_regime_seed(
         top_k_delta_comp=int(aud_cfg["delta_comp_top_k"]),
         record_top_elites_k=rec_k,
     )
+    audited["metrics"].update({m: native_reading[m.removeprefix("native_")] for m, _ in NATIVE_METRICS if native_reading})
     audited["total_wall_time_s"] = round(time.perf_counter() - t0, 2)
     # Persist full_curated_sae_eot archive DAGs for exact 1-to-1 matched Random Mad-Libs Null on resume!
     if regime == "full_curated_sae_eot":
@@ -2050,6 +2070,9 @@ def run_single_evolved_regime_seed(
                 "num_nodes": int(d.num_nodes),
                 "max_depth": int(d.max_depth),
                 "num_words": int(count_words(t)),
+                # Not used by the null, which has every node active.
+                "num_active_nodes": len(d.active_node_ids()),
+                "num_content_words": len(extract_content_words(t)),
             }
             for d, t in zip(arch_dags, arch_texts)
         ]
@@ -2070,7 +2093,10 @@ def run_random_madlibs_null_seed(
     """Generate 1-to-1 structurally matched Random Mad-Libs Null DAGs and audit identically.
 
     With ``audit.common_archive`` the null draws as many texts as the full regime evaluated, cycling through the same
-    structural targets, and they are filed by the same rule; otherwise it draws one text per archived elite.
+    structural targets, and they are filed by the same rule; otherwise it draws one text per archived elite. Nearly all
+    draws are distinct, whereas a search evaluates many texts again. ``extra_meta`` therefore holds the number of
+    distinct texts and, with the common archive, a second reading in which only as many distinct texts are filed as the
+    full regime has evaluated.
     """
     t0 = time.perf_counter()
     sub_cfg = cfg_yaml["substrate"]
@@ -2123,11 +2149,17 @@ def run_random_madlibs_null_seed(
         )
         traj_texts.append(txt)
 
+    n_distinct = len(set(null_texts))
+    at_distinct_texts_of_full: dict[str, float] | None = None
     if common_archive:
         evaluated: dict[str, tuple[ConceptDAG, int]] = {}
         for dag, txt in zip(null_dags, null_texts):
             evaluated.setdefault(txt, (dag, 0))
         null_dags, null_texts, null_gens = file_in_common_archive(evaluated, shared_cache, cfg_yaml["evolution"])
+        n_full = full_checkpoint["extra_meta"].get("distinct_texts_evaluated")
+        if n_full is not None and int(n_full) < n_distinct:
+            _, fewer, _ = file_in_common_archive(dict(islice(evaluated.items(), int(n_full))), shared_cache, cfg_yaml["evolution"])
+            at_distinct_texts_of_full = {"distinct_texts": int(n_full), **auditor.read_archive(fewer, seed)}
 
     rec_k = int(aud_cfg["blind_audit_top_k"]) if seed == int(aud_cfg["blind_audit_seed"]) else 8
     if aud_cfg.get("record_top_k_every_seed") is not None:  # stage 2: Top-k of every seed for the blinded audit
@@ -2143,6 +2175,8 @@ def run_random_madlibs_null_seed(
         extra_meta={
             "audited_archive": "common" if common_archive else "native",
             "total_evals": n_null,
+            "distinct_texts_evaluated": n_distinct,
+            "at_distinct_texts_of_full": at_distinct_texts_of_full,
             "matched_archive_count": len(null_dags),
             "matched_traj_count": len(traj_texts),
             "full_mean_nodes": float(full_checkpoint["metrics"]["mean_nodes"]),
@@ -2186,6 +2220,19 @@ PRIMARY_METRICS: tuple[tuple[str, bool], ...] = (
     ("lag10_revisit_rate", False),
 )
 
+# Read on the archive that an arm kept itself, in runs that are otherwise audited on the common archive.
+NATIVE_METRICS: tuple[tuple[str, bool], ...] = (
+    ("native_num_archive_elites", True),
+    ("native_positive_yield_archive_v5_pct", True),
+    ("native_fp_rate_v5_vs_v1_raw_pct", False),
+    ("native_fp_rate_ho3_vs_v1_raw_pct", False),
+)
+
+
+def metrics_in(runs: Sequence[dict[str, Any]]) -> list[tuple[str, bool]]:
+    """The primary metrics, and those of ``NATIVE_METRICS`` that every run holds."""
+    return [*PRIMARY_METRICS, *(m for m in NATIVE_METRICS if all(m[0] in r["metrics"] for r in runs))]
+
 
 def paired_t_ci95(diffs: Sequence[float]) -> tuple[float, float]:
     r"""95% paired t interval $\bar d \pm t_{n-1,0.975}\, s_d/\sqrt{n}$; ``(nan, nan)`` if a difference is non-finite or ``n < 2``."""
@@ -2215,7 +2262,7 @@ def compute_5seed_summary(
     regime_summaries: dict[str, Any] = {}
     for regime, seed_map in runs_by_regime.items():
         per_metric: dict[str, Any] = {}
-        for m_name, _ in PRIMARY_METRICS:
+        for m_name, _ in metrics_in(list(seed_map.values())):
             vals = [float(seed_map[s]["metrics"][m_name]) for s in seeds if s in seed_map]
             per_metric[m_name] = {
                 **summarize_seeds(vals),
@@ -2238,7 +2285,7 @@ def compute_5seed_summary(
             if not common:
                 continue
             comp_metrics: dict[str, Any] = {}
-            for m_idx, (m_name, higher_is_better) in enumerate(PRIMARY_METRICS):
+            for m_idx, (m_name, higher_is_better) in enumerate(metrics_in([m[s] for m in (full_map, ctrl_map) for s in common])):
                 f_vals = [float(full_map[s]["metrics"][m_name]) for s in common]
                 c_vals = [float(ctrl_map[s]["metrics"][m_name]) for s in common]
                 ps = paired_seed_stats(
@@ -2267,38 +2314,54 @@ def compute_5seed_summary(
     return regime_summaries, paired_vs_full
 
 
+def count_texts(runs_by_regime: dict[str, dict[int, dict[str, Any]]]) -> dict[str, dict[str, float | None]]:
+    """Per regime, the mean over the seeds of the numbers of texts, nodes and words; ``None`` where a run file lacks one."""
+    in_meta = ("total_evals", "distinct_texts_evaluated")
+    in_metrics = ("mean_nodes", "mean_active_nodes", "mean_words", "mean_content_words", "delta_comp_mean_words")
+    out: dict[str, dict[str, float | None]] = {}
+    for regime, by_seed in runs_by_regime.items():
+        rows = [{**{k: r["extra_meta"].get(k) for k in in_meta}, **{k: r["metrics"].get(k) for k in in_metrics}} for r in by_seed.values()]
+        out[regime] = {k: None if any(r[k] is None for r in rows) else sum(r[k] for r in rows) / len(rows) for k in (*in_meta, *in_metrics)}
+    return out
+
+
 def evaluate_h2_quantitative_gates(
     regime_summaries: dict[str, Any],
     paired_vs_full: dict[str, Any],
     cfg_yaml: dict[str, Any],
 ) -> dict[str, Any]:
-    """Evaluate all quantitative H2 / Phase 3 Go/No-Go sub-gates transparently."""
+    """Evaluate all quantitative H2 / Phase 3 Go/No-Go sub-gates transparently.
+
+    A gate without its control arm is left out. ``tested`` is False, and ``passed`` is ``None``, for a gate whose arms
+    are there but whose measurement does not decide it. A ratio of ``None`` has a zero denominator and a positive
+    numerator.
+    """
     aud = cfg_yaml["audit"]
     gates: dict[str, Any] = {}
 
     def _get(reg: str, m: str) -> float:
         return float(regime_summaries.get(reg, {}).get(m, {}).get("mean", 0.0))
 
+    def _at_least(numerator: float, factor: float, denominator: float) -> bool:
+        return numerator > 0.0 and numerator >= factor * denominator
+
     # Gate 1: >= 3x verified positive concept yield vs Pure Epistemic (5/5)
     if "pure_epistemic" in paired_vs_full:
         p_eval = paired_vs_full["pure_epistemic"]["positive_yield_eval_v5_pct"]
         p_arch = paired_vs_full["pure_epistemic"]["positive_yield_archive_v5_pct"]
         p_nich = paired_vs_full["pure_epistemic"]["valid_niches_v5"]
-        r_eval = p_eval["raw_ratio_full_over_ctrl"] or 0.0
-        r_arch = p_arch["raw_ratio_full_over_ctrl"] or 0.0
-        r_nich = p_nich["raw_ratio_full_over_ctrl"] or 0.0
         min_r = float(aud["h2_min_yield_ratio_vs_pure_epi"])
         gates["gate1_yield_vs_pure_epistemic"] = {
-            "eval_v5_ratio": r_eval,
+            "eval_v5_ratio": p_eval["raw_ratio_full_over_ctrl"],
             "eval_v5_wins": f"{p_eval['a_wins']}/{p_eval['n']}",
-            "archive_v5_ratio": r_arch,
+            "archive_v5_ratio": p_arch["raw_ratio_full_over_ctrl"],
             "archive_v5_wins": f"{p_arch['a_wins']}/{p_arch['n']}",
-            "valid_niches_v5_ratio": r_nich,
+            "valid_niches_v5_ratio": p_nich["raw_ratio_full_over_ctrl"],
             "valid_niches_v5_wins": f"{p_nich['a_wins']}/{p_nich['n']}",
             "threshold": f">= {min_r:.1f}x (all {p_eval['n']} seeds)",
-            "passed_strict_eval_yield": bool(r_eval >= min_r and p_eval["a_wins"] == p_eval["n"]),
-            "passed_strict_archive_yield": bool(r_arch >= min_r and p_arch["a_wins"] == p_arch["n"]),
-            "passed_valid_niches_3x": bool(r_nich >= min_r and p_nich["a_wins"] == p_nich["n"]),
+            "passed_strict_eval_yield": bool(_at_least(p_eval["a_mean"], min_r, p_eval["b_mean"]) and p_eval["a_wins"] == p_eval["n"]),
+            "passed_strict_archive_yield": bool(_at_least(p_arch["a_mean"], min_r, p_arch["b_mean"]) and p_arch["a_wins"] == p_arch["n"]),
+            "passed_valid_niches_3x": bool(_at_least(p_nich["a_mean"], min_r, p_nich["b_mean"]) and p_nich["a_wins"] == p_nich["n"]),
         }
 
     # Gate 2: Beats Random Mad-Libs Null with super-additive gain (Delta_comp > 0.15)
@@ -2328,22 +2391,27 @@ def evaluate_h2_quantitative_gates(
             ),
         }
 
-    # Gate 3: Cuts multi-view V_audit=5 FP rate >= 2.5x vs No-EoT (>= ceil(0.8 n) of n seeds)
+    # Gate 3: Cuts multi-view V_audit=5 FP rate >= 2.5x vs No-EoT (>= ceil(0.8 n) of n seeds). It compares texts that one
+    # arm admitted behind two wrappers and the other behind one, so it cannot be read on the common archive, which admits
+    # every text behind two.
     if "no_eot_single_view" in paired_vs_full:
-        p_fp = paired_vs_full["no_eot_single_view"]["fp_rate_v5_vs_v1_raw_pct"]
-        p_ho3 = paired_vs_full["no_eot_single_view"]["fp_rate_ho3_vs_v1_raw_pct"]
-        red_v5 = p_fp["raw_ratio_ctrl_over_full"] or 0.0
-        red_ho3 = p_ho3["raw_ratio_ctrl_over_full"] or 0.0
+        vs_v1 = paired_vs_full["no_eot_single_view"]
+        native = "native_" if "native_fp_rate_v5_vs_v1_raw_pct" in vs_v1 else ""
+        p_fp = vs_v1[f"{native}fp_rate_v5_vs_v1_raw_pct"]
+        p_ho3 = vs_v1[f"{native}fp_rate_ho3_vs_v1_raw_pct"]
         min_red = float(aud["h2_min_fp_reduction_vs_no_eot"])
+        g3_tested = bool(native) or not bool(aud.get("common_archive", False))
+        g3_ok = bool(_at_least(p_fp["b_mean"], min_red, p_fp["a_mean"]) and p_fp["a_wins"] >= required_wins(p_fp["n"]))
         gates["gate3_multiview_fp_vs_no_eot"] = {
-            "full_fp_v5_pct": _get("full_curated_sae_eot", "fp_rate_v5_vs_v1_raw_pct"),
-            "no_eot_fp_v5_pct": _get("no_eot_single_view", "fp_rate_v5_vs_v1_raw_pct"),
-            "v5_reduction_ratio": red_v5,
+            "tested": g3_tested,
+            "full_fp_v5_pct": p_fp["a_mean"],
+            "no_eot_fp_v5_pct": p_fp["b_mean"],
+            "v5_reduction_ratio": p_fp["raw_ratio_ctrl_over_full"],
             "v5_wins": f"{p_fp['a_wins']}/{p_fp['n']}",
-            "ho3_reduction_ratio": red_ho3,
+            "ho3_reduction_ratio": p_ho3["raw_ratio_ctrl_over_full"],
             "ho3_wins": f"{p_ho3['a_wins']}/{p_ho3['n']}",
             "threshold": f">= {min_red:.1f}x reduction (>= {required_wins(p_fp['n'])}/{p_fp['n']})",
-            "passed": bool(red_v5 >= min_red and p_fp["a_wins"] >= required_wins(p_fp["n"])),
+            "passed": g3_ok if g3_tested else None,
         }
 
     # Gate 4: Beats Naive All-SAE LSE & Naive Z-Score SAE on valid niches (5/5)
@@ -2361,7 +2429,12 @@ def evaluate_h2_quantitative_gates(
                 "wins": f"{p_n['a_wins']}/{p_n['n']}",
                 "passed": ok,
             }
-    gates["gate4_beats_naive_sae_traps"] = {"detail": g4_detail, "passed": bool(g4_ok and len(g4_detail) > 0)}
+    g4_tested = len(g4_detail) == 2 or not g4_ok
+    gates["gate4_beats_naive_sae_traps"] = {
+        "tested": g4_tested,
+        "detail": g4_detail,
+        "passed": g4_ok if g4_tested else None,
+    }
 
     # Gate 5: Beats Fixed Single-Concept on niche breadth & revisit (5/5)
     if "fixed_single_concept" in paired_vs_full:
@@ -2694,6 +2767,9 @@ def build_h2_verdict_summary(
     Blind-audit records are keyed strictly by ``(seed, realized_text)``; any elite whose
     ``(blind_seed, text)`` is not present in ``blind_audit_records`` is marked ``UNAUDITED``
     rather than inheriting stale rank-indexed labels (A1).
+
+    Only a gate that was measured can fail. Gates without a control arm or a measurement that decides them, and the
+    blind audit if no text was audited, are listed as not tested; they rule out ``GO`` but do not make a ``NO-GO``.
     """
     audit_by_key: dict[tuple[int, str], dict[str, Any]] = {}
     if blind_audit_records is not None:
@@ -2759,39 +2835,39 @@ def build_h2_verdict_summary(
     g5 = gates.get("gate5_beats_fixed_single_concept", {})
     g6 = gates.get("gate6_beats_no_bald_pragmatic", {})
 
-    all_passed = bool(
-        g1.get("passed_strict_eval_yield", False)
-        and g2.get("passed", False)
-        and g3.get("passed", False)
-        and g4.get("passed", False)
-        and g5.get("passed", False)
-        and g6.get("passed", False)
-        and blind_gate_pass
-    )
     failed_gates: list[str] = []
-    if not g1.get("passed_strict_eval_yield", False):
-        failed_gates.append("gate1_eval_yield")
-    if not g2.get("passed", False):
-        failed_gates.append("gate2_delta_comp_vs_null")
-    if not g3.get("passed", False):
-        failed_gates.append("gate3_multiview_fp")
-    if not g4.get("passed", False):
-        failed_gates.append("gate4_naive_sae_traps")
-    if not g5.get("passed", False):
-        failed_gates.append("gate5_fixed_single_concept")
-    if not g6.get("passed", False):
-        failed_gates.append("gate6_no_bald_pragmatic")
-    if not blind_gate_pass:
-        failed_gates.append("gate7_blind_audit" if n_audited > 0 else "gate7_blind_audit_unaudited")
+    not_tested: list[str] = []
+    for name, gate, key in (
+        ("gate1_eval_yield", g1, "passed_strict_eval_yield"),
+        ("gate2_delta_comp_vs_null", g2, "passed"),
+        ("gate3_multiview_fp", g3, "passed"),
+        ("gate4_naive_sae_traps", g4, "passed"),
+        ("gate5_fixed_single_concept", g5, "passed"),
+        ("gate6_no_bald_pragmatic", g6, "passed"),
+    ):
+        if not gate or not gate.get("tested", True):
+            not_tested.append(name)
+        elif not gate.get(key, False):
+            failed_gates.append(name)
+    if n_audited == 0:
+        not_tested.append("gate7_blind_audit_unaudited")
+    elif not blind_gate_pass:
+        failed_gates.append("gate7_blind_audit")
 
-    verdict_label = (
-        "GO"
-        if all_passed
-        else f"NO-GO (FAILED: {', '.join(failed_gates)})"
-    )
+    if failed_gates:
+        untested = f"; NOT TESTED: {', '.join(not_tested)}" if not_tested else ""
+        verdict_label = f"NO-GO (FAILED: {', '.join(failed_gates)}{untested})"
+    elif not not_tested:
+        verdict_label = "GO"
+    elif not_tested == ["gate7_blind_audit_unaudited"]:
+        verdict_label = "PENDING_BLIND_INSPECTION (quantitative gates: 6/6)"
+    else:
+        verdict_label = f"INCOMPLETE (NOT TESTED: {', '.join(not_tested)})"
     return {
         "overall_h2_verdict": verdict_label,
-        "overall_go": all_passed,
+        "overall_go": verdict_label == "GO",
+        "failed_gates": failed_gates,
+        "not_tested_gates": not_tested,
         "blind_top16_audit": {
             "seed": int(blind_seed),
             "total_elites": n_total,
@@ -2832,6 +2908,7 @@ def render_phase3_markdown_report(
     h2v = summary["h2_verdict"]
     naive_trap = summary.get("naive_sae_trap_summary", {})
     n_s = len(summary["seeds"])
+    n_evolved = sum(r != "random_madlibs_null" for r in regimes)
 
     lines: list[str] = []
     lines.append("# Phase 3 Report (Table 3 / Hypothesis H2): Broad SAE Concept Prior Calibration, Anti-Mad-Libs & Discrete EoT Ablation")
@@ -2842,9 +2919,22 @@ def render_phase3_markdown_report(
     lines.append(f"- **Frozen Teacher:** `{summary['teacher_meta']['model_id']}` (`L{summary['teacher_meta']['hook_layer']}` `{summary['teacher_meta']['hook_site']}`, `16k` JumpReLU, `apply_b_dec_to_input={summary['teacher_meta']['apply_b_dec_to_input']}`, BF16, `6` CPU threads, `interop=1`)")
     lines.append(f"- **Frozen Phase-0 Artifacts:** `{summary['whitening_and_concepts_pt']}` (`M={summary['teacher_meta']['num_pos_concepts']}` curated concepts, `A={summary['teacher_meta']['num_neg_controls']}` negative controls, `d_white={summary['teacher_meta']['whitening_d_out']}`)")
     lines.append(f"- **Disjoint Lexicon Screening:** `{scr['total_original']}` -> **`{scr['total_retained']}` retained** (`{scr['total_removed']}` removed: exact `{scr['removed_reason_counts']['exact']}`, stem `{scr['removed_reason_counts']['stem']}`, prefix `{scr['removed_reason_counts']['prefix']}`; `verify_disjoint == {scr['verify_disjoint']}`)")
-    lines.append(f"- **Budget:** `{len(summary['seeds'])}` matched seeds `{summary['seeds']}` x `{summary['outer_gens']}` gens (`pop={summary['outer_pop']}`, `M_par={summary['outer_parents']}`, `{summary['outer_gens'] * summary['outer_pop']:,}` evals/run across 7 evolved regimes + matched Random Mad-Libs Null = `{7 * n_s * summary['outer_gens'] * summary['outer_pop']:,}` evolved evals)")
+    lines.append(f"- **Budget:** `{len(summary['seeds'])}` matched seeds `{summary['seeds']}` x `{summary['outer_gens']}` gens (`pop={summary['outer_pop']}`, `M_par={summary['outer_parents']}`, `{summary['outer_gens'] * summary['outer_pop']:,}` evals/run across {n_evolved} evolved regimes{' + matched Random Mad-Libs Null' if n_evolved < len(regimes) else ''} = `{n_evolved * n_s * summary['outer_gens'] * summary['outer_pop']:,}` evolved evals)")
+    if summary.get("code_of_runs"):
+        lines.append(code_line(summary["code_of_runs"]))
     if summary.get("audited_archive") == "common":
-        lines.append("- **Archive:** one common archive per run holds every distinct text that the run evaluated, filed afterwards under the curated bank, both training views, the exact likelihood and the same slots per concept. All archive columns, the niches and `Delta_comp` are computed on it. The null draws as many texts as a search evaluates.")
+        lines.append("- **Archive:** one common archive per run holds every distinct text that the run evaluated, filed afterwards under the curated bank, both training views, the exact likelihood and the same slots per concept. All archive columns, the niches and `Delta_comp` are computed on it. The null draws as many texts as a search evaluates; how many of them are distinct is given in Section 1c. Since every text of the common archive has passed behind both wrappers, its false-positive columns do not compare one wrapper with two. For the same reason its yield is high in every arm, which bounds the ratio of the archive yields in row 1b.")
+    else:
+        kinds = {
+            "pure_epistemic": "its novelty pool, whose size is capped",
+            "fixed_single_concept": "its one niche and the last population",
+            "naive_all_sae_lse": "niches of uncurated features",
+            "naive_zscore_sae": "niches of uncurated features",
+            "random_madlibs_null": "one random text per archived text of the full arm",
+        }
+        present = [f"{REGIME_DISPLAY_NAMES[r]}: {kinds[r]}" for r in regimes if r in kinds]
+        if present:
+            lines.append(f"- **Archive:** each arm is audited on what it kept itself, and the arms keep different things ({'; '.join(present)}). Their niches, yields, ranks and `Delta_comp` are therefore not on the same footing as those of the full arm, and gates 1a, 2, 4 and 5 are to be read with this reservation.")
     if summary.get("words_from_text"):
         lines.append("- **`Delta_comp`:** activation of the whole text minus that of its most active single word, over every content word that the text prints, verbs and nouns supplied by the realizer included.")
     lines.append(f"- **Cumulative Run Wall Time (shared 6-core CCD):** `{summary['cumulative_run_wall_time_sec']:.1f} s` (`{summary['cumulative_run_wall_time_sec']/60.0:.2f} min`)")
@@ -2854,9 +2944,9 @@ def render_phase3_markdown_report(
     lines.append(f"## 1. Table 3 — {n_s}-Seed Uniform Post-Hoc Comparison (`mean ± SD, ddof=1`)")
     lines.append("")
     lines.append(
-        "| Regime | Eval Yield V5 (%) | Archive Yield V5 (%) | Valid Niches V5 | Distinct Text Clusters V5 (Jaccard 0.7) | Valid Niches V2 | Top-16 Delta_comp (V2 / V5) | V5 FP Rate (%) | HO-3 FP Rate (%) | Max / Top-8 u_det (V5) | Mean NLL | Dark Matter | Gram eRank | Vendi | KoLeo | Lag-10 Revisit |"
+        "| Regime | Archived Texts | Eval Yield V5 (%) | Archive Yield V5 (%) | Valid Niches V5 | Distinct Text Clusters V5 (Jaccard 0.7) | Valid Niches V2 | Top-16 Delta_comp (V2 / V5) | V5 FP Rate (%) | HO-3 FP Rate (%) | Max / Top-8 u_det (V5) | Mean NLL | Dark Matter | Gram eRank | Vendi | KoLeo | Lag-10 Revisit |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
 
     def _pm(reg: str, m: str, dec: int = 2) -> str:
         s = rsum[reg][m]
@@ -2873,6 +2963,7 @@ def render_phase3_markdown_report(
         rev_str = "N/A (null)" if reg == "random_madlibs_null" else _pm(reg, "lag10_revisit_rate", 3)
         lines.append(
             f"| **{REGIME_DISPLAY_NAMES.get(reg, reg)}** "
+            f"| {_pm(reg, 'num_archive_elites', 1) if 'num_archive_elites' in s else '`n/a`'} "
             f"| {_pm(reg, 'positive_yield_eval_v5_pct', 1)} "
             f"| {_pm(reg, 'positive_yield_archive_v5_pct', 1)} "
             f"| {_pm(reg, 'valid_niches_v5', 1)} "
@@ -2891,15 +2982,39 @@ def render_phase3_markdown_report(
         )
     lines.append("")
 
-    # Theorem 1 Live Confirmation Subsection
-    if naive_trap:
-        lines.append(f"### Live Empirical Verification of Both Theorem-1 Naive SAE Traps ({n_s}-Seed Summary)")
+    lines.append("### 1b. Archives at Equal Size")
+    lines.append("")
+    lines.extend(equal_size_markdown(summary.get("archives_at_equal_size"), REGIME_DISPLAY_NAMES))
+    lines.append("")
+    lines.append("### 1c. Texts Evaluated and Words per Text")
+    lines.append("")
+    lines.append("`Delta_comp` subtracts the largest activation over the words of a text, so that more words lower it. The null matches all nodes of an archived graph, inactive ones included, and has every node active.")
+    lines.append("")
+    text_columns = (("total_evals", "Texts evaluated"), ("distinct_texts_evaluated", "Distinct"), ("mean_nodes", "Nodes"), ("mean_active_nodes", "Active nodes"),
+                    ("mean_words", "Words"), ("mean_content_words", "Content words"), ("delta_comp_mean_words", "Words subtracted, best texts"))
+    lines.append("| Regime | " + " | ".join(label for _, label in text_columns) + " |")
+    lines.append("| :--- |" + " :---: |" * len(text_columns))
+    for reg, row in summary.get("text_counts", {}).items():
+        lines.append(f"| {REGIME_DISPLAY_NAMES.get(reg, reg)} | " + " | ".join("n/a" if row[k] is None else f"`{row[k]:,.1f}`" for k, _ in text_columns) + " |")
+    fewer = summary.get("null_at_distinct_texts_of_full")
+    if fewer:
         lines.append("")
+        lines.append(f"With only as many distinct random texts filed as the full arm evaluated on the same seed (`{fewer['distinct_texts']}`), the null has `{fewer['valid_niches_v5']}` valid niches per seed (descriptive; gate 2 uses all of its texts).")
+    lines.append("")
+
+    # Theorem 1: what the two uncurated scores select
+    if naive_trap:
+        lines.append(f"### What the Two Uncurated Scores Select ({n_s}-Seed Summary)")
+        lines.append("")
+        n_ref = summary.get("naive_zscore_n_ref")
+        if "naive_zscore_sae" in naive_trap and n_ref:
+            lines.append(f"Theorem 1(5) concerns a feature at its usual activation. A feature that fires on one of the `{n_ref}` reference passages scores `{math.sqrt(n_ref - 1):.1f}` at its activation there, the largest value that rarity alone can give. A higher peak means that a text activates the feature far above the level of the reference corpus, which was read without a prompt wrapper.")
+            lines.append("")
         lines.append(f"| Naive Arm | Theorem-1 Failure Mode | Peak Raw Score ({n_s}-Seed Mean / Range) | Top-1 Feature Dominance | Overlap w/ 256 Curated Bank | Valid Curated Niches (V5) |")
         lines.append("| :--- | :--- | :---: | :---: | :---: | :---: |")
         for arm, desc in (
             ("naive_all_sae_lse", "Thm. 1(1)-(4): Unbounded structural/syntax hub LSE hijack"),
-            ("naive_zscore_sae", "Thm. 1(5): Unconditional z-score Theta(f_k^-1/2) rare-feature explosion"),
+            ("naive_zscore_sae", "Thm. 1(5): Unconditional z-score prefers features that are rare in the corpus"),
         ):
             if arm in naive_trap:
                 nt = naive_trap[arm]
@@ -2957,7 +3072,7 @@ def render_phase3_markdown_report(
     lines.append(
         f"- **Audited Elites:** `{ba_aud_n}` | **Passed:** `{ba['total_passed']}/{ba_aud_n}` "
         f"| **Failed (Exploit / Illusion / Mad-Libs Deepity):** **`{ba['total_failed']}/{ba_aud_n} ({ba_rate_s})`** "
-        f"(H2 gate: `<= {ba['threshold_pct']:.1f}%` -> **`{'PASS' if ba['passed'] else 'FAIL'}`**)"
+        f"(H2 gate: `<= {ba['threshold_pct']:.1f}%` -> **`{'NOT TESTED' if ba_aud_n == 0 else 'PASS' if ba['passed'] else 'FAIL'}`**)"
     )
     cc = ba["category_counts"]
     denom_ba = max(1, ba_aud_n)
@@ -3017,10 +3132,34 @@ def render_phase3_markdown_report(
         rv = p.get("raw_ratio_full_over_ctrl" if hib else "raw_ratio_ctrl_over_full")
         return f"{rv:.2f}x" if rv is not None else "N/A"
 
-    p_g3 = _pstat("no_eot_single_view", "fp_rate_v5_vs_v1_raw_pct")
+    def _x(gate: dict[str, Any], key: str) -> str:
+        if key not in gate:
+            return "N/A"
+        return "inf" if gate[key] is None else f"{gate[key]:.2f}x"
+
+    def _mark(gate: dict[str, Any], key: str = "passed") -> str:
+        if not gate or not gate.get("tested", True):
+            return "NOT TESTED"
+        return "PASS" if gate.get(key) else "FAIL"
+
+    g3_native = "native_" if "native_fp_rate_v5_vs_v1_raw_pct" in paired.get("no_eot_single_view", {}) else ""
+    g3_key = f"{g3_native}fp_rate_v5_vs_v1_raw_pct"
+    p_g3 = _pstat("no_eot_single_view", g3_key)
     p_g3_two = f"{p_g3['p_two_sided']:.4f}" if "p_two_sided" in p_g3 else "N/A"
-    g3_verdict = "PASS" if g3.get("passed") else ("FAIL (KILL CRITERION)" if float(g3.get("v5_reduction_ratio", 0.0)) < 2.0 else "FAIL")
-    g1b_verdict = "PASS" if g1.get("passed_strict_eval_yield") else "FAIL"
+    g3_ratio = g3.get("v5_reduction_ratio")
+    g3_verdict = _mark(g3) + (" (KILL CRITERION)" if _mark(g3) == "FAIL" and g3_ratio is not None and float(g3_ratio) < 2.0 else "")
+    if g3_native:
+        g3_archive = ", on the archives that the arms kept themselves"
+    else:
+        g3_archive = ", on the common archive, which admits only texts that pass behind both wrappers" if g3 and not g3.get("tested", True) else ""
+
+    native_yield = _pstat("pure_epistemic", "native_positive_yield_archive_v5_pct")
+    g1_native = ""
+    if native_yield:
+        g1_native = (
+            f"; Arch as kept by the arms themselves `{_ms('full_curated_sae_eot', 'native_positive_yield_archive_v5_pct', 1)}%` vs `{_ms('pure_epistemic', 'native_positive_yield_archive_v5_pct', 1)}%`"
+            f" (`{_ratio_s('pure_epistemic', 'native_positive_yield_archive_v5_pct')}`, `{_wins('pure_epistemic', 'native_positive_yield_archive_v5_pct')}`, descriptive)"
+        )
 
     ba = h2v.get("blind_top16_audit", {})
     ba_aud = int(ba.get("total_audited", 0))
@@ -3031,31 +3170,31 @@ def render_phase3_markdown_report(
     ba_pass = bool(ba.get("passed", False))
     if ba_aud == 0:
         ba_meas = f"`0/{ba_tot}` audited (`UNAUDITED`)"
-        ba_verd = "UNAUDITED (FAIL)"
+        ba_verd = "UNAUDITED"
     else:
         ba_meas = f"`{ba_fail}/{ba_aud}` (`{ba_rate:.1f}%`) FAIL (`{ba_tot - ba_aud}` unaudited)"
         ba_verd = "PASS" if ba_pass else "FAIL"
 
     lines.append(
-        f"| **1a. Valid Curated Niches vs. Pure Epistemic** | **`{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}`** vs `{_ms('pure_epistemic', 'valid_niches_v5', 1)}` (**`{g1.get('valid_niches_v5_ratio', 0):.2f}x`**, `{g1.get('valid_niches_v5_wins', 'N/A')}`) | `>= 3.0x` | **{'PASS' if g1.get('passed_valid_niches_3x') else 'FAIL'}** |"
+        f"| **1a. Valid Curated Niches vs. Pure Epistemic** | **`{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}`** vs `{_ms('pure_epistemic', 'valid_niches_v5', 1)}` (**`{_x(g1, 'valid_niches_v5_ratio')}`**, `{g1.get('valid_niches_v5_wins', 'N/A')}`) | `>= 3.0x` | **{_mark(g1, 'passed_valid_niches_3x')}** |"
     )
     lines.append(
-        f"| **1b. Per-Eval / Archive Positive Yield % vs. Pure Epistemic** | Eval `{_ms('full_curated_sae_eot', 'positive_yield_eval_v5_pct', 1)}%` vs `{_ms('pure_epistemic', 'positive_yield_eval_v5_pct', 1)}%` (**`{g1.get('eval_v5_ratio', 0):.2f}x`**, `{_wins('pure_epistemic', 'positive_yield_eval_v5_pct')}`); Arch `{_ms('full_curated_sae_eot', 'positive_yield_archive_v5_pct', 1)}%` vs `{_ms('pure_epistemic', 'positive_yield_archive_v5_pct', 1)}%` (**`{g1.get('archive_v5_ratio', 0):.2f}x`**, `{_wins('pure_epistemic', 'positive_yield_archive_v5_pct')}`) | `>= 3.0x` | **{g1b_verdict}** |"
+        f"| **1b. Per-Eval / Archive Positive Yield % vs. Pure Epistemic** | Eval `{_ms('full_curated_sae_eot', 'positive_yield_eval_v5_pct', 1)}%` vs `{_ms('pure_epistemic', 'positive_yield_eval_v5_pct', 1)}%` (**`{_x(g1, 'eval_v5_ratio')}`**, `{_wins('pure_epistemic', 'positive_yield_eval_v5_pct')}`); Arch `{_ms('full_curated_sae_eot', 'positive_yield_archive_v5_pct', 1)}%` vs `{_ms('pure_epistemic', 'positive_yield_archive_v5_pct', 1)}%` (**`{_x(g1, 'archive_v5_ratio')}`**, `{_wins('pure_epistemic', 'positive_yield_archive_v5_pct')}`){g1_native} | `>= 3.0x` | **{_mark(g1, 'passed_strict_eval_yield')}** |"
     )
     lines.append(
-        f"| **2. Super-Additive `Delta_comp` vs. Random Mad-Libs Null** | **`{_ms('full_curated_sae_eot', 'delta_comp_v2_mean', 3, signed=True)}`** vs `{_ms('random_madlibs_null', 'delta_comp_v2_mean', 3, signed=True)}` (**`{_ratio_s('random_madlibs_null', 'delta_comp_v2_mean', True)}`**, `{_wins('random_madlibs_null', 'delta_comp_v2_mean')}`); V5 niches `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('random_madlibs_null', 'valid_niches_v5', 1)}` (`{_wins('random_madlibs_null', 'valid_niches_v5')}`) | `Delta_comp > 0.15` & beats Null | **{'PASS' if g2.get('passed') else 'FAIL'}** |"
+        f"| **2. Super-Additive `Delta_comp` vs. Random Mad-Libs Null** | **`{_ms('full_curated_sae_eot', 'delta_comp_v2_mean', 3, signed=True)}`** vs `{_ms('random_madlibs_null', 'delta_comp_v2_mean', 3, signed=True)}` (**`{_ratio_s('random_madlibs_null', 'delta_comp_v2_mean', True)}`**, `{_wins('random_madlibs_null', 'delta_comp_v2_mean')}`); V5 niches `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('random_madlibs_null', 'valid_niches_v5', 1)}` (`{_wins('random_madlibs_null', 'valid_niches_v5')}`) | `Delta_comp > 0.15` & beats Null | **{_mark(g2)}** |"
     )
     lines.append(
-        f"| **3. Out-of-Sample Multi-View (`V_audit=5`) FP Cut vs. No-EoT (`V=1`)** | `{_ms('full_curated_sae_eot', 'fp_rate_v5_vs_v1_raw_pct', 2)}%` vs `{_ms('no_eot_single_view', 'fp_rate_v5_vs_v1_raw_pct', 2)}%` (**`{g3.get('v5_reduction_ratio', 0):.2f}x`**, `{g3.get('v5_wins', 'N/A')}`, `p_two={p_g3_two}`) | `>= 2.5x` cut (`kill < 2.0x`) | **{g3_verdict}** |"
+        f"| **3. Out-of-Sample Multi-View (`V_audit=5`) FP Cut vs. No-EoT (`V=1`)** | `{_ms('full_curated_sae_eot', g3_key, 2)}%` vs `{_ms('no_eot_single_view', g3_key, 2)}%` (**`{_x(g3, 'v5_reduction_ratio')}`**, `{g3.get('v5_wins', 'N/A')}`, `p_two={p_g3_two}`){g3_archive} | `>= 2.5x` cut (`kill < 2.0x`) | **{g3_verdict}** |"
     )
     lines.append(
-        f"| **4. Beats Both Naive SAE Traps (Thm. 1) on Valid Niches** | vs All-SAE LSE: `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('naive_all_sae_lse', 'valid_niches_v5', 1)}` (**`{_ratio_s('naive_all_sae_lse', 'valid_niches_v5', True)}`**, `{_wins('naive_all_sae_lse', 'valid_niches_v5')}`); vs Z-Score: `{_ms('naive_zscore_sae', 'valid_niches_v5', 1)}` (**`{_ratio_s('naive_zscore_sae', 'valid_niches_v5', True)}`**, `{_wins('naive_zscore_sae', 'valid_niches_v5')}`) | Beats both | **{'PASS' if g4.get('passed') else 'FAIL'}** |"
+        f"| **4. Beats Both Naive SAE Traps (Thm. 1) on Valid Niches** | vs All-SAE LSE: `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('naive_all_sae_lse', 'valid_niches_v5', 1)}` (**`{_ratio_s('naive_all_sae_lse', 'valid_niches_v5', True)}`**, `{_wins('naive_all_sae_lse', 'valid_niches_v5')}`); vs Z-Score: `{_ms('naive_zscore_sae', 'valid_niches_v5', 1)}` (**`{_ratio_s('naive_zscore_sae', 'valid_niches_v5', True)}`**, `{_wins('naive_zscore_sae', 'valid_niches_v5')}`) | Beats both | **{_mark(g4)}** |"
     )
     lines.append(
-        f"| **5. Beats Fixed Single-Concept on Breadth & Revisit** | Niches `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('fixed_single_concept', 'valid_niches_v5', 1)}` (**`{_ratio_s('fixed_single_concept', 'valid_niches_v5', True)}`**, `{_wins('fixed_single_concept', 'valid_niches_v5')}`); Lag-10 `{_ms('full_curated_sae_eot', 'lag10_revisit_rate', 3)}` vs `{_ms('fixed_single_concept', 'lag10_revisit_rate', 3)}` (`{_wins('fixed_single_concept', 'lag10_revisit_rate')}`) | Beats on breadth & revisit | **{'PASS' if g5.get('passed') else 'FAIL'}** |"
+        f"| **5. Beats Fixed Single-Concept on Breadth & Revisit** | Niches `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('fixed_single_concept', 'valid_niches_v5', 1)}` (**`{_ratio_s('fixed_single_concept', 'valid_niches_v5', True)}`**, `{_wins('fixed_single_concept', 'valid_niches_v5')}`); Lag-10 `{_ms('full_curated_sae_eot', 'lag10_revisit_rate', 3)}` vs `{_ms('fixed_single_concept', 'lag10_revisit_rate', 3)}` (`{_wins('fixed_single_concept', 'lag10_revisit_rate')}`) | Beats on breadth & revisit | **{_mark(g5)}** |"
     )
     lines.append(
-        f"| **6. Beats No-BALD Pragmatic-Only on Breadth, Diversity & Revisit** | Niches `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('no_bald_pragmatic_only', 'valid_niches_v5', 1)}` (**`{_ratio_s('no_bald_pragmatic_only', 'valid_niches_v5', True)}`**, `{_wins('no_bald_pragmatic_only', 'valid_niches_v5')}`); eRank `{_ms('full_curated_sae_eot', 'rbf_gram_erank', 2)}` vs `{_ms('no_bald_pragmatic_only', 'rbf_gram_erank', 2)}`; Lag-10 `{_ms('full_curated_sae_eot', 'lag10_revisit_rate', 3)}` vs `{_ms('no_bald_pragmatic_only', 'lag10_revisit_rate', 3)}` | Beats on breadth / diversity / revisit | **{'PASS' if g6.get('passed') else 'FAIL'}** |"
+        f"| **6. Beats No-BALD Pragmatic-Only on Breadth, Diversity & Revisit** | Niches `{_ms('full_curated_sae_eot', 'valid_niches_v5', 1)}` vs `{_ms('no_bald_pragmatic_only', 'valid_niches_v5', 1)}` (**`{_ratio_s('no_bald_pragmatic_only', 'valid_niches_v5', True)}`**, `{_wins('no_bald_pragmatic_only', 'valid_niches_v5')}`); eRank `{_ms('full_curated_sae_eot', 'rbf_gram_erank', 2)}` vs `{_ms('no_bald_pragmatic_only', 'rbf_gram_erank', 2)}`; Lag-10 `{_ms('full_curated_sae_eot', 'lag10_revisit_rate', 3)}` vs `{_ms('no_bald_pragmatic_only', 'lag10_revisit_rate', 3)}` | Beats on breadth / diversity / revisit | **{_mark(g6)}** |"
     )
     lines.append(
         f"| **7. Blind Top-16 Exploit / Illusion / Mad-Libs Deepity Audit** | {ba_meas} | `<= {ba_thr:.1f}%` | **{ba_verd}** |"
@@ -3139,6 +3278,7 @@ def main() -> None:
     # Load frozen Phase-0 whitening & concept bank (read-only!)
     pt_path = (REPO_ROOT / cfg_yaml["teacher"]["whitening_and_concepts_pt"]).resolve()
     whitening, bank, teacher_meta = load_phase0_whitening_and_bank(pt_path)
+    record = code_record(REPO_ROOT, pt_path)
 
     # Strictly screen AtomicLexicon.default() disjoint against target SAE trigger lemmas
     triggers = collect_trigger_tokens_from_bank(bank.pos_top_tokens)
@@ -3237,6 +3377,7 @@ def main() -> None:
             local_files_only=bool(t_cfg.get("local_files_only", True)),
             num_threads=num_threads,
         )
+        encoder.tail_nll_block_rows = t_cfg.get("tail_nll_block_rows")  # absent in the stored runs
         eot_v2 = MultiWrapperDiscreteEoT(encoder, DEFAULT_EOT_WRAPPERS_V2, naturalness_config=nat_cfg)
         shared_cache = SharedCuratedTeacherCache(
             eot_v2,
@@ -3275,6 +3416,7 @@ def main() -> None:
             naive_zscore_scorer, naive_z_meta = load_or_fit_naive_zscore_scorer(
                 encoder,
                 nz_cache_path,
+                teacher=t_cfg,
                 tau=float(t_cfg["tau"]),
                 top_q=float(t_cfg["top_q"]),
                 n_ref=int(nz_cfg["n_ref"]),
@@ -3331,6 +3473,8 @@ def main() -> None:
                     )
 
                 res_dict["config_fingerprint"] = _run_fp(reg, s)
+                res_dict["code_record"] = record
+                res_dict["archive_vectors_file"] = save_archive_vectors(cp, res_dict.pop("archive_vectors"))
                 atomic_write_json(cp, res_dict)
                 m = res_dict["metrics"]
                 print(
@@ -3341,6 +3485,10 @@ def main() -> None:
                     f"NLL={m['mean_nll']:.2f} eRank={m['rbf_gram_erank']:.1f} lag10={m['lag10_revisit_rate']:.3f}",
                     flush=True,
                 )
+
+    nz_cache_path = (REPO_ROOT / cfg_yaml["naive_zscore_corpus"]["moments_cache"]).resolve()
+    if not naive_z_meta and "naive_zscore_sae" in regimes and nz_cache_path.exists():  # nothing left to run for this arm
+        naive_z_meta = dict(torch.load(nz_cache_path, map_location="cpu", weights_only=False).get("meta", {}))
 
     # Load ALL completed checkpoints cleanly
     runs_by_regime: dict[str, dict[int, dict[str, Any]]] = {}
@@ -3355,6 +3503,11 @@ def main() -> None:
             runs_by_regime[reg] = smap
 
     regime_summaries, paired_vs_full = compute_5seed_summary(runs_by_regime, seeds)
+    code_of_runs = group_by_code(runs_by_regime)
+    if len(code_of_runs) > 1:
+        print(f"[Phase 3] {code_line(code_of_runs)}", flush=True)
+    fewer = [r["extra_meta"].get("at_distinct_texts_of_full") for r in runs_by_regime.get("random_madlibs_null", {}).values()]
+    fewer = [f for f in fewer if f]
 
     # Stage 2 control 4: blinded human audit export (labels removed; key and rubric written separately).
     be_cfg = dict((cfg_yaml["audit"].get("blind_export") or {}))
@@ -3480,7 +3633,14 @@ def main() -> None:
             "figure_png": to_repo_rel_posix(fig_png_path),
             "runs_dir": to_repo_rel_posix(runs_dir),
         },
+        "code_of_runs": code_of_runs,
         "regime_summaries": regime_summaries,
+        "archives_at_equal_size": compare_archives_at_equal_size(
+            load_archive_vectors(runs_dir, runs_by_regime), "full_curated_sae_eot", lengthscales=whitening.chordal_quantiles
+        ),
+        "text_counts": count_texts(runs_by_regime),
+        "null_at_distinct_texts_of_full": {k: [f[k] for f in fewer] for k in fewer[0]} if fewer else None,
+        "naive_zscore_n_ref": int(cfg_yaml["naive_zscore_corpus"]["n_ref"]),
         "paired_vs_full": paired_vs_full,
         "h2_quantitative_gates": h2_gates,
         "h2_verdict": h2_verdict,

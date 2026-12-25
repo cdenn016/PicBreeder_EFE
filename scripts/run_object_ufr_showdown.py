@@ -9,7 +9,7 @@ strictly on our 3 autonomously evolved recognizable Phase 11 objects:
 
 Models compared per object (3 x 3 = 9 dense models + 3 sparse-DAG EFE controls):
   1. Layerized EFE Object (lossless LayerizedCPPN port verified max_abs_diff < 1e-5
-     after exact CPPNRenderer last-write-wins duplicate-edge canonicalization).
+     after duplicate edges are merged by adding their weights, as CPPNRenderer does).
   2. Layerized Dense-MLP SGD Twin (identical dense MLP, LeCun normal init, full-batch
      Adam MSE targeting >= 40-42 dB PSNR; Kumar App. C).
   3. ReLU-Only Dense-MLP SGD Control (matched depth & widths, Kaiming normal init,

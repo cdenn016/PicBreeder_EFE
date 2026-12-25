@@ -346,9 +346,10 @@ def test_gemma3_suite_b1_routes_reported_metrics_through_the_eval_model(separate
     calls: list[tuple[str, Any, str]] = []
     curves: list[bool] = []
 
-    def cont(se: Any, mod: Any, pack: dict[str, Any], **_: Any) -> tuple[dict[str, float], torch.Tensor]:
+    def cont(se: Any, mod: Any, pack: dict[str, Any], *, ref_prev_logits: torch.Tensor | None = None, **_: Any) -> tuple[dict[str, float], torch.Tensor]:
         calls.append(("eval", se.runner, pack["tag"]))
-        return {"mean_logprob_lift": 0.0, "graft_nll": 1.0, "top1_acc": 0.0}, torch.zeros(2, 2, VOCAB)
+        forgetting = {} if ref_prev_logits is None else {"forgetting_kl": 0.0}
+        return {"mean_logprob_lift": 0.0, "graft_nll": 1.0, "top1_acc": 0.0, **forgetting}, torch.zeros(2, 2, VOCAB)
 
     def wiki(se: Any, mod: Any, pack: dict[str, Any], **_: Any) -> dict[str, float]:
         calls.append(("eval", se.runner, pack["tag"]))

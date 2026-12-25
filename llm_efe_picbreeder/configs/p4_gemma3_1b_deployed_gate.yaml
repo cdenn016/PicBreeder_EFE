@@ -10,6 +10,8 @@
 # where a second pass reproduces an outlier, which the registered run logs once, for WISE. These arms are copied from the
 # stored registered run, whose five seeds they share; empty the lists to train them again. num_threads is that of the
 # stored run (given there on the command line), because the unedited model must score the same in both runs.
+# The copied radius-only arm is the stored one, whose cap was raised while its gain stayed at the calibrated value;
+# p4_gemma3_1b_radius_control.yaml trains it with a gain that follows the radius.
 
 # Paper 4 Primary Model Configuration:
 # google/gemma-3-1b-pt (L17 primary + L13/L17/L22 multi-layer) +

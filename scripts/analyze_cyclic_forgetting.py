@@ -32,6 +32,11 @@ course of the held-out error over cycles, last-cycle ratios, forgetting per unit
 position of the Picbreeder log ratios among the other genomes). They are stored under
 ``part_b.post_hoc`` and are not part of the registered family.
 
+``--replace-units DIR`` takes the units of a partial run in ``DIR``, i.e. one that ``--only`` restricted to some
+networks, in place of the units of the same network, treatment and twin seed, and writes the result to ``DIR``. The two
+runs must share every setting but the rule for the tasks (``task_tiers``), and every run of a replaced network must be
+there, because its task may have changed. ``part_b.replaced_units`` names what was taken.
+
 ``--register`` writes the family, the filters and the predictions to ``registered_family.json`` and
 refuses to overwrite an existing file.
 """
@@ -269,15 +274,42 @@ def _log(x: float) -> float:
     return math.log10(max(float(x), LOG_FLOOR))
 
 
-def part_b(out_dir: Path) -> dict[str, Any] | None:
+def replacement_paths(index: dict[str, Any], folder: Path) -> dict[tuple[Any, ...], Path]:
+    """Unit files of a partial run in ``folder`` by group, name, treatment and twin seed, if they can stand in for units of ``index``."""
+    names = ("forget_index_partial.json", "forget_index.json")
+    found = next((folder / n for n in names if (folder / n).exists()), None)
+    if found is None:
+        raise SystemExit(f"{folder} holds neither {names[0]} nor {names[1]}")
+    partial = json.loads(found.read_text(encoding="utf-8"))
+    a, b = index["settings"], partial["settings"]
+    if other := {k: (a.get(k), b.get(k)) for k in sorted({*a, *b} - {"task_tiers"}) if a.get(k) != b.get(k)}:
+        raise SystemExit(f"{folder} was run with other settings: {other}")
+    stored, new = ({_run_key(r): r["path"] for r in i["runs"]} for i in (index, partial))
+    networks = {key[:2] for key in new}
+    if unequal := sorted({key for key in stored if key[:2] in networks} ^ set(new), key=str):
+        raise SystemExit(f"the runs of the replaced networks are not the same in both folders: {unequal}")
+    paths = {key: folder / path for key, path in new.items()}
+    if absent := [str(p) for p in paths.values() if not p.exists()]:
+        raise SystemExit(f"units that {found.name} names are absent: {absent}")
+    return paths
+
+
+def _run_key(entry: dict[str, Any]) -> tuple[Any, ...]:
+    return entry["group"], entry["name"], entry["treatment"], entry["twin_seed"]
+
+
+def part_b(out_dir: Path, replace: Path | None = None) -> dict[str, Any] | None:
     index_path = out_dir / "forget_index.json"
     if not index_path.exists():
+        if (out_dir / "forget_index_partial.json").exists():
+            raise SystemExit(f"{out_dir} holds runs of some networks only; analyze the folder of the full run with --replace-units {out_dir}")
         return None
     index = json.loads(index_path.read_text(encoding="utf-8"))
+    replaced = replacement_paths(index, replace) if replace else {}
     genomes: dict[str, dict[str, Any]] = {}
     missing = 0
     for entry in index["runs"]:
-        path = out_dir / entry["path"]
+        path = replaced.get(_run_key(entry), out_dir / entry["path"])
         if not path.exists():
             missing += 1
             continue
@@ -351,7 +383,8 @@ def part_b(out_dir: Path) -> dict[str, Any] | None:
             "twin_mse_increase": _mean_sd([_twin_mean(g, "mse_increase") for g in gs]),
             "tiers": [g["tier"] for g in gs],
         }
-    return {"settings": index["settings"], "genomes": genomes, "groups": groups, "missing_runs": missing,
+    taken = {"replaced_units": {"folder": replace.as_posix(), "units": [list(k) for k in replaced]}} if replace else {}
+    return {"settings": index["settings"], **taken, "genomes": genomes, "groups": groups, "missing_runs": missing,
             "excluded": index.get("excluded", []), "registered": _family(_admissible), "unfiltered": _family(_complete)}
 
 
@@ -467,8 +500,13 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--output-dir", type=str, default="outputs/paper1/cyclic_forgetting")
     parser.add_argument("--register", action="store_true", help="Write registered_family.json and stop.")
+    parser.add_argument("--replace-units", type=str, default=None,
+                        help="Folder of a partial run whose units replace those of the same networks; the result is written there.")
     args = parser.parse_args()
     out_dir = (REPO_ROOT / args.output_dir).resolve()
+    replace = (REPO_ROOT / args.replace_units).resolve() if args.replace_units else None
+    if replace == out_dir:
+        parser.error("--replace-units names the folder of the full run")
 
     reg_path = out_dir / "registered_family.json"
     if args.register:
@@ -479,6 +517,7 @@ def main() -> None:
         print(f"registered -> {reg_path}")
         return
 
+    b = part_b(out_dir, replace)  # first, since it stops for a folder that holds a partial run
     result: dict[str, Any] = {"registration": json.loads(reg_path.read_text(encoding="utf-8")) if reg_path.exists() else None}
     a = part_a(out_dir)
     result["part_a"] = a
@@ -497,9 +536,12 @@ def main() -> None:
         tail = f" Fisher {_fmt(block['fisher_p_two_sided'])}" + (f" Holm {_fmt(block['holm_p'])}" if "holm_p" in block else "") if "fisher_p_two_sided" in block else ""
         print(f"    {stat:28s} {cells}{tail}")
 
-    b = part_b(out_dir)
     result["part_b"] = b
-    if b is not None:
+    if b is None:
+        print("Part B: no forget_index.json, so no fine-tuning run is read")
+    else:
+        if replace:
+            print(f"Part B with {len(b['replaced_units']['units'])} units of {replace}: {sorted({u[1] for u in b['replaced_units']['units']})}")
         print(f"Part B: {len(b['genomes'])} genomes, {b['missing_runs']} missing runs, {len(b['excluded'])} exclusions")
         for grp, block in b["groups"].items():
             print(f"  {grp:10s} n {block['num_genomes']} (admissible {block['num_admissible']}, twins at parity {block['num_twins_at_parity']}) "
@@ -530,10 +572,10 @@ def main() -> None:
                 print(f"    hero minus random, log10 F of the {which}: {_fmt(block['mean_diff'])} sd {_fmt(block['sd_diff'])} "
                       f"hero lower on {block['a_wins']}/{block['n']} p {_fmt(block['p_two_sided'])}")
 
-    out_path = out_dir / "analysis.json"
+    out_path = (replace or out_dir) / "analysis.json"
     out_path.write_text(json.dumps(result, indent=2, default=float), encoding="utf-8")
-    write_provenance(out_path, build_provenance({"analysis": "cyclic_forgetting", "visible_mse": VISIBLE_MSE,
-                                                 "min_threshold_rate": MIN_THRESHOLD_RATE}, repo_root=REPO_ROOT))
+    write_provenance(out_path, build_provenance({"analysis": "cyclic_forgetting", "visible_mse": VISIBLE_MSE, "min_threshold_rate": MIN_THRESHOLD_RATE,
+                                                 **({"replace_units": replace} if replace else {})}, repo_root=REPO_ROOT))
     print(f"-> {out_path}")
 
 

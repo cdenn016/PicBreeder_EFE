@@ -13,6 +13,9 @@ written per run directory. Where a stored Table 1 run exists for the same arm an
 clones-eligible arm and the RFF-BLR seed-42 bridge), the stored ``eval_summary.json`` values are
 compared and the largest absolute difference is reported.
 
+A ``final_population_eval.json`` from an earlier evaluation is kept: the values it holds are compared
+with the new ones, metrics it lacks are added, and the script stops when a value differs.
+
 No model is downloaded: the script sets ``HF_HUB_OFFLINE=1`` and fails if the encoders are not in
 the local cache.
 """
@@ -21,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -71,6 +75,9 @@ COMPARED_KEYS: tuple[str, ...] = (
     "clip_effective_rank",
     "final_mean_jitter_var",
 )
+# Largest difference, relative or absolute, at which two evaluations of one population count as equal.
+# A repeated evaluation differed by at most 1.8e-5.
+EVALUATION_TOLERANCE: float = 1e-4
 
 
 @torch.no_grad()
@@ -82,6 +89,32 @@ def population_metrics(embeddings: torch.Tensor, prefix: str) -> dict[str, float
         f"{prefix}_koleo_entropy": float(koleo_entropy(z)),
         f"{prefix}_effective_rank": float(effective_rank(z)),
     }
+
+
+def add_to_earlier_evaluation(path: Path, metrics: dict[str, Any]) -> dict[str, float] | None:
+    """Write ``metrics`` to ``path`` and keep every value the file already holds.
+
+    Returns the absolute differences from the earlier values, or ``None`` if there was no file. The
+    process stops, and the file stays as it is, when a value differs by more than ``EVALUATION_TOLERANCE``.
+    """
+    earlier: dict[str, Any] | None = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+    diffs: dict[str, float] = {}
+    for key, old in (earlier or {}).items():
+        new = metrics.get(key, old)
+        if isinstance(old, float):
+            equal = math.isclose(new, old, rel_tol=EVALUATION_TOLERANCE, abs_tol=EVALUATION_TOLERANCE)
+            diffs[key] = abs(new - old)
+        else:
+            equal = new == old
+        if not equal:
+            raise SystemExit(
+                f"{path} holds {key} = {old}, but this evaluation gives {new}. The file was not changed. "
+                "If the run was repeated since, move the old file away and start again."
+            )
+    merged = {**metrics, **(earlier or {})}
+    if merged != earlier:
+        path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    return None if earlier is None else diffs
 
 
 def main() -> None:
@@ -101,7 +134,8 @@ def main() -> None:
     clip = CLIPEncoder(model_name="openai/clip-vit-base-patch32", device="cpu", cpu_bf16=True)
 
     max_diff: dict[str, float] = {}
-    compared = 0
+    max_diff_earlier: dict[str, float] = {}
+    compared = compared_earlier = 0
     run_dirs = sorted(p.parent for p in (control_dir / "runs").glob("*/run_summary.json"))
     for i, run_dir in enumerate(run_dirs, start=1):
         summary: dict[str, Any] = json.loads((run_dir / "run_summary.json").read_text(encoding="utf-8"))
@@ -127,7 +161,10 @@ def main() -> None:
         jit_var = dinov2.encode_with_jitter(images, num_views=2, max_shift_px=1.0).jitter_var.detach().float().cpu()  # (P,)
         metrics["final_mean_jitter_var"] = float(jit_var.mean().item())
         metrics["final_max_jitter_var"] = float(jit_var.max().item())
-        (run_dir / "final_population_eval.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        diffs = add_to_earlier_evaluation(run_dir / "final_population_eval.json", metrics)
+        compared_earlier += diffs is not None
+        for key, diff in (diffs or {}).items():
+            max_diff_earlier[key] = max(max_diff_earlier.get(key, 0.0), diff)
 
         twin = STORED_TWIN.get(str(summary["arm"]))
         stored_path = stored_dir / "runs" / f"{twin}_seed{summary['seed']}" / "eval_summary.json" if twin else None
@@ -142,7 +179,13 @@ def main() -> None:
             flush=True,
         )
 
-    check = {"runs_evaluated": len(run_dirs), "runs_compared_with_stored": compared, "max_abs_diff_vs_stored": max_diff}
+    check = {
+        "runs_evaluated": len(run_dirs),
+        "runs_compared_with_stored": compared,
+        "max_abs_diff_vs_stored": max_diff,
+        "runs_compared_with_earlier_evaluation": compared_earlier,
+        "max_abs_diff_vs_earlier_evaluation": max_diff_earlier,
+    }
     (control_dir / "final_population_eval_check.json").write_text(json.dumps(check, indent=2), encoding="utf-8")
     print(json.dumps(check, indent=2))
 

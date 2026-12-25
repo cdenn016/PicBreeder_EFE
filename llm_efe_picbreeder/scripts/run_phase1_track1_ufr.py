@@ -186,6 +186,9 @@ def _audit_single_elite(
     # Criterion 2: Novel Internal Maps (|rho|<=0.98) & Orthonormal PCA Symmetry Energy. Without the key the
     # symmetry energies of raw units and outputs are not centered, as in the stored runs; no report prints them.
     center_even_part = bool(audit_cfg.get("center_symmetry_even_part", False))
+    # Without the key a network without an active hidden unit or an active sweep scores 0.0 on symmetry energy and
+    # jitter, as in the stored runs; with it these values are undefined and drop out of the means.
+    undefined_as_nan = bool(audit_cfg.get("undefined_as_nan", False))
     maps_efe = analyze_hidden_maps_and_pca(
         lay_efe,
         dataset.coords,
@@ -193,6 +196,7 @@ def _audit_single_elite(
         symmetry_flip_axes=dataset.symmetry_flip_axes,
         symmetry_perms=symmetry_perms,
         center_even_part=center_even_part,
+        undefined_as_nan=undefined_as_nan,
     )
     maps_sgd = analyze_hidden_maps_and_pca(
         sgd_twin,
@@ -201,6 +205,7 @@ def _audit_single_elite(
         symmetry_flip_axes=dataset.symmetry_flip_axes,
         symmetry_perms=symmetry_perms,
         center_even_part=center_even_part,
+        undefined_as_nan=undefined_as_nan,
     )
     maps_relu = analyze_hidden_maps_and_pca(
         relu_twin,
@@ -209,6 +214,7 @@ def _audit_single_elite(
         symmetry_flip_axes=dataset.symmetry_flip_axes,
         symmetry_perms=symmetry_perms,
         center_even_part=center_even_part,
+        undefined_as_nan=undefined_as_nan,
     )
 
     # Criterion 3: Paired Active Column Sweeps & Validity-Conditioned Fact(r) (Eq. M9)
@@ -224,6 +230,7 @@ def _audit_single_elite(
         specs=specs,
         delta_radius=float(audit_cfg.get("sweep_delta_radius", 1.5)),
         num_steps=int(audit_cfg.get("sweep_num_steps", 17)),
+        undefined_as_nan=undefined_as_nan,
     )
     sw_sgd = run_active_column_sweeps(
         sgd_twin,
@@ -232,6 +239,7 @@ def _audit_single_elite(
         specs=specs,
         delta_radius=float(audit_cfg.get("sweep_delta_radius", 1.5)),
         num_steps=int(audit_cfg.get("sweep_num_steps", 17)),
+        undefined_as_nan=undefined_as_nan,
     )
     sw_relu = run_active_column_sweeps(
         relu_twin,
@@ -240,6 +248,7 @@ def _audit_single_elite(
         specs=specs,
         delta_radius=float(audit_cfg.get("sweep_delta_radius", 1.5)),
         num_steps=int(audit_cfg.get("sweep_num_steps", 17)),
+        undefined_as_nan=undefined_as_nan,
     )
 
     # Criterion 4: 4-Way Adam & Vanilla-SGD UFR+X Compatible vs Incompatible Double-Dissociation
@@ -378,6 +387,78 @@ def _stage2_metric_specs() -> list[tuple[str, bool, bool, Any]]:
     return specs
 
 
+MATCHED_REFERENCE = "cascading_efe/sparse_dag"
+DENSE_PORT = "cascading_efe/dense_ufr_x"
+
+
+def matched_adaptation_readings(
+    curves: dict[str, dict[str, dict[Any, list[list[Any]]]]], seeds: Sequence[int], ma_cfg: dict[str, Any]
+) -> dict[str, Any]:
+    """Forgetting at equal adaptation, read from the curves of one teacher.
+
+    ``curves`` maps a condition (edit and optimizer) to ``arm/model -> seed -> port curves``. ``comparison`` is the
+    registered reading: linear interpolation, and per seed the mean over the ports that reach the level in the
+    arm concerned. Beside it stand the ports that both networks bring to the level (``vs_common_ports`` in
+    the same block), the same comparison under the power-law rule (``comparison_power``), and the dense port of
+    the Cascading networks under Adam against the same port under SGD (``adam_vs_sgd_dense_port``).
+    """
+    include_origin = bool(ma_cfg.get("include_origin", True))
+    out: dict[str, Any] = {"include_origin": include_origin, "conditions": {}, "adam_vs_sgd_dense_port": {}}
+    levels_cfg = [float(x) for x in ma_cfg.get("levels", [])]
+    for cond, cset in curves.items():
+        if MATCHED_REFERENCE not in cset:
+            continue
+        levels = list(levels_cfg)
+        common = common_adaptation_level(cset, fraction=float(ma_cfg.get("common_level_fraction", 0.9)))
+        if math.isfinite(common) and common > 0.0:
+            levels.append(common)
+        controls = sorted(k for k in cset if k != MATCHED_REFERENCE)
+        kwargs: dict[str, Any] = {
+            "reference": MATCHED_REFERENCE,
+            "controls": controls,
+            "levels": levels,
+            "seeds": seeds,
+            "include_origin": include_origin,
+            "same_port_controls": [c for c in controls if c.startswith("cascading_efe/")],
+        }
+        out["conditions"][cond] = {
+            "common_level": common,
+            "comparison": matched_adaptation_comparison(cset, **kwargs),
+            "comparison_power": matched_adaptation_comparison(cset, rule="power", **kwargs),
+            "curves": {lab: {str(s): ports_c for s, ports_c in by_s.items()} for lab, by_s in cset.items()},
+        }
+    for edit in sorted({c.rsplit("_", 1)[0] for c in curves}):
+        pair = {opt: curves.get(f"{edit}_{opt}", {}).get(DENSE_PORT) for opt in ("adam", "sgd")}
+        if not all(pair.values()):
+            continue
+        out["adam_vs_sgd_dense_port"][edit] = {
+            rule: matched_adaptation_comparison(
+                pair, reference="adam", controls=["sgd"], levels=levels_cfg, seeds=seeds, include_origin=include_origin,
+                rule=rule, same_port_controls=["sgd"],
+            )
+            for rule in ("linear", "power")
+        }
+    return out
+
+
+def render_matched_adaptation_readings(readings: dict[str, Any], teacher: str) -> list[str]:
+    """Report section of :func:`matched_adaptation_readings` for one teacher."""
+    lines: list[str] = []
+    for cond, cd in readings["conditions"].items():
+        for key, name in (("comparison", "registered reading"), ("comparison_power", "second reading, power law")):
+            if key in cd:
+                lines.extend(
+                    render_matched_adaptation_markdown(
+                        cd[key],
+                        title=f"`{teacher}` `{cond}`: off-target interference at matched target adaptation, {name} (common level `{cd['common_level']:.4g}`)",
+                    )
+                )
+    for edit, by_rule in readings.get("adam_vs_sgd_dense_port", {}).items():
+        for rule, res in by_rule.items():
+            lines.extend(render_matched_adaptation_markdown(res, title=f"`{teacher}` `{edit}`: dense port under Adam (reference) against SGD, {rule} rule"))
+    return lines
+
+
 def _build_stage2_track1(
     per_seed_records: dict[str, list[dict[str, Any]]],
     seeds: Sequence[int],
@@ -481,29 +562,7 @@ def _build_stage2_track1(
                     for cond, by_label in port_curves.items():
                         for label, pts in by_label.items():
                             curves.setdefault(cond, {}).setdefault(label, {}).setdefault(s, []).append(pts)
-        include_origin = bool(ma_cfg.get("include_origin", True))
-        ma_out: dict[str, Any] = {"include_origin": include_origin, "conditions": {}}
-        for cond, cset in curves.items():
-            ref = "cascading_efe/sparse_dag"
-            if ref not in cset:
-                continue
-            levels = [float(x) for x in ma_cfg.get("levels", [])]
-            common = common_adaptation_level(cset, fraction=float(ma_cfg.get("common_level_fraction", 0.9)))
-            if math.isfinite(common) and common > 0.0:
-                levels.append(common)
-            ma_out["conditions"][cond] = {
-                "common_level": common,
-                "comparison": matched_adaptation_comparison(
-                    cset,
-                    reference=ref,
-                    controls=sorted(k for k in cset if k != ref),
-                    levels=levels,
-                    seeds=seed_list,
-                    include_origin=include_origin,
-                ),
-                "curves": {lab: {str(s): ports_c for s, ports_c in by_s.items()} for lab, by_s in cset.items()},
-            }
-        out["matched_adaptation"] = ma_out
+        out["matched_adaptation"] = matched_adaptation_readings(curves, seed_list, ma_cfg)
     return out
 
 
@@ -523,6 +582,10 @@ def run_benchmark_for_dataset(
     )
     scorer = Track1FieldScorer(dataset, device="cpu")
     n_boot = int(audit_cfg.get("bootstrap_resamples", 10_000))
+    drop_undefined = bool(audit_cfg.get("undefined_as_nan", False))
+
+    def _defined_mean_sd(vals: Sequence[float]) -> tuple[float, float]:
+        return _sample_mean_sd([v for v in vals if math.isfinite(v)] if drop_undefined else vals)
 
     print(
         f"\n================ [{dataset.teacher_name}] {len(seeds)}-Seed Track-1 Benchmark "
@@ -611,6 +674,8 @@ def run_benchmark_for_dataset(
             # Aggregate seed-level averages across Top-2 elites (independent n=5 matched seeds!)
             def _mean_path(fn: Any) -> float:
                 vals = [float(fn(a)) for a in elite_audits]
+                if drop_undefined:
+                    return finite_mean(vals)
                 return float(sum(vals) / max(1, len(vals)))
 
             seed_agg = {
@@ -698,7 +763,8 @@ def run_benchmark_for_dataset(
         return [float(r[key]) for r in recs]
 
     def _evo_col(recs: list[dict[str, Any]], key: str) -> list[float]:
-        return [float(r["evolution"][key]) for r in recs]
+        # Runs stored before a quantity was recorded lack it; it is then undefined and not zero.
+        return [float(r["evolution"].get(key, math.nan)) for r in recs]
 
     stats: dict[str, Any] = {
         # Primary H4 comparisons on Cascading EFE elites vs behavioral-parity Dense SGD & ReLU twins
@@ -838,33 +904,34 @@ def run_benchmark_for_dataset(
     for arm_name, recs in per_seed_records.items():
         arm_evo_summary[arm_name] = {
             "total_evals": int(recs[0]["evolution"]["total_evals"]),
-            "num_niches_mean_sd": list(_sample_mean_sd(_evo_col(recs, "num_niches"))),
-            "max_u_detail_mean_sd": list(_sample_mean_sd(_evo_col(recs, "max_u_detail_eot"))),
-            "top8_u_detail_mean_sd": list(_sample_mean_sd(_evo_col(recs, "top8_mean_u_detail_eot"))),
-            "burst_retention_mean_sd": list(_sample_mean_sd(_evo_col(recs, "burst_retention_rate"))),
-            "outer_cascades_mean_sd": list(_sample_mean_sd(_evo_col(recs, "outer_only_cascades"))),
-            "in_burst_shifts_mean_sd": list(_sample_mean_sd(_evo_col(recs, "in_burst_shifts"))),
-            "efe_novel_frac_mean_sd": list(_sample_mean_sd(_col(recs, "efe_novel_frac"))),
-            "sgd_novel_frac_mean_sd": list(_sample_mean_sd(_col(recs, "sgd_novel_frac"))),
-            "relu_novel_frac_mean_sd": list(_sample_mean_sd(_col(recs, "relu_novel_frac"))),
-            "efe_pca_sym_mean_sd": list(_sample_mean_sd(_col(recs, "efe_pca_sym"))),
-            "sgd_pca_sym_mean_sd": list(_sample_mean_sd(_col(recs, "sgd_pca_sym"))),
-            "relu_pca_sym_mean_sd": list(_sample_mean_sd(_col(recs, "relu_pca_sym"))),
-            "efe_fact_r_mean_sd": list(_sample_mean_sd(_col(recs, "efe_fact_r"))),
-            "sgd_fact_r_mean_sd": list(_sample_mean_sd(_col(recs, "sgd_fact_r"))),
-            "relu_fact_r_mean_sd": list(_sample_mean_sd(_col(recs, "relu_fact_r"))),
-            "efe_jitter_mean_sd": list(_sample_mean_sd(_col(recs, "efe_sweep_jitter"))),
-            "sgd_jitter_mean_sd": list(_sample_mean_sd(_col(recs, "sgd_sweep_jitter"))),
-            "compat_adam_sparse_mean_sd": list(_sample_mean_sd(_col(recs, "compat_adam_sparse_mse"))),
-            "compat_adam_ufrx_mean_sd": list(_sample_mean_sd(_col(recs, "compat_adam_ufrx_mse"))),
-            "compat_adam_sgdtwin_mean_sd": list(_sample_mean_sd(_col(recs, "compat_adam_sgdtwin_mse"))),
-            "compat_adam_relutwin_mean_sd": list(_sample_mean_sd(_col(recs, "compat_adam_relutwin_mse"))),
-            "compat_sgd_sparse_mean_sd": list(_sample_mean_sd(_col(recs, "compat_sgd_sparse_mse"))),
-            "compat_sgd_ufrx_mean_sd": list(_sample_mean_sd(_col(recs, "compat_sgd_ufrx_mse"))),
-            "compat_sgd_sgdtwin_mean_sd": list(_sample_mean_sd(_col(recs, "compat_sgd_sgdtwin_mse"))),
-            "incompat_adam_sparse_mean_sd": list(_sample_mean_sd(_col(recs, "incompat_adam_sparse_mse"))),
-            "incompat_adam_ufrx_mean_sd": list(_sample_mean_sd(_col(recs, "incompat_adam_ufrx_mse"))),
-            "incompat_adam_sgdtwin_mean_sd": list(_sample_mean_sd(_col(recs, "incompat_adam_sgdtwin_mse"))),
+            "num_niches_mean_sd": list(_defined_mean_sd(_evo_col(recs, "num_niches"))),
+            "max_u_detail_mean_sd": list(_defined_mean_sd(_evo_col(recs, "max_u_detail_eot"))),
+            "top8_u_detail_mean_sd": list(_defined_mean_sd(_evo_col(recs, "top8_mean_u_detail_eot"))),
+            "burst_retention_mean_sd": list(_defined_mean_sd(_evo_col(recs, "burst_retention_rate"))),
+            "burst_descent_retention_mean_sd": list(_defined_mean_sd(_evo_col(recs, "burst_descent_retention_rate"))),
+            "outer_cascades_mean_sd": list(_defined_mean_sd(_evo_col(recs, "outer_only_cascades"))),
+            "in_burst_shifts_mean_sd": list(_defined_mean_sd(_evo_col(recs, "in_burst_shifts"))),
+            "efe_novel_frac_mean_sd": list(_defined_mean_sd(_col(recs, "efe_novel_frac"))),
+            "sgd_novel_frac_mean_sd": list(_defined_mean_sd(_col(recs, "sgd_novel_frac"))),
+            "relu_novel_frac_mean_sd": list(_defined_mean_sd(_col(recs, "relu_novel_frac"))),
+            "efe_pca_sym_mean_sd": list(_defined_mean_sd(_col(recs, "efe_pca_sym"))),
+            "sgd_pca_sym_mean_sd": list(_defined_mean_sd(_col(recs, "sgd_pca_sym"))),
+            "relu_pca_sym_mean_sd": list(_defined_mean_sd(_col(recs, "relu_pca_sym"))),
+            "efe_fact_r_mean_sd": list(_defined_mean_sd(_col(recs, "efe_fact_r"))),
+            "sgd_fact_r_mean_sd": list(_defined_mean_sd(_col(recs, "sgd_fact_r"))),
+            "relu_fact_r_mean_sd": list(_defined_mean_sd(_col(recs, "relu_fact_r"))),
+            "efe_jitter_mean_sd": list(_defined_mean_sd(_col(recs, "efe_sweep_jitter"))),
+            "sgd_jitter_mean_sd": list(_defined_mean_sd(_col(recs, "sgd_sweep_jitter"))),
+            "compat_adam_sparse_mean_sd": list(_defined_mean_sd(_col(recs, "compat_adam_sparse_mse"))),
+            "compat_adam_ufrx_mean_sd": list(_defined_mean_sd(_col(recs, "compat_adam_ufrx_mse"))),
+            "compat_adam_sgdtwin_mean_sd": list(_defined_mean_sd(_col(recs, "compat_adam_sgdtwin_mse"))),
+            "compat_adam_relutwin_mean_sd": list(_defined_mean_sd(_col(recs, "compat_adam_relutwin_mse"))),
+            "compat_sgd_sparse_mean_sd": list(_defined_mean_sd(_col(recs, "compat_sgd_sparse_mse"))),
+            "compat_sgd_ufrx_mean_sd": list(_defined_mean_sd(_col(recs, "compat_sgd_ufrx_mse"))),
+            "compat_sgd_sgdtwin_mean_sd": list(_defined_mean_sd(_col(recs, "compat_sgd_sgdtwin_mse"))),
+            "incompat_adam_sparse_mean_sd": list(_defined_mean_sd(_col(recs, "incompat_adam_sparse_mse"))),
+            "incompat_adam_ufrx_mean_sd": list(_defined_mean_sd(_col(recs, "incompat_adam_ufrx_mse"))),
+            "incompat_adam_sgdtwin_mean_sd": list(_defined_mean_sd(_col(recs, "incompat_adam_sgdtwin_mse"))),
         }
 
     # Registered H4 row (plan line 320) scored as written, on the stage 2 per-seed values: novel-map,
@@ -1014,7 +1081,7 @@ def _plot_figures(results: dict[str, dict[str, Any]], fig_dir: Path) -> dict[str
         ratio = results[tk]["paired_stats"]["casc_efe_vs_sgd_novel_frac"]["ratio_b_over_a"]
         m_efe = results[tk]["arm_summary"]["cascading_efe"]["efe_novel_frac_mean_sd"]
         ax.annotate(
-            f"{ratio:.1f}x\nleaner",
+            f"{ratio:.1f}x" + ("\nleaner" if ratio > 1.0 else ""),
             xy=(x[ti] - 1.5 * w, m_efe[0] + m_efe[1] + 0.03),
             ha="center",
             va="bottom",
@@ -1106,7 +1173,8 @@ def _plot_figures(results: dict[str, dict[str, Any]], fig_dir: Path) -> dict[str
     ax.legend(loc="upper center", ncol=3, frameon=True, framealpha=0.94, fontsize=7.8)
 
     fig1.suptitle(
-        "Phase 1 (Track 1): Weight-Space FER-Teacher -> UFR-Student Showdown (5 Matched Seeds, Mean +/- Sample SD)",
+        "Phase 1 (Track 1): Weight-Space FER-Teacher -> UFR-Student Showdown "
+        f"({len(results[teacher_keys[0]]['seeds'])} Matched Seeds, Mean +/- Sample SD)",
         fontsize=12.5,
         fontweight="bold",
         y=0.985,
@@ -1355,6 +1423,12 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
     figs = summary["figures"]
     verdict = summary["h4_verdict"]
     n = len(summary["seeds"])
+    audit_cfg = summary.get("provenance", {}).get("config", {}).get("cfg", {}).get("audit", {})
+    lr_adam, lr_sgd = float(audit_cfg.get("forgetting_lr_adam", 5e-3)), float(audit_cfg.get("forgetting_lr_sgd", 8e-2))
+
+    def _burst_kept(arm: dict[str, Any]) -> str:
+        share = arm.get("burst_descent_retention_mean_sd", [math.nan])[0]
+        return f"{100.0 * share:.0f}%" if math.isfinite(share) else "not recorded"
 
     def _pm(pair: Sequence[float], prec: int = 3) -> str:
         return f"{pair[0]:.{prec}f} ± {pair[1]:.{prec}f}"
@@ -1403,7 +1477,7 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
             "",
             "## 2. 4-Way Adam & Vanilla-SGD `UFR+X` Continual-Edit Double-Dissociation",
             "",
-            "Held-out unsupervised forgetting MSE (`~M`, lower = better) under identical fine-tuning steps (`Adam lr=5e-3` vs `Vanilla SGD lr=8e-2`) on UFR-compatible localized concept edits vs. entangled 4-axis XOR incompatible controls, alongside Proposition 6 Step-1/Step-2 off-support weight awakening:",
+            f"Held-out unsupervised forgetting MSE (`~M`, lower = better) under identical fine-tuning steps (`Adam lr={lr_adam:g}` vs `Vanilla SGD lr={lr_sgd:g}`) on UFR-compatible localized concept edits vs. entangled 4-axis XOR incompatible controls, alongside Proposition 6 Step-1/Step-2 off-support weight awakening:",
             "",
             "| Frozen Teacher | Compat Adam: `Sparse-DAG` | Compat Adam: `Dense UFR+X` | Compat Adam: `Dense SGD Twin` | Compat Adam: `Dense ReLU Twin` | Compat Wins (`Sp<SGD` / `Sp<UFRX`) | Compat Vanilla SGD (`Sp` / `UFR+X` / `SGD Twin`) | Incompat XOR Adam (`Sp` / `UFR+X` / `SGD Twin`) | Prop. 6 Step-1 Off-Support Awaken (`Adam` vs `SGD`) |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -1438,7 +1512,7 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
             "",
             "## 3. Exact-Budget 3-Arm Comparison (`Cascading EFE` vs. `Flat Branching EFE` vs. `Fixed-Goal Direct`)",
             "",
-            "| Frozen Teacher | Eval Budget / Arm | Arm | Niches | Max `u_detail_EoT` | Top-8 `u_detail_EoT` | Burst #1 Retention / Outer Cascades | Novel Maps Frac (`EFE`) | PCA `L_G^PCA` (`EFE`) | Active `Fact(r)` (`EFE`) | Compat Adam `Sparse-DAG` MSE |",
+            "| Frozen Teacher | Eval Budget / Arm | Arm | Niches | Max `u_detail_EoT` | Top-8 `u_detail_EoT` | Burst Niches Headed by the Elite or a Descendant / Outer Cascades | Novel Maps Frac (`EFE`) | PCA `L_G^PCA` (`EFE`) | Active `Fact(r)` (`EFE`) | Compat Adam `Sparse-DAG` MSE |",
             "| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
@@ -1447,7 +1521,7 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
         for arm_k in ("cascading_efe", "flat_efe", "fixed_goal"):
             a = td["arm_summary"][arm_k]
             ret_str = (
-                f"`{100.0*a['burst_retention_mean_sd'][0]:.0f}%` / `{a['outer_cascades_mean_sd'][0]:.1f}`"
+                f"`{_burst_kept(a)}` / `{a['outer_cascades_mean_sd'][0]:.1f}`"
                 if arm_k == "cascading_efe"
                 else "—"
             )
@@ -1519,6 +1593,15 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
         vals = [float(r.get("off_support_fraction", 0.0)) for r in recs]
         return 100.0 * (sum(vals) / max(1, len(vals)))
 
+    def _count(comparison: str, key: str) -> str:
+        """On how many of the listed teachers the mean of the first arm is on the better side."""
+        better = 0
+        for k in teachers if key == "all" else llm_keys:
+            st = teachers[k]["paired_stats"][comparison]
+            higher = comparison.endswith("fact_r")
+            better += st["diff_mean"] > 0 if higher else st["diff_mean"] < 0
+        return f"{better} of {len(teachers) if key == 'all' else len(llm_keys)}"
+
     llm_keys = [k for k in teachers if k != "algo_mod_p17"]
     if llm_keys:
         tot_llm_ports = sum(int(teachers[k]["num_ports_audited"]) for k in llm_keys)
@@ -1546,8 +1629,10 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
             f"- **Frozen LLM+SAE Teachers ({', '.join(f'`{k}`' for k in llm_keys)}):** "
             f"All `{tot_llm_ports}/{tot_llm_ports}` `LayerizedDAG` ports are lossless (`max|Δ| <= {max_llm_diff:.2e}`), "
             f"behavioral-parity Dense SGD twins reach `R² = {min(r2_vals):.4f}–{max(r2_vals):.4f}` "
-            f"(`{min(psnr_vals):.1f}–{max(psnr_vals):.1f} dB` PSNR), and Goal-Free Cascading EFE achieves leaner novel internal maps ({nov_parts}), "
-            f"lower orthonormal PCA symmetry energy `L_G^PCA` ({pca_parts}), and clean Adam/SGD `UFR+X` forgetting flips ({fg_parts})."
+            f"(`{min(psnr_vals):.1f}–{max(psnr_vals):.1f} dB` PSNR). Against its dense SGD twin, Cascading EFE has the lower mean novel-map fraction on "
+            f"{_count('casc_efe_vs_sgd_novel_frac', 'llm')} teachers ({nov_parts}) and the lower mean PCA symmetry energy `L_G^PCA` on "
+            f"{_count('casc_efe_vs_sgd_pca_sym', 'llm')} ({pca_parts}); after the fixed number of Adam steps on the compatible edit its mean forgetting is lower on "
+            f"{_count('compat_adam_sparse_vs_sgdtwin', 'llm')} ({fg_parts})."
         )
 
         # Active column-sweep Fact(r) nuance dynamically computed with exact measured off_support_fraction!
@@ -1560,6 +1645,7 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
         )
         fact_vs_fg_parts = ", ".join(
             f"`{k}`: `{teachers[k]['arm_summary']['cascading_efe']['efe_fact_r_mean_sd'][0]:.3f}` vs `{teachers[k]['arm_summary']['fixed_goal']['efe_fact_r_mean_sd'][0]:.3f}`"
+            f" (`{teachers[k]['paired_stats']['casc_vs_fixedgoal_fact_r']['a_wins']}/{len(teachers[k]['seeds'])}`)"
             for k in teachers
         )
         off_pcts = [_mean_off_support_pct(teachers[k]) for k in llm_keys]
@@ -1569,10 +1655,10 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
             else f"{min(off_pcts):.1f}%–{max(off_pcts):.1f}%"
         )
         lines.append(
-            f"- **Active Column-Sweep `Fact(r)` Nuance (Mixed / Honest Caveat):** "
-            f"Under dense column perturbations `W_l[:, j] + delta * u`, Dense SGD Twins score higher raw `Fact(r)` on the LLM teachers ({fact_llm_parts}) "
-            f"because a dense unit vector `u` simultaneously perturbs all exact-zero off-support pass-through weights (`{off_range_str}` across tested LLM teachers, creating a `UFR+X`-style cross-branch perturbation); "
-            f"against matched sparse NEAT topology (`Fixed-Goal Direct`), Cascading EFE achieves higher `Fact(r)` across tested benchmarks ({fact_vs_fg_parts})."
+            f"- **Active Column-Sweep `Fact(r)`:** Under dense column perturbations `W_l[:, j] + delta * u`, Cascading EFE has the higher mean `Fact(r)` than its "
+            f"dense SGD twin on {_count('casc_efe_vs_sgd_fact_r', 'llm')} LLM teachers ({fact_llm_parts}). A dense unit vector `u` also perturbs the off-support weights "
+            f"that are exactly zero in the evolved network (`{off_range_str}` of its weights), so that this comparison is not between equal perturbations. Against the "
+            f"Fixed-Goal networks its mean is higher on {_count('casc_vs_fixedgoal_fact_r', 'all')} benchmarks ({fact_vs_fg_parts})."
         )
 
         # Goal-Free Cascading EFE vs Fixed-Goal Direct dynamic summary
@@ -1583,7 +1669,7 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
             f"[`{teachers[k]['paired_stats']['casc_vs_flat_max_u_detail']['a_wins']}/{len(teachers[k]['seeds'])}`], "
             f"Fixed-Goal `{teachers[k]['arm_summary']['fixed_goal']['num_niches_mean_sd'][0]:.1f}` niches / "
             f"`{teachers[k]['arm_summary']['fixed_goal']['max_u_detail_mean_sd'][0]:.3f}`), "
-            f"`{100.0 * teachers[k]['arm_summary']['cascading_efe']['burst_retention_mean_sd'][0]:.0f}%` burst retention, "
+            f"burst niches headed by the elite or a descendant: `{_burst_kept(teachers[k]['arm_summary']['cascading_efe'])}`, "
             f"`{teachers[k]['arm_summary']['cascading_efe']['outer_cascades_mean_sd'][0]:.1f}` outer cascades, "
             f"Compat Adam Sparse MSE `{teachers[k]['arm_summary']['cascading_efe']['compat_adam_sparse_mean_sd'][0]:.5f}` vs Fixed-Goal `{teachers[k]['arm_summary']['fixed_goal']['compat_adam_sparse_mean_sd'][0]:.5f}`"
             for k in llm_keys
@@ -1601,12 +1687,11 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
         lines.append(
             f"- **Algorithmic Companion (`algo_mod_p17`) Compactness Nuance:** "
             f"On the `Z_17 x Z_17` torus (mean off-support `{_mean_off_support_pct(td_a):.1f}%`), "
-            f"Cascading EFE beats Dense SGD Twin on novel maps (`{ps_a['casc_efe_vs_sgd_novel_frac']['ratio_b_over_a']:.2f}×`, `{ps_a['casc_efe_vs_sgd_novel_frac']['a_wins']}/{n_sa}`), "
+            f"Cascading EFE against its dense SGD twin: novel maps (ratio twin / EFE `{ps_a['casc_efe_vs_sgd_novel_frac']['ratio_b_over_a']:.2f}×`, `{ps_a['casc_efe_vs_sgd_novel_frac']['a_wins']}/{n_sa}`), "
             f"active `Fact(r)` (`{as_a['efe_fact_r_mean_sd'][0]:.3f}` vs `{as_a['sgd_fact_r_mean_sd'][0]:.3f}`, `{ps_a['casc_efe_vs_sgd_fact_r']['a_wins']}/{n_sa}`), "
-            f"and mean Compatible Adam forgetting (`{ps_a['compat_adam_sparse_vs_sgdtwin']['ratio_b_over_a']:.2f}×` lower mean MSE: "
+            f"mean Compatible Adam forgetting (ratio twin / EFE `{ps_a['compat_adam_sparse_vs_sgdtwin']['ratio_b_over_a']:.2f}×`: "
             f"`{as_a['compat_adam_sparse_mean_sd'][0]:.5f}` vs `{as_a['compat_adam_sgdtwin_mean_sd'][0]:.5f}`, `{ps_a['compat_adam_sparse_vs_sgdtwin']['a_wins']}/{n_sa}` wins), "
-            f"while periodic multi-harmonic elites trigger a high-frequency compactness barrier for Dense SGD twins "
-            f"(mean `R² = {tp_a['sgd_r2_mean']:.4f}` at `{tp_a['sgd_psnr_mean']:.1f} dB`, `PCA L_G` `{ps_a['casc_efe_vs_sgd_pca_sym']['a_wins']}/{n_sa}`) — reported candidly without post-hoc retuning."
+            f"`PCA L_G` `{ps_a['casc_efe_vs_sgd_pca_sym']['a_wins']}/{n_sa}`; the twins fit with mean `R² = {tp_a['sgd_r2_mean']:.4f}` at `{tp_a['sgd_psnr_mean']:.1f} dB`."
         )
 
     lines.extend(["", "## Stage 2 Controls: EFE Against Every Control Arm, Twin Parity per Port, Matched Adaptation", ""])
@@ -1643,13 +1728,7 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
             lines.extend(render_control_comparison_markdown(blk, title=f"`{t_key}`: `{arm}` against its own twins"))
         ma = s2.get("matched_adaptation")
         if ma:
-            for cond, cd in ma["conditions"].items():
-                lines.extend(
-                    render_matched_adaptation_markdown(
-                        cd["comparison"],
-                        title=f"`{t_key}` `{cond}`: off-target interference at matched target adaptation (common level `{cd['common_level']:.4g}`)",
-                    )
-                )
+            lines.extend(render_matched_adaptation_readings(ma, t_key))
         else:
             lines.append("Matched-adaptation sweep not run (`audit.matched_adaptation.enabled` false and `--matched-adaptation` not given).")
             lines.append("")
@@ -1840,6 +1919,35 @@ def _load_or_extract_teacher(
     return ds
 
 
+def reread_stored_curves(summary_path: Path, out_dir: Path) -> Path:
+    """Read forgetting at equal adaptation again from the curves in a stored ``summary.json``; nothing is trained.
+
+    Writes ``matched_adaptation_readings.json`` (without the curves) and ``.md`` into ``out_dir`` and refuses to
+    replace them.
+    """
+    stored = json.loads(summary_path.read_text(encoding="utf-8"))
+    json_path = out_dir / "matched_adaptation_readings.json"
+    if json_path.exists():
+        raise SystemExit(f"{json_path} exists; choose another folder")
+    ma_cfg = stored["provenance"]["config"]["cfg"]["audit"]["matched_adaptation"]
+    result: dict[str, Any] = {}
+    lines = ["# Track 1: forgetting at equal adaptation, read again from stored curves", "", f"Seeds: `{stored['seeds']}`.", ""]
+    for t_key, td in stored["teachers"].items():
+        ma = td["stage2_controls"]["matched_adaptation"]
+        if not ma:
+            raise SystemExit(f"{summary_path} holds no curves for {t_key}; the run was made without --matched-adaptation")
+        curves = {cond: cd["curves"] for cond, cd in ma["conditions"].items()}
+        readings = matched_adaptation_readings(curves, [int(s) for s in td["seeds"]], ma_cfg)
+        lines.extend(render_matched_adaptation_readings(readings, t_key))
+        for cd in readings["conditions"].values():
+            del cd["curves"]
+        result[t_key] = readings
+    out_dir.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    json_path.with_suffix(".md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return json_path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Phase 1 (Track 1) Weight-Space FER->UFR Showdown.")
     parser.add_argument("--config", type=str, default=str(DEFAULT_CFG_PATH))
@@ -1857,7 +1965,18 @@ def main() -> None:
         action="store_true",
         help="Run the learning-rate x step-count forgetting sweep (sets audit.matched_adaptation.enabled).",
     )
+    parser.add_argument(
+        "--reread-curves",
+        type=Path,
+        default=None,
+        help="Train nothing: read forgetting at equal adaptation again from the curves of this stored summary.json, into --output-dir.",
+    )
     args = parser.parse_args()
+    if args.reread_curves is not None:
+        if args.output_dir is None:
+            parser.error("--reread-curves needs --output-dir")
+        print(f"Readings: {reread_stored_curves(args.reread_curves, Path(args.output_dir))}")
+        return
 
     t_all = time.perf_counter()
     with open(args.config, "r", encoding="utf-8") as f:

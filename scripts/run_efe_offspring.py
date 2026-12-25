@@ -50,6 +50,7 @@ for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUME
 
 import torch
 
+from efe_picbreeder.config import load_config
 from efe_picbreeder.cppn import Genome
 from efe_picbreeder.encoder import DINOv2Encoder
 from efe_picbreeder.engine import EvolutionRunner
@@ -117,7 +118,8 @@ def run_one(
     if resume and summary_path.exists() and ckpt_path.exists() and metrics_path.exists() and _count_lines(metrics_path) >= generations:
         stored = json.loads(summary_path.read_text(encoding="utf-8"))
         same_noise = bool(stored["config"]["observer"].get("offspring_single_view_noise", False)) == single_view_noise
-        if int(stored.get("generations", -1)) == generations and stored.get("arm") == arm.name and float(stored.get("kappa", -1.0)) == kappa and same_noise:
+        same_run = control.is_same_run(stored, arm.name, generations=generations, pop_size=pop_size, num_parents=num_parents, render_size=render_size)
+        if same_run and float(stored.get("kappa", -1.0)) == kappa and same_noise:
             print(f"  reusing completed run {arm.name} seed={seed}", flush=True)
             return stored
     if summary_path.exists():
@@ -169,6 +171,7 @@ def run_one(
         "clones_barred": bool(arm.clones_barred),
         "heteroscedastic_views": bool(arm.heteroscedastic_views),
         "kappa": float(kappa),
+        "single_view_noise": single_view_noise,
         "seed": int(seed),
         "generations": int(generations),
         "pop_size": int(pop_size),
@@ -196,7 +199,8 @@ def main() -> None:
     parser.add_argument("--render-size", type=int, default=112)
     parser.add_argument("--kappa", type=float, default=1.0, help="Prior precision of the drift field in noise units.")
     parser.add_argument("--single-view-noise", action="store_true",
-                        help="Set observer.offspring_single_view_noise: take the noise of two single views off the displacement spectrum (stored runs: off).")
+                        help="Take the noise of two single views off the displacement spectrum and the scales (stored runs: off). "
+                             f"Also on if {control.RFF_CONFIG} sets observer.offspring_single_view_noise.")
     parser.add_argument("--output-dir", type=str, default="outputs/paper1/efe_offspring_10seed")
     parser.add_argument("--num-threads", type=int, default=8, help="CPU intra-op threads (at most 8 here).")
     parser.add_argument("--resume", action="store_true", help="Reuse completed runs on disk.")
@@ -209,6 +213,7 @@ def main() -> None:
     except RuntimeError:
         pass
 
+    single_view_noise = bool(args.single_view_noise or load_config(REPO_ROOT / control.RFF_CONFIG).observer.offspring_single_view_noise)
     arms = list(DEFAULT_ARMS) if args.arms is None else [ALL_ARMS[a] for a in args.arms]
     output_dir = Path(args.output_dir)
     if not output_dir.is_absolute():
@@ -216,7 +221,7 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     print(
         f"arms={[a.name for a in arms]} seeds={args.seeds} gens={args.generations} pop={args.pop_size} "
-        f"M={args.num_parents} kappa={args.kappa} threads={torch.get_num_threads()} resume={args.resume}",
+        f"M={args.num_parents} kappa={args.kappa} single_view_noise={single_view_noise} threads={torch.get_num_threads()} resume={args.resume}",
         flush=True,
     )
 
@@ -239,7 +244,7 @@ def main() -> None:
                 render_size=args.render_size,
                 kappa=float(args.kappa),
                 resume=args.resume,
-                single_view_noise=args.single_view_noise,
+                single_view_noise=single_view_noise,
             )
             f = s["efe_final"]
             print(
@@ -262,6 +267,7 @@ def main() -> None:
         "num_parents": int(args.num_parents),
         "render_size": int(args.render_size),
         "kappa": float(args.kappa),
+        "single_view_noise": single_view_noise,
         "num_threads": int(args.num_threads),
         "base_config": control.RFF_CONFIG,
         "runs": rows,

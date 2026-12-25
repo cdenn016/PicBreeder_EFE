@@ -13,9 +13,17 @@ Seven cells per seed at a matched size of $N$ hidden nodes and $E$ enabled conne
 Growth cells record the winners of every generation; the audited genomes are the ``--genomes-per-cell``
 distinct winners whose hidden-node count is closest to $N$ (ties by selector score), and their
 generations are reported, because uniform-random drift grows past $N$ long before the last generation.
-The last-``--winner-window`` selection is recorded beside it as the secondary, budget-matched choice.
+The last-``--winner-window`` selection is recorded beside it, with its genomes, as the secondary, budget-matched choice.
 Every audited genome gets the twin-free selector audit (novel maps, symmetry energies, column sweeps,
 dense forgetting probe; no SGD twins).
+
+The records of each seed are written to ``seeds/`` when the seed is finished. A run that was interrupted takes them from
+there when the same command is started again, and evolves only the other seeds. ``--resume`` also accepts a finished run,
+so that a list of commands can go on to its analysis.
+
+``--genomes-from SUMMARY`` audits the genomes that a finished run stored and evolves nothing: with ``--selection
+final_window`` those of the last ``--winner-window`` generations, with ``primary`` the audited ones once more, for example
+at another learning rate. The settings of the evolution must be those of that run.
 
 ``--color-mode`` sets the CPPN color mode of every cell. The stored run in ``outputs/paper1/selection_growth_factorial``
 is ``rgb``, the default; the design names the HSV configuration, which ``configs/reruns/selection_growth_factorial_hsv.yaml``
@@ -64,7 +72,7 @@ from efe_picbreeder.diagnostics.selector_ufr import (  # noqa: E402
     parse_args_with_config,
 )
 from efe_picbreeder.engine.runner import EvolutionRunner  # noqa: E402
-from efe_picbreeder.provenance import build_provenance, write_provenance  # noqa: E402
+from efe_picbreeder.provenance import build_provenance, json_sha256, write_provenance  # noqa: E402
 from efe_picbreeder.seeds import add_seed_preset_argument, resolve_seeds  # noqa: E402
 
 BASE_CONFIG = "configs/default_rff_dinov2.yaml"
@@ -80,6 +88,12 @@ DEFAULT_N_HIDDEN = 23
 DEFAULT_N_CONNS = 74
 CLIP_MODEL = "openai/clip-vit-base-patch32"
 CONSTANT_RENDER_STD = 1e-3
+# Options that are no setting of the records of a seed.
+NOT_IN_PROTOCOL: tuple[str, ...] = ("num_threads", "output_dir", "resume")
+NOT_IN_SEED_RECORDS: tuple[str, ...] = ("seeds", "seed_preset", "config", "pilot")
+# Settings that decide which genomes a run holds.
+EVOLUTION_SETTINGS: tuple[str, ...] = ("color_mode", "generations", "pop_size", "num_parents", "render_size", "winner_window", "genomes_per_cell",
+                                       "n_hidden", "n_conns", "drift_crossover")
 
 
 def base_config(color_mode: str) -> ExperimentConfig:
@@ -124,7 +138,12 @@ def evolve_cell(
     n_conns: int,
     seed: int,
 ) -> tuple[list[tuple[Genome, float, int]], dict[str, Any]]:
-    """Run one cell; return ``(genome, score, generation)`` for every winner and the fixed-topology base info."""
+    """Run one cell; return ``(genome, score, generation)`` for every winner and the fixed-topology base info.
+
+    The logs of an interrupted run in the same folder are removed first, because the runner appends to them.
+    """
+    for name in ("metrics.jsonl", "lineage.json"):
+        (run_dir / name).unlink(missing_ok=True)
     pool: list[tuple[Genome, float, int]] = []
 
     def _on_gen(gen: int, population: list[Genome], winner_idx: list[int], scores: Any, images: Any, record: Any) -> None:
@@ -157,6 +176,7 @@ def select_genomes(
     report = {
         "primary": rep["arms"][cell] | {"generations": [gen_of[int(g.genome_id)] for g in picked[cell]]},
         "final_window": late_rep["arms"][cell],
+        "final_window_genomes": [g.to_dict() for g in late_pick[cell]],
         "final_window_median_hidden": float(np.median([len(g.hidden_ids()) for g, _ in late])) if late else float("nan"),
     }
     return picked[cell], report
@@ -175,6 +195,31 @@ def other_connection_counts(cells: Mapping[str, Any]) -> list[dict[str, Any]]:
         if int(genome["num_enabled_conns"]) != int(audit["num_enabled_conns"]):
             out.append({**src, "genome_connections": int(genome["num_enabled_conns"]), "graph_connections": int(audit["num_enabled_conns"])})
     return out
+
+
+def protocol_of(args: argparse.Namespace) -> dict[str, Any]:
+    """The settings that ``summary.json`` states; the two options for stored genomes only where they are used."""
+    unused = () if args.genomes_from else ("genomes_from", "selection")
+    return {k: v for k, v in vars(args).items() if k not in (*NOT_IN_PROTOCOL, *unused)}
+
+
+def finished_seed(path: Path, key: str) -> dict[str, Any] | None:
+    """The stored records of a seed, ``None`` without a file; records made under other settings stop the run."""
+    if not path.exists():
+        return None
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    if stored["settings_key"] != key:
+        raise SystemExit(f"{path} was made under other settings; choose another --output-dir")
+    return stored
+
+
+def stored_genomes(run: Mapping[str, Any], seed: int, cell: str, selection: str) -> list[Genome]:
+    """The genomes of one cell and seed that a finished run stored: the audited ones or those of the last generations."""
+    entry = run["records"][str(seed)][cell]
+    raw = entry["selection"].get("final_window_genomes") if selection == "final_window" else [a.get("genome") for a in entry["audits"]]
+    if not raw or any(g is None for g in raw):
+        raise SystemExit(f"the run holds no genomes of the {selection} selection for {cell}, seed {seed}")
+    return [Genome.from_dict(g) for g in raw]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -199,6 +244,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--num-threads", type=int, default=4)
     p.add_argument("--output-dir", type=str, default="outputs/paper1/selection_growth_factorial")
     p.add_argument("--pilot", action="store_true", help="One seed, no comparisons; writes pilot.json.")
+    p.add_argument("--resume", action="store_true", help="Leave a finished run with the same settings as it is and end without an error.")
+    p.add_argument("--genomes-from", type=str, default=None, help="summary.json of a finished run whose stored genomes are audited; nothing is evolved.")
+    p.add_argument("--selection", choices=("primary", "final_window"), default="final_window", help="With --genomes-from: which of its genomes.")
     return p
 
 
@@ -216,16 +264,29 @@ def main(argv: Sequence[str] | None = None) -> None:
     out_dir = Path(args.output_dir)
     out_dir = out_dir if out_dir.is_absolute() else REPO_ROOT / out_dir
     path = out_dir / ("pilot.json" if args.pilot else "summary.json")
+    protocol = protocol_of(args)
     if path.exists():
+        same = json.loads(path.read_text(encoding="utf-8"))["protocol"] == json.loads(json.dumps(protocol))
+        if args.resume and same:
+            print(f"[factorial] {path} holds this run, finished", flush=True)
+            return
         raise SystemExit(f"{path} holds a finished run; choose another --output-dir")
+    source = None
+    if args.genomes_from:
+        source = json.loads((REPO_ROOT / args.genomes_from).read_text(encoding="utf-8"))
+        made = {"color_mode": "rgb", "drift_crossover": "both", **source["protocol"]}  # the first run did not name these two
+        if other := {k: (made[k], protocol[k]) for k in EVOLUTION_SETTINGS if made[k] != protocol[k]}:
+            raise SystemExit(f"{args.genomes_from} was evolved with other settings: {other}")
     out_dir.mkdir(parents=True, exist_ok=True)
+    seed_key = json_sha256({k: v for k, v in protocol.items() if k not in NOT_IN_SEED_RECORDS})[:16]
+    commit = build_provenance({}, repo_root=REPO_ROOT)["git_commit"]
 
     from efe_picbreeder.encoder import CLIPEncoder, DINOv2Encoder
     from efe_picbreeder.diagnostics.semantic_emergence import FixedGoalClipObserver
     from efe_picbreeder.observer.semantic_efe import CONCRETE_CONCEPT_PROMPTS_64, CLIPTextEncoderCache
 
     dino = DINOv2Encoder(model_name="facebook/dinov2-small", device="cpu", pooling="cls", cpu_bf16=True)
-    clip = CLIPEncoder(model_name=CLIP_MODEL, device="cpu", cpu_bf16=True) if any("FG" in c for c in args.cells) else None
+    clip = CLIPEncoder(model_name=CLIP_MODEL, device="cpu", cpu_bf16=True) if source is None and any("FG" in c for c in args.cells) else None
     text_cache = CLIPTextEncoderCache(model_name=CLIP_MODEL, device="cpu") if clip is not None else None
     base = base_config(args.color_mode)
     audit_cppn = copy.deepcopy(base.cppn)
@@ -234,8 +295,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     last_gen_start = max(0, int(args.generations) - int(args.winner_window))
 
     records: dict[str, dict[str, Any]] = {}
-    t_all = time.perf_counter()
+    seed_runs: dict[str, dict[str, Any]] = {}
     for seed in seeds:
+        seed_path = out_dir / "seeds" / f"seed{seed}.json"
+        done = None if args.pilot else finished_seed(seed_path, seed_key)
+        if done is not None:
+            print(f"[factorial] seed={seed} was finished before", flush=True)
+            records[str(seed)] = done["records"]
+            seed_runs[str(seed)] = {k: done[k] for k in ("git_commit", "wall_time_s")}
+            continue
+        t_seed = time.perf_counter()
         rec_seed: dict[str, Any] = {}
         for cell in args.cells:
             t0 = time.perf_counter()
@@ -258,6 +327,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                 for h, e in sizes:
                     lo = 2 * h + int(base.cppn.num_outputs) - 1
                     genomes.append(random_sparse_dag(base.cppn, tracker, rng, num_hidden=h, num_conns=max(e, lo)))
+                entry["evolution_wall_s"] = 0.0
+            elif source is not None:
+                genomes = stored_genomes(source, seed, cell, args.selection)
                 entry["evolution_wall_s"] = 0.0
             else:
                 cfg = cell_config(cell, base, args, seed)
@@ -309,15 +381,21 @@ def main(argv: Sequence[str] | None = None) -> None:
                       "connection count than their genome", flush=True)
             print(f"[factorial] {cell} seed={seed}: evolve {entry['evolution_wall_s']:.0f}s audit {entry['audit_wall_s']:.0f}s", flush=True)
         records[str(seed)] = rec_seed
+        seed_runs[str(seed)] = {"git_commit": commit, "wall_time_s": float(time.perf_counter() - t_seed)}
+        if not args.pilot:
+            seed_path.parent.mkdir(exist_ok=True)
+            tmp = seed_path.with_name(seed_path.name + ".tmp")
+            tmp.write_text(json.dumps({"settings_key": seed_key, **seed_runs[str(seed)], "records": rec_seed}, default=float), encoding="utf-8")
+            tmp.replace(seed_path)
 
-    protocol = {k: v for k, v in vars(args).items() if k not in ("num_threads", "output_dir")}
     payload: dict[str, Any] = {
         "experiment": "selection_growth_factorial" + ("_pilot" if args.pilot else ""),
         "design": "docs/prereg-selection-vs-growth-factorial_2026-12-15.md",
         "protocol": protocol,
         "seeds": [int(s) for s in seeds],
         "records": records,
-        "wall_time_s": float(time.perf_counter() - t_all),
+        "seed_runs": seed_runs,
+        "wall_time_s": float(sum(r["wall_time_s"] for r in seed_runs.values())),
     }
     if "R-MATCHED" in args.cells:
         payload["matched_graphs"] = {

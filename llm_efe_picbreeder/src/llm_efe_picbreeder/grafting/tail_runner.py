@@ -31,7 +31,7 @@ from typing import Any, Callable, Literal, Sequence
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from transformers.masking_utils import (
     create_causal_mask,
     create_sliding_window_causal_mask,
@@ -176,6 +176,13 @@ class TailForwardOutput:
     sliced_mask: torch.Tensor | None = None  # (B, k) bool if gather_valid_last_k
 
 
+# Report line of a run with ``exact=True``. ``run_p3_phase0_sanity.py`` has no such option.
+EXACT_MODEL_NOTE = (
+    "- Language model: the released one (`experiment.exact_model`: attention soft cap where the model has one, rotary frequencies in float32). "
+    "The Phase 0 artifacts it uses (whitening, atoms, `rho_cal`) were made with the loader of the registered runs, which has neither."
+)
+
+
 class CachedTailRunner:
     """Unified cached-prefix frozen tail runner for Gemma-3, Gemma-2, and GPT-2.
 
@@ -196,7 +203,14 @@ class CachedTailRunner:
         prepend_bos: bool = True,
         device: str | torch.device = "cpu",
         dtype: torch.dtype | None = None,
+        keep_rotary_dtype: bool = False,
     ) -> None:
+        """Freeze ``model`` and convert it to ``dtype``.
+
+        The conversion also reaches the inverse frequencies of the rotary embeddings, which Transformers keeps in float32
+        in a bfloat16 model; the rotation angles are then off by up to about 0.06 rad at token offset 40 (registered).
+        ``keep_rotary_dtype`` leaves them as they were loaded.
+        """
         self.device = torch.device(device)
         if dtype is None:
             first_param = next(model.parameters(), None)
@@ -204,7 +218,11 @@ class CachedTailRunner:
         else:
             self.dtype = dtype
 
+        rotary = {n: b for n, b in model.named_buffers() if n.endswith("inv_freq")} if keep_rotary_dtype else {}
         self.model = model.to(device=self.device, dtype=self.dtype)
+        for name, freq in rotary.items():
+            owner, _, attr = name.rpartition(".")
+            setattr(self.model.get_submodule(owner), attr, freq.to(device=self.device))
         self.model.eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
@@ -309,8 +327,17 @@ class CachedTailRunner:
         dtype: torch.dtype | None = None,
         local_files_only: bool = True,
         num_threads: int | None = None,
+        exact: bool = False,
+        attn_implementation: str | None = None,
+        keep_rotary_dtype: bool | None = None,
     ) -> "CachedTailRunner":
-        """Load a locally cached frozen HuggingFace CausalLM into ``CachedTailRunner``."""
+        """Load a locally cached frozen HuggingFace CausalLM into ``CachedTailRunner``.
+
+        The stored runs use SDPA attention, which leaves out the soft cap that Gemma-2 places on its attention logits
+        (``attn_logit_softcapping``), and convert the rotary frequencies to the model's dtype. ``exact=True`` computes the
+        released model: eager attention where the configuration has that cap, and rotary frequencies in float32.
+        ``attn_implementation`` and ``keep_rotary_dtype`` set the two parts one by one.
+        """
         if num_threads is not None:
             torch.set_num_threads(int(num_threads))
         resolved_dtype = dtype if dtype is not None else (torch.bfloat16 if cpu_bf16 else torch.float32)
@@ -318,10 +345,13 @@ class CachedTailRunner:
         tokenizer = AutoTokenizer.from_pretrained(
             model_name_or_path, local_files_only=local_files_only
         )
+        if attn_implementation is None:
+            capped = exact and getattr(AutoConfig.from_pretrained(model_name_or_path, local_files_only=local_files_only), "attn_logit_softcapping", None)
+            attn_implementation = "eager" if capped else "sdpa"
         model = AutoModelForCausalLM.from_pretrained(
             model_name_or_path,
             dtype=resolved_dtype,
-            attn_implementation="sdpa",
+            attn_implementation=attn_implementation,
             local_files_only=local_files_only,
         )
         return cls(
@@ -333,6 +363,7 @@ class CachedTailRunner:
             prepend_bos=prepend_bos,
             device=device,
             dtype=resolved_dtype,
+            keep_rotary_dtype=exact if keep_rotary_dtype is None else bool(keep_rotary_dtype),
         )
 
     @property

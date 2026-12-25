@@ -17,7 +17,7 @@ import argparse
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import matplotlib
 
@@ -75,6 +75,24 @@ def _blind_avg(summary: dict[str, Any], arm_key: str, metric: str) -> float:
     return 0.5 * (p_val + g_val)
 
 
+def _limits(low: float, high: float, values: Iterable[float], *, log: bool = False) -> tuple[float, float]:
+    """Axis limits ``low`` and ``high``, moved outward where a plotted value would lie outside them.
+
+    The limits were chosen for the registered runs. A value beyond one of them gets a margin of 5% of the range.
+    """
+    to, back = (math.log10, lambda x: 10.0**x) if log else (float, float)
+    seen = [to(v) for v in values]
+    a, b = to(low), to(high)
+    lo, hi = min([a, *seen]), max([b, *seen])
+    pad = 0.05 * (hi - lo)
+    return (low if lo == a else back(lo - pad)), (high if hi == b else back(hi + pad))
+
+
+def _ends(means: Iterable[float], sds: Iterable[float]) -> list[float]:
+    """Ends of the error bars."""
+    return [m + sign * s for m, s in zip(means, sds) for sign in (-1.0, 1.0)]
+
+
 def plot_fig_c1_frontier(g3: dict[str, Any], g2: dict[str, Any], out_path: Path) -> Path:
     """Three-panel Suite C1 frontier: atom budget, retention-forgetting Pareto, held-out lift."""
     _apply_style()
@@ -101,7 +119,7 @@ def plot_fig_c1_frontier(g3: dict[str, Any], g2: dict[str, Any], out_path: Path)
     ax.set_xticks(xs)
     ax.set_xticklabels(budget_labels)
     ax.set_ylabel("Final top-1 accuracy, T1 to T6 (%)")
-    ax.set_ylim(18.0, 46.0)
+    ax.set_ylim(*_limits(18.0, 46.0, _ends(g3_m, g3_s) + _ends(g2_m, g2_s)))
     ax.set_title("(A) Atom budget", loc="left", pad=8)
     ax.legend(frameon=False, loc="upper left")
 
@@ -121,12 +139,14 @@ def plot_fig_c1_frontier(g3: dict[str, Any], g2: dict[str, Any], out_path: Path)
         ("p3_continual_lora_qv", "p3_continual_lora_qv", "LoRA", "#8C510A"),
     ]
     all_x: list[float] = []
+    all_y: list[float] = []
     for k3, k2, _lbl, col in pareto_specs:
         x3 = max(1e-5, float(a3[k3]["final_forget_kl_t0_t5"]["mean"]))
         y3 = float(a3[k3]["final_avg_top1_t1_t6"]["mean"]) * 100.0
         x2 = max(1e-5, float(a2[k2]["final_forget_kl_t0_t5"]["mean"]))
         y2 = float(a2[k2]["final_avg_top1_t1_t6"]["mean"]) * 100.0
         all_x.extend([x3, x2])
+        all_y.extend([y3, y2])
         ax.scatter([x3], [y3], s=68, marker="o", color=col, edgecolors=col, linewidths=1.1, zorder=4)
         ax.scatter([x2], [y2], s=68, marker="s", facecolors="white", edgecolors=col, linewidths=1.7, zorder=4)
 
@@ -134,7 +154,7 @@ def plot_fig_c1_frontier(g3: dict[str, Any], g2: dict[str, Any], out_path: Path)
     xmin = 10 ** (math.floor(math.log10(min(all_x))) - 0.35)
     xmax = 10 ** (math.ceil(math.log10(max(all_x))) + 0.05)
     ax.set_xlim(xmin, max(xmax, 6.0))
-    ax.set_ylim(14.5, 45.5)
+    ax.set_ylim(*_limits(14.5, 45.5, all_y))
     ax.set_xlabel("Output change on T0 to T5 (KL, nats, log)")
     ax.set_ylabel("Final top-1 accuracy (%)")
     ax.set_title("(B) Retained accuracy and output change", loc="left", pad=8)
@@ -275,7 +295,7 @@ def plot_fig_c1_darkmatter(g3: dict[str, Any], g2: dict[str, Any], out_path: Pat
     ax_c.set_xticks(bx)
     ax_c.set_xticklabels([lbl for _, _, lbl in arm_specs])
     ax_c.set_ylabel("Completions that pass (%)")
-    ax_c.set_ylim(0.0, 94.0)
+    ax_c.set_ylim(*_limits(0.0, 94.0, [*pass_g3, *pass_g2]))
     ax_c.set_title("(C) Fluency check", loc="left", pad=8)
 
     handles_a = [l_null3, l_null2, l_f3, l_f2, l_g38, l_g71, l_s3, l_s2]
@@ -321,7 +341,7 @@ def plot_fig_c2_stress(g3: dict[str, Any], g2: dict[str, Any], out_path: Path) -
     ax.set_yticks(ys)
     ax.set_yticklabels([lbl for _, lbl in c2_bar_specs], fontsize=8.3)
     ax.invert_yaxis()
-    ax.set_xlim(10.0, 35.5)
+    ax.set_xlim(*_limits(10.0, 35.5, _ends(t3_m, t3_s) + _ends(t2_m, t2_s)))
     ax.set_xlabel("Step-T12 final top-1 accuracy, T1 to T12 (%)")
     ax.set_title("(A) Twelve-task retention", loc="left", pad=8)
     ax.legend(frameon=False, loc="lower right")
@@ -340,11 +360,13 @@ def plot_fig_c2_stress(g3: dict[str, Any], g2: dict[str, Any], out_path: Path) -
         ("continual_olora_qv", "O-LoRA", "#DE2D26"),
         ("continual_lora_qv", "LoRA", "#8C510A"),
     ]
+    shown: list[tuple[float, float]] = []
     for k, lbl, col in scatter_specs:
         x3 = float(a3[k]["near_miss_kl"]["mean"])
         y3 = float(a3[k]["para_top1"]["mean"]) * 100.0
         x2 = float(a2[k]["near_miss_kl"]["mean"])
         y2 = float(a2[k]["para_top1"]["mean"]) * 100.0
+        shown += [xy for xy in ((x3, y3), (x2, y2)) if xy[0] > 0]
         if x3 > 0:
             ax.scatter([x3], [y3], s=58, marker="o", color=col, edgecolors=col, linewidths=1.0, zorder=4)
         if x2 > 0:
@@ -353,8 +375,8 @@ def plot_fig_c2_stress(g3: dict[str, Any], g2: dict[str, Any], out_path: Path) -
     ax.axvline(0.025, color="black", ls="--", lw=1.0)
     ax.text(0.027, 13.7, "registered\nnear-miss KL target", fontsize=8.0, va="bottom")
     ax.set_xscale("log")
-    ax.set_xlim(0.020, 2.7)
-    ax.set_ylim(13.0, 29.0)
+    ax.set_xlim(*_limits(0.020, 2.7, [x for x, _ in shown], log=True))
+    ax.set_ylim(*_limits(13.0, 29.0, [y for _, y in shown]))
     ax.set_xlabel("KL on 96 near-miss prompts (nats, log)")
     ax.set_ylabel("Unseen-paraphrase top-1 (%)")
     ax.set_title("(B) Paraphrases and near-misses", loc="left", pad=8)
@@ -393,13 +415,14 @@ def plot_fig_c2_stress(g3: dict[str, Any], g2: dict[str, Any], out_path: Path) -
     ax_c.set_xticks(ns)
     ax_c.set_xlabel("Number of stored task keys N")
     ax_c.set_ylabel("Paraphrase route recall")
-    ax_c.set_ylim(0.35, 0.80)
+    probe = [r[rk][nk] for r in (r3, r2) for rk, _, _ in router_specs for nk in n_keys]
+    ax_c.set_ylim(*_limits(0.35, 0.80, [float(p["para_route_recall"]) for p in probe]))
     ax_c.set_title("(C) Router recall as N grows", loc="left", pad=8)
 
     ax_d.set_xticks(ns)
     ax_d.set_xlabel("Number of stored task keys N")
     ax_d.set_ylabel("Near-miss false-trigger rate")
-    ax_d.set_ylim(0.0, 0.30)
+    ax_d.set_ylim(*_limits(0.0, 0.30, [float(p["near_miss_fp"]) for p in probe]))
     ax_d.set_title("(D) Near-miss false triggers", loc="left", pad=8)
     leg_d = [mlines.Line2D([], [], color=col, lw=1.8, label=lbl) for _, lbl, col in router_specs]
     leg_d.append(mlines.Line2D([], [], color="black", ls="-", marker="o", ms=5, lw=1.5, label="Gemma-3-1B"))
@@ -442,7 +465,7 @@ def plot_fig_c3_sharedbank(g3: dict[str, Any], g2: dict[str, Any], out_path: Pat
     ax.set_xticks(xs)
     ax.set_xticklabels([lbl for _, lbl in specs])
     ax.set_ylabel("Final top-1, T1 to T6 (%)")
-    ax.set_ylim(0.0, 46.0)
+    ax.set_ylim(*_limits(0.0, 46.0, _ends(m3, s3) + _ends(m2, s2)))
     ax.set_title("(A) Retained accuracy", loc="left", pad=8)
     ax.legend(frameon=False, loc="upper left")
 
@@ -459,7 +482,8 @@ def plot_fig_c3_sharedbank(g3: dict[str, Any], g2: dict[str, Any], out_path: Pat
     for sep in (1.5, 3.5):
         ax.axvline(sep, color="#D0D0D0", lw=0.8)
     ax.set_yscale("log")
-    ax.set_ylim(low_floor, max(max(v + s for v, s in zip(f3, fs3)), 7.2) * 1.15)
+    lowest = min(*f3, *f2)
+    ax.set_ylim(low_floor if lowest > low_floor else 0.8 * lowest, max(*(v + s for v, s in zip(f3 + f2, fs3 + fs2)), 7.2) * 1.15)
     ax.set_yticks([0.3, 0.5, 1.0, 2.0, 5.0])
     ax.set_yticklabels(["0.3", "0.5", "1", "2", "5"])
     ax.set_xticks(xs)
@@ -479,7 +503,7 @@ def plot_fig_c3_sharedbank(g3: dict[str, Any], g2: dict[str, Any], out_path: Pat
     ax.set_xticks(xs)
     ax.set_xticklabels([lbl for _, lbl in specs])
     ax.set_ylabel("Backward transfer, top-1")
-    ax.set_ylim(-0.28, 0.008)
+    ax.set_ylim(*_limits(-0.28, 0.008, _ends(b3, bs3) + _ends(b2, bs2)))
     ax.set_title("(C) Backward transfer", loc="left", pad=8)
 
     fig.tight_layout(w_pad=1.6)
@@ -555,6 +579,17 @@ def collect_cross_model_arms(
     return rows
 
 
+def _rank_correlations(rows: list[dict[str, Any]]) -> dict[str, float]:
+    """Spearman correlation between the models of final accuracy and of output change over the given arms.
+
+    Without p values: the arms are not independent, since several are variants of one method or share trained values.
+    """
+    return {
+        f"{name}_spearman_rho": float(spearmanr([r[f"{name}_g3"] for r in rows], [r[f"{name}_g2"] for r in rows]).statistic)
+        for name in ("acc", "fkl")
+    }
+
+
 def plot_fig_cross_model(
     g3: dict[str, Any], g2: dict[str, Any], out_path: Path
 ) -> tuple[Path, dict[str, float]]:
@@ -584,9 +619,10 @@ def plot_fig_cross_model(
     # Panel A: Final accuracy
     ax = axes[0]
     _scatter(ax, lambda r: (r["acc_g3"], r["acc_g2"]))
-    ax.plot([12, 45], [12, 45], "--", color="#7F7F7F", lw=1.0, zorder=2)
-    ax.set_xlim(12.0, 45.0)
-    ax.set_ylim(12.0, 45.0)
+    ends = _limits(12.0, 45.0, [r[k] for r in rows for k in ("acc_g3", "acc_g2")])
+    ax.plot(ends, ends, "--", color="#7F7F7F", lw=1.0, zorder=2)
+    ax.set_xlim(*ends)
+    ax.set_ylim(*ends)
     ax.set_xlabel("Gemma-3-1B: Final top-1 accuracy (%)")
     ax.set_ylabel("Gemma-2-2B: Final top-1 accuracy (%)")
     ax.set_title("(A) Final accuracy per arm", loc="left", pad=8)
@@ -595,24 +631,24 @@ def plot_fig_cross_model(
     # Panel B: Forgetting KL (log-log)
     ax = axes[1]
     _scatter(ax, lambda r: (max(1e-5, r["fkl_g3"]), max(1e-5, r["fkl_g2"])))
+    ends = _limits(1e-5, 12.0, [max(1e-5, r[k]) for r in rows for k in ("fkl_g3", "fkl_g2")], log=True)
     ax.plot([1e-5, 10.0], [1e-5, 10.0], "--", color="#7F7F7F", lw=1.0, zorder=2)
     ax.set_xscale("log")
     ax.set_yscale("log")
-    ax.set_xlim(1e-5, 12.0)
-    ax.set_ylim(1e-5, 12.0)
+    ax.set_xlim(*ends)
+    ax.set_ylim(*ends)
     ax.set_xlabel("Gemma-3-1B: output change (KL, nats)")
     ax.set_ylabel("Gemma-2-2B: output change (KL, nats)")
     ax.set_title("(B) Output change per arm (log)", loc="left", pad=8)
 
-    acc_rho, acc_p = spearmanr([r["acc_g3"] for r in rows], [r["acc_g2"] for r in rows])
-    fkl_rho, fkl_p = spearmanr([r["fkl_g3"] for r in rows], [r["fkl_g2"] for r in rows])
-    stats = {
-        "n_arms": float(len(rows)),
-        "acc_spearman_rho": float(acc_rho),
-        "acc_spearman_p": float(acc_p),
-        "fkl_spearman_rho": float(fkl_rho),
-        "fkl_spearman_p": float(fkl_p),
-    }
+    stats = {"n_arms": float(len(rows)), **_rank_correlations(rows)}
+    own = [r for r in rows if not r.get("exchanged")]
+    stats["n_arms_own_kl"] = float(len(own))
+    stats.update({f"{k}_own_kl": v for k, v in _rank_correlations(own).items()})
+    for sk, _, _ in suite_styles:
+        sub = [r for r in own if r["suite"] == sk]
+        stats[f"n_arms_{sk}"] = float(len(sub))
+        stats.update({f"{k}_{sk}": v for k, v in _rank_correlations(sub).items()})
 
     fig.tight_layout(w_pad=2.0)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -660,11 +696,16 @@ def main(argv: list[str] | None = None) -> int:
     paths, stats = replot_all(args.gemma3_dir, args.gemma2_dir, args.output_dir)
     for path in paths:
         print(f"wrote {path}")
-    print(
-        f"cross-model replication (n={int(stats['n_arms'])}): "
-        f"acc rho={stats['acc_spearman_rho']:.4f} (p={stats['acc_spearman_p']:.4g}), "
-        f"fkl rho={stats['fkl_spearman_rho']:.4f} (p={stats['fkl_spearman_p']:.4g})"
-    )
+    print("Spearman correlation between the models (descriptive; the arms are not independent):")
+    for label, n_key, tail in (
+        ("all arms, five of which repeat trained values behind exchanged keys", "n_arms", ""),
+        ("arms whose output change is their own", "n_arms_own_kl", "_own_kl"),
+        ("of these, six-task suite", "n_arms_c1", "_c1"),
+        ("of these, twelve-task suite", "n_arms_c2", "_c2"),
+        ("of these, shared bank", "n_arms_c3", "_c3"),
+    ):
+        acc, fkl = (stats[f"{k}_spearman_rho{tail}"] for k in ("acc", "fkl"))
+        print(f"  {label} (n={int(stats[n_key])}): final accuracy {acc:.3f}, output change {fkl:.3f}")
     return 0
 
 

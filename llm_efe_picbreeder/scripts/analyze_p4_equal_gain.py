@@ -11,6 +11,14 @@ Primary outcome: the ratio of ``free_r4`` to ``span64`` over 18 clusters, exact 
 difference from $\ln 2$ and t interval. Refuted if the upper 95% limit lies below 2, supported if the lower
 limit lies above 2, undecided otherwise; if both held, the refutation would count. All checks are printed
 before the outcome, and a verdict names every check that failed in its own line.
+
+Second reading, added after the result was known. The unconfined edit makes most of its gain in one step, across
+which $K$ grows by about four decades, and there a $\ln K$ that is linear in the lift lies far below any curve
+through the two points. In the second reading $K$ is a power of the lift between two snapshots, and proportional to
+its square where the earlier lift is below 0.05 nats or there is no earlier snapshot. The report gives it after the
+registered outcome, with the number of readings that rest on the square law, with readings that interpolate nothing,
+and without the five tasks whose answers have a fixed format. These are the values and the figure
+(``c1_equal_gain.png``) of the merged manuscript of Papers 3 and 4. The registered verdict stays as it is.
 """
 
 from __future__ import annotations
@@ -21,17 +29,19 @@ import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Collection, Sequence
 
 for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ.setdefault(_var, "4")  # before torch and NumPy are imported
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import replot_merged_figures as merged  # noqa: E402
 import run_p4_equal_gain as run  # noqa: E402
 
 import matplotlib  # noqa: E402
 
 matplotlib.use("Agg")
+import matplotlib.lines as mlines  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 import torch  # noqa: E402
 
@@ -52,7 +62,9 @@ SLOWED = ("free_r4", "free_r4_slow")  # same direction as the primary test: does
 SECOND_TESTS = {SLOWED: 1.5, ("routed_lora_r4", "span64"): 2.0}
 MODELS = ("gemma3_1b", "gemma2_2b")
 SECOND_SEED = 137  # with the registered split seed; the design is fixed here and not read from the configuration
-OWN_FILES = {"analysis.json", "P4_EQUAL_GAIN_REPORT.md", "equal_gain_curves.png", "equal_gain_curves.pdf"}
+OWN_FILES = {"analysis.json", "P4_EQUAL_GAIN_REPORT.md", "equal_gain_curves.png", "equal_gain_curves.pdf", "c1_equal_gain.png"}
+SMALL_GAIN = 0.05  # nats; second reading: below it a measured gain does not fix the exponent of the next interval
+FIXED_FORMAT = {("c1", 1), ("c1", 3), ("c2", 1), ("c2", 9), ("c2", 11)}  # tasks whose answers have a fixed format
 
 # Six tasks of C1; the conflicting pairs T1/T2 to T7/T8 of C2 count once; T9 to T12 and T13 to T16 are single.
 CLUSTERS = (
@@ -60,7 +72,7 @@ CLUSTERS = (
 )
 
 Key = tuple[str, int, str, int]  # model, seed, suite, step
-Curve = dict[str, list[float]]  # "lift", "kl", "test", one value per snapshot
+Curve = dict[str, list[float]]  # "step", "lift", "kl", "test", "norm", one value per snapshot
 
 
 def cluster_of(suite: str, step: int) -> str:
@@ -111,6 +123,180 @@ def compare_pair(a: Curve, b: Curve) -> dict[str, Any]:
     out["early_readings"] = [sum(r.before_first for r in rs) for rs in (ra, rb)]
     out["test_lift_gap"] = sum(x.test_lift - y.test_lift for x, y in zip(ra, rb)) / len(LEVELS)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Second reading
+# ---------------------------------------------------------------------------
+
+
+def first_crossing(level: float, lift: Sequence[float]) -> int:
+    """Index of the first snapshot whose lift reaches ``level``."""
+    i = next((j for j, x in enumerate(lift) if x >= level), None)
+    if i is None:
+        raise ValueError(f"the curve never reaches {level}")
+    return i
+
+
+def read_power(level: float, lift: Sequence[float], values: Sequence[float], exponent: float) -> tuple[float, bool]:
+    r"""$\ln v$ where the lift first reaches ``level > 0``, and whether the law of small edits was used for it.
+
+    Between two snapshots $v$ is a power of the lift through both points. Where the earlier lift is below
+    ``SMALL_GAIN`` or there is no earlier snapshot, $v \propto \mathrm{lift}^{p}$ with ``exponent`` $p$: to leading
+    order the lift and the norm of a small edit are linear in its size (norm: $p = 1$) and the KL is quadratic ($p = 2$).
+    """
+    i = first_crossing(level, lift)
+    if i == 0 or lift[i - 1] < SMALL_GAIN:
+        return math.log(values[i]) + exponent * math.log(level / lift[i]), True
+    share = math.log(level / lift[i - 1]) / math.log(lift[i] / lift[i - 1])
+    return math.log(values[i - 1]) + share * math.log(values[i] / values[i - 1]), False
+
+
+def best_snapshot(c: Curve) -> int:
+    return max(range(len(c["lift"])), key=lambda i: c["lift"][i])
+
+
+def second_reading_of_pair(a: Curve, b: Curve) -> dict[str, Any]:
+    """Log ratios of arm ``a`` to arm ``b`` on one task under the second reading and without interpolation.
+
+    ``by_level``, ``norm``: power rule at the four levels, for the KL and the relative norm of the edit;
+    ``whole``: both arms at their first snapshot that reaches a level; ``whole_a``: ``a`` at that snapshot and ``b``
+    by the power rule; ``at_own``: at the snapshots of ``a`` on its first rise between 0.1 nats and the best lift of ``b``,
+    with ``b`` by the power rule; ``at_best`` and ``at_last``: both arms at their best and at their last snapshot.
+    """
+    l_star = min(max(a["lift"]), max(b["lift"]))
+    out: dict[str, Any] = {
+        "l_star": l_star,
+        "entered": bool(l_star >= MIN_GAIN),
+        "at_best": math.log(a["kl"][best_snapshot(a)] / b["kl"][best_snapshot(b)]),
+        "at_last": math.log(a["kl"][-1] / b["kl"][-1]),
+    }
+    if not out["entered"]:
+        return out
+    levels = [f * l_star for f in LEVELS]
+    ka, kb = ([read_power(x, c["lift"], c["kl"], 2.0) for x in levels] for c in (a, b))
+    na, nb = ([read_power(x, c["lift"], c["norm"], 1.0)[0] for x in levels] for c in (a, b))
+    sa, sb = ([math.log(c["kl"][first_crossing(x, c["lift"])]) for x in levels] for c in (a, b))
+    out["by_level"] = [x[0] - y[0] for x, y in zip(ka, kb)]
+    out["norm"] = [x - y for x, y in zip(na, nb)]
+    out["whole"] = [x - y for x, y in zip(sa, sb)]
+    out["whole_a"] = [x - y[0] for x, y in zip(sa, kb)]
+    out["square_law"] = [sum(x[1] for x in rs) for rs in (ka, kb)]
+    own: list[float] = []
+    top = -math.inf
+    for x, k in zip(a["lift"], a["kl"]):
+        if x > top and MIN_GAIN <= x <= max(b["lift"]):
+            own.append(math.log(k) - read_power(x, b["lift"], b["kl"], 2.0)[0])
+        top = max(top, x)
+    out["at_own"] = own
+    return out
+
+
+def second_reading(
+    curves: dict[str, dict[Key, Curve]], a: str, b: str, models: Sequence[str], *, without: Collection[tuple[str, int]] = ()
+) -> dict[str, Any]:
+    """All values of the second reading of ``a`` over ``b``, as ratios over the task groups; ``without`` leaves tasks out."""
+    keys = [k for k in curves.get(a, {}) if k in curves.get(b, {}) and (k[2], k[3]) not in without]
+    pairs = {k: second_reading_of_pair(curves[a][k], curves[b][k]) for k in keys}
+
+    def over_groups(
+        value: Any, *, model: str | None = None, suite: str | None = None, every_pair: bool = False, null_ratio: float | None = None
+    ) -> dict[str, Any]:
+        """``value(pair)`` is a log ratio or ``None``. ``every_pair`` keeps pairs in which an edit never gains 0.1 nats."""
+        rows = {
+            k: {"entered": True, "x": value(p)}
+            for k, p in pairs.items()
+            if (p["entered"] or every_pair) and model in (None, k[0]) and suite in (None, k[2])
+        }
+        means = cluster_means(rows, "x")
+        return {
+            **infer(list(means.values()), null_ratio),
+            "n_pairs": sum(r["x"] is not None for r in rows.values()),
+            "n_below_one": sum(v < 0 for v in means.values()),
+            "clusters": {c: math.exp(v) for c, v in means.items()},
+        }
+
+    def mean(name: str) -> Any:
+        return lambda p: sum(p[name]) / len(p[name]) if p[name] else None
+
+    def at(name: str, i: int) -> Any:
+        return lambda p: p[name][i]
+
+    def per_norm(p: dict[str, Any]) -> float:
+        return sum(k - 2.0 * n for k, n in zip(p["by_level"], p["norm"])) / len(LEVELS)
+
+    entered = [p for p in pairs.values() if p["entered"]]
+    return {
+        "arms": [a, b],
+        "pairs": len(pairs),
+        "pairs_entered": len(entered),
+        "readings_per_arm": len(LEVELS) * len(entered),
+        "square_law_readings": [sum(p["square_law"][i] for p in entered) for i in (0, 1)],
+        "equal_gain": over_groups(mean("by_level"), null_ratio=1.0),
+        "equal_gain_against_2": over_groups(mean("by_level"), null_ratio=MARGIN),
+        "equal_gain_by_model": {m: over_groups(mean("by_level"), model=m) for m in models},
+        "equal_gain_by_level": {f"{f:g}": over_groups(at("by_level", i)) for i, f in enumerate(LEVELS)},
+        "at_own_snapshots_of_first": over_groups(mean("at_own")),
+        "whole_steps": over_groups(mean("whole")),
+        "whole_steps_by_level": {f"{f:g}": over_groups(at("whole", i)) for i, f in enumerate(LEVELS)},
+        "whole_steps_of_first_only": over_groups(mean("whole_a")),
+        "norm_at_equal_gain": over_groups(mean("norm")),
+        "change_per_squared_norm": over_groups(per_norm),
+        "change_per_squared_norm_by_model": {m: over_groups(per_norm, model=m) for m in models},
+        "at_best_gain": over_groups(lambda p: p["at_best"]),
+        "at_best_gain_every_pair": over_groups(lambda p: p["at_best"], every_pair=True),
+        "at_best_gain_suite_c1": over_groups(lambda p: p["at_best"], suite="c1", every_pair=True),
+        "after_the_last_step": over_groups(lambda p: p["at_last"], every_pair=True),
+    }
+
+
+def gains_of_arm(curves: dict[Key, Curve]) -> dict[str, float]:
+    """Best and last lift, averaged over the task groups, and the median step of the best one."""
+    def over_groups(value: Any) -> float:
+        means = cluster_means({k: {"entered": True, "x": value(c)} for k, c in curves.items()}, "x")
+        return sum(means.values()) / len(means)
+
+    steps = sorted(c["step"][best_snapshot(c)] for c in curves.values())
+    n = len(steps)
+    return {
+        "best_lift": over_groups(lambda c: max(c["lift"])),
+        "last_lift": over_groups(lambda c: c["lift"][-1]),
+        "median_step_of_best": 0.5 * (steps[(n - 1) // 2] + steps[n // 2]),
+    }
+
+
+def second_reading_lines(full: dict[str, Any], reduced: dict[str, Any]) -> list[str]:
+    """Text of the second reading of the primary pair; ``reduced`` is without the tasks of fixed answer format."""
+    def show(name: str, *more: str) -> str:
+        x, y = full, reduced
+        for k in (name, *more):
+            x, y = x[k], y[k]
+        return f"{_fmt(x)}, {x['n_pairs']} pairs, below one in {x['n_below_one']} (without the fixed-format tasks {_fmt(y)}, below one in {y['n_below_one']})"
+
+    a, b = full["arms"]
+    n_a, n_b = full["square_law_readings"]
+    lines = [
+        f"{a}/{b} at equal gain: {show('equal_gain')}",
+        f"  square law used in {n_a} of {full['readings_per_arm']} readings of {a} and {n_b} of {b}",
+    ]
+    lines += [f"  {m}: {show('equal_gain_by_model', m)}" for m in full["equal_gain_by_model"]]
+    lines += [f"  at {float(f):.0%} of the common gain: {show('equal_gain_by_level', f)}" for f in full["equal_gain_by_level"]]
+    lines += [
+        f"  at the snapshots of {a} itself, {b} between two of its own: {show('at_own_snapshots_of_first')}",
+        f"  nothing interpolated, first snapshot at the whole common gain: {show('whole_steps_by_level', '1')}",
+        f"  nothing interpolated, first snapshot at a quarter of it: {show('whole_steps_by_level', '0.25')}",
+        f"  nothing interpolated, four levels: {show('whole_steps')}",
+        f"  {a} at whole snapshots, {b} interpolated, four levels: {show('whole_steps_of_first_only')}",
+        f"  relative norm on the T0 prompts at equal gain: {show('norm_at_equal_gain')}",
+        f"  change per squared norm: {show('change_per_squared_norm')}",
+    ]
+    lines += [f"    {m}: {show('change_per_squared_norm_by_model', m)}" for m in full["change_per_squared_norm_by_model"]]
+    lines += [
+        f"  each at its best gain: {show('at_best_gain')}; with the pairs that never gain {MIN_GAIN} nats {_fmt(full['at_best_gain_every_pair'])}; "
+        f"six tasks of Suite C1 {_fmt(full['at_best_gain_suite_c1'])}",
+        f"  after the last step: {show('after_the_last_step')}",
+    ]
+    return lines
 
 
 def cluster_means(pairs: dict[Key, dict[str, Any]], field: str, model: str | None = None) -> dict[str, float]:
@@ -187,7 +373,7 @@ def load_units(cfg: dict[str, Any], out_dir: Path) -> tuple[dict[run.Unit, dict[
 def stored_routed_kl(cfg: dict[str, Any]) -> dict[str, float]:
     """Stored T0 KL after T6 of the registered arms at the registered split seed."""
     exp, eg = cfg["experiment"], cfg["equal_gain"]
-    path = core._resolve_repo_path(exp["registered_run"]) / "runs" / f"c1_seed_{int(eg['registered_split_seed'])}.json"
+    path = core._resolve_data_path(cfg, exp["registered_run"]) / "runs" / f"c1_seed_{int(eg['registered_split_seed'])}.json"
     stored = core._read_json_or_none(path)
     if stored is None:
         raise SystemExit(f"cannot read the registered run {path}")
@@ -197,7 +383,8 @@ def stored_routed_kl(cfg: dict[str, Any]) -> dict[str, float]:
 
 def curve_of(row: dict[str, Any]) -> Curve:
     s = row["snapshots"]
-    return {k: [x[f] for x in s] for k, f in (("lift", "lift_matching"), ("kl", "kl_t0"), ("test", "lift_test"))}
+    fields = (("step", "step"), ("lift", "lift_matching"), ("kl", "kl_t0"), ("test", "lift_test"), ("norm", "relative_edit_norm"))
+    return {k: [x[f] for x in s] for k, f in fields}
 
 
 def compare_arms(curves: dict[str, dict[Key, Curve]], a: str, b: str) -> dict[Key, dict[str, Any]]:
@@ -248,6 +435,98 @@ def draw_curves(curves: dict[str, dict[Key, Curve]], models: Sequence[str], seed
         plt.close(fig)
 
 
+_GROUP_LABELS = {f"C1 T{i}": f"C1 $T_{i}$" for i in range(1, 7)}
+_GROUP_LABELS |= {f"C2 T{i}/T{i + 1}": f"C2 $T_{i}$, $T_{i + 1}$" for i in (1, 3, 5, 7)}
+_GROUP_LABELS |= {f"C2 T{i}": f"C2 $T_{{{i}}}$" if i <= 12 else f"$T_{{{i}}}$" for i in range(9, 17)}
+
+
+def draw_equal_gain_figure(curves: dict[str, dict[Key, Curve]], models: Sequence[str], seed: int, reading: dict[str, Any], path: Path) -> None:
+    """Change against gain on both models (first seed, means over the task groups), and the ratio for every task group.
+
+    Between symbols the curves follow the power rule, below the first symbol the square law (dotted).
+    """
+    merged._style()
+    ink, muted, grid = merged.INK, merged.MUTED, merged.GRID
+    arms = (
+        ("span64", "span of 64 atoms", merged.BLUE, "o"),
+        ("free_r4", "unconfined, rank 4", merged.ORANGE, "s"),
+        ("routed_lora_r4", "LoRA, one module per task", merged.AQUA, "^"),
+    )
+    fig, axes = plt.subplots(1, 3, figsize=(7.2, 3.35), gridspec_kw={"width_ratios": [1, 1, 1.12]})
+    for ax, model, letter in zip(axes, MODELS, "ab"):
+        for arm, _, color, marker in arms:
+            mine = {k: c for k, c in curves.get(arm, {}).items() if (k[0], k[1]) == (model, seed)}
+            if not mine:
+                continue
+            points = []
+            for i in range(min(len(c["lift"]) for c in mine.values())):
+                gain = cluster_means({k: {"entered": True, "x": c["lift"][i]} for k, c in mine.items()}, "x")
+                ln_kl = cluster_means({k: {"entered": True, "x": math.log(c["kl"][i])} for k, c in mine.items()}, "x")
+                points.append((sum(gain.values()) / len(gain), math.exp(sum(ln_kl.values()) / len(ln_kl))))
+            j = next(i for i, (g, _k) in enumerate(points) if g >= SMALL_GAIN)
+            low = [0.004 * (points[j][0] / 0.004) ** (t / 59) for t in range(60)]
+            ax.plot(low, [points[j][1] * (g / points[j][0]) ** 2 for g in low], color=color, lw=1.3, ls=(0, (1.5, 1.5)), zorder=3)
+            for (g0, k0), (g1, k1) in zip(points[j:], points[j + 1 :]):
+                gains = [g0 + (g1 - g0) * t / 29 for t in range(30)]
+                rising = 0 < g0 < g1
+                shares = [math.log(g / g0) / math.log(g1 / g0) if rising else (g - g0) / (g1 - g0) for g in gains]
+                ax.plot(gains, [k0 * (k1 / k0) ** s for s in shares], color=color, lw=1.6, zorder=3)
+            ax.plot(*zip(*points[j:]), ls="none", marker=marker, ms=4.8, color=color, mec="white", mew=0.6, zorder=4)
+            if arm in PRIMARY:
+                left = arm == "span64"
+                steps = next(iter(mine.values()))["step"]
+                for i in range(j, j + (3 if left else 2)):
+                    ax.annotate(
+                        str(steps[i]), points[i], xytext=(-5 if left else 5, 3 if left else -3), textcoords="offset points",
+                        ha="right" if left else "left", va="center", fontsize=6.6, color=ink,
+                    )  # fmt: skip
+        ax.set_yscale("log")
+        ax.set_xlim(-1.05, 1.75)
+        ax.set_ylim(1.2e-4, 5)
+        ax.axvline(0, color=muted, lw=0.8, zorder=1)
+        ax.grid(color=grid, lw=0.6, zorder=0)
+        ax.set_axisbelow(True)
+        ax.set_xlabel("held-out gain on the task (nats)")
+        ax.set_title(f"({letter}) {'Gemma-3-1B' if model == 'gemma3_1b' else 'Gemma-2-2B'}", loc="left")
+    axes[0].set_ylabel("change on the base skills, KL (nats)")
+    ax = axes[2]
+    equal, last = reading["equal_gain"], reading["after_the_last_step"]
+    order = sorted(equal["clusters"], key=lambda c: -equal["clusters"][c])
+    for row, c in enumerate(order):
+        y = len(order) - row
+        ax.plot([equal["clusters"][c], last["clusters"][c]], [y, y], color=grid, lw=1.4, zorder=2)
+        ax.plot(last["clusters"][c], y, "o", ms=4.2, mfc="white", mec=ink, mew=1, zorder=3)
+        ax.plot(equal["clusters"][c], y, "o", ms=4.6, color=ink, zorder=4)
+    for res, face in ((equal, ink), (last, "white")):
+        if res["ci95"] is not None:
+            ax.plot(res["ci95"], [-0.7, -0.7], color=ink, lw=1.4, zorder=3)
+        ax.plot(res["ratio"], -0.7, "D", ms=5.4, mfc=face, mec=ink, mew=1.1, zorder=4)
+    ax.axhline(0.25, color=grid, lw=0.8)
+    ax.axvline(1, color=muted, lw=0.9, zorder=1)
+    ax.set_yticks([*(len(order) - row for row in range(len(order))), -0.7])
+    ax.set_yticklabels([*(_GROUP_LABELS[c] for c in order), "mean, 95%"], fontsize=6.2)
+    ax.set_xscale("log")
+    ax.set_xlim(0.09, 14)
+    ax.set_ylim(-1.5, len(order) + 0.8)
+    ax.set_xticks([0.1, 0.3, 1, 3, 10])
+    ax.set_xticklabels(["0.1", "0.3", "1", "3", "10"])
+    ax.minorticks_off()
+    ax.set_xlabel("change, unconfined / span")
+    ax.set_title("(c) By group of tasks", loc="left")
+    ax.tick_params(axis="y", length=0)
+    ax.grid(axis="x", color=grid, lw=0.6, zorder=0)
+    ax.set_axisbelow(True)
+    handles = [mlines.Line2D([], [], color=color, marker=marker, ms=5, lw=1.6, mec="white", mew=0.6, label=label) for _, label, color, marker in arms]
+    handles += [
+        mlines.Line2D([], [], ls="none", marker="o", ms=4.8, color=ink, label="at equal gain"),
+        mlines.Line2D([], [], ls="none", marker="o", ms=4.6, mfc="white", mec=ink, label="after equal steps"),
+    ]
+    fig.legend(handles=handles, loc="lower center", ncol=5, bbox_to_anchor=(0.5, -0.012), columnspacing=1.4, handletextpad=0.5, fontsize=6.9)
+    fig.tight_layout(rect=(0, 0.065, 1, 1), w_pad=0.9)
+    fig.savefig(path, dpi=300)
+    plt.close(fig)
+
+
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
@@ -281,7 +560,7 @@ def analyze(cfgs: Sequence[dict[str, Any]], out: Path) -> dict[str, Any]:
     rows: dict[str, dict[run.Unit, dict[str, Any]]] = {}
     absent: list[str] = []
     for m, cfg in zip(models, cfgs):
-        rows[m], missing = load_units(cfg, core._resolve_repo_path(cfg["experiment"]["output_root"]))
+        rows[m], missing = load_units(cfg, core._resolve_data_path(cfg, cfg["experiment"]["output_root"]))
         absent += missing
     seed0 = int(cfgs[0]["equal_gain"]["registered_split_seed"])
     train = [(m, u, r) for m in models for u, r in rows[m].items() if u.kind == "train"]
@@ -424,6 +703,9 @@ def analyze(cfgs: Sequence[dict[str, Any]], out: Path) -> dict[str, Any]:
             side = "below" if res["ratio"] < res["null_ratio"] else "above"
             verdict = f", Holm p = {res['p_holm']:.6f}: " + (f"{side} {res['null_ratio']:g}" if res["p_holm"] < 0.05 else f"not told from {res['null_ratio']:g}")
         say(f"  {name}: {_fmt(res)}{verdict}{_flag(flags[name])}")
+    slowed_again = second_reading(curves, *SLOWED, models)["equal_gain"] if recorded else None
+    if slowed_again is not None and slowed_again["ratio"] is not None:
+        say(f"    second reading (power of the gain) of {'/'.join(SLOWED)}, described: {_fmt(slowed_again)}{_flag(flags['/'.join(SLOWED)])}")
     slowed = second["/".join(SLOWED)]
     slowed["same_curve"] = within_no_advantage(slowed["ci90"])
     say(f"  'the slowed edit follows the curve of the unconfined one' may be written: {'yes' if slowed['same_curve'] else 'no'} "
@@ -444,6 +726,33 @@ def analyze(cfgs: Sequence[dict[str, Any]], out: Path) -> dict[str, Any]:
         draw_curves(curves, models, seed0, out)
         say("Curves: equal_gain_curves.png and .pdf")
 
+    power: dict[str, Any] = {"free_r4/free_r4_slow at equal gain": slowed_again}
+    if recorded and prim_clusters:
+        say()
+        say("## Second reading, after the result was known: the change as a power of the gain")
+        lora, loreft_pair = ("routed_lora_r4", PRIMARY[1]), ("routed_loreft_r4", PRIMARY[1])
+        full = second_reading(curves, *PRIMARY, models)
+        reduced = second_reading(curves, *PRIMARY, models, without=FIXED_FORMAT)
+        for line in second_reading_lines(full, reduced):
+            say(line + (_flag(failed) if not line.startswith(" ") else ""))
+        power.update({"/".join(PRIMARY): full, "/".join(PRIMARY) + " without the fixed-format tasks": reduced})
+        for ab in (lora, loreft_pair):
+            both = [second_reading(curves, *ab, models, without=w) for w in ((), FIXED_FORMAT)]
+            power.update({"/".join(ab): both[0], "/".join(ab) + " without the fixed-format tasks": both[1]})
+            say(
+                f"{'/'.join(ab)} at equal gain: {_fmt(both[0]['equal_gain'])}, below one in {both[0]['equal_gain']['n_below_one']} "
+                f"(without the fixed-format tasks {_fmt(both[1]['equal_gain'])})"
+            )
+        power["gains"] = {arm: gains_of_arm(curves[arm]) for arm in PRIMARY}
+        for arm, g in power["gains"].items():
+            say(
+                f"{arm}: best gain {g['best_lift']:+.2f} nats at step {g['median_step_of_best']:g} in the median, "
+                f"gain after the last step {g['last_lift']:+.2f}"
+            )
+        if sorted(models) == sorted(MODELS):
+            draw_equal_gain_figure(curves, models, seed0, full, out / "c1_equal_gain.png")
+            say("Figure of the merged manuscript: c1_equal_gain.png")
+
     result = {
         "experiment": run.EXPERIMENT,
         "checks": checks,
@@ -455,6 +764,7 @@ def analyze(cfgs: Sequence[dict[str, Any]], out: Path) -> dict[str, Any]:
         "no_advantage_sentence_allowed": bool(allowed),
         "second_family": second,
         "described": {"routed_loreft_r4/span64": loreft, "routed": described},
+        "second_reading": power,
         "pairs": {"/".join(ab): [{"unit": list(k), **p} for k, p in ps.items()] for ab, ps in {PRIMARY: prim_pairs, **second_pairs}.items()},
     }
     core.atomic_write_json(out / "analysis.json", result)
@@ -467,14 +777,21 @@ def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--configs", nargs="+", default=DEFAULT_CONFIGS)
     ap.add_argument("--out", default=DEFAULT_OUT)
+    ap.add_argument("--data-root", default=None, help="folder to which the relative result folders refer instead of this checkout")
+    ap.add_argument("--overwrite", action="store_true", help="replace the analysis that --out already holds")
     args = ap.parse_args(argv)
     torch.set_num_threads(min(4, torch.get_num_threads()))
     cfgs = [run.load_config(c) for c in args.configs]
-    out = core._resolve_repo_path(args.out)
-    own_folders = {core._resolve_repo_path(c["experiment"]["output_root"]).resolve() for c in cfgs}
+    if args.data_root is not None:
+        for c in cfgs:
+            c["experiment"]["data_root"] = str(Path(args.data_root).resolve())
+    out = core._resolve_data_path(cfgs[0], args.out)
+    own_folders = {core._resolve_data_path(c, c["experiment"]["output_root"]).resolve() for c in cfgs}
     foreign = [p.name for p in out.iterdir() if (p.name not in OWN_FILES if p.is_file() else p.resolve() not in own_folders)] if out.exists() else []
     if foreign:
         raise SystemExit(f"refusing to write into {out}: it holds other files ({', '.join(foreign[:5])})")
+    if (out / "analysis.json").exists() and not args.overwrite:
+        raise SystemExit(f"{core._repo_rel_posix(out)} already holds an analysis; give another --out, or --overwrite to replace it")
     out.mkdir(parents=True, exist_ok=True)
     analyze(cfgs, out)
 

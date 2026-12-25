@@ -531,9 +531,10 @@ class SafeTailEvaluator:
     Windows AVX-512 oneDNN BF16 ``lm_head`` glitches while preserving Gemma-2's
     ``final_logit_softcapping=30.0`` identically in FP32 fallback mode!
 
-    An outlier that the second pass reproduces is an effect of the edit and not a wrong result. It is counted under
-    ``reproduced_outliers``, and with ``keep_reproduced_outliers`` the first pass is returned. Without it such a
-    call is replaced by the float32 head and counted as a mismatch, as in the registered runs of December 2026.
+    An outlier that a further pass reproduces is an effect of the edit and not a wrong result. It is counted under
+    ``reproduced_outliers``, and with ``keep_reproduced_outliers`` the reproduced pass is returned: the first one, or
+    the second if the first differs from two later passes that agree. Without it such a call is replaced by the
+    float32 head and counted as a mismatch, as in the registered runs of December 2026.
     """
 
     def __init__(
@@ -616,7 +617,13 @@ class SafeTailEvaluator:
         gather_valid_last_k: bool = False,
         position_indices: torch.Tensor | None = None,
         fp32_lm_head: bool = False,
+        fp32_final_norm: bool = False,
     ) -> TailForwardOutput:
+        """Logits of a tail state. ``fp32_lm_head`` casts the normed state and the head to float32.
+
+        The final norm itself runs in the dtype of the model unless ``fp32_final_norm`` is set as well. The fallback
+        of the BF16 passes leaves it in BF16, as in the stored runs.
+        """
         r = self.runner
         seq_len = int(tail_hidden.shape[1])
         sliced_pos: torch.Tensor | None = None
@@ -637,7 +644,9 @@ class SafeTailEvaluator:
         else:
             h_for_head = tail_hidden
 
-        if fp32_lm_head:
+        if fp32_lm_head and fp32_final_norm:
+            logits = r.project_logits(h_for_head, fp32_head=True)
+        elif fp32_lm_head:
             normed = r._final_norm(h_for_head).float()
             w_head = r.model.lm_head.weight.detach().float()
             b_head = r.model.lm_head.bias.detach().float() if r.model.lm_head.bias is not None else None
@@ -666,6 +675,7 @@ class SafeTailEvaluator:
         gather_valid_last_k: bool = False,
         position_indices: torch.Tensor | None = None,
         fp32_lm_head: bool = False,
+        fp32_final_norm: bool = False,
     ) -> TailForwardOutput:
         r = self.runner
         if not layer_grafts:
@@ -680,6 +690,7 @@ class SafeTailEvaluator:
                 gather_valid_last_k=gather_valid_last_k,
                 position_indices=position_indices,
                 fp32_lm_head=fp32_lm_head,
+                fp32_final_norm=fp32_final_norm,
             )
 
         # Generalized sorted multi-layer piecewise execution respecting runner.hook_site!
@@ -715,6 +726,7 @@ class SafeTailEvaluator:
             gather_valid_last_k=gather_valid_last_k,
             position_indices=position_indices,
             fp32_lm_head=fp32_lm_head,
+            fp32_final_norm=fp32_final_norm,
         )
 
     def _check_anomaly(
@@ -766,10 +778,11 @@ class SafeTailEvaluator:
     ) -> TailForwardOutput:
         """2-pass consensus guard.
 
-        ``eval_fp32_lm_head=True`` (AUDIT F2) makes the primary pass and both consensus passes run
-        the final norm + ``lm_head`` in FP32, so continuation metrics do not depend on a single
-        BF16 ``lm_head`` pass. ``force_consensus=True`` re-runs the pass and compares logits, and so
-        does an outlier in the first pass; see the class for one that the second pass reproduces.
+        ``eval_fp32_lm_head=True`` (AUDIT F2) makes the primary pass, the consensus passes and the
+        fallback run the final norm + ``lm_head`` in FP32, so continuation metrics do not depend on
+        BF16 rounding behind the last layer. The fallback of BF16 passes runs the head in FP32 and the
+        norm in BF16. ``force_consensus=True`` re-runs the pass and compares logits, and so
+        does an outlier in the first pass; see the class for one that a further pass reproduces.
         Every detected mismatch increments ``stats['mismatches_caught']`` (AUDIT F12).
         """
         self.stats["total_eval_calls"] += 1
@@ -785,6 +798,7 @@ class SafeTailEvaluator:
                 gather_valid_last_k=gather_valid_last_k,
                 position_indices=position_indices,
                 fp32_lm_head=fp32,
+                fp32_final_norm=primary_fp32,
             )
 
         def _anomaly(lg: torch.Tensor) -> str | None:
@@ -828,13 +842,16 @@ class SafeTailEvaluator:
         )
         r1 = _anomaly(p1.logits)
         self._record_mismatch(max(first_diff, diff_12))
-        if p1_fin and p2_fin and diff_12 <= 1e-3 and r1 is None:
+        kept_outlier = r1 is not None and self.keep_reproduced_outliers
+        if p1_fin and p2_fin and diff_12 <= 1e-3 and (r1 is None or kept_outlier):
             self.stats["bf16_consensus_resolved"] += 1
+            if kept_outlier:
+                self.stats["reproduced_outliers"] = int(self.stats.get("reproduced_outliers", 0)) + 1
             self._log_event(
                 {
                     "tag": tag,
-                    "reason": reason,
-                    "resolution": "bf16_2pass_consensus" if not primary_fp32 else "fp32_2pass_consensus",
+                    "reason": reason if r1 is None else f"{reason}; second pass {r1}",
+                    "resolution": "second_pass_kept" if kept_outlier else "bf16_2pass_consensus" if not primary_fp32 else "fp32_2pass_consensus",
                     "diff_12": diff_12,
                     "first_diff": first_diff if math.isfinite(first_diff) else -1.0,
                 }

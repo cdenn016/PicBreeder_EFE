@@ -10,9 +10,12 @@ Performs:
    individual weights of the #1 highest-margin 500-gen multi-part elite.
 4. 512x512 Top-12 Multi-Part Showcase Poster with concept label, EoT margin,
    generation discovered, and node/edge/depth counts.
+5. Readings of the winner archive that runs of different length can be compared on
+   (:func:`archive_readings`), also alone with --archive-readings-only, which needs no encoder.
 
 Usage:
     python scripts/analyze_branching_500.py
+    python scripts/analyze_branching_500.py --input-dir outputs/paper1/phase10_branching_vitb16_2000 --archive-readings-only
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from PIL import Image, ImageDraw, ImageFont
 from efe_picbreeder.config import CPPNConfig, resolve_device
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.cppn.activations import ACTIVATION_NAME_TO_ID
+from efe_picbreeder.diagnostics.metrics import effective_rank, late_revisit_rate_single_space, repeated_rows
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ACTIVATION_ID_TO_NAME = {v: k for k, v in ACTIVATION_NAME_TO_ID.items()}
@@ -445,6 +449,43 @@ def extract_milestones(records: Sequence[dict[str, Any]], gens: Sequence[int]) -
     return out
 
 
+def archive_readings(
+    ckpt: dict[str, Any], lookbacks: Sequence[int] = (200, 400), sizes: Sequence[int] = (6000, 12000)
+) -> dict[str, Any]:
+    """Winner-archive quantities that do not grow with the length of the run, beside those that do.
+
+    The late revisit rate compares a winner with all older ones, whose number grows; with a look-back it
+    compares only with those at most so many generations older. The effective rank grows with the number of
+    winners; ``effective_rank_at`` takes evenly spaced winners of a common number. A winner is repeated if
+    its stored DINOv2 embedding equals that of an earlier one, as that of a selected elite copy does.
+    """
+    dino, clip = ckpt["archive_dino_embeddings"].float(), ckpt["archive_clip_embeddings"].float()  # (N, d) each
+    gens = [int(g) for g in ckpt["archive_gens"]]
+    margins = np.asarray(ckpt["all_winner_margins"], dtype=np.float64)  # (N,)
+    gap = int(ckpt["config"]["diagnostics"]["revisit_min_gen_gap"])
+    repeated = repeated_rows(dino)
+    n = int(dino.shape[0])
+
+    def _rate(max_gap: int | None) -> float:
+        return late_revisit_rate_single_space(dino, gens, start_gen=gap, min_gen_gap=gap, max_gen_gap=max_gap)
+
+    ranks = {}
+    for size in sizes:
+        if size <= n:
+            idx = torch.linspace(0, n - 1, steps=int(size)).round().long()
+            ranks[str(size)] = {"dino": float(effective_rank(dino[idx])), "clip": float(effective_rank(clip[idx]))}
+    return {
+        "num_winners": n,
+        "repeated_winners": int(repeated.sum()),
+        "repeated_winner_share": float(repeated.double().mean()),
+        "positive_margin_frac": float((margins > 0.0).mean()),
+        "positive_margin_frac_without_repeats": float((margins[~repeated.numpy()] > 0.0).mean()),
+        "late_revisit_rate": _rate(None),
+        "late_revisit_rate_by_lookback": {str(k): _rate(int(k)) for k in lookbacks},
+        "effective_rank_at": ranks,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze Phase 10B/10C CPU Scale-Up.")
     parser.add_argument("--dir-120", type=str, default=str(REPO_ROOT / "outputs" / "paper1" / "phase10_branching"))
@@ -467,6 +508,8 @@ def main() -> None:
         default=None,
         help="Optional title for top12_multipart_512.png.",
     )
+    parser.add_argument("--archive-readings-only", action="store_true",
+                        help="Only write archive_readings.json into the target directory; no rendering, no encoder.")
     parser.add_argument("--ufr-sweeps", type=int, default=16)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
@@ -476,6 +519,14 @@ def main() -> None:
     dir_120 = Path(args.dir_120)
     dir_500 = Path(args.dir_500)
     target_dir = Path(args.input_dir) if args.input_dir is not None else dir_500
+
+    if args.archive_readings_only:
+        from efe_picbreeder.diagnostics.logger import safe_load_checkpoint
+
+        readings = archive_readings(safe_load_checkpoint(find_latest_checkpoint(target_dir), map_location="cpu"))
+        (target_dir / "archive_readings.json").write_text(json.dumps(readings, indent=2), encoding="utf-8")
+        print(json.dumps(readings, indent=2))
+        return
 
     sum_target = load_json(target_dir / "summary.json")
     sum120 = load_json(dir_120 / "summary.json") if (dir_120 / "summary.json").exists() else None
@@ -614,6 +665,7 @@ def main() -> None:
         "comparison_120_vs_target": comparison,
         "comparison_500_vs_target": comparison_vs_500,
         "milestones": milestones,
+        "archive_readings": archive_readings(ckpt),
         "new_concepts_beyond_120": new_concepts,
         "new_concepts_beyond_500": new_concepts_beyond_500,
         "top12_multipart_elites": top12_meta,

@@ -1,6 +1,8 @@
 # Options of scripts/run_selector_ablated_ufr.py (--config): the audit of outputs/paper1/selector_ablated_ufr_dense_v2
 # with masked fine-tuning at 1e-4. At 3e-3 it diverged for most uniform-random genomes and for some twins.
-# Copy the folder runs/ of that run into output_dir first, so that the audit reads the same winners.
+# Copy the folder runs/ of that run into output_dir first, so that the audit reads the same winners. The arm uniform_random
+# stays without a match in size: its winners inherited the unmatched genes of both parents and have about 57 hidden nodes,
+# those of the other arms 17 to 23. Its fine-tuning can be read against its own twins, and not against the other arms.
 output_dir: outputs/paper1/selector_ablated_ufr_dense_lr1e-4
 forget_lr: 1.0e-4
 seed_preset: dev5_plus_fresh5

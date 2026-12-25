@@ -14,7 +14,7 @@ import os
 import sys
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Callable, Sequence
 
 os.environ.setdefault("USE_TF", "0")
 
@@ -427,6 +427,14 @@ def test_output_folder_guard(tmp_path: Path) -> None:
         run.check_output_dir(run.load_config(CONFIGS[1]), own)
 
 
+def test_a_training_gate_that_the_runner_does_not_use_is_refused() -> None:
+    cfg = run.load_config(CONFIGS[0])
+    run.check_config(cfg)
+    cfg["routing"]["train_gate"] = "deployed"
+    with pytest.raises(SystemExit, match="train_gate"):
+        run.check_config(cfg)
+
+
 def test_more_than_eight_threads_are_refused() -> None:
     with pytest.raises(SystemExit):
         run.main(["--config", str(CONFIGS[0]), "--num-threads", "9", "--dry-run"])
@@ -449,6 +457,30 @@ def test_reading_interpolates_and_extrapolates_as_specified() -> None:
         ana.read_at(0.95, lift, kl, test)
     with pytest.raises(ValueError):
         ana.read_at(0.6, lift, [0.0, 0.4, 0.5, 0.6], test)
+
+
+def _snapshots(law: Callable[[float], float], lifts: Sequence[float]) -> dict[str, list[float]]:
+    return {
+        "step": [float(i) for i in range(1, len(lifts) + 1)], "lift": list(lifts), "test": list(lifts),
+        "kl": [law(x) for x in lifts], "norm": [0.1 * x for x in lifts],
+    }  # fmt: skip
+
+
+def test_the_second_reading_follows_one_law_from_two_step_sizes() -> None:
+    """Two edits with the same change at the same gain, one with small steps and one that makes its gain in one step."""
+    law = lambda x: 0.04 * x * x  # noqa: E731
+    fast, slow = _snapshots(law, (0.01, 1.2, 1.1)), _snapshots(law, (0.05, 0.2, 0.4, 0.7, 1.0))
+    assert ana.compare_pair(fast, slow)["ln_ratio"] < math.log(0.4)  # ln K linear in the gain, across four decades
+    pair = ana.second_reading_of_pair(fast, slow)
+    assert pair["by_level"] == pytest.approx([0.0] * 4) and pair["norm"] == pytest.approx([0.0] * 4)
+    assert pair["square_law"] == [4, 0]
+    assert pair["whole"][3] == pytest.approx(2 * math.log(1.2)) and pair["whole_a"] == pytest.approx([2 * math.log(1.2 / x) for x in (0.25, 0.5, 0.75, 1.0)])
+    assert pair["at_best"] == pytest.approx(2 * math.log(1.2)) and pair["at_last"] == pytest.approx(2 * math.log(1.1))
+    # A cubic law between two measured gains is found from the two points; below them the square law is assumed.
+    value, assumed = ana.read_power(0.3, (0.1, 0.8), (0.1**3, 0.8**3), 2.0)
+    assert value == pytest.approx(3 * math.log(0.3)) and not assumed
+    value, assumed = ana.read_power(0.3, (0.04, 0.8), (0.04**3, 0.8**3), 2.0)
+    assert value == pytest.approx(3 * math.log(0.8) + 2 * math.log(0.3 / 0.8)) and assumed
 
 
 def test_pair_uses_the_lower_best_lift_and_the_entry_limit() -> None:
@@ -495,15 +527,16 @@ def _fake_campaign(root: Path, *, ratio: float, routed_factor: float = 1.0, slow
     rng = np.random.default_rng(1)
     for path in CONFIGS:
         cfg = run.load_config(path)
-        cfg["experiment"]["output_root"] = str(root / path.stem)
+        cfg["experiment"].update(output_root=str(root / path.stem), registered_run=str(root / f"registered_{path.stem}"))
+        names = ("dyn_sae_m64", f"kv_free_r4_l{cfg['model']['hook_layer']}")
+        arms = {name: {"summary": {"t0_final_forget_kl": kl}} for name, kl in zip(names, (0.15, 0.8))}
+        core.atomic_write_json(root / f"registered_{path.stem}" / "runs" / "c1_seed_42.json", {"arms": arms})
         new = root / f"{path.stem}.yaml"
         root.mkdir(parents=True, exist_ok=True)
         new.write_text(yaml.safe_dump(cfg), encoding="utf-8")
         paths.append(new)
         out = root / path.stem
         run.write_provenance(out, run.campaign_record(cfg, ARM_NAMES, [42, 137]))
-        if not core._resolve_repo_path(cfg["experiment"]["registered_run"]).exists():
-            pytest.skip("stored run absent")
         reference = ana.stored_routed_kl(cfg)
         for u in run.plan_units(ARM_NAMES, [42, 137], 42):
             head = run.unit_header(cfg, u)
@@ -542,8 +575,16 @@ def test_analysis_recovers_a_known_ratio_and_prints_the_checks_first(tmp_path: P
     assert set(res["second_family"]) == {"free_r4/span64 on gemma3_1b", "free_r4/span64 on gemma2_2b", "free_r4/free_r4_slow", "routed_lora_r4/span64"}
     assert res["second_family"]["routed_lora_r4/span64"]["ratio"] == pytest.approx(1.2)
     assert not res["no_advantage_sentence_allowed"]
-    for name in ("P4_EQUAL_GAIN_REPORT.md", "equal_gain_curves.png", "equal_gain_curves.pdf"):
+    for name in ("P4_EQUAL_GAIN_REPORT.md", "equal_gain_curves.png", "equal_gain_curves.pdf", "c1_equal_gain.png"):
         assert (tmp_path / "a" / name).stat().st_size > 0
+    # The second reading stands after the registered outcome; here both agree, since every curve has many small steps.
+    assert text.index("PRIMARY") < text.index("## Second reading")
+    again = res["second_reading"]["free_r4/span64"]
+    assert again["equal_gain"]["ratio"] == pytest.approx(4.0, rel=0.25) and (again["pairs"], again["pairs_entered"]) == (88, 84)
+    assert again["at_best_gain"]["ratio"] == pytest.approx(again["equal_gain"]["ratio"])
+    assert res["second_reading"]["free_r4/span64 without the fixed-format tasks"]["equal_gain"]["n_clusters"] == 13
+    with pytest.raises(SystemExit, match="already holds an analysis"):
+        _analyze([tmp_path / "u" / f"{p.stem}.yaml" for p in CONFIGS], tmp_path / "a")
 
 
 def test_verdict_line_names_a_failed_reproduction_and_an_incomplete_campaign(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

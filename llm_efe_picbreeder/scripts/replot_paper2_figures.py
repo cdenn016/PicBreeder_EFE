@@ -407,6 +407,24 @@ def plot_scores(folder: Path, out: Path) -> Path:
     return out
 
 
+def average_token_pools(audits: dict[str, Any], draws: Path) -> dict[str, Any]:
+    """Put the mean over all pools of tokens in ``draws`` in place of the one pool of the audit, step by step.
+
+    The files are ``pool<shuffle seed>_seed<seed>.json``; every seed needs the same pools. ``audits`` is changed and returned.
+    """
+    pools: set[tuple[str, ...]] = set()
+    for seed in SEEDS:
+        files = sorted(draws.glob(f"pool*_seed{seed}.json"))
+        pools.add(tuple(f.name.split("_")[0] for f in files))
+        runs = [json.loads(f.read_text(encoding="utf-8"))["method"]["steps"] for f in files]
+        for i, step in enumerate(audits["continual_edit"]["per_seed"][str(seed)]["gcg_discrete_swap"]["steps"]):
+            for key in ("delta_target", "delta_unrel_mean"):
+                step[key] = fmean(float(run[i][key]) for run in runs)
+    if len(pools) != 1:
+        raise ValueError(f"the seeds have different pools of tokens in {draws}")
+    return audits
+
+
 def edit_effects(audits: dict[str, Any]) -> dict[str, dict[str, list[float]]]:
     r"""Per-seed means of the continual-edit runs, with the two kinds of drift kept apart.
 
@@ -435,11 +453,16 @@ def shared_concept_aurocs(audits: dict[str, Any], model: str, arm: str = "llm_mu
     return [(float(theirs[c]["auroc"]), float(ours[c]["auroc"])) for c in sorted(set(ours) & set(theirs))]
 
 
-def plot_generators(folder: Path, out: Path) -> Path:
-    """Templates against the language-model mutator, continual edits, and transfer on shared concepts."""
+def plot_generators(folder: Path, out: Path, token_pools: Path | None = None) -> Path:
+    """Templates against the language-model mutator, continual edits, and transfer on shared concepts.
+
+    With ``token_pools`` the token swaps are averaged over the pools of tokens stored there.
+    """
     _style()
     fig, axes = plt.subplots(2, 3, figsize=(7.6, 5.3))
     audits = json.loads((folder / "phase5_audits.json").read_text(encoding="utf-8"))
+    if token_pools is not None:
+        audits = average_token_pools(audits, token_pools)
     ticks, labels = list(range(len(GENERATORS))), [name for _, name in GENERATORS]
     ax = axes[0, 0]
     for i, (key, _) in enumerate(GENERATORS):
@@ -461,10 +484,13 @@ def plot_generators(folder: Path, out: Path) -> Path:
     ax.set_ylim(0, 80)
     ax = axes[0, 2]
     for i, (key, _) in enumerate(GENERATORS):
-        values = metric(folder, key, "top8_u_detail_v5_raw") if key != "madlibs_tight_nll" else []
+        niches = metric(folder, key, "num_archive_niches_raw")
+        values = [v for v, n in zip(metric(folder, key, "top8_u_detail_v5_raw"), niches) if n > 0]  # seeds with an archive
         if values:
             _column(ax, i, values, BLUE, half=0.32)
-    ax.text(1, 0.03, "archive\nempty", ha="center", va="bottom", fontsize=6.6, color=MUTED)
+        if len(values) < len(niches):
+            note = f"{len(values)} of {len(niches)}\nseeds" if values else "archive\nempty"
+            ax.text(i, 0.03, note, ha="center", va="bottom", fontsize=6.6, color=MUTED)
     ax.set_ylim(0, 1.02)
     ax.set_title("C. Top-8 margin")
     ax.set_ylabel("margin, before the filter")
@@ -608,22 +634,23 @@ def plot_scaleup(short: Path, long: Path, out: Path) -> Path:
     return out
 
 
-def plot_programs(folder: Path, out: Path) -> Path:
-    """Evolved programs and the random null."""
+def plot_programs(folder: Path, out: Path, null_folder: Path | None = None) -> Path:
+    """Evolved programs and the random null, which is read from ``null_folder`` if one is given."""
     _style()
     fig, axes = plt.subplots(1, 4, figsize=(7.6, 2.75))
     ticks, labels = list(range(len(PROGRAMS))), [name for _, name in PROGRAMS]
+    source = {key: null_folder if null_folder is not None and key == "random_ast_null" else folder for key, _ in PROGRAMS}
     single = ((axes[0], "valid_occupied_niches_v5", "A. Valid niches", 1.0), (axes[2], "theta_sweep_fact_r", "C. Fact(r) of sweeps", 1.0), (axes[3], "final_pop_degenerate_rate", "D. Degenerate (%)", 100.0))
     for ax, field, title, scale in single:
         for i, (key, _) in enumerate(PROGRAMS):
-            _column(ax, i, [scale * v for v in metric(folder, key, field)], BLUE, half=0.32)
+            _column(ax, i, [scale * v for v in metric(source[key], key, field)], BLUE, half=0.32)
         ax.set_title(title)
         ax.set_ylim(bottom=0)
     axes[3].axhline(10.0, color=INK, lw=0.9, ls=(0, (3, 2)), zorder=2)
     ax = axes[1]
     for i, (key, _) in enumerate(PROGRAMS):
-        _column(ax, i - 0.2, metric(folder, key, "v5_top8_u_detail_eot"), BLUE, half=0.18)
-        _column(ax, i + 0.2, metric(folder, key, "v5_trace_only_top8_u_detail"), ORANGE, marker="s", filled=False, half=0.18)
+        _column(ax, i - 0.2, metric(source[key], key, "v5_top8_u_detail_eot"), BLUE, half=0.18)
+        _column(ax, i + 0.2, metric(source[key], key, "v5_trace_only_top8_u_detail"), ORANGE, marker="s", filled=False, half=0.18)
     ax.set_ylim(0, 1.16)
     ax.set_title("B. Top-8 margin")
     ax.legend(handles=[_handle(BLUE, "source and trace"), _handle(ORANGE, "trace alone", marker="s", filled=False)], loc="upper left", bbox_to_anchor=(-0.03, 1.02), handletextpad=0.1, fontsize=6.4, labelspacing=0.2)
@@ -640,12 +667,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     figures: dict[str, tuple[str, Callable[[Path], Path]]] = {
         "track1-signature": ("track1_signature_10seed.png", lambda out: plot_signature(load_track1(PAPER2 / "phase1_track1_10seed" / "summary.json"), out)),
         "track1-forgetting": ("track1_forgetting_10seed.png", lambda out: plot_forgetting(load_track1(PAPER2 / "phase1_track1_10seed" / "summary.json"), out)),
-        "observers": ("track2a_observers.png", lambda out: plot_observers(PAPER2 / "phase2_observer_l8" / "runs", out)),
-        "scores": ("track2a_scores.png", lambda out: plot_scores(PAPER2 / "phase3_sae_eot" / "runs", out)),
-        "generators": ("track2a_generators.png", lambda out: plot_generators(PAPER2 / "phase3b_deepity_cure_l8" / "runs", out)),
+        "observers": ("track2a_observers.png", lambda out: plot_observers(PAPER2 / "phase2_observer_corrected" / "runs", out)),
+        "scores": ("track2a_scores.png", lambda out: plot_scores(PAPER2 / "phase3_sae_eot_corrected" / "runs", out)),
+        "generators": ("track2a_generators.png", lambda out: plot_generators(PAPER2 / "phase3b_templates_corrected" / "runs", out, PAPER2 / "token_swap_pools" / "draws")),
         "scaleup": ("track2a_scaleup.png", lambda out: plot_scaleup(PAPER2 / "phase3b_deepity_cure_l8" / "runs", PAPER2 / "phase5b_tier2_and_horizon_l8" / "runs", out)),
-        "track2b": ("track2b_programs.png", lambda out: plot_programs(PAPER2 / "phase6_track2b_dsl_l8" / "runs", out)),
-        "track3": ("track3_rerun.png", lambda out: plot_track3(load_track3(PAPER2 / "phase7_shared_bridge_u1u2_rerun" / "runs"), out)),
+        "track2b": ("track2b_programs.png", lambda out: plot_programs(PAPER2 / "phase6_track2b_dsl_full_input" / "runs", out, PAPER2 / "phase6_track2b_dsl_random_full_budget" / "runs")),
+        "track3": ("track3_rerun.png", lambda out: plot_track3(load_track3(PAPER2 / "phase7_shared_bridge_equal_learning" / "runs"), out)),
     }
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", nargs="+", choices=sorted(figures), default=None, help="draw these figures only")

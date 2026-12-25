@@ -51,12 +51,13 @@ def test_u1_views_of_an_exact_predictor_agree() -> None:
 
 def test_u2_functional_modularity_uses_all_rows_by_default() -> None:
     ds = scr.make_synthetic_bridge_dataset(seed=0)
-    torch.manual_seed(0)
-    mlp = torch.nn.Sequential(torch.nn.Linear(ds.x_train.shape[1], 6), torch.nn.Tanh(), torch.nn.Linear(6, ds.y_train.shape[1]))
-    if not hasattr(scr, "DenseMLPRouter"):
-        return
-    full = scr.compute_functional_jacobian_modularity(mlp, ds.x_train)
+    twin = scr.SharedDenseMLPTwin([ds.x_train.shape[1], 6, ds.y_train.shape[1]], seed=0)
+    n = int(ds.x_train.shape[0])
+    full = scr.compute_functional_jacobian_modularity(twin, ds.x_train)
     assert all(math.isfinite(v) for v in full)
+    assert full == scr.compute_functional_jacobian_modularity(twin, ds.x_train, max_samples=n)
+    subset = scr.compute_functional_jacobian_modularity(twin, ds.x_train, max_samples=8)
+    assert n > 8 and max(abs(a - b) for a, b in zip(full, subset)) > 1e-6
 
 
 def test_l8_null_split_is_disjoint_seeded_and_used_by_the_auditor() -> None:

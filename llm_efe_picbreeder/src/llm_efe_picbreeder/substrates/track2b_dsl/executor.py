@@ -1,4 +1,4 @@
-"""Sandboxed <0.5 ms Pure-Python/NumPy Deterministic Executor & Non-Linguistic Renderer.
+"""Sandboxed Pure-Python/NumPy Deterministic Executor & Non-Linguistic Renderer (0.5 to 0.6 ms per program of 15 nodes).
 
 Implements Track 2B (``Substrate B2``) execution and rendering:
 - Strictly sandboxed: ZERO ``eval``, ZERO ``exec``, ZERO ``compile``, bounded op count,

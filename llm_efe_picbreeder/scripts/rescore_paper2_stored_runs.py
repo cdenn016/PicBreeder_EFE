@@ -116,7 +116,8 @@ def rescore_elites(
 
     ``activation(word, feature)`` gives the activation of a word alone in the training views and in the held-out
     views. The activation of the whole text is the recorded one. ``leaf_check`` is the difference between the maximum
-    over the recorded leaves now and as recorded; it is zero if teacher and concept bank are those of the run.
+    over the recorded leaves now and as recorded; it is zero if teacher and concept bank are those of the run. A text
+    of function words only has no word to compare with, so its gain is ``None`` and it enters no mean.
     """
     rows = []
     for e in elites:
@@ -125,13 +126,19 @@ def rescore_elites(
         row: dict[str, Any] = {"rank": e["rank"], "sae_feature_id": fid, "realized_text": e["realized_text"], "words": words,
                                "words_not_in_leaves": [w for w in words if w not in e["leaves"]]}
         for k, view in enumerate(("v2", "v5")):
-            top = max(words, key=lambda w: scores[w][k])
+            top = max(words, key=lambda w: scores[w][k], default=None)
             row[f"top_word_{view}"] = top
-            row[f"delta_comp_{view}"] = e[f"composed_s_pos_{view}"] - scores[top][k]
+            row[f"delta_comp_{view}"] = None if top is None else e[f"composed_s_pos_{view}"] - scores[top][k]
             row[f"delta_comp_{view}_stored"] = e[f"delta_comp_{view}"]
             row[f"leaf_check_{view}"] = max((scores[w][k] for w in e["leaves"]), default=0.0) - e[f"max_leaf_s_pos_{view}"]
         rows.append(row)
     return rows
+
+
+def mean_of_defined(rows: Sequence[dict[str, Any]], key: str) -> float:
+    """Mean of ``key`` over the rows that have a value; NaN if none has."""
+    values = [r[key] for r in rows if r[key] is not None]
+    return statistics.mean(values) if values else math.nan
 
 
 def load_auditor(cfg: dict[str, Any], num_threads: int) -> tuple[Any, list[int]]:
@@ -162,7 +169,9 @@ def run_composition(root: Path, out_dir: Path, config: Path, num_threads: int, d
         raise SystemExit(f"no recorded texts in {source.name}/runs")
     elites = [e for r in runs for e in r["top_elites"]]
     words = sorted({w for e in elites for w in (*extract_content_words(e["realized_text"]), *e["leaves"])})
+    empty = sum(not extract_content_words(e["realized_text"]) for e in elites)
     print(f"{len(elites)} texts of {len(runs)} runs, {len(words)} distinct words; output {out_dir.name}", flush=True)
+    print(f"{empty} of these texts have no content word and enter no mean of the rescored gain", flush=True)
     target = out_dir / "delta_comp.json"
     if target.exists():
         raise SystemExit(f"{out_dir.name}/{target.name} exists; give another --out-dir")
@@ -171,6 +180,7 @@ def run_composition(root: Path, out_dir: Path, config: Path, num_threads: int, d
 
     import run_phase3_sae_eot_ablation as p3
     import yaml
+    from efe_picbreeder.provenance import build_provenance
 
     cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
     auditor, feature_ids = load_auditor(cfg, num_threads)
@@ -185,13 +195,17 @@ def run_composition(root: Path, out_dir: Path, config: Path, num_threads: int, d
         rows.setdefault(r["regime"], {})[int(r["seed"])] = rescore_elites(r["top_elites"], extract_content_words, activation)
     seeds = sorted({s for by_seed in rows.values() for s in by_seed})
     keys = ("delta_comp_v2_stored", "delta_comp_v2", "delta_comp_v5_stored", "delta_comp_v5")
-    means = {arm: {k: [statistics.mean(x[k] for x in by_seed[s]) for s in sorted(by_seed)] for k in keys} for arm, by_seed in rows.items()}
+    means = {arm: {k: [mean_of_defined(by_seed[s], k) for s in sorted(by_seed)] for k in keys} for arm, by_seed in rows.items()}
     summary = {arm: {k: p3.summarize_seeds(v) for k, v in m.items()} for arm, m in means.items()}
     versus_null = {k: p3.paired_seed_stats(means[FULL][k], means[NULL][k], higher_is_better=True, seed=42).to_dict() for k in keys}
     leaf_check = max(abs(x[f"leaf_check_{v}"]) for by_seed in rows.values() for xs in by_seed.values() for x in xs for v in ("v2", "v5"))
     p3.atomic_write_json(target, {
-        "source": p3.to_repo_rel_posix(source), "config": p3.to_repo_rel_posix(config), "seeds": seeds,
+        "source": f"{root.name}/{source.name}", "config": config.name, "seeds": seeds,
+        "provenance": build_provenance({"config": cfg, "num_threads": num_threads}, repo_root=REPO_ROOT),
         "texts": "the recorded best texts of each run: 16 for seed 42 and 8 for the other seeds",
+        "texts_without_content_words": [
+            {"arm": arm, "seed": s, "rank": x["rank"], "realized_text": x["realized_text"]}
+            for arm, by_seed in rows.items() for s in sorted(by_seed) for x in by_seed[s] if not x["words"]],
         "largest_leaf_check": leaf_check, "summary": summary, "full_vs_null": versus_null, "rows": rows})
     print(f"largest difference between recorded and repeated leaf maxima: {leaf_check:.4f}")
     for arm, m in means.items():

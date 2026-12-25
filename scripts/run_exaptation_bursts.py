@@ -586,8 +586,11 @@ def run_budget_matched_controls(
 
     def _run(name: str, cfg: ExaptationBurstConfig, stone: Genome | None, upstream: dict[str, Any]) -> ExaptationBurstResult:
         save_pt = runs_dir / f"{name}.pt"
+        settings = dataclasses.asdict(cfg)
+        if settings["tie_inherits_both"]:  # newer than the stored bursts, which had the value True
+            del settings["tie_inherits_both"]
         prov = build_provenance(
-            {"burst_cfg": dataclasses.asdict(cfg), "stone_from": upstream},
+            {"burst_cfg": settings, "stone_from": upstream},
             repo_root=REPO_ROOT,
             upstream={"checkpoint_sha256": ckpt_sha},
         )
@@ -649,8 +652,7 @@ def run_budget_matched_controls(
             [x["control_final_u_detail_eot"] for x in r],
             higher_is_better=True,
         )
-        cmp_gain = paired_comparison([x["treatment_gain"] for x in r], [x["control_gain"] for x in r], higher_is_better=True)
-        per_spec[spec.run_name] = {"final_u_detail_eot": cmp_final, "gain": cmp_gain}
+        per_spec[spec.run_name] = {"final_u_detail_eot": cmp_final}
         p_vals[spec.run_name] = cmp_final["p_two_sided"]
     for name, p in holm_adjust(p_vals).items():
         per_spec[name]["final_u_detail_eot"]["p_holm"] = p
@@ -665,6 +667,8 @@ def run_budget_matched_controls(
         "pop_size": int(args.pop_size),
         "budget_rule": "control gens = burst gens + ceil(upstream evals / pop); upstream evals = (stone gen + 1) * upstream pop",
         "rows": rows,
+        "gain_reference": "treatment_gain counts from the stepping stone, which the upstream search produced; control_gain from the "
+                          "best of the control's first random genomes. The two are not tested against each other.",
         "skipped_specs": skipped_specs,
         "per_spec": per_spec,
         "pooled_over_specs_by_seed": paired_comparison(pooled_t, pooled_c, higher_is_better=True),

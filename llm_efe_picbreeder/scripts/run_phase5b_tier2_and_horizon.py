@@ -42,6 +42,7 @@ import json
 import math
 import random
 import re
+import sys
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -57,6 +58,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
+from efe_picbreeder.provenance import build_provenance, git_commit
 from efe_picbreeder.stats import paired_t_interval
 from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
 from llm_efe_picbreeder.diagnostics.stage2_controls import export_blinded_audit
@@ -84,7 +86,6 @@ from llm_efe_picbreeder.observer.rff_blr_batch import WhitenedBatchRffBlrObserve
 from llm_efe_picbreeder.substrates.track2_concept_dag import collect_trigger_tokens_from_bank
 from llm_efe_picbreeder.substrates.track2_llm_mutator import (
     BaseLLMMutator,
-    DEFAULT_NEUTRAL_SEEDS,
     LLMMutatorConfig,
     MUTATION_OPERATOR_PREFIXES,
     PropositionGenome,
@@ -125,6 +126,10 @@ from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PKG_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG_PATH = PKG_ROOT / "configs" / "phase5b_tier2_and_horizon.yaml"
+
+if str(PKG_ROOT / "scripts") not in sys.path:
+    sys.path.append(str(PKG_ROOT / "scripts"))
+from run_phase3b_deepity_cure import NULL_SELECTION_NOTE, add_recounted_retention, fmt, retention_text, transfer_reading  # noqa: E402
 
 EXP_A_ARMS: tuple[str, ...] = ("llm_mut_cascading_3600", "llm_mut_flat_3600")
 EXP_B_ARMS: tuple[str, ...] = ("gemma2_2b_matryoshka_32k", "gemma2_2b_jumprelu_16k")
@@ -1655,6 +1660,7 @@ class UniformPhase5BAuditor:
             "burst_top1_retention": float(b_ret["burst_top1_retention"]) if run_res.burst_records else 0.0,
             "burst_evicted_lower_detail": int(b_ret["num_evicted_lower_detail"]),
             "outer_cascades_final_top1": int(outer_c["num_final_top1_niches"]),
+            "outer_cascades_final_top1_refined_in_place": int(outer_c["num_final_top1_niches_refined_in_place"]),
             "outer_cascades_all_time": int(outer_c["num_all_time_niches"]),
             "outer_cascade_events": int(outer_c["total_events"]),
             "in_burst_shifts": int(in_b["num_events"]),
@@ -2112,10 +2118,12 @@ def evaluate_cross_family_models(
     cross_family_models: Sequence[dict[str, Any]],
     *,
     dtype: torch.dtype = torch.bfloat16,
+    zscore_null: str = "fit",
 ) -> dict[str, Any]:
     """Run CrossFamilyTransferAuditor on unseen Pythia-160M and GPT-2 once across all arms.
 
-    ``dtype`` is the scorer models' dtype; the caller passes the one ``experiment.cpu_bf16`` selects.
+    ``dtype`` is the scorer models' dtype; the caller passes the one ``experiment.cpu_bf16`` selects. ``zscore_null``
+    is explained at :meth:`CrossFamilyTransferAuditor.audit_elites`.
     """
     model_results: dict[str, Any] = {}
     null_list = list(null_ref_texts)
@@ -2154,7 +2162,7 @@ def evaluate_cross_family_models(
 
         arm_reports: dict[str, Any] = {}
         for arm, pairs in arm_elites.items():
-            rep = auditor.audit_elites(pairs, seed=42)
+            rep = auditor.audit_elites(pairs, seed=42, zscore_null=zscore_null)
             d = rep.to_dict()
             arm_reports[arm] = {
                 "external_model_name": d["external_model_name"],
@@ -2166,12 +2174,15 @@ def evaluate_cross_family_models(
                 "mean_auroc": round(d["mean_auroc"], 4),
                 "p_value_two_sided": d["p_value_two_sided"],
                 "p_value_one_sided_gt0": d["p_value_one_sided_gt0"],
+                "zscore_null": d["zscore_null"],
+                "zscore_by_null": d["zscore_by_null"],
+                "per_concept_summary": d["per_concept_summary"],
                 "sample_elites": d["per_elite_results"][:12],
             }
             print(
                 f"[Cross-Family {m_name}] {arm:26s} | n={d['num_elites']:2d} ({d['num_concepts_tested']:2d} concepts) "
                 f"| z={d['mean_target_zscore']:+.3f}±{d['sd_target_zscore']:.3f} (pos={d['positive_z_fraction']*100:.1f}%) "
-                f"| AUROC={d['mean_auroc']:.3f} | p_one={d['p_value_one_sided_gt0']:.4g}",
+                f"| AUROC={d['mean_auroc']:.3f} | p_one={d['p_value_one_sided_gt0']:.4g} | held-out null: {transfer_reading(d)}",
                 flush=True,
             )
 
@@ -2313,6 +2324,7 @@ def execute_single_evolution_run(
 
 
 METRICS_SPEC_ALL: list[tuple[str, bool]] = [
+    ("num_archive_elites_raw", True),
     ("valid_niches_v5_tight", True),
     ("valid_text_clusters_v5_tight", True),
     ("valid_niches_v2_tight", True),
@@ -2343,6 +2355,7 @@ METRICS_SPEC_ALL: list[tuple[str, bool]] = [
     ("num_bursts", True),
     ("mean_burst_u_detail_gain", True),
     ("burst_top1_retention", True),
+    ("burst_top1_retention_recounted", True),
     ("outer_cascades_final_top1", True),
     ("outer_cascades_all_time", True),
     ("outer_cascade_events", True),
@@ -2464,8 +2477,13 @@ def plot_phase5b_figure(
     horizon_traj: dict[str, dict[str, Any]],
     cross_family: dict[str, Any],
     blind_audit: dict[str, Any] | None,
+    *,
+    clean_m: int,
 ) -> None:
-    """Create 2x3 publication-quality Phase 5B figure covering Exp A, Exp B, Absorption, Blind & Transfer."""
+    """Create 2x3 publication-quality Phase 5B figure covering Exp A, Exp B, Absorption, Blind & Transfer.
+
+    ``clean_m`` is the number of concepts of the scrubbed bank of experiment A.
+    """
     plt.rcParams.update(
         {
             "font.size": 9.2,
@@ -2496,7 +2514,7 @@ def plot_phase5b_figure(
         ax_a.fill_between(gx, ym - ys, ym + ys, color=col, alpha=0.16)
     ax_a.axvline(1200, color="#64748b", linestyle=":", linewidth=1.1, label="Phase 3B (1,200)")
     ax_a.set_xlabel("Matched Teacher Evaluations (V=2 EoT)")
-    ax_a.set_ylabel("Archive Concept Niches (M_clean=127)")
+    ax_a.set_ylabel(f"Archive Concept Niches (M_clean={clean_m})")
     ax_a.set_title("A. Exp A: 3x Horizon Scaling (Gemma-3-1B)")
     ax_a.legend(loc="lower right", frameon=True, framealpha=0.92)
     ax_a.grid(alpha=0.25, linestyle=":")
@@ -2510,10 +2528,10 @@ def plot_phase5b_figure(
             ("max_u_detail_v5_tight", "Max\nu_det V5"),
             ("top8_u_detail_v5_tight", "Top-8\nu_det V5"),
             ("top16_u_detail_v5_tight", "Top-16\nu_det V5"),
-            ("valid_niches_v5_tight", "V5 Niches\n(/127)"),
+            ("valid_niches_v5_tight", f"V5 Niches\n(/{clean_m})"),
             ("rbf_gram_erank", "Gram\neRank (/100)"),
         ]
-        scales = [1.0, 1.0, 1.0, 127.0, 100.0]
+        scales = [1.0, 1.0, 1.0, float(clean_m), 100.0]
         bx = np.arange(len(m_items))
         w = 0.36
         c_arm, f_arm = EXP_A_ARMS[0], EXP_A_ARMS[1]
@@ -2802,7 +2820,7 @@ def evaluate_verdicts(
         t16_c = arm_summaries["llm_mut_cascading_3600"]["top16_u_detail_v5_tight"]["mean"]
         t16_f = arm_summaries["llm_mut_flat_3600"]["top16_u_detail_v5_tight"]["mean"]
         t16_wins = c_vs_f["top16_u_detail_v5_tight"]["a_wins"]
-        ret = arm_summaries["llm_mut_cascading_3600"]["burst_top1_retention"]["mean"]
+        ret = retention_text(arm_summaries["llm_mut_cascading_3600"])
         oc = arm_summaries["llm_mut_cascading_3600"]["outer_cascades_all_time"]["mean"]
         chains = arm_summaries["llm_mut_cascading_3600"]["burst_to_burst_chains"]["mean"]
         par_a = parity_audit.get("exp_a", {}).get("all_seeds_exact_match", False)
@@ -2810,13 +2828,13 @@ def evaluate_verdicts(
             exp_a_v = (
                 f"GO (CASCADING PULLS AHEAD AT 3,600 EVALS: Niches {n_c:.1f} vs {n_f:.1f} [{n_wins}/{n_a}], "
                 f"Top-8 {t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/{n_a}], Top-16 {t16_c:.3f} vs {t16_f:.3f} [{t16_wins}/{n_a}], "
-                f"Ret={ret*100:.0f}%, OuterCasc={oc:.1f}, Chains={chains:.1f})"
+                f"Ret={ret}, OuterCasc={oc:.1f}, Chains={chains:.1f})"
             )
         else:
             exp_a_v = (
                 f"HONEST MIXED / PARTIAL AT 3,600 EVALS (EXACT PARITY={par_a}; "
                 f"Niches {n_c:.1f} vs {n_f:.1f} [{n_wins}/{n_a}], Top-8 {t8_c:.3f} vs {t8_f:.3f} [{t8_wins}/{n_a}], "
-                f"Top-16 {t16_c:.3f} vs {t16_f:.3f} [{t16_wins}/{n_a}], Ret={ret*100:.0f}%, OuterCasc={oc:.1f}, Chains={chains:.1f})"
+                f"Top-16 {t16_c:.3f} vs {t16_f:.3f} [{t16_wins}/{n_a}], Ret={ret}, OuterCasc={oc:.1f}, Chains={chains:.1f})"
             )
     else:
         exp_a_v = "PENDING"
@@ -2888,6 +2906,17 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         s = asum[arm][m]
         return f"`{s['mean']:.{dec}f} ± {s['sd_ddof1']:.{dec}f}`"
 
+    def _archived(arm: str) -> str:
+        return f"`{', '.join(str(int(v)) for v in asum[arm]['num_archive_elites_raw']['values'])}`"
+
+    def _ratio(p: dict[str, Any]) -> str:
+        if p["a_mean"] < 0 or p["b_mean"] < 0:
+            return "`N/A (signed)`"
+        rv = p["raw_ratio_a_over_b"] if p["higher_is_better"] else p["raw_ratio_b_over_a"]
+        if rv is not None:
+            return f"`{rv:.3f}x`"
+        return "n/a" if max(p["a_mean"], p["b_mean"]) <= 1e-12 else "`inf`"
+
     lines: list[str] = []
     lines.append("# Phase 5B Report: 3x Longer-Horizon Track-2A Scaleup (3,600 Evals) & Tier-2 Gemma-2-2B Matryoshka vs. JumpReLU")
     lines.append("")
@@ -2917,26 +2946,31 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append("## 1. Experiment A — Longer-Horizon Track-2A Cascading vs. Flat (`Gemma-3-1B`, `3,600` Exact Matched Evals, `ddof=1`)")
     lines.append("")
     lines.append(
-        "| Arm | Valid Niches V5 (`nu_hi=4.2`) | Distinct Text Clusters V5 (Jaccard 0.7) | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. (Final #1) / In-Burst / Chains | Total Evals (`V=2` Fwds) |"
+        "| Arm | Valid Niches V5 (`nu_hi=4.2`) | Distinct Text Clusters V5 (Jaccard 0.7) | Archived Texts by Seed | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 Revisit | Bursts / Ret. / Outer Casc. (Final #1) / In-Burst / Chains | Total Evals (`V=2` Fwds) |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for a in EXP_A_ARMS:
         if a not in asum:
             continue
         s = asum[a]
         casc_str = (
-            f"`{s['num_bursts']['mean']:.1f}` / `{s['burst_top1_retention']['mean']*100:.0f}%` / "
+            f"`{s['num_bursts']['mean']:.1f}` / `{retention_text(s)}` / "
             f"`{s['outer_cascades_all_time']['mean']:.1f}` (`{s['outer_cascades_final_top1']['mean']:.1f}`) / "
             f"`{s['in_burst_shifts']['mean']:.1f}` / `{s['burst_to_burst_chains']['mean']:.1f}`"
             if "cascading" in a
             else "`0 / N/A / 0 (0) / 0 / 0`"
         )
         lines.append(
-            f"| **{ARM_DISPLAY_NAMES[a]}** | {_pm(a, 'valid_niches_v5_tight', 1)} | {_pm(a, 'valid_text_clusters_v5_tight', 1)} | {_pm(a, 'eval_r_nat_tight_zero_pct', 1)} | {_pm(a, 'mean_nll', 2)} "
+            f"| **{ARM_DISPLAY_NAMES[a]}** | {_pm(a, 'valid_niches_v5_tight', 1)} | {_pm(a, 'valid_text_clusters_v5_tight', 1)} | {_archived(a)} | {_pm(a, 'eval_r_nat_tight_zero_pct', 1)} | {_pm(a, 'mean_nll', 2)} "
             f"| `{s['max_u_detail_v5_tight']['mean']:.3f}` / `{s['top8_u_detail_v5_tight']['mean']:.3f}` / `{s['top16_u_detail_v5_tight']['mean']:.3f}` "
             f"| {_pm(a, 'rbf_gram_erank', 1)} | {_pm(a, 'vendi_cosine', 1)} | {_pm(a, 'koleo_entropy', 3)} | {_pm(a, 'lag10_revisit_rate', 3)} "
             f"| {casc_str} | `{int(round(s['total_evals']['mean']))}` (`{int(round(s['total_view_forward_passes']['mean']))}`) |"
         )
+    lines.append("")
+    lines.append(
+        "Effective rank and Vendi grow with the number of archived texts. A seed without an archive, or with fewer than three archived texts, "
+        "would have its archive columns, or these two and KoLeo, computed from texts of the last generations."
+    )
     lines.append("")
 
     # Section 1.2 Paired stats Exp A
@@ -2960,13 +2994,8 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             ("lag10_revisit_rate", "Lag-10 Revisit", 3),
         ]:
             p = paired[c_key_a][mk]
-            rv = p["raw_ratio_a_over_b"] if p["higher_is_better"] else p["raw_ratio_b_over_a"]
-            if p["a_mean"] < 0 or p["b_mean"] < 0:
-                rstr = "`N/A (signed)`"
-            else:
-                rstr = f"`{rv:.3f}x`" if rv is not None else "`inf`"
             lines.append(
-                f"| {mlbl} | `{p['a_mean']:.{dec}f}` | `{p['b_mean']:.{dec}f}` | {rstr} "
+                f"| {mlbl} | `{p['a_mean']:.{dec}f}` | `{p['b_mean']:.{dec}f}` | {_ratio(p)} "
                 f"| `{p['diff_mean']:+.{dec}f} ± {p['diff_sd']:.{dec}f}` "
                 f"| `[{p['ci95_diff_lo']:+.{dec}f}, {p['ci95_diff_hi']:+.{dec}f}]` "
                 f"| `{p['a_wins']}/{p['n']}` (ties `{p['ties']}`) | `{p['p_two_sided']:.4f}` / `{p['p_one_sided']:.4f}` |"
@@ -2977,19 +3006,19 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append("## 2. Experiment B — Tier-2 `Gemma-2-2B` (`L20`, Trunc `21L`) Matryoshka `32k` vs. JumpReLU `16k` (`ddof=1`)")
     lines.append("")
     lines.append(
-        "| Arm (`llm_mut_cascading_efe`) | Valid Niches V5 (`nu_hi=4.0`) | Distinct Text Clusters V5 (`nu_hi=4.0`, Jaccard 0.7) | Valid Niches V5 (`ref 4.2`) | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 | Bursts / Ret. / Outer Casc. | Total Evals (`V=2` Fwds) |"
+        "| Arm (`llm_mut_cascading_efe`) | Valid Niches V5 (`nu_hi=4.0`) | Distinct Text Clusters V5 (`nu_hi=4.0`, Jaccard 0.7) | Valid Niches V5 (`ref 4.2`) | Archived Texts by Seed | Eval `R_nat==0` (%) | Mean NLL | Max / Top-8 / Top-16 `u_det_v5` | Gram eRank | Vendi | KoLeo | Lag-10 | Bursts / Ret. / Outer Casc. | Total Evals (`V=2` Fwds) |"
     )
-    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for a in EXP_B_ARMS:
         if a not in asum:
             continue
         s = asum[a]
         lines.append(
             f"| **{ARM_DISPLAY_NAMES[a]}** | {_pm(a, 'valid_niches_v5_tight', 1)} | {_pm(a, 'valid_text_clusters_v5_tight', 1)} | {_pm(a, 'valid_niches_v5_ref42', 1)} "
-            f"| {_pm(a, 'eval_r_nat_tight_zero_pct', 1)} | {_pm(a, 'mean_nll', 2)} "
+            f"| {_archived(a)} | {_pm(a, 'eval_r_nat_tight_zero_pct', 1)} | {_pm(a, 'mean_nll', 2)} "
             f"| `{s['max_u_detail_v5_tight']['mean']:.3f}` / `{s['top8_u_detail_v5_tight']['mean']:.3f}` / `{s['top16_u_detail_v5_tight']['mean']:.3f}` "
             f"| {_pm(a, 'rbf_gram_erank', 1)} | {_pm(a, 'vendi_cosine', 1)} | {_pm(a, 'koleo_entropy', 3)} | {_pm(a, 'lag10_revisit_rate', 3)} "
-            f"| `{s['num_bursts']['mean']:.1f}` / `{s['burst_top1_retention']['mean']*100:.0f}%` / `{s['outer_cascades_all_time']['mean']:.1f}` "
+            f"| `{s['num_bursts']['mean']:.1f}` / `{retention_text(s)}` / `{s['outer_cascades_all_time']['mean']:.1f}` "
             f"| `{int(round(s['total_evals']['mean']))}` (`{int(round(s['total_view_forward_passes']['mean']))}`) |"
         )
     lines.append("")
@@ -3024,13 +3053,8 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
             if mk not in paired[c_key_b]:  # runs written before the metric was stored
                 continue
             p = paired[c_key_b][mk]
-            rv = p["raw_ratio_a_over_b"] if p["higher_is_better"] else p["raw_ratio_b_over_a"]
-            if p["a_mean"] < 0 or p["b_mean"] < 0:
-                rstr = "`N/A (signed)`"
-            else:
-                rstr = f"`{rv:.3f}x`" if rv is not None else "`inf`"
             lines.append(
-                f"| {mlbl} | {_pm(EXP_B_ARMS[0], mk, dec)} | {_pm(EXP_B_ARMS[1], mk, dec)} | {rstr} "
+                f"| {mlbl} | {_pm(EXP_B_ARMS[0], mk, dec)} | {_pm(EXP_B_ARMS[1], mk, dec)} | {_ratio(p)} "
                 f"| `{p['diff_mean']:+.{dec}f} ± {p['diff_sd']:.{dec}f}` "
                 f"| `[{p['ci95_diff_lo']:+.{dec}f}, {p['ci95_diff_hi']:+.{dec}f}]` "
                 f"| `{p['a_wins']}/{p['n']}` (ties `{p['ties']}`) | `{p['p_two_sided']:.4f}` / `{p['p_one_sided']:.4f}` |"
@@ -3110,8 +3134,8 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     lines.append("## 5. Held-Out Cross-Family Transfer Audit (Unseen `Pythia-160M` & `GPT-2` DiffMean Probes)")
     lines.append("")
     if cf and "models" in cf:
-        lines.append("| Held-Out External Model Family | Arm | Elites (Concepts) | Mean Target z-score (`± SD`) | Positive z % | Mean AUROC | Sign-Flip `p` (`2-sided` / `1-sided`) |")
-        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: |")
+        lines.append("| Held-Out External Model Family | Arm | Elites (Concepts) | Mean Target z-score (`± SD`) | Positive z % | Mean AUROC | Sign-Flip `p` over Texts (`2-sided` / `1-sided`) | Concept Means of z against Held-Out Null [95% t CI], 1-sided p |")
+        lines.append("| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |")
         for m_name, m_d in cf["models"].items():
             for arm_c in (*EXP_A_ARMS, *EXP_B_ARMS):
                 if arm_c not in m_d.get("arms", {}):
@@ -3123,8 +3147,16 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
                     f"| **`{r['mean_target_zscore']:+.3f} ± {r['sd_target_zscore']:.3f}`** "
                     f"| `{r['positive_z_fraction']*100:.1f}%` "
                     f"| **`{r['mean_auroc']:.3f}`** "
-                    f"| `{r['p_value_two_sided']:.4g}` / `{r['p_value_one_sided_gt0']:.4g}` |"
+                    f"| `{fmt(r['p_value_two_sided'], '.4g')}` / `{fmt(r['p_value_one_sided_gt0'], '.4g')}` "
+                    f"| {transfer_reading(r)} |"
                 )
+        lines.append("")
+        if any(r.get("zscore_null", "fit") == "fit" for m_d in cf["models"].values() for r in m_d.get("arms", {}).values()):
+            lines.append(
+                "The z-score and its p are standardized by the null passages on which the probes were fitted. An unseen passage without the concept "
+                "has a positive expected z-score then, so that they are no evidence of transfer; the AUROC and the last column use passages held out from the fit."
+            )
+        lines.append(NULL_SELECTION_NOTE)
         lines.append("")
 
     lines.append("## 6. Artifacts & Zero-Leak Audit")
@@ -3273,6 +3305,7 @@ def main() -> None:
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
+    commit = git_commit(REPO_ROOT)
     exp_cfg = cfg["experiment"]
     num_threads = int(exp_cfg.get("num_threads", 6))
     num_interop = int(exp_cfg.get("num_interop_threads", 1))
@@ -3527,6 +3560,7 @@ def main() -> None:
                         top_k_elites=int(cfg["audit"]["blind_audit_top_k"]),
                         compute_absorption=False,
                     )
+                    rec_c["git_commit"] = commit
                     rec_c["config_fingerprint"] = _p5b_run_fp("llm_mut_cascading_3600", s)
                     atomic_write_json(cp_c, rec_c)
                     mc = rec_c["metrics"]
@@ -3561,6 +3595,7 @@ def main() -> None:
                         top_k_elites=int(cfg["audit"]["blind_audit_top_k"]),
                         compute_absorption=False,
                     )
+                    rec_f["git_commit"] = commit
                     rec_f["config_fingerprint"] = _p5b_run_fp("llm_mut_flat_3600", s)
                     atomic_write_json(cp_f, rec_f)
                     mf = rec_f["metrics"]
@@ -3735,6 +3770,7 @@ def main() -> None:
                         top_k_elites=int(cfg["audit"]["blind_audit_top_k"]),
                         compute_absorption=True,
                     )
+                    rec_b["git_commit"] = commit
                     rec_b["config_fingerprint"] = _p5b_run_fp(arm_b, s)
                     atomic_write_json(cp_b, rec_b)
                     mb = rec_b["metrics"]
@@ -3818,6 +3854,8 @@ def main() -> None:
             null_ref,
             cfg["audit"]["cross_family_models"],
             dtype=torch.bfloat16 if bool(cfg["experiment"].get("cpu_bf16", True)) else torch.float32,
+            # A configuration without the key is one of the stored runs.
+            zscore_null=str(cfg["audit"].get("cross_family_zscore_null", "fit")),
         )
         cross_family_audits["null_passages_reserved"] = bool(reserved_null)
         cross_family_audits["config_fingerprint"] = cf_fp
@@ -3837,6 +3875,7 @@ def main() -> None:
                     smap[s] = json.load(f)
         if smap:
             runs_by_arm[a] = smap
+    add_recounted_retention(runs_by_arm)
 
     def _check_pair_parity(arm1: str, arm2: str) -> dict[str, Any]:
         per_s: dict[str, Any] = {}
@@ -3940,8 +3979,7 @@ def main() -> None:
     fig_png_path = figs_dir / "phase5b_tier2_and_horizon.png"
 
     present_arms = [a for a in all_arms if a in arm_summaries]
-    plot_phase5b_figure(fig_png_path, arm_summaries, horizon_traj, cross_family_audits, blind_audit)
-    write_summary_csv(summary_csv_path, present_arms, arm_summaries)
+    exp_a_meta = prep_meta.get("exp_a", {"clean_m": 125})  # the scrubbed bank of phase 3b has 125 concepts
 
     total_wall = round(time.perf_counter() - t_all, 2)
     cum_run_wall = round(
@@ -3953,7 +3991,7 @@ def main() -> None:
         "experiment": str(exp_cfg["name"]),
         "config_path": to_repo_rel_posix(cfg_path),
         "mutator_model_id": str(cfg["mutator"]["model_id"]),
-        "exp_a_meta": prep_meta.get("exp_a", {"clean_m": 127}),
+        "exp_a_meta": exp_a_meta,
         "exp_b_meta": prep_meta.get("exp_b", {}),
         "seeds": seeds,
         "arms_executed": present_arms,
@@ -3978,10 +4016,16 @@ def main() -> None:
         "blind_top16_audit": blind_audit,
         "ista_audits": ista_audits,
         "cross_family_audits": cross_family_audits,
+        "provenance": build_provenance({"cfg": cfg, "seeds": seeds}, repo_root=REPO_ROOT),
     }
 
+    report_md = render_markdown_report(summary_payload)  # before any file is replaced
+    plot_phase5b_figure(
+        fig_png_path, arm_summaries, horizon_traj, cross_family_audits, blind_audit, clean_m=int(exp_a_meta["clean_m"])
+    )
+    write_summary_csv(summary_csv_path, present_arms, arm_summaries)
     atomic_write_json(summary_json_path, summary_payload)
-    report_md_path.write_text(render_markdown_report(summary_payload), encoding="utf-8")
+    report_md_path.write_text(report_md, encoding="utf-8")
 
     scan_paths = [
         cfg_path,

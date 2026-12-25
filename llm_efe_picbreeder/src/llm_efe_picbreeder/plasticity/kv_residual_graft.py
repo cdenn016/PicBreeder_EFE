@@ -454,8 +454,14 @@ class MultiLayerGraftEnsemble(nn.Module):
         *,
         task_slot_train: int | None = None,
         prompt_last_positions: torch.Tensor | None = None,
+        on_site: Callable[[int, torch.Tensor], None] | None = None,
+        stop_at_last_site: bool = False,
     ) -> torch.Tensor:
-        """Run piecewise frozen tail from ``min(layer_indices)`` to final layer (autograd-safe!)."""
+        """Run piecewise frozen tail from ``min(layer_indices)`` to final layer (autograd-safe!).
+
+        ``on_site(layer, h)`` receives the state that enters each site before the edit of that site.
+        ``stop_at_last_site`` returns the state behind the last site without the layers that follow it.
+        """
         cm = cached_prefix.content_mask
         h = h_start.to(device=runner.device, dtype=runner.dtype)
         sites = self.layer_indices
@@ -465,6 +471,8 @@ class MultiLayerGraftEnsemble(nn.Module):
 
         for i_s, l_idx in enumerate(sites):
             mod = self.grafts[str(l_idx)]
+            if on_site is not None:
+                on_site(l_idx, h)
             if task_slot_train is not None and hasattr(mod, "forward_active_task_train"):
                 h = mod.forward_active_task_train(h, cm, int(task_slot_train))  # type: ignore[operator]
             elif prompt_last_positions is not None and hasattr(mod, "forward_delta"):
@@ -476,6 +484,8 @@ class MultiLayerGraftEnsemble(nn.Module):
                 h = h + dh.to(device=h.device, dtype=h.dtype)
             else:
                 h = mod(h, cm)
+            if stop_at_last_site and i_s + 1 == len(sites):
+                return h
             next_start = l_idx if is_pre else l_idx + 1
             next_end = (
                 (sites[i_s + 1] if is_pre else sites[i_s + 1] + 1)

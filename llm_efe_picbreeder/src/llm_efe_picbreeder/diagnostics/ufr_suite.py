@@ -79,6 +79,7 @@ class HiddenMapsPCAReport:
     pca_concept_purity: float
     per_layer_novel_counts: list[int]
     per_layer_pca_sym: list[float]
+    num_active_pca_components: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -97,6 +98,7 @@ class HiddenMapsPCAReport:
             "pca_concept_purity": self.pca_concept_purity,
             "per_layer_novel_counts": self.per_layer_novel_counts,
             "per_layer_pca_sym": self.per_layer_pca_sym,
+            "num_active_pca_components": self.num_active_pca_components,
         }
 
 
@@ -187,6 +189,7 @@ def analyze_hidden_maps_and_pca(
     active_var_eps: float = 1e-6,
     eps: float = 1e-6,
     center_even_part: bool = True,
+    undefined_as_nan: bool = True,
 ) -> HiddenMapsPCAReport:
     """Compute Criterion 2: deduplicated novel maps, orthonormal PCA ``L_G^{PCA}``, and concept purity.
 
@@ -201,7 +204,16 @@ def analyze_hidden_maps_and_pca(
     ``center_even_part`` applies to ``raw_active_sym_energy`` and ``output_sym_energy``, whose maps are not
     centered; ``False`` repeats the values of the stored runs. The PCA energies are the same either way: their
     components are centered on the group orbit before the projection and are not centered again.
+
+    A network without an active hidden unit has no symmetry energy and no concept purity. With
+    ``undefined_as_nan`` these means are NaN, which seed means and paired tests drop; ``False`` gives 0.0, the
+    best possible energy, as in the stored runs.
     """
+    none = float("nan") if undefined_as_nan else 0.0
+
+    def _mean(xs: list[float]) -> float:
+        return float(sum(xs) / len(xs)) if xs else none
+
     x = coords.detach().cpu().float()
     raw_h_dev, _, out_dev = model.forward_with_activations(x.to(model.device))
     raw_layers = [h.detach().cpu().float() for h in raw_h_dev]  # each (N, w_l)
@@ -306,7 +318,7 @@ def analyze_hidden_maps_and_pca(
                     max_r2 = float(((zn @ c_norm).pow(2)).max().item())
                     pca_purities.append(max_r2)
 
-        per_layer_pca_sym.append(float(sum(l_pca_vals) / len(l_pca_vals)) if l_pca_vals else 0.0)
+        per_layer_pca_sym.append(_mean(l_pca_vals))
         if w_den > 0.0:
             pca_weighted_layer_syms.append(float(w_num / w_den))
 
@@ -330,15 +342,14 @@ def analyze_hidden_maps_and_pca(
         num_novel_maps=num_novel,
         novel_map_fraction=float(num_novel / max(1, total_hidden)),
         num_novel_pca_maps=num_novel_pca,
-        raw_active_sym_energy=float(sum(raw_active_syms) / max(1, len(raw_active_syms))),
-        pca_active_sym_energy=float(sum(pca_active_syms) / max(1, len(pca_active_syms))),
-        pca_weighted_sym_energy=float(
-            sum(pca_weighted_layer_syms) / max(1, len(pca_weighted_layer_syms))
-        ),
+        raw_active_sym_energy=_mean(raw_active_syms),
+        pca_active_sym_energy=_mean(pca_active_syms),
+        pca_weighted_sym_energy=_mean(pca_weighted_layer_syms),
         output_sym_energy=float(out_sym),
-        pca_concept_purity=float(sum(pca_purities) / max(1, len(pca_purities))),
+        pca_concept_purity=_mean(pca_purities),
         per_layer_novel_counts=per_layer_novel,
         per_layer_pca_sym=per_layer_pca_sym,
+        num_active_pca_components=len(pca_active_syms),
     )
 
 
@@ -522,8 +533,13 @@ def run_active_column_sweeps(
     num_steps: int = 17,
     active_field_eps: float = 1e-5,
     seed: int = 42,
+    undefined_as_nan: bool = True,
 ) -> ColumnSweepReport:
-    """Execute paired basis-agnostic column sweeps and compute smoothness, jitter & Fact(r)."""
+    """Execute paired basis-agnostic column sweeps and compute smoothness, jitter & Fact(r).
+
+    Without an active sweep no mean is defined. With ``undefined_as_nan`` they are NaN; ``False`` gives 0.0, for
+    the jitter the best possible value, as in the stored runs.
+    """
     sc_obj = scorer or Track1FieldScorer(dataset, device=model.device)
     sampled = (
         specs
@@ -603,8 +619,10 @@ def run_active_column_sweeps(
         facts.append(fact_r)
 
     n_act = len(facts)
+    none = float("nan") if undefined_as_nan else 0.0
+
     def _avg(xs: list[float]) -> float:
-        return float(sum(xs) / len(xs)) if xs else 0.0
+        return float(sum(xs) / len(xs)) if xs else none
 
     return ColumnSweepReport(
         num_sweeps=len(sampled),
@@ -617,7 +635,7 @@ def run_active_column_sweeps(
         active_fact_r=_avg(facts),
         active_hoyer_sparsity=_avg(hoyers) if hoyers else float("nan"),
         active_monotonicity=_avg(monos) if monos else float("nan"),
-        valid_fact_fraction=float(valid_cnt / max(1, n_act)),
+        valid_fact_fraction=float(valid_cnt / n_act) if n_act else none,
     )
 
 

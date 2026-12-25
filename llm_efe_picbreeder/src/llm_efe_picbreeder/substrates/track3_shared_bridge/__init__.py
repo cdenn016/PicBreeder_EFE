@@ -3,6 +3,7 @@
 from llm_efe_picbreeder.substrates.track3_shared_bridge.shared_concept_router import (
     LEARNED_R2_MIN,
     RouterModularityReport,
+    SharedBridgeEdits,
     SharedDenseMLPTwin,
     SharedEditResult,
     Track3ConceptSpec,
@@ -20,6 +21,8 @@ from llm_efe_picbreeder.substrates.track3_shared_bridge.shared_concept_router im
     learned_channel_slots,
     make_synthetic_bridge_dataset,
     mutate_shared_router_genome,
+    outputs_without_input_path,
+    prepare_shared_bridge_edits,
     run_shared_bridge_adaptation_sweep,
     run_shared_bridge_forgetting_suite,
     run_shared_router_evolution,
@@ -29,6 +32,7 @@ from llm_efe_picbreeder.substrates.track3_shared_bridge.shared_concept_router im
 __all__ = [
     "LEARNED_R2_MIN",
     "RouterModularityReport",
+    "SharedBridgeEdits",
     "SharedDenseMLPTwin",
     "SharedEditResult",
     "Track3ConceptSpec",
@@ -46,6 +50,8 @@ __all__ = [
     "learned_channel_slots",
     "make_synthetic_bridge_dataset",
     "mutate_shared_router_genome",
+    "outputs_without_input_path",
+    "prepare_shared_bridge_edits",
     "run_shared_bridge_adaptation_sweep",
     "run_shared_bridge_forgetting_suite",
     "run_shared_router_evolution",

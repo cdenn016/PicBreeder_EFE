@@ -51,6 +51,7 @@ from llm_efe_picbreeder.grafting.sae_span_graft import (
     measure_layerized_off_support_awakening,
 )
 from llm_efe_picbreeder.grafting.stage2_controls import NO_ADAPTER_ARM, ValidationEarlyStopper
+from llm_efe_picbreeder.grafting.tail_runner import EXACT_MODEL_NOTE
 
 # v3: every ratio of P3-H4 is read at a matched target CE drop, from fitted curves and with a noise-based minimum.
 PROTOCOL_VERSION = "p3_suite_b_protocol/2026-12-24-v3"  # v2: matched-CE-drop scoring, LoRA T0 start selected on val, live-parameter-matched random sparse control
@@ -96,6 +97,14 @@ RANDOM_SPARSE_MATCH_DEFAULT = "trainable"
 T0_SELECT_VAL = "val"
 T0_SELECT_FIXED = "fixed_budget"
 T0_LORA_SELECTIONS: tuple[str, ...] = (T0_SELECT_VAL, T0_SELECT_FIXED)
+# The four settings above at the values of the registered runs; the defaults are the corrected values.
+REGISTERED_SETTINGS: dict[str, Any] = {
+    "b1_eval_dtype": "bfloat16", "b1_curve_every": 0, "random_sparse_match": "edges", "t0_lora_selection": T0_SELECT_FIXED,
+}
+CORRECTED_SETTINGS: dict[str, Any] = {
+    "b1_eval_dtype": B1_EVAL_DTYPE_DEFAULT, "b1_curve_every": B1_CURVE_EVERY_DEFAULT,
+    "random_sparse_match": RANDOM_SPARSE_MATCH_DEFAULT, "t0_lora_selection": T0_SELECT_VAL,
+}
 
 # ---------------------------------------------------------------------------
 # 2. Dormancy cells (decision 10)
@@ -741,7 +750,7 @@ def guard_row_reason(
         mx_l = float(lifts.abs().max().item())
         if not math.isfinite(mx_l) or mx_l > th["row_max_abs_lift"]:
             return f"outlier_lift({mx_l:.3f}>{th['row_max_abs_lift']})"
-        kl_max = float(compute_kl_divergence(ref_logits, lg, pred_valid)["max_kl"])
+        kl_max = float(compute_kl_divergence(ref_logits, lg, pred_valid, log_probs=(b_lp, g_lp))["max_kl"])
         lim = th["row_max_kl_consensus"] if force_consensus else th["row_max_kl"]
         if not math.isfinite(kl_max) or kl_max > lim:
             return f"outlier_pair_kl({kl_max:.3f}>{lim})"
@@ -974,6 +983,38 @@ def _fingerprint_settings(fp: Mapping[str, Any] | None) -> dict[str, Any]:
     return {**comps, **dict((fp or {}).get("hyperparams") or comps.get("hyperparams") or {})}
 
 
+def same_settings_other_code(stored: Mapping[str, Any] | None, current: Mapping[str, Any]) -> bool:
+    """Whether two run fingerprints name the same settings and inputs and differ at most in the git commit or state."""
+    a, b = (json.loads(json.dumps({k: v for k, v in _fingerprint_settings(fp).items() if k not in ("git", "hyperparams")}, default=str)) for fp in (stored, current))
+    return bool(a) and a == b
+
+
+def settings_of_seed_files(b1_fingerprints: Sequence[Mapping[str, Any] | None], b2_fingerprints: Sequence[Mapping[str, Any] | None]) -> dict[str, Any]:
+    """The settings of ``REGISTERED_SETTINGS`` and ``exact_model`` under which the summarized seed files were made.
+
+    Read from the run fingerprints, because a run can be summarized with another config than it ran with. The settings of
+    Suite B1 come from the B1 files, the start of LoRA from the B2 files. A file without a key was written before the
+    setting existed and ran at the registered value.
+    """
+
+    def value(fingerprints: Sequence[Mapping[str, Any] | None], key: str, registered: Any) -> Any:
+        found: list[Any] = []
+        for fp in fingerprints:
+            s = _fingerprint_settings(fp)
+            found.append({**s, **dict(s.get("protocol_b") or {})}.get(key, registered) if s else "not recorded")
+        distinct = list(dict.fromkeys(found))
+        return distinct[0] if len(distinct) == 1 else "differs between seeds: " + ", ".join(map(str, distinct))
+
+    out = {k: value(b2_fingerprints if k == "t0_lora_selection" else b1_fingerprints, k, v) for k, v in REGISTERED_SETTINGS.items()}
+    return {**out, "exact_model": value([*b1_fingerprints, *b2_fingerprints], "exact_model", False)}
+
+
+# Settings of a stage 2 flag that change how an arm is trained or on which off-topic texts it is scored; absent when unset.
+B2_KEEP_FLAG_KEYS: tuple[str, ...] = (
+    "stage2_val_stop", "stage2_dataset_seed_follows_run_seed", "use_val_early_stop", "val_every", "val_early_stop_cadence", "exact_model",
+)
+
+
 def load_kept_b2_run(
     path: Path,
     *,
@@ -985,12 +1026,14 @@ def load_kept_b2_run(
     """Read the stored seed file whose Suite B2 arms a partial rerun keeps, and check that its settings are the same.
 
     The arms of one table must share their T0 start and protocol, so a difference in ``same_keys`` (Suite A checkpoint,
-    step counts, learning rates, ...), in the dormancy cell or in the learning-rate grid raises ``ValueError``.
+    step counts, learning rates, ...), in a flag of ``B2_KEEP_FLAG_KEYS``, in the dormancy cell or in the learning-rate
+    grid raises ``ValueError``.
     """
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
     old = _fingerprint_settings(payload.get("run_fingerprint") or payload.get("fingerprint"))
     now = _fingerprint_settings(current_fingerprint)
     differ = [k for k in same_keys if old.get(k) != now.get(k)]
+    differ += [k for k in B2_KEEP_FLAG_KEYS if (old.get(k) or None) != (now.get(k) or None)]
     stored_b2 = payload["suite_b2"]
     differ += [k for k, v in (("b2_dormancy_cell", dormancy_cell), ("lr_grid", dict(lr_grid_record))) if stored_b2.get(k) != v]
     if differ:
@@ -1015,6 +1058,27 @@ def keep_stored_b2_arms(
         "source_script_version": _fingerprint_settings(fp).get("script_version"),
         "source_fingerprint_sha256": fp.get("sha256"),
     }
+
+
+def unedited_model_differences(stored: Mapping[str, Any], now: Mapping[str, Any]) -> list[str]:
+    """Scores of the unedited model (accuracies per test set, Integrity-32) that differ between a stored run and this one.
+
+    Arms of two runs can be compared in one table only if the unedited model scores the same in both.
+    """
+    return [k for k in now if k in stored and stored[k] != now[k]]
+
+
+def kept_generations(kept: Sequence[str], stored: Mapping[str, Mapping[str, Any]], new_base: Mapping[str, Any]) -> tuple[dict[str, dict[str, Any]], bool]:
+    """Stored generations of the kept arms, and whether the unedited model of the rerun wrote the same texts as theirs.
+
+    If it did not, each kept arm carries the texts of its own run's unedited model (``own_base``), against which the
+    generation audit compares it.
+    """
+    keys = ("on_completions", "off_completions")
+    base = stored.get("base") or {}
+    same = all(base.get(k) == new_base.get(k) for k in keys)
+    own = {} if same else {"own_base": {k: base.get(k) for k in keys}}
+    return {a: {**stored[a], **own} for a in kept if a in stored}, same
 
 
 def b2_val_heads(seed_runs: Sequence[Mapping[str, Any]], arm: str, *, step_key: str) -> list[str]:
@@ -1061,6 +1125,25 @@ def check_suite_a_ckpt_version(ck: Mapping[str, Any], seed: int, *, allow_legacy
     return {"suite_a_ckpt_version": ver, "suite_a_ckpt_fingerprint_sha256": fp, "legacy_allowed": bool(ver < MIN_SUITE_A_CKPT_VERSION)}
 
 
+def check_suite_a_loader(ckpt_dir: Path, seeds: Iterable[int], *, exact_model: bool) -> None:
+    """Refuse Suite A checkpoints made with the other setting of ``experiment.exact_model`` than this run.
+
+    The grafts, gates and steering gains of a checkpoint were fitted to the model that Suite A loaded. A checkpoint that
+    does not exist is reported where it is read.
+    """
+    paths = [Path(ckpt_dir) / f"seed_{int(s)}.pt" for s in dict.fromkeys(seeds)]
+    other = []
+    for path in filter(Path.exists, paths):
+        settings = _fingerprint_settings(torch.load(path, map_location="cpu", weights_only=False).get("fingerprint"))
+        if bool((settings.get("protocol") or {}).get("exact_model", False)) != bool(exact_model):
+            other.append(path.name)
+    if other:
+        raise ValueError(
+            f"the Suite A checkpoints {', '.join(other)} were made with experiment.exact_model: {str(not exact_model).lower()}, this run has {str(bool(exact_model)).lower()}; "
+            "run Suite A with the same setting and name its folder in experiment.suite_a_checkpoints_dir"
+        )
+
+
 # ---------------------------------------------------------------------------
 # 10. P3-H4 scoring (decision 12a)
 # ---------------------------------------------------------------------------
@@ -1100,6 +1183,14 @@ H4_MATCHED_KILLS: tuple[str, ...] = (
 MATCHED_GAIN_SHARE = 0.75
 MATCHED_GAIN_MIN_SNR = 5.0
 MATCHED_GAIN_MIN_POINTS = 11  # a few noisy readings are often monotone by chance and then leave no scatter
+# Descriptive marks, set on 2026-12-24 before the reruns with curves and with the rewired control; no verdict reads them.
+# A graft that keeps less of its lift on the untouched skills has mostly switched itself off, and its forgetting KL is
+# then the size of its own first effect. A control that fits the evolved graph worse starts with a smaller effect.
+RETAINED_LIFT_SHARE = 0.5
+# KL in nats that bfloat16 rounding alone gives an edit of the residual stream, whatever its size: the plateau of the
+# static arms of Suite A at small strength. A ratio with a smaller denominator is no measurement.
+BF16_KL_FLOOR: dict[str, float] = {"gemma2_2b": 4.0e-4, "gemma3_1b": 6.3e-4}
+CONTROL_FIT_R2_MIN = 0.8
 
 
 # Per-step curves that a Suite B1 record keeps.
@@ -1118,11 +1209,17 @@ def h4_needs_curve(regime: str, optimizer: str, arch: str) -> bool:
     return any((regime, optimizer, arch) in pair for pair in H4_MATCHED_PAIRS.values())
 
 
+def repo_rel_posix(path: Path, root: Path) -> str:
+    """Path for logs and records: relative to the checkout ``root``; elsewhere its last three parts without the place on disk."""
+    p, r = path.resolve(), root.resolve()
+    return p.relative_to(r).as_posix() if p.is_relative_to(r) else "/".join(("...", *p.parts[-3:]))
+
+
 def refuse_to_replace(paths: Iterable[Path], overwrite: bool) -> None:
     """Stop before stored seed files are computed again and written over, unless the caller asked for that."""
     held = sorted({str(p) for p in paths if p.exists()})
     if held and not overwrite:
-        raise SystemExit("stored seed files would be replaced:\n  " + "\n  ".join(held) + "\nchoose another output folder, or pass --overwrite-stored")
+        raise SystemExit("stored files would be replaced:\n  " + "\n  ".join(held) + "\nchoose another output folder, or pass --overwrite-stored")
 
 
 def seeds_needed(n: int, fraction: float) -> int:
@@ -1138,8 +1235,10 @@ def h4_seed_inputs(cells: Mapping[str, Mapping[str, Any]], *, port_max_diff: flo
     ``row_j_off_awaken_frac``. The records of ``H4_MATCHED_PAIRS`` need ``forget_kl_curve`` and ``ce_drop_curve`` for a
     verdict; runs before protocol v2 have none, and runs of v2 only those of the compatible Adam edits.
     """
-    out: dict[str, Any] = {"port_max_diff": float(port_max_diff), "fkl": {}, "ce_drop": {}, "curves": {}, "t0_kl_to_base": {}}
+    out: dict[str, Any] = {"port_max_diff": float(port_max_diff), "fkl": {}, "ce_drop": {}, "curves": {}, "t0_kl_to_base": {}, "untouched_lift": {}}
     for k, rec in cells.items():
+        ends = [rec.get(g2, rec.get(g3)) for g2, g3 in (("untouched_lift_t0", "untouched_pre_lift"), ("untouched_lift_after", "untouched_post_lift"))]
+        out["untouched_lift"][k] = None if None in ends else [float(v) for v in ends]  # before and after the edit
         out["t0_kl_to_base"][k] = rec.get("untouched_t0_kl_to_base")  # absent before protocol v3
         out["fkl"][k] = float(rec["untouched_forgetting_kl"])
         out["ce_drop"][k] = float(rec.get("probe_ce_drop", rec.get("ce_drop", math.nan)))
@@ -1158,16 +1257,22 @@ def h4_seed_inputs(cells: Mapping[str, Mapping[str, Any]], *, port_max_diff: flo
 
 
 def _ratio(num: float, den: float) -> float:
-    return float(num) / max(_EPS_KL, float(den))
+    """Ratio with the denominator kept above ``_EPS_KL``; NaN, which meets no bar, when either value is not finite."""
+    a, b = float(num), float(den)
+    return a / max(_EPS_KL, b) if math.isfinite(a) and math.isfinite(b) else math.nan
 
 
 def _log_paired(num: Sequence[float], den: Sequence[float]) -> dict[str, Any]:
-    """Paired test on $\\log$ forgetting KL: ``a = log(num)``, ``b = log(den)``, higher ``a`` is the predicted direction."""
-    a = [math.log(max(_EPS_KL, float(x))) for x in num]
-    b = [math.log(max(_EPS_KL, float(x))) for x in den]
-    if len(a) < 1:
-        return {"n": 0}
-    res = paired_comparison(a, b, higher_is_better=True)
+    """Paired test on $\\log$ forgetting KL: ``a = log(num)``, ``b = log(den)``, higher ``a`` is the predicted direction.
+
+    A seed on which either value is not finite is left out and counted in ``n_not_finite``.
+    """
+    pairs = [(float(x), float(y)) for x, y in zip(num, den) if math.isfinite(float(x)) and math.isfinite(float(y))]
+    a, b = ([math.log(max(_EPS_KL, v)) for v in col] for col in (zip(*pairs) if pairs else ((), ())))
+    if not pairs:
+        return {"n": 0, "n_not_finite": len(num)}
+    res = dict(paired_comparison(a, b, higher_is_better=True))
+    res["n_not_finite"] = len(num) - len(pairs)
     res["statistic"] = "log(numerator forgetting KL) - log(Sparse-DAG or denominator forgetting KL)"
     return res
 
@@ -1260,6 +1365,11 @@ def _matched_ce(per_seed: Sequence[Mapping[str, Any]], key_num: str, key_den: st
     return {"possible": True, **out}
 
 
+def lift_kept(ends: Sequence[float] | None) -> float | None:
+    """Share of the lift on the untouched skills that is left after an edit; ``None`` when there was none to keep."""
+    return float(ends[1]) / float(ends[0]) if ends and float(ends[0]) > 0.0 else None
+
+
 def _meets_bar(passes: int, unmatched: int, need: int) -> bool | None:
     """Whether at least ``need`` seeds pass; ``None`` when the seeds without a matched ratio could decide it."""
     if passes >= need:
@@ -1350,6 +1460,13 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "adam_fails_1_5x_sgd_dense_ufr": missed("adam_over_sgd_ge_1_5", "adam_over_sgd"),
         "sparse_stays_low_on_incompat": missed("incompat_over_compat_ge_floor", "incompat_over_compat"),
     }
+    lift_of = {key: [(s.get("untouched_lift") or {}).get(key) for s in per_seed] for key in dict.fromkeys(k(*run) for pair in H4_MATCHED_PAIRS.values() for run in pair)}
+    # Seeds on which both runs of a ratio still act on the untouched skills at the end of training (None: lift not stored).
+    both_kept = {
+        name: None if any(None in lift_of[k(*run)] for run in pair)
+        else [all((lift_kept(lift_of[k(*run)][i]) or 0.0) >= RETAINED_LIFT_SHARE for run in pair) for i in range(n)]
+        for name, pair in H4_MATCHED_PAIRS.items()
+    }
     kills_at_end = {
         "sparse_fails_2x_vs_dense_ufr_adam": counts["ratio_vs_dense_ufr_ge_2"] < need,
         "sparse_fails_to_beat_random_sparse_mask": counts["beats_random_sparse"] < need,
@@ -1377,6 +1494,9 @@ def score_h4_cell(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "step1_row_j_awaken_dense_ufr_adam": aw,
             "step1_all_rows_awaken_dense_ufr_adam": [float(s["step1_all_rows_awaken_adam"]) for s in per_seed],
             "untouched_t0_kl_to_base": {key: [s.get("t0_kl_to_base", {}).get(key) for s in per_seed] for key in (sp, du, dm, rs)},
+            "untouched_forgetting_kl": {key: col(key) for key in lift_of},
+            "untouched_lift_before_after": lift_of,
+            "both_runs_keep_lift": both_kept,
             "ce_drop": {key: [float(s["ce_drop"].get(key, math.nan)) for s in per_seed] for key in (sp, du, dm, rs, du_sgd, sp_inc)},
         },
         "paired_log_ratio_tests": {
@@ -1889,10 +2009,114 @@ def protocol_record(
     }
 
 
-def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_triggers: Mapping[str, Any] | None) -> list[str]:
-    """Markdown section shared by both reports: per-cell P3-H4 checks, the verdicts, and guard trigger counts."""
+def matched_counts_text(h4: Mapping[str, Any]) -> str:
+    """The counts that decide the P3-H4 verdict, for the summary row of a report; empty without a scored headline cell."""
+    cell = (h4.get("cells") or {}).get(h4.get("headline_dormancy_cell"))
+    if not cell:
+        return ""
+    names = (
+        ("ratio_vs_dense_ufr_ge_5", "dense_ufr_x", ">=5x vs Dense UFR+X"), ("ratio_vs_dense_mlp_ge_5", "dense_mlp_1216", ">=5x vs Dense MLP"),
+        ("beats_random_sparse", "random_sparse_mask", "beats Random Sparse"), ("adam_over_sgd_ge_3", "adam_over_sgd", "Adam/SGD >=3x"),
+        ("incompat_over_compat_ge_3", "incompat_over_compat", "Incompat/Compat >=3x"),
+    )
+    n, open_seeds = cell["n_seeds"], cell["unmatched_seeds"]
+    return " At a matched CE drop, which the verdict reads: " + ", ".join(
+        f"{label} `{cell['matched_counts'][count]}/{n}`" + (f" ({open_seeds[pair]} unmatched)" if open_seeds[pair] else "") for count, pair, label in names
+    ) + "."
+
+
+def settings_line(settings: Mapping[str, Any]) -> str:
+    """Report line that says whether a run used the registered settings, the corrected ones or some of each."""
+    now = {k: settings.get(k) for k in REGISTERED_SETTINGS}
+    name = "not recorded" if "not recorded" in now.values() else "registered" if now == REGISTERED_SETTINGS else "corrected" if now == CORRECTED_SETTINGS else "mixed (some registered, some corrected)"
+    return f"- Settings: {name}. " + ", ".join(f"`{k} = {v}` (registered `{REGISTERED_SETTINGS[k]}`)" for k, v in now.items()) + "."
+
+
+def constant_answer_summary(floor_per_task: Sequence[float], unedited_top1: float, top1_by_arm: Mapping[str, float]) -> dict[str, Any]:
+    r"""Current-task top-1 of every arm against an answer that ignores the prompt.
+
+    ``floor_per_task`` is ``constant_answer_floor`` on the test splits of $T_1$ to $T_6$, the other values are means over
+    these tasks. An arm that learned only the shared opening of a task's answers scores the constant answer, so the gain
+    that shows something about the prompts is the one above the better of the two floors.
+    """
+    floor = sum(floor_per_task) / len(floor_per_task)
+    better = max(floor, float(unedited_top1))
+    return {
+        "per_task": [float(v) for v in floor_per_task], "mean": float(floor), "unedited": float(unedited_top1),
+        "gain_above_unedited": {a: float(v) - float(unedited_top1) for a, v in top1_by_arm.items()},
+        "gain_above_both_floors": {a: float(v) - better for a, v in top1_by_arm.items()},
+    }
+
+
+def constant_answer_lines(summary: Mapping[str, Any] | None) -> list[str]:
+    """Report lines for ``constant_answer_summary``; empty without one."""
+    if not summary:
+        return []
+    return [
+        "",
+        f"Constant answer: the most frequent training token at each scored position, whatever the prompt, scores a mean top-1 of `{summary['mean']:.3f}` on `T1..T6` ("
+        + ", ".join(f"`{v:.3f}`" for v in summary["per_task"]) + f"), the unedited model `{summary['unedited']:.3f}`. "
+        "Top-1 of each arm above the unedited model, and above the better of the two: "
+        + "; ".join(f"`{a}` `{g:+.3f}`, `{summary['gain_above_both_floors'][a]:+.3f}`" for a, g in summary["gain_above_unedited"].items()) + ".",
+    ]
+
+
+def _lift_lines(cell: Mapping[str, Any], control: Sequence[Mapping[str, Any]]) -> list[str]:
+    """What the grafts of one cell still do on the untouched skills after the edit, and how the random sparse control started."""
+    ps = cell["per_seed"]
+    lift_of = {key: v for key, v in (ps.get("untouched_lift_before_after") or {}).items() if None not in v}
+    if not lift_of:
+        return []
+    share = lambda e: "n/a" if lift_kept(e) is None else f"{lift_kept(e):.0%}"  # noqa: E731
+    out = [
+        "", "Lift on the untouched skills before and after the edit (headline cell, end of training). Forgetting KL compares a graft with its own start, so a graft that switches itself off scores only the size of its first effect.", "",
+        "| Run | Lift before -> after, per seed | Share kept | Forgetting KL |", "| :--- | :--- | :--- | :--- |",
+    ]
+    for key, ends in lift_of.items():
+        out.append(
+            f"| `{key}` | {', '.join(f'{b:+.4f} -> {a:+.4f}' for b, a in ends)} | {', '.join(share(e) for e in ends)} | "
+            f"{', '.join(f'{v:.2e}' for v in ps['untouched_forgetting_kl'][key])} |"
+        )
+    kept = {name: v for name, v in ps["both_runs_keep_lift"].items() if v is not None}
+    names = {
+        "dense_ufr_x": "dense_ufr_over_sparse_adam", "dense_mlp_1216": "dense_mlp_1216_over_sparse_adam", "random_sparse_mask": "random_sparse_over_sparse_adam",
+        "adam_over_sgd": "dense_ufr_adam_over_sgd", "incompat_over_compat": "sparse_incompat_over_compat_adam",
+    }
+    out += [
+        "",
+        f"Seeds on which both runs of a ratio keep at least {RETAINED_LIFT_SHARE:.0%} of their lift: "
+        + ", ".join(f"`{names[name]}` {sum(v)}/{len(v)}" for name, v in kept.items())
+        + ". On the other seeds the ratio at the end of training is not defined as a comparison of retention (descriptive; the registered verdict does not use this mark).",
+    ]
+    sp, rs = (b1_cell_key("compatible", "adam", a) for a in ("sparse_dag_ufr", "random_sparse_mask"))
+    if sp in lift_of and rs in lift_of:
+        r2 = [c.get("distill_r2") for c in control] if len(control) == len(lift_of[rs]) else []
+        poor = [i + 1 for i, v in enumerate(r2) if v is not None and v < CONTROL_FIT_R2_MIN]
+        out += [
+            "",
+            "Random sparse control before the edit: lift on the untouched skills "
+            + ", ".join(f"{c[0]:+.4f} (evolved {e[0]:+.4f})" for c, e in zip(lift_of[rs], lift_of[sp]))
+            + (
+                f"; R2 of its fit below {CONTROL_FIT_R2_MIN:g} on seed number {', '.join(map(str, poor))} of {len(r2)}, where a low forgetting KL of the control says little (descriptive)."
+                if poor else "."
+            ),
+        ]
+    return out
+
+
+def protocol_report_lines(
+    h4: Mapping[str, Any], h5: Mapping[str, Any], guard_triggers: Mapping[str, Any] | None, settings: Mapping[str, Any] | None = None
+) -> list[str]:
+    """Markdown section shared by both reports: per-cell P3-H4 checks, the verdicts, and guard trigger counts.
+
+    ``settings`` are those of the seed files (``settings_of_seed_files``).
+    """
     lines = ["", "## Shared Suite B protocol: dormancy cells, verdicts and guard triggers", ""]
     lines.append(f"- Protocol: `{PROTOCOL_VERSION}`; headline dormancy cell `{h4.get('headline_dormancy_cell', 'n/a')}`.")
+    if settings:
+        lines.append(settings_line(settings))
+        if exact := settings.get("exact_model"):
+            lines.append(EXACT_MODEL_NOTE if exact is True else f"- `experiment.exact_model`: {exact}.")
     lines.append(f"- P3-H4 verdict: `{h4.get('verdict')}`. P3-H5 verdict (Adam Sparse-DAG arm, pre-specified): `{h5.get('verdict')}`.")
     if h4.get("verdict_refused") and h4.get("reason"):
         lines.append(f"- P3-H4 has no verdict: {h4['reason']}.")
@@ -1908,6 +2132,11 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
             )
             + f"; `match = {rsc[0].get('match')}`."
             + (" R2 of its fit to the evolved graph at the start: " + ", ".join(f"`{r['distill_r2']:.2f}`" for r in rsc) + "." if all("distill_r2" in r for r in rsc) else "")
+            + (
+                " Share of its live edges that the evolved graph does not have: " + ", ".join(f"`{r['rewired_edge_frac']:.2f}`" for r in rsc)
+                + " (sources are exchanged within a layer, which leaves the other edges as they were evolved)."
+                if all("rewired_edge_frac" in r for r in rsc) else ""
+            )
         )
     if h5.get("mean_gain_ratio"):
         lines.append(
@@ -1921,6 +2150,11 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
         f"- Suite B2 arms kept from `{r['source']}` (`{r['source_script_version']}`): {', '.join(r['kept'])}; rerun: {', '.join(r['rerun'])}."
         for r in h5.get("kept_arms") or []
     )
+    differ = sorted({k for r in h5.get("kept_arms") or [] for k in r.get("unedited_model_differs") or []})
+    if differ:
+        lines.append(f"- The unedited model did not score the same in the run of the kept arms and in this one ({', '.join(differ)}), so differences between a kept and a rerun arm contain that offset.")
+    if any(r.get("same_unedited_texts") is False for r in h5.get("kept_arms") or []):
+        lines.append("- The unedited model did not write the same texts in the two runs; the generations of each arm are compared with those of its own run.")
     cells = h4.get("cells", {}) or {}
     if cells:
         lines += [
@@ -1959,6 +2193,7 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
             fired = [name for name, v in head["kills_at_end_of_training"].items() if v]
             lines.append("")
             lines.append(f"At the end of training, whatever the edits had learned by then, these kill rules would fire: {', '.join(fired) if fired else 'none'} (descriptive).")
+            lines.append(f"The limit of {H4_THRESHOLDS['kill_incompat_floor']:g} behind `sparse_stays_low_on_incompat` is a choice of the scripts; the registered plan names no number for it.")
             shown = {name: m for name, m in head["matched_ce_drop"].items() if m["possible"]}
             if shown:
                 show = lambda v, f: "n/a" if v is None or not math.isfinite(v) else format(v, f)  # noqa: E731
@@ -1978,6 +2213,7 @@ def protocol_report_lines(h4: Mapping[str, Any], h5: Mapping[str, Any], guard_tr
                     "Forgetting KL that a graft would score by switching itself off (KL between the starting graft and the unedited model on the untouched prompts), per seed: "
                     + "; ".join(f"`{a}` " + ", ".join(f"{x:.2e}" for x in v) for a, v in off.items()) + "."
                 )
+            lines += _lift_lines(head, h4.get("random_sparse_control") or [])
     if guard_triggers:
         lines.append("")
         lines.append(

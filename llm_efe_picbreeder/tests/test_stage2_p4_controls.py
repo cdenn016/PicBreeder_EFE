@@ -462,9 +462,11 @@ def test_controls_off_by_default_cli_flag_and_ten_seed_presets() -> None:
         assert len(ten["experiment"]["seeds"]) == 10 and len(set(ten["experiment"]["seeds"])) == 10
         assert ten["experiment"]["seeds"][:5] == base["experiment"]["seeds"]
         assert ten["experiment"]["output_root"] != base["experiment"]["output_root"]
+        five, more = base["experiment"]["p3_suite_b_runs_dir"], ten["experiment"]["p3_suite_b_runs_dir"]
+        assert more == five.replace("/runs", "_10seed/runs") != five
         b2, t2 = copy.deepcopy(base), copy.deepcopy(ten)
         for c in (b2, t2):
-            for k in ("name", "seeds", "output_root"):
+            for k in ("name", "seeds", "output_root", "p3_suite_b_runs_dir"):
                 c["experiment"].pop(k)
         assert b2 == t2 and "controls" not in ten
 

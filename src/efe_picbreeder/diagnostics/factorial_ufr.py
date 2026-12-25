@@ -915,7 +915,8 @@ def network_metrics(
     The genome is layerized (:class:`LayerizedCPPN`, lossless port), then: novel-map fraction and PCA
     symmetry energy (``pca_active_hidden_sym_energy``) from :func:`extract_layer_maps_and_pca`;
     mean path straightness and mid-sweep jitter from :func:`run_layer_column_sweeps` (16 sweeps,
-    17 steps in [-1.5, 1.5], specs seeded with ``1000 + image_seed``); held-out MSE and DINOv2 drift
+    17 steps in [-1.5, 1.5], specs seeded with ``1000 + image_seed``), over all sweeps as registered and, for
+    description, over the sweeps that move the picture, with their number; held-out MSE and DINOv2 drift
     from :func:`run_layerized_masked_forgetting` (right half, warm shift, 150 Adam steps at 3e-3);
     PSNR and R^2 of the render against ``target_img``.
     """
@@ -945,6 +946,9 @@ def network_metrics(
         "pca_symmetry_energy": float(maps.pca_active_hidden_sym_energy),
         "sweep_straightness": float(cols.mean_path_straightness),
         "sweep_jitter": float(cols.mean_mid_sweep_jitter),
+        "active_sweep_straightness": float(cols.active_mean_path_straightness),
+        "active_sweep_jitter": float(cols.active_mean_mid_sweep_jitter),
+        "num_active_sweeps": int(cols.num_active_sweeps),
         "forget_held_out_mse": float(fg.held_out_mse),
         "forget_dinov2_drift": float(fg.dinov2_cosine_drift),
         "psnr": float(fq["psnr"]),

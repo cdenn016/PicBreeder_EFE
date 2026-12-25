@@ -137,7 +137,7 @@ function Test-MainCampaignAlive {
 Write-Log "Launcher in $RepoRoot; Paper 4 state $P4StateFile, then supplementary state $StateFile; dependencies from $MainState."
 $dirty = git status --porcelain --untracked-files=no
 if ($dirty) {
-    Write-Log "WARNING: tracked files differ from HEAD; a new campaign is refused unless they are committed first:"
+    Write-Log "WARNING: tracked files differ from HEAD; a campaign with steps to run is refused unless they are committed first:"
     $dirty | ForEach-Object { Write-Log "  $_" }
 }
 if (-not $SkipP4) {

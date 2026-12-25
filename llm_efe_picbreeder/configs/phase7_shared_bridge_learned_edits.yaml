@@ -1,6 +1,8 @@
 # Phase 7 (Track 3) with the corrected edit protocol. Same routers, seeds and budget as
 # phase7_shared_bridge.yaml, except:
-#   - the edited concepts are chosen among the channels that both evolved routers have learned;
+#   - the concepts of the single edit and of the three successive edits are chosen among the channels that both
+#     evolved routers have learned; the XOR edit still takes channels 0 to 3, three of which on seed 1024 and one
+#     on seed 256 were not learned (see phase7_shared_bridge_equal_learning.yaml);
 #   - the functional modularity of the dense SGD twin counts all of its hidden units;
 #   - the functional modularity of a router leaves out the output nodes that its layered form puts into a
 #     hidden layer.

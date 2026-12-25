@@ -92,7 +92,9 @@ The twin stage therefore supports two statements. The manuscript's twin protocol
 
 At the learning rate of the stored run the fine-tuning diverged on the three human-bred networks, so their forgetting could not be read. The repetition (`configs/reruns/picbreeder_positive_control_lr1e-4.yaml`) trains at 1e-4 and stores the errors inside and outside the mask at every step. A fixed number of steps still leaves the networks with different shares of the edit, and held-out error is therefore read where the error inside the mask has fallen to 0.75 of its start, by the rule of Amendment 4 in `prereg-selection-vs-growth-factorial_2026-12-15.md`. The random graphs that never reach this share are counted beside each percentile. All forgetting metrics are secondary here, as before, and with three networks they describe these networks only.
 
-The twin stage is repeated for the live-unit fractions and for a description of the twins' forgetting. The twins are trained as in the stored run and are expected to miss the fit rule again, in which case no comparison of a network with its twins is admissible.
+The twin stage is repeated for the live-unit fractions and for a description of the twins' forgetting. The twins are trained as in the stored run and are expected to miss the fit rule again, in which case no comparison of a network with its twins is admissible. Their weights are now stored, so that a further reading needs no training.
+
+The two sweep proxies of the primary family stay means over all sixteen sweeps, as in the stored run. A sweep that moves nothing enters them with a value of about zero, however, and networks differ in how many of their sweeps do so. The means over the sweeps that move the picture, and their number, are therefore printed beside them as descriptive values.
 
 ## Consequences for the manuscript
 

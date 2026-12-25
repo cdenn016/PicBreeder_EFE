@@ -1000,7 +1000,7 @@ def main() -> None:
     # ------------------------------------------------------------------
     branching_summary: dict[str, Any] | None = None
     # Stage 1 is reused or resumed only if the stored provenance matches this config and commit.
-    pb_prov = build_provenance({"cfg": cfg, "generations": int(args.generations)}, repo_root=REPO_ROOT)
+    pb_prov = build_provenance({"cfg": cfg.to_dict(), "generations": int(args.generations)}, repo_root=REPO_ROOT)
     pb_prov_ok, pb_prov_reason = run_is_reusable(out_dir, pb_prov)
     stage1_resume = (not args.no_resume) and pb_prov_ok
     if not pb_prov_ok and not args.no_resume:
