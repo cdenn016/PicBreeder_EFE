@@ -42,7 +42,7 @@ Campaign state files and logs written before the reorganization (2026-12-15) rec
 
 ### Runs outside the orchestrator
 
-All folders lie under `outputs/paper1/`. Reruns that had not been made on 24 December 2026 are in italics; their commands are in `docs/rerun-manifest_2026-12-09.md`, section "Corrected reruns (2026-12-23)".
+All folders lie under `outputs/paper1/`. Reruns that had not been made on 25 December 2026 are in italics; their commands are in `docs/rerun-manifest_2026-12-09.md`, section "Corrected reruns (2026-12-23)".
 
 | Folder | Contents | Script | Commit |
 |---|---|---|---|
@@ -53,8 +53,8 @@ All folders lie under `outputs/paper1/`. Reruns that had not been made on 24 Dec
 | `phase11_exaptation_heldout`, `phase11_exaptation_heldout_b32` | Budget-matched bursts scored with a held-out critic (CLIP ViT-B/16 and ViT-B/32) | `score_bursts_heldout.py` | 4772d92, 4772d92+ |
 | `forced_choice_10seed` | Forced choice among the 64 names on niche leaders and random-parent pictures | `score_names_forced_choice.py` | 3783349 |
 | `uniform_random_barred_10seed` | Uniform random parents with elite copies barred | `run_shift_penalty_control.py --arms rff_blr_reference uniform_random_barred` | 3783349 |
-| *`uniform_random_barred_one_parent_10seed`* | The same with genes of one parent only | `run_shift_penalty_control.py`, `configs/reruns/uniform_random_barred_one_parent.yaml` | |
-| *`replay_random_parents.json`* | Replay of the random-parent runs from their logs | `replay_random_parents.py` | |
+| `uniform_random_barred_one_parent_10seed` | The same with genes of one parent only, so that the networks stay as small as under RFF-BLR; `archive_analysis_*.json` compares the archives | `run_shift_penalty_control.py`, `configs/reruns/uniform_random_barred_one_parent.yaml`; `score_random_parent_archives.py` | 108c253, 06088b6 |
+| `replay_random_parents.json` | Replay of the random-parent runs from their logs | `replay_random_parents.py` | 108c253 |
 | `shift_penalty_control_10seed` | What the shift penalty measures and removes | `run_shift_penalty_control.py`, `measure_shift_penalty_variants.py`, `analyze_shift_penalty_control.py` | 387e757+ |
 | `lineage_logging_10seed` | Every individual of the ten RFF-BLR runs, and the offspring statistics | `run_lineage_logging.py`, `analyze_lineage_heritability.py` | 8a9c761+ |
 | `efe_offspring_10seed` | Selector that scores the expected free energy of offspring | `run_efe_offspring.py`, `analyze_efe_offspring.py` | 8a9c761+ |
@@ -64,16 +64,17 @@ All folders lie under `outputs/paper1/`. Reruns that had not been made on 24 Dec
 | *`selector_ablated_ufr_dense_lr1e-4`* | The same audit with masked fine-tuning at 1e-4 | `run_selector_ablated_ufr.py`, `configs/reruns/selector_ablated_ufr_lr1e-4.yaml` | |
 | `selection_growth_factorial` | Selection-versus-growth factorial (pre-registration 2026-12-15), RGB | `run_selection_growth_factorial.py`, `analyze_selection_growth_factorial.py` | c748737 |
 | `selection_growth_factorial_pilot`, `selection_growth_factorial_pilot2` | Its pilots | `run_selection_growth_factorial.py --pilot` | 1fcb6a9+ |
-| *`selection_growth_factorial_hsv`*, *`selection_growth_factorial_rgb_lr1e-4`*, *`selection_growth_factorial_rgb_one_parent`* | The factorial in HSV, with fine-tuning at 1e-4, and its drift cell with genes of one parent only | `run_selection_growth_factorial.py` with the config of the same name in `configs/reruns/` | |
+| `selection_growth_factorial_hsv`, `selection_growth_factorial_rgb_lr1e-4`, `selection_growth_factorial_rgb_one_parent` | The factorial in HSV, with fine-tuning at 1e-4, and its drift cell with genes of one parent only (its `analysis.json` puts that cell into the RGB run) | `run_selection_growth_factorial.py` with the config of the same name in `configs/reruns/`; `analyze_selection_growth_factorial.py` | 108c253 |
+| `factorial_forgetting_repeated` | Fine-tuning of the stored factorial repeated, with the drift outside the edited half | `repeat_factorial_forgetting.py` | 06088b6 |
 | `rconstruct_twins` | Dense twins of the factorial's random networks | `run_rconstruct_twins.py` | 7c7f9b9 |
-| `twin_fit` | Twin comparisons over a range of fit limits | `analyze_twin_fit.py` | d98c1f8+ |
+| `twin_fit` | Twin comparisons over a range of fit limits; `twin_fit_2026_12_24` holds them with live units under the corrected rule | `analyze_twin_fit.py` | d98c1f8+, 06088b6 |
 | `picbreeder_positive_control` | Five proxies on the three released Picbreeder networks | `run_picbreeder_positive_control.py`, `analyze_picbreeder_positive_control.py` | 8a9c761+ |
-| *`picbreeder_positive_control_lr1e-4`* | The same with masked fine-tuning at 1e-4 | `run_picbreeder_positive_control.py`, `configs/reruns/picbreeder_positive_control_lr1e-4.yaml` | |
+| `picbreeder_positive_control_lr1e-4` | The same with masked fine-tuning at 1e-4 | `run_picbreeder_positive_control.py`, `configs/reruns/picbreeder_positive_control_lr1e-4.yaml` | 108c253 |
 | `human_bred_control`, `human_bred_extras` | Proxies on 150 human-bred networks and their nulls. The genomes are not redistributed | `run_human_bred_control.py`, `describe_human_bred_extras.py` | e42caa9, e42caa9+ |
 | `cyclic_forgetting` | Weight sweeps and cyclic fine-tuning of heroes, random graphs and Picbreeder networks | `run_cyclic_forgetting.py`, `analyze_cyclic_forgetting.py` | c451263, 6e193ea |
-| *`cyclic_forgetting_live_tasks`* | The one rewiring whose task was a link of weight zero | `run_cyclic_forgetting.py --stage forget`, `configs/reruns/cyclic_forgetting_live_tasks.yaml` | |
+| `cyclic_forgetting_live_tasks` | The one rewiring whose task was a link of weight zero, with another task; `analysis.json` is the whole analysis with its two units replaced | `run_cyclic_forgetting.py --stage forget`, `configs/reruns/cyclic_forgetting_live_tasks.yaml`; `analyze_cyclic_forgetting.py --replace-units` | 108c253, 902b9ac |
 | `cyclic_forgetting_human_bred` | Cyclic fine-tuning of the human-bred networks | `run_cyclic_forgetting.py --group human_bred --graph-only`, `analyze_human_bred_forgetting.py` | e42caa9 |
-| *`live_unit_recount/rows.json`* | Live units of all stored audits under one rule | `recount_live_units.py` | |
+| `live_unit_recount/rows.json` | Live units of all stored audits under one rule | `recount_live_units.py` | 108c253 |
 | `manuscript_figures` | Figures of the manuscript | `replot_paper1_figures.py` | |
 
 ## Paper 2
@@ -113,7 +114,12 @@ The rows above, Track 1 excepted, are superseded: the manuscript prints the fold
 | `phase7_shared_bridge_u1u2_rerun` | Track 3 run of 15 December, printed before the corrected run | its own `config.yaml` | c61e8f7 |
 | `phase3_delta_comp_printed_words` | Emergence margin of the stored Phase 3 texts against all words that a text prints | `rescore_paper2_stored_runs.py composition` | 9400c47 (run log) |
 | `phase6_track2b_dsl_random_full_budget` | Random programs with as many evaluations as a search; run files without a summary, and copies of the cascading runs of `phase6_track2b_dsl_full_input` | `phase6_track2b_dsl_random_full_budget.yaml` | 108c253 (run log) |
-| *`phase3_sae_eot_native_archives`* | The two curated arms audited on the archives they kept | `phase3_sae_eot_ablation_native_archives.yaml` | |
+| `phase3_sae_eot_native_archives` | The two curated arms audited on the archives they kept | `phase3_sae_eot_ablation_native_archives.yaml` | 108c253 |
+| `phase6_track2b_dsl_full_input_sweeps_by_execution` | Constant sweeps of Track 2B judged by execution, without the length penalty | `rescore_track2b_constant_sweeps.py` | 06088b6 |
+| `transfer_heldout_null` | Transfer scores against passages that took no part in the fit of the probes | `remeasure_paper2_audits.py transfer` | 06088b6 |
+| `token_swap_pools` | Random token swaps with 20 pools of tokens | `remeasure_paper2_audits.py token-swaps` | 06088b6 |
+| `phase7_shared_bridge_equal_learning` | Track 3 edits read at equal learning, and the XOR edit on learned channels | `run_track3_equal_learning.py`, `phase7_shared_bridge_equal_learning.yaml` | 06088b6 |
+| `rotary_rounding` | Effect of rounding the rotary frequencies of the teacher to bfloat16 | `measure_rotary_rounding.py` | 06088b6 |
 | *`phase5b_tier2_and_horizon_reserved_null`* | Phase 5b with a reserved null set | `phase5b_tier2_and_horizon_reserved_null.yaml` | |
 | `manuscript_figures` | Figures of the manuscript | `replot_paper2_figures.py` | |
 
@@ -132,7 +138,9 @@ All under `llm_efe_picbreeder/outputs/paper3/`.
 
 | Folder | Contents | Config or script | Commit |
 |---|---|---|---|
-| *`p3_suite_b_gemma3_1b_v5`*, *`p3_suite_b_gemma2_2b_v6`* | Suite B with corrected controls; partial reruns that keep the other arms of the stored registered runs | `p3_gemma3_1b_suite_b_v5.yaml`, `p3_gemma2_2b_suite_b_v6.yaml` | |
+| `p3_suite_b_gemma3_1b_v5`, `p3_suite_b_gemma2_2b_v6` | Suite B with corrected controls; partial reruns that keep the other arms of the stored registered runs | `p3_gemma3_1b_suite_b_v5.yaml`, `p3_gemma2_2b_suite_b_v6.yaml` | 108c253 |
+| `p3_cast_gain_gemma2_2b` | Conditional steering of Suite B2 on Gemma-2-2B at the gain that Suite A calibrated | `run_p3_cast_gain.py` | 06088b6 |
+| `p3_loader_properties` | Effect of the attention soft cap and of the rotary rounding on the unedited models | `measure_p3_loader_properties.py` | 06088b6 |
 | `p3_suite_b_gemma2_2b_v5_b1`, `p3_suite_b_gemma2_2b_pilot_fp32` | Suite B1 on Gemma-2-2B with a float32 output head (four seeds; seed 42) | `run_p3_suite_b_gemma2.py --stage b1` | 7a4deaa and c451263; fc5466e |
 | `p3_suite_a_gemma3_1b_pilot_v4`, `p3_suite_a_gemma2_2b_pilot_v4`, `p3_suite_a_gemma2_2b_pilot_v5` | One-seed pilots of the matched-lift design of 20 December | `run_p3_suite_a_*.py` | 8a9c761 |
 | `p3_11_fp32_floor_test_gemma2.json`, `.log` | Precision floor of the steering baselines | | not stored |
@@ -153,6 +161,7 @@ All under `llm_efe_picbreeder/outputs/paper4/`.
 |---|---|---|---|
 | `p4_gemma3_1b_rescored`, `p4_gemma2_2b_rescored` | The stored registered runs scored again; nothing is trained | `run_p4_all_*.py --suite aggregate --summary-dir` | 9400c47 (run log) |
 | `p4_gemma3_1b_deployed_gate`, `p4_gemma2_2b_deployed_gate` | Suites C1 and C2 with the routed arms trained through the gate they are evaluated with | `p4_gemma3_1b_deployed_gate.yaml`, `p4_gemma2_2b_deployed_gate.yaml` | 9400c47 (run log) |
+| `p4_gemma3_1b_radius_control`, `p4_gemma2_2b_radius_control` | The control of P4-H1 with a larger radius and a gain that follows it. On Gemma-2-2B a check failed, and its outcome is not read | `p4_gemma3_1b_radius_control.yaml`, `p4_gemma2_2b_radius_control.yaml` | 06088b6 |
 | `p4_equal_gain` | Recruited span against an unconfined edit at equal gain, two seeds per model | `run_p4_equal_gain.py` with `p4_equal_gain_*.yaml`, `analyze_p4_equal_gain.py` | 3783349 |
 | `p4_stopped_stream` | Edits stopped on validation data and carried through Suite C1 | `run_p4_stopped_stream.py` with `p4_stopped_stream_*.yaml` | 0afb0d0 |
 | `p4_plasticity_diag` | Single-seed diagnostic on Gemma-3-1B | `run_p4_plasticity_diag.py` | not stored |
