@@ -65,15 +65,15 @@ def test_an_arm_without_any_archive_is_named(tmp_path: Path, monkeypatch: pytest
 def test_the_figures_read_the_folders_of_the_corrected_configurations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     configs = {
         "observers": ["phase2_observer_ablation_corrected"], "scores": ["phase3_sae_eot_ablation_corrected"], "generators": ["phase3b_templates_corrected"],
-        "scaleup": ["phase3b_deepity_cure_l8", "phase5b_tier2_and_horizon_l8"], "programs": ["phase6_track2b_dsl_full_input"],
-        "track3": ["phase7_shared_bridge_learned_edits"],
+        "scaleup": ["phase3b_deepity_cure_l8", "phase5b_tier2_and_horizon_l8"], "programs": ["phase6_track2b_dsl_full_input", "phase6_track2b_dsl_random_full_budget"],
+        "track3": ["phase7_shared_bridge_equal_learning"],
     }
     read: dict[str, list[str]] = {}
 
     def record(name: str) -> Callable[..., Path]:
-        def draw(*folders: Any) -> Path:
-            read[name] = [f.parent.name for f in folders[:-1]]
-            return folders[-1]
+        def draw(*paths: Any) -> Path:
+            read[name] = [f.parent.name for f in paths if f.suffix != ".png"]
+            return next(f for f in paths if f.suffix == ".png")
         return draw
 
     monkeypatch.setattr(figs, "load_track3", lambda folder: folder)
@@ -81,4 +81,20 @@ def test_the_figures_read_the_folders_of_the_corrected_configurations(tmp_path: 
         monkeypatch.setattr(figs, f"plot_{name}", record(name))
     figs.main(["--only", "observers", "scores", "generators", "scaleup", "track2b", "track3", "--output-dir", str(tmp_path)])
     folders = {n: [Path(yaml.safe_load((PKG_ROOT / "configs" / f"{c}.yaml").read_text(encoding="utf-8"))["experiment"]["output_dir"]).name for c in cs] for n, cs in configs.items()}
+    folders["generators"].append("token_swap_pools")  # drawn by a script without a configuration file
     assert read == folders
+
+
+def test_token_swaps_are_averaged_over_the_pools_and_every_seed_needs_the_same_ones(tmp_path: Path) -> None:
+    def audits() -> dict[str, Any]:
+        return {"continual_edit": {"per_seed": {str(s): {"gcg_discrete_swap": {"steps": [{"delta_target": 9.0, "delta_unrel_mean": 9.0}]}} for s in figs.SEEDS}}}
+
+    for pool, gain in ((1, 0.2), (42, 0.4)):
+        for seed in figs.SEEDS:
+            steps = [{"delta_target": gain, "delta_unrel_mean": gain / 10}]
+            (tmp_path / f"pool{pool:03d}_seed{seed}.json").write_text(json.dumps({"method": {"steps": steps}}), encoding="utf-8")
+    for record in figs.average_token_pools(audits(), tmp_path)["continual_edit"]["per_seed"].values():
+        assert record["gcg_discrete_swap"]["steps"] == [{"delta_target": pytest.approx(0.3), "delta_unrel_mean": pytest.approx(0.03)}]
+    (tmp_path / f"pool042_seed{figs.SEEDS[0]}.json").unlink()
+    with pytest.raises(ValueError, match="different pools"):
+        figs.average_token_pools(audits(), tmp_path)
