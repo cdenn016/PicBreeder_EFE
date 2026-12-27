@@ -260,7 +260,7 @@ def test_phase7_report_reads_files_without_the_new_fields(
 def test_only_the_corrected_configuration_sets_the_key() -> None:
     for path in sorted((PKG_ROOT / "configs").glob("phase7*.yaml")):
         audit = yaml.safe_load(path.read_text(encoding="utf-8"))["audit"]
-        expected = False if path.stem.endswith(("_learned_edits", "_equal_learning", "_10seed")) else None
+        expected = False if path.stem.endswith(("_learned_edits", "_learned_edits_repeat", "_equal_learning", "_10seed")) else None
         assert audit.get("count_output_nodes_as_hidden") is expected, path.name
     for name in ("tier1_gemma3_1b_track1", "tier1_gemma3_1b_track1_10seed", "track1_random_graphs"):
         audit = yaml.safe_load((PKG_ROOT / "configs" / f"{name}.yaml").read_text(encoding="utf-8"))["audit"]
