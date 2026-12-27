@@ -507,7 +507,7 @@ _UNROUTED_ARMS: dict[str, tuple[str, ...]] = {
 _ROUTED_ARM_KEYS: dict[str, frozenset[str]] = {
     "evaluation": frozenset({"keep_reproduced_outliers"}),
     "routing": frozenset({"train_gate", "grace_loose_rule", "key_scale_floor", "off_hi_quantile", "union_bound_on_anchors", "grace_gate_center"}),
-    "suite_c1": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms", "only_arms", "l1_gain_follows_radius", "gen_batch_arms"}),
+    "suite_c1": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms", "only_arms", "l1_gain_follows_radius", "l1_gain_factor", "gen_batch_arms"}),
     "suite_c2": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms", "anchored_sae_ablation", "gen_batch_arms"}),
     "suite_c3": frozenset({"unchanged"}),
 }
@@ -597,6 +597,9 @@ def _load_unchanged_arms(cfg: dict[str, Any], suite: str, seed: int) -> dict[str
     for name in names:
         result = dict(stored["arms"][name])
         follows = bool((cfg.get("suite_c1") or {}).get("l1_gain_follows_radius", False))
+        factor = float((cfg.get("suite_c1") or {}).get("l1_gain_factor", 1.0))
+        if name == RADIUS_ONLY_ARM and float(result["summary"].get("gain_factor", 1.0)) != factor:
+            raise ValueError(f"{name} of {_repo_rel_posix(path)} was trained with another l1_gain_factor than {factor} here")
         if name == RADIUS_ONLY_ARM and bool(result["summary"].get("gain_follows_radius", False)) != follows:
             raise ValueError(
                 f"{name} of {_repo_rel_posix(path)} was trained with a gain that {'stays calibrated' if follows else 'follows the radius'}, "
@@ -1320,7 +1323,9 @@ class TriggerGatedRadiusOnlyK8(nn.Module):
     raised the cap alone and left the gain at its calibrated value (``scale_gain=False``), so the edit did not grow
     and the arm did not test the radius. With ``scale_gain=True`` the gain follows the cap in Paper 3's ratio,
     $\tilde\gamma = \rho / 1.5$, as in ``run_p4_plasticity_diag.py``. Suite C1 takes the choice from
-    ``suite_c1.l1_gain_follows_radius``; an absent key means the registered arm.
+    ``suite_c1.l1_gain_follows_radius``; an absent key means the registered arm. ``gain_factor`` $k$
+    (``suite_c1.l1_gain_factor``, default 1) makes the gain $\tilde\gamma = k\rho/1.5$; it was added after a
+    run at $k = 1$ whose edit stayed below the calibrated cap.
     """
 
     def __init__(
@@ -1330,14 +1335,19 @@ class TriggerGatedRadiusOnlyK8(nn.Module):
         *,
         rho_cap: float = 1.0,
         scale_gain: bool = True,
+        gain_factor: float = 1.0,
     ) -> None:
         super().__init__()
+        if gain_factor != 1.0 and not scale_gain:
+            raise ValueError("a gain_factor needs a gain that follows the radius")
+        if not gain_factor > 0.0:
+            raise ValueError(f"gain_factor must be positive, got {gain_factor}")
         self.base_graft = base_graft
         self.router = router
         self.base_graft.cap.rho = float(rho_cap)
         self.base_graft.cap.cap_mode = "smooth"
         if scale_gain:
-            self.base_graft.gamma_tilde.fill_(float(rho_cap) / 1.5)
+            self.base_graft.gamma_tilde.fill_(float(gain_factor) * float(rho_cap) / 1.5)
 
     def num_active_parameters(self) -> int:
         return int(self.base_graft.num_trainable_parameters())
@@ -2952,7 +2962,8 @@ def _run_radius_only_arm(
         cap_mode="smooth",
     )
     follows = bool(c1_cfg.get("l1_gain_follows_radius", False))
-    mod = TriggerGatedRadiusOnlyK8(base_graft, router, rho_cap=rho_cap, scale_gain=follows)
+    factor = float(c1_cfg.get("l1_gain_factor", 1.0))
+    mod = TriggerGatedRadiusOnlyK8(base_graft, router, rho_cap=rho_cap, scale_gain=follows, gain_factor=factor)
 
     def _train(step_t: int) -> dict[str, float]:
         key = _register_task_key(router, splits[f"t{step_t}_train"], hook_layer, bg)
@@ -2980,6 +2991,7 @@ def _run_radius_only_arm(
         gain_follows_radius=follows,
         calibrated_gain=float(p3["rho_cal"]),
         calibrated_cap=float(p3["rho_cap"]),
+        **({} if factor == 1.0 else {"gain_factor": factor}),
     )
     return result
 
@@ -6434,10 +6446,13 @@ def radius_control_reading(control_runs: Sequence[dict[str, Any]], c1_runs: Sequ
         return [[float(st["train_info"][k]) for k in keys] for st in run["arms"][arm]["steps"][1:]]
 
     edits = [a["extras"]["relative_edit_norm"] for a in arms]
+    factors = {float(x.get("gain_factor", 1.0)) for x in summ}
+    factor = factors.pop() if len(factors) == 1 else math.nan
+    gain_check = "gain is the cap over 1.5 on every seed" if factor == 1.0 else f"gain is {factor:g} times the cap over 1.5 on every seed"
     checks = {
         "same seeds in both runs": all(int(a["seed"]) == int(b["seed"]) for a, b in pairs),
-        "gain is the cap over 1.5 on every seed": all(
-            bool(x["gain_follows_radius"]) and math.isclose(x["gamma_tilde"], x["rho_cap"] / 1.5, rel_tol=1e-6) for x in summ
+        gain_check: math.isfinite(factor) and all(
+            bool(x["gain_follows_radius"]) and math.isclose(x["gamma_tilde"], factor * x["rho_cap"] / 1.5, rel_tol=1e-6) for x in summ
         ),
         "unedited model scores alike on every task": all(
             a["base_ungrafted"]["per_task_top1"] == b["base_ungrafted"]["per_task_top1"] for a, b in pairs
@@ -6457,6 +6472,7 @@ def radius_control_reading(control_runs: Sequence[dict[str, Any]], c1_runs: Sequ
         "seeds": [int(r["seed"]) for r in control_runs],
         "checks": checks,
         "readable": all(checks.values()),
+        **({} if factor == 1.0 else {"gain_factor": factor}),
         "relative_edit_norm": [e["mean"] for e in edits],
         "calibrated_cap": [float(x["calibrated_cap"]) for x in summ],
         "current_top1": summarize_seeds(top1),
