@@ -162,6 +162,44 @@ def test_methods_that_rewrite_texts_need_the_mutator() -> None:
         p3b.run_continual_edit_audit(SimpleNamespace(), None, None, None, {}, [], [], {}, tau=1.0, methods=("gradient",))
 
 
+class _Mutator:
+    """Marks every new text with its parent and counts the texts that were asked for."""
+
+    def __init__(self) -> None:
+        self.parents: list[str] = []
+
+    def apply_batch_mutations(self, reqs: Sequence[Any], tracker: Any, rng: random.Random, *, generation: int = 1) -> list[Any]:
+        self.parents += [parent.text for _, parent, _ in reqs]
+        return [p3b.PropositionGenome(genome_id=tracker.next_genome_id(), text=f"{parent.text}|{rng.random():.6f}") for _, parent, _ in reqs]
+
+
+def _rewrite_audit(monkeypatch: pytest.MonkeyPatch, method: str, **keys: Any) -> tuple[list[dict[str, Any]], _Mutator]:
+    encoder = SimpleNamespace(tokenizer=_Tokenizer(1), encode_batch=lambda texts, **_: texts,
+                              compute_tail_nll=lambda texts: torch.tensor([float(len(t)) for t in texts]))
+    monkeypatch.setattr(p3b, "make_concept_labels", lambda bank: tuple(f"c{i}" for i in range(8)))
+    monkeypatch.setattr(p3b, "edit_activations", lambda enc, bank, white, texts, *, tau: torch.sigmoid(_noise(texts)[:, :8]))
+    runs = {CASC: {3: {"top_elites": [{"concept_idx": i, "realized_text": f"elite {i}"} for i in range(6)]}}}
+    mutator = _Mutator()
+    out = p3b.run_continual_edit_audit(encoder, None, None, mutator, runs, ["held out"], [3], {"continual_edit_num_edits": 3, **keys},
+                                       tau=1.0, methods=(method,))
+    return out["per_seed"]["3"][method]["steps"], mutator
+
+
+def test_both_methods_can_start_every_edit_from_the_same_sentence_with_equal_tries(monkeypatch: pytest.MonkeyPatch) -> None:
+    neutral = [p3b.DEFAULT_NEUTRAL_SEEDS[(3 + i) % len(p3b.DEFAULT_NEUTRAL_SEEDS)] for i in range(3)]
+    library, lib = _rewrite_audit(monkeypatch, "track2_concept_dag", continual_edit_cold_start=True, continual_edit_track2_candidates=36)
+    restarted, direct = _rewrite_audit(monkeypatch, "direct_objective_evolution", continual_edit_direct_restart=True)
+    stored, _ = _rewrite_audit(monkeypatch, "direct_objective_evolution")
+    assert len(lib.parents) == len(direct.parents) == 3 * 35
+    for steps in (library, restarted):
+        assert [s["step"] for s in steps] == [0, 1, 2]
+        assert [s["extra"]["edited_text"].split("|")[0] for s in steps] == neutral
+        assert all(s["prev_edited_forgetting_mean"] == 0.0 for s in steps)
+    before = [[s["extra"]["target_score_before"] for s in steps] for steps in (library, restarted)]
+    assert before[0] == pytest.approx(before[1])
+    assert {s["extra"]["edited_text"].split("|")[0] for s in stored} == {neutral[0]}  # one text through all edits
+
+
 # --- Reports ----------------------------------------------------------------------------------------
 
 

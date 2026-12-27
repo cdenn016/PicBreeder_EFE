@@ -1,9 +1,13 @@
-"""Continual edits of phase 3b with a text library that starts from its own neutral sentence. No search is run.
+"""Continual edits of phase 3b from a common start. No search is run.
 
 In the stored audit the text library refines the target text itself, while the other three methods start from a neutral
 sentence. This script runs the library both ways on the stored texts: ``stored_setting`` must return the stored values,
 and ``common_start`` starts it where the others start (``continual_edit_cold_start``). The other methods do not read the
 key, so their stored values stand beside both. The stored folder is only read.
+
+From the common start the library still scores 7 new texts per edit and direct evolution 35. ``--settings
+common_start_35_tries direct_restarted`` gives both 35 from the same sentence: the library in one round, and direct
+evolution in five rounds of 7 that begin anew for every edit (``continual_edit_direct_restart``).
 """
 
 from __future__ import annotations
@@ -27,7 +31,14 @@ import torch  # noqa: E402
 import remeasure_paper2_audits as audits  # noqa: E402
 
 p3b = audits.p3b
-METHOD = "track2_concept_dag"
+LIBRARY, DIRECT = "track2_concept_dag", "direct_objective_evolution"
+SETTINGS: dict[str, tuple[str, dict[str, Any]]] = {
+    "stored_setting": (LIBRARY, {"continual_edit_cold_start": False}),
+    "common_start": (LIBRARY, {"continual_edit_cold_start": True}),
+    # The entry's own sentence is one of the candidates, so 36 candidates are 35 new texts.
+    "common_start_35_tries": (LIBRARY, {"continual_edit_cold_start": True, "continual_edit_track2_candidates": 36}),
+    "direct_restarted": (DIRECT, {"continual_edit_direct_restart": True}),
+}
 
 
 def load_mutator(m: dict[str, Any], num_threads: int) -> Any:
@@ -44,6 +55,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--stored-root", type=Path, default=audits.REPO_ROOT, help="Checkout whose outputs hold the stored runs.")
     parser.add_argument("--out-dir", type=Path, default=None, help="Default: outputs/paper2/phase3b_edits_common_start under --stored-root.")
+    parser.add_argument("--settings", nargs="+", choices=tuple(SETTINGS), default=["stored_setting", "common_start"])
     parser.add_argument("--seeds", type=int, nargs="+", default=None)
     parser.add_argument("--num-threads", type=int, default=6)
     args = parser.parse_args(argv)
@@ -63,15 +75,16 @@ def main(argv: list[str] | None = None) -> None:
     _, val, _ = p3b.load_reference_corpus(n_ref=int(p5.get("cross_family_ref_n", 1024)), n_val=256, seed=42)
     mutator = load_mutator(cfg["mutator"], args.num_threads)
     out_dir.mkdir(parents=True, exist_ok=True)
-    for label, cold in (("stored_setting", False), ("common_start", True)):
+    for label in args.settings:
+        method, keys = SETTINGS[label]
         t0 = time.perf_counter()
         res = p3b.run_continual_edit_audit(
-            encoder, bank, whitening, mutator, runs, val, seeds, {**p5, "continual_edit_cold_start": cold},
-            tau=float(cfg["teacher"]["tau"]), methods=(METHOD,))
+            encoder, bank, whitening, mutator, runs, val, seeds, {**p5, **keys},
+            tau=float(cfg["teacher"]["tau"]), methods=(method,))
         p3b.atomic_write_json(out_dir / f"continual_edit_{label}.json", {
-            "source_runs": name, "config": config, "seeds": seeds, "code": p3b.code_version(),
+            "source_runs": name, "config": config, "seeds": seeds, "settings": keys, "code": p3b.code_version(),
             "wall_time_s": time.perf_counter() - t0, "continual_edit": res})
-        gain = res["summary_5seed"][METHOD]["mean_delta_target"]["mean"]
+        gain = res["summary_5seed"][method]["mean_delta_target"]["mean"]
         print(f"{label}: target gain {gain:.4f}, {time.perf_counter() - t0:.0f} s", flush=True)
 
 

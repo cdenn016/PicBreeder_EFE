@@ -44,6 +44,7 @@ import re
 import sys
 import time
 from collections import OrderedDict
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -70,6 +71,7 @@ from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     ContinualEditRetentionBenchmark,
     ContinualMethodSummary,
     CrossFamilyTransferAuditor,
+    _aggregate_method_summary,
     split_null_reference_texts,
     ista_sparse_code_check,
 )
@@ -1721,10 +1723,10 @@ def run_continual_edit_audit(
             op = "domain_pivot" if local_rng.random() < 0.50 else "elaborate_detail"
             return mutator.apply_batch_mutations([(op, g, None)], tracker_s, local_rng, generation=g.generation + 1)[0]
 
-        if "direct_objective_evolution" in methods:
-            seed_map["direct_objective_evolution"] = bench.run_direct_objective_evolution(
-                edit_specs,
-                PropositionGenome(genome_id=tracker_s.next_genome_id(), text=DEFAULT_NEUTRAL_SEEDS[s % len(DEFAULT_NEUTRAL_SEEDS)]),
+        def _run_direct(specs: list[ConceptEditSpec], start_text: str, run_seed: int) -> ContinualMethodSummary:
+            return bench.run_direct_objective_evolution(
+                specs,
+                PropositionGenome(genome_id=tracker_s.next_genome_id(), text=start_text),
                 realize_fn=lambda gs: [g.text for g in gs],
                 mutate_global_fn=_mutate_global,
                 score_texts_fn=score_texts_only,
@@ -1733,8 +1735,23 @@ def run_continual_edit_audit(
                 nll_protocol="unified_mean",
                 gens_per_edit=int(p5_cfg.get("continual_edit_direct_gens", 5)),
                 pop_size=int(p5_cfg.get("continual_edit_direct_pop", 8)),
-                seed=s,
+                seed=run_seed,
             )
+
+        if "direct_objective_evolution" in methods:
+            if bool(p5_cfg.get("continual_edit_direct_restart", False)):
+                # Every edit starts from the neutral sentence of the library's entry for that concept instead of from the
+                # text that the edit before it left. Earlier edits are then separate texts and cannot be lost.
+                n_neutral = len(DEFAULT_NEUTRAL_SEEDS)
+                restarted = [
+                    replace(_run_direct([spec], DEFAULT_NEUTRAL_SEEDS[(s + i) % n_neutral], s * 100 + i).steps[0], step=i)
+                    for i, spec in enumerate(edit_specs)
+                ]
+                seed_map["direct_objective_evolution"] = _aggregate_method_summary("direct_objective_evolution", restarted)
+            else:
+                seed_map["direct_objective_evolution"] = _run_direct(
+                    edit_specs, DEFAULT_NEUTRAL_SEEDS[s % len(DEFAULT_NEUTRAL_SEEDS)], s
+                )
 
         per_seed_reports[str(s)] = {m: r.to_dict() for m, r in seed_map.items()}
         for m, r in seed_map.items():
