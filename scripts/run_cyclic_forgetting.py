@@ -96,7 +96,7 @@ from efe_picbreeder.cppn.picbreeder_import import (  # noqa: E402
 from efe_picbreeder.diagnostics import cyclic_forgetting as cf  # noqa: E402
 from efe_picbreeder.diagnostics.attribute_sweeps import ATTRIBUTE_PAIRS, PROMPT_TEMPLATE  # noqa: E402
 from efe_picbreeder.diagnostics.factorial_ufr import write_json_atomic  # noqa: E402
-from efe_picbreeder.diagnostics.selection_growth_factorial import random_sparse_dag  # noqa: E402
+from efe_picbreeder.diagnostics.selection_growth_factorial import matched_num_conns, random_sparse_dag  # noqa: E402
 from efe_picbreeder.diagnostics.selector_ufr import parse_args_with_config  # noqa: E402
 from efe_picbreeder.diagnostics.twin_parity import (  # noqa: E402
     REGISTERED_PSNR_MIN,
@@ -309,10 +309,9 @@ def stage_sweeps(args: argparse.Namespace, out_dir: Path) -> None:
         tracker = InnovationTracker(initial_node_id=cfg.num_inputs + cfg.num_outputs)
         rng = random.Random(RNG_BASE + 1000 * hi + 1)
         n_hidden, n_conns = len(genome.hidden_ids()), int(genome.num_enabled_conns)
-        lo = 2 * n_hidden + int(cfg.num_outputs) - 1
         kept, drawn = 0, 0
         while kept < int(args.num_random) and drawn < 20 * int(args.num_random):
-            g = random_sparse_dag(cfg, tracker, rng, num_hidden=n_hidden, num_conns=max(n_conns, lo))
+            g = random_sparse_dag(cfg, tracker, rng, num_hidden=n_hidden, num_conns=matched_num_conns(n_hidden, n_conns, cfg.num_outputs))
             drawn += 1
             if not _nonconstant(g, cfg, size):
                 continue
@@ -366,10 +365,13 @@ def option_problems(args: argparse.Namespace, out_dir: Path) -> list[str]:
     problems = [f"{out_dir} is the default folder, which is kept for the thirty-cycle run of the four groups with --allow-zero-weight-tasks; "
                 "pass that option or another --output-dir"] if default else []
     if args.group is None:
-        misplaced = [f"{flag} belongs to --group {HUMAN_BRED}" for flag, on in (("--dry-run", args.dry_run), ("--full-picture", args.full_picture)) if on]
+        misplaced = [f"{flag} belongs to --group {HUMAN_BRED}" for flag, on in (("--dry-run", args.dry_run), ("--full-picture", args.full_picture),
+                                                                              ("--no-clip", args.no_clip)) if on]
         return misplaced + (problems if args.stage == "forget" and (args.graph_only or not args.allow_zero_weight_tasks) else [])
     problems += [f"{flag} above {MAX_PROCESSES} is not allowed on this machine"
                 for flag, n in (("--workers", args.workers), ("--num-threads", args.num_threads)) if int(n) > MAX_PROCESSES]
+    if args.rectangle_loss:
+        problems.append(f"--rectangle-loss belongs to the stored groups; --group {HUMAN_BRED} uses the rectangle unless --full-picture is given")
     if args.stage == "forget":
         wanted = HUMAN_CHILDREN[0][3]
         if not args.graph_only:
@@ -508,9 +510,9 @@ def forget_unit(payload: dict[str, Any]) -> dict[str, Any]:
     torch.set_num_threads(1)
     from efe_picbreeder.encoder import CLIPEncoder
 
-    if _CLIP is None:
-        _CLIP = CLIPEncoder(model_name=CLIP_MODEL, device="cpu", cpu_bf16=False)
     s = payload["settings"]
+    if _CLIP is None and not s.get("no_clip"):
+        _CLIP = CLIPEncoder(model_name=CLIP_MODEL, device="cpu", cpu_bf16=False)
     size = int(s["render_size"])
     cfg = _cfg_from_dict(payload["cfg"])
     cfg.render_size = size
@@ -540,7 +542,7 @@ def forget_unit(payload: dict[str, Any]) -> dict[str, Any]:
     report = cf.run_cyclic_finetuning(
         model, frames, mask, cycles=int(s["cycles"]), lr=float(s["lr"]), warmup_iters=int(s["warmup_iters"]),
         max_iters=int(s["max_iters"]), loss_threshold=float(s["loss_threshold"]),
-        embed=lambda x: _CLIP.encode(x).float(), render_size=size, rectangle_only=s.get("loss_render") == "rectangle",
+        embed=None if s.get("no_clip") else (lambda x: _CLIP.encode(x).float()), render_size=size, rectangle_only=s.get("loss_render") == "rectangle",
     )
     with torch.no_grad():
         final = model(render_size=size)[0].clamp(0.0, 1.0)
@@ -581,6 +583,10 @@ def forget_settings(args: argparse.Namespace, sweeps_index: dict[str, Any]) -> d
         settings["graph_only"] = True
     if args.group is not None:
         settings.update({"group": args.group, "loss_render": "full" if args.full_picture else "rectangle"})
+    elif args.rectangle_loss:
+        settings["loss_render"] = "rectangle"
+    if args.no_clip:
+        settings["no_clip"] = True
     return settings
 
 
@@ -724,6 +730,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-zero-weight-tasks", action="store_true",
                         help="Rule of the stored thirty-cycle run: a task may sweep a link of weight zero, which fine-tuning keeps frozen.")
     parser.add_argument("--full-picture", action="store_true", help="With --group: render the full picture in the training loop.")
+    parser.add_argument("--rectangle-loss", action="store_true",
+                        help="Stored groups: render only the rectangle in the training loop, as --group does. Rounding differs from the stored run.")
+    parser.add_argument("--no-clip", action="store_true",
+                        help="With --group: record no CLIP distance, which analyze_human_bred_forgetting.py does not read, and load no encoder.")
     parser.add_argument("--dry-run", action="store_true", help="With --group: check the inputs and print the plan; write nothing.")
     parser.add_argument("--only", type=str, nargs="*", default=[], help="Run only the networks of these names; seeds and file names are those of the full run.")
     parser.add_argument("--limit", type=int, default=0, help="Run only the first runs (smoke test).")

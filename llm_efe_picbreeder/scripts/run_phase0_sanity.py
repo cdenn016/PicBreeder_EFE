@@ -33,6 +33,11 @@ import torch
 import torch.nn.functional as F
 from huggingface_hub import HfApi, hf_hub_download
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from llm_efe_picbreeder.observer.rff_blr_batch import WhitenedBatchRffBlrObserver
 from llm_efe_picbreeder.teacher.concept_curator import (
     CurationConfig,

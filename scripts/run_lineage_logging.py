@@ -49,6 +49,8 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.config import ExperimentConfig, load_config
 from efe_picbreeder.cppn import Genome
 from efe_picbreeder.diagnostics.semantic_emergence import CLIPSemanticScorer, compute_broad_pragmatic_utility

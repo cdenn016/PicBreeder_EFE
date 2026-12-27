@@ -30,6 +30,7 @@ Provides strictly zero-overlap continual editing streams for BOTH ``Gemma-3-1B``
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import re
 from dataclasses import dataclass
@@ -124,6 +125,54 @@ class SuiteC3Stream:
 # ---------------------------------------------------------------------------
 # Internal Task Construction Helper (100% Disjoint Split Pools, Uniform Prose)
 # ---------------------------------------------------------------------------
+
+
+def _fixed_opening(continuations: Sequence[str]) -> str:
+    """Words that open every continuation of a task, leaving at least one word of each; empty if there is none."""
+    rows = [c.split() for c in continuations]
+    if len(rows) < 2:
+        return ""
+    k = 0
+    while k < min(len(r) for r in rows) - 1 and len({r[k] for r in rows}) == 1:
+        k += 1
+    return " ".join(rows[0][:k])
+
+
+def move_fixed_openings(stream: Any) -> Any:
+    """Copy of a suite stream in which the fixed opening of a task's answers is part of the prompt.
+
+    Where all continuations of a task start with the same words ("QED:", "historically"), these words are scored as
+    part of the answer and a constant answer gets them right. Here they end the prompt instead, in every split of the
+    task. The result is another test set: it is used only under ``experiment.answer_openings: prompt``.
+    """
+
+    def _task(task: Any) -> Any:
+        splits = {n: getattr(task, n) for n in ("train", "val", "test", "paraphrase_test") if hasattr(task, n)}
+        opening = _fixed_opening([it.continuation for items in splits.values() for it in items])
+        if not opening:
+            return task
+        n_words = len(opening.split())
+
+        def _item(it: Any) -> Any:
+            rest = " ".join(it.continuation.split()[n_words:])
+            return dataclasses.replace(it, prompt=f"{it.prompt.rstrip()} {opening}", continuation=rest)
+
+        return dataclasses.replace(task, **{n: [_item(it) for it in items] for n, items in splits.items()})
+
+    lists = {n: [_task(t) for t in getattr(stream, n)] for n in ("tasks", "probe_tasks_t13_t16") if hasattr(stream, n)}
+    return dataclasses.replace(stream, **lists)
+
+
+def cross_task_shared_continuations(tasks: Sequence[Any]) -> dict[str, int]:
+    """Number of test continuations that one task shares with the training continuations of another, per pair."""
+    train = {t.task_id: {_norm_hash(it.continuation) for it in t.train} for t in tasks}
+    out: dict[str, int] = {}
+    for t in tasks:
+        test = {_norm_hash(it.continuation) for it in t.test}
+        for other, seen in train.items():
+            if other != t.task_id and test & seen:
+                out[f"{t.task_id}_test__vs__{other}_train"] = len(test & seen)
+    return out
 
 
 def _pack_stress_task(
@@ -1511,6 +1560,12 @@ def verify_p4_zero_leakage(
 
     total_overlap = sum(overlaps.values()) + sum(intra_dups.values())
     report = {
+        # Described, not a failure: the registered audit compares continuations within a task only.
+        "cross_task_shared_continuations": {
+            name: cross_task_shared_continuations(suite.tasks)
+            for name, suite in (("suite_c1", suite_c1), ("suite_c2", suite_c2))
+            if suite is not None
+        },
         "total_overlap": int(total_overlap),
         "zero_leakage_pass": bool(total_overlap == 0),
         "overlaps": overlaps,
@@ -1536,5 +1591,7 @@ __all__ = [
     "build_suite_c1_stream",
     "build_suite_c2_stream",
     "build_suite_c3_stream",
+    "cross_task_shared_continuations",
+    "move_fixed_openings",
     "verify_p4_zero_leakage",
 ]

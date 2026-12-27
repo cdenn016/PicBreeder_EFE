@@ -102,8 +102,9 @@ def test_the_frontier_pool_can_refuse_copies() -> None:
         assert _insert(archive, first, 1.0) and _insert(archive, second, 0.5)
     assert [_insert(stored, g, 2.0 + i) for i, g in enumerate(copies)] == [True, True, True]
     assert second.genome_id not in {e.genome.genome_id for e in stored.frontier_pool}  # driven out by the copies
-    assert not any(_insert(new, g, 2.0 + i) for i, g in enumerate(copies))
-    assert [e.genome.genome_id for e in new.frontier_pool] == [first.genome_id, second.genome_id]
+    assert all(_insert(new, g, 2.0 + i) for i, g in enumerate(copies))  # each ranks higher than the one it replaces
+    assert [e.genome.genome_id for e in new.frontier_pool] == [copies[-1].genome_id, second.genome_id]
+    assert not _insert(new, copies[0], 1.5)  # a lower-ranked copy is refused
     restored = MultiNicheBranchingArchive()
     restored.load_state_dict(new.state_dict())
     assert restored.reject_frontier_copies

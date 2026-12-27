@@ -78,6 +78,8 @@ class GRACEAdapter(nn.Module):
       - Guarantees exact bitwise ``0.0`` deferral outside every epsilon-ball!
     """
 
+    grace_loose_rule: str = "registered"  # see trigger_routing.ROUTING_RULE_DEFAULTS
+
     def __init__(
         self,
         d_model: int,
@@ -203,7 +205,7 @@ class GRACEAdapter(nn.Module):
                 raw_loose = off_max + self.loose_off_std_margin * off_std
                 # Clamp tau strictly <= 1.0 - 1e-5 (never dead tau > 1.0!) and preserve positive support
                 # when margin*off_std overshoots the task cluster.
-                if raw_loose <= q_pos:
+                if self.grace_loose_rule == "off_topic" or raw_loose <= q_pos:
                     tau_loose = raw_loose
                 elif off_max < q_pos:
                     tau_loose = 0.5 * (off_max + q_pos)
@@ -900,10 +902,11 @@ class RoutedPerTaskLoReFTGraft(nn.Module):
         h_f = h_at_hook.float()
         hn = torch.linalg.vector_norm(h_f.detach(), dim=-1, keepdim=True)  # (B, S, 1)
         dh = torch.zeros_like(h_f)
-        for t_idx, mod in enumerate(self.modules_list):
-            sel = idx == t_idx  # (B, S)
-            if not bool(sel.any().item()):
+        for t_idx in torch.unique(idx).tolist():
+            if not 0 <= t_idx < len(self.modules_list):
                 continue
+            mod = self.modules_list[t_idx]
+            sel = idx == t_idx  # (B, S)
             g = (gate * sel.float()).unsqueeze(-1)  # (B, S, 1)
             dh = dh + self.cap.apply_radial_cap(g * _relative_loreft_delta(mod, h_f, hn), hn) * sel.float().unsqueeze(-1)  # type: ignore[arg-type]
         if self._ar_decay_ctx is not None:

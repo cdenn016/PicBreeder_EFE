@@ -43,6 +43,10 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 import torch  # all linear algebra is torch (one OpenMP runtime)
 import torch.nn.functional as F
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.config import load_config
 from efe_picbreeder.cppn.renderer import CPPNRenderer
 from efe_picbreeder.cppn.supersample import SupersampledRenderer

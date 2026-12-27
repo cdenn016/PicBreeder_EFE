@@ -1,0 +1,158 @@
+# p3_gemma2_2b_full_10seed.yaml with the corrected measurements and scoring rules (docs/p3-protocol-differences.md, last
+# table). It has never been run. It writes to folders of its own and is no replication of the registered runs.
+
+# Paper 3 Tier-2 Cross-Architecture Replication Configuration:
+# google/gemma-2-2b (L20 -> L21..L25, final_logit_softcapping=30.0) +
+# chanind Matryoshka 32k (apply_b_dec=True)
+# Aligned to 00_MASTER_PLAN.md & 04_systems_and_benchmark_design.md (Table 6).
+
+experiment:
+  name: p3_gemma2_2b_corrected
+  suite_a_output_dir: llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma2_2b_corrected
+  suite_b_output_dir: llm_efe_picbreeder/outputs/paper3/p3_suite_b_gemma2_2b_corrected
+  suite_a_checkpoints_dir: llm_efe_picbreeder/outputs/paper3/p3_suite_a_gemma2_2b_corrected/checkpoints
+  seeds: [42, 137, 256, 512, 1024, 2048, 3141, 4096, 5555, 8192]
+  output_dir: llm_efe_picbreeder/outputs/paper3/p3_gemma2_2b_corrected
+  phase0_artifacts: llm_efe_picbreeder/outputs/paper3/p3_phase0_sanity/gemma2_2b_artifacts.pt
+  num_threads: 6
+  num_interop_threads: 1
+  cpu_bf16: true
+  local_files_only: true
+  use_wikitext: true
+
+model:
+  model_id: google/gemma-2-2b
+  hook_layer: 20
+  hook_site: resid_post
+  deeper_layer: 24
+  sae_loader: chanind_matryoshka
+  sae_repo_id: chanind/gemma-2-2b-batch-topk-matryoshka-saes-w-32k-l0-40
+  sae_variant: standard
+  apply_b_dec_to_input: true
+  center_input_mean: false
+  final_logit_softcapping: 30.0
+  auditors:
+    - EleutherAI/pythia-160m
+    - openai-community/gpt2
+
+graft:
+  r_graft: 16
+  d_deeper: 64
+  num_skills: 8
+  tau_gate: 0.15
+  delta_dz: 0.05
+  tau_margin: 0.10
+  rho: 0.15
+  gamma_tilde: 0.15
+  cap_mode: smooth
+  leaky_ste_eps_coldstart: 0.05
+  layerize_atol: 1.0e-5
+
+observer:
+  # Shared by both Suite A models (decision 3): the values of the reported Gemma-3 runs. Read by
+  # llm_efe_picbreeder.grafting.p3_suite_a_protocol (every key is required).
+  delta_0: 0.25
+  n_null: 64
+  num_features: 1024
+  lengthscales: [0.4, 0.8, 1.4]
+  prior_precision: 1.0
+  sigma0_sq: 0.05
+  alpha_jit: 1.0
+  lambda_kl: 20.0
+  lambda_conn: 0.00028
+  s_lift: 0.15
+  min_floor_weight: 0.12
+  lambda_epi_start: 0.35
+  lambda_epi_end: 0.05
+  boltzmann_beta: 2.0
+
+suite_a:
+  steering_fit_tokens: content  # registered: continuation
+  paraphrase_items: same_as_test_std  # registered: disjoint
+  ppl_pooling: pooled  # registered: split_mean
+  p_nat_unit: prompt  # registered: pack
+  h1_fluency_source: off_topic  # registered: target_tokens
+  h1_collapse_rule: excess_over_base  # registered: absolute
+  collapse_nll_scope: completion  # registered: prompt_and_completion
+  h3_win_needs_positive_para_lift: true  # registered: false
+  # Shared Suite A protocol (identical in the Gemma-2 and Gemma-3 configs; every key is required).
+  # Evolution budget (decision 1, registered P=24, G=60): P is the NEAT population size used by every
+  # reproduction step; G is the number of outer generations, each ending in m_live live frozen-tail
+  # evaluations, one observer/BALD update and one parent selection. Each outer generation first runs
+  # inner_generations surrogate-guided NEAT steps on the same population.
+  population_size: 24
+  outer_generations: 60
+  inner_generations: 16
+  m_live: 6
+  live_parents: 4
+  # Radial cap rho = clamp(rho_cap_scale * rho_cal, rho_cap_min, rho_cap_max); gamma_tilde = rho_cal (decision 4).
+  rho_cap_scale: 1.5
+  rho_cap_min: 0.038
+  rho_cap_max: 0.15
+  # Static CAA / SAE clamping strengths (x rho_cal) swept for the matched-lift P3-H2 comparison (decision 8a).
+  static_strength_mults: [0.00390625, 0.0078125, 0.015625, 0.03125, 0.0625, 0.125, 0.25, 0.5, 1.0, 2.0, 4.0]  # extended 2026-12-20 (P3-11 design note)
+  eval_dtype: float32  # 2026-12-20: reported metrics from a float32 model (P3-11 rounding test)
+  # Baseline selection on the Suite A val split (decisions 5 and 6): ValidationEarlyStopper cadence and patience,
+  # and the selection score (gated_lift = P3-H1 statistic on val; lift = raw val lift).
+  val_criterion: gated_lift
+  val_stop_every: 5
+  val_stop_patience: 3
+  baselines:
+    batch_size: 32
+    lr_grid_mults: [0.3333333333333333, 1.0, 3.0]
+    dense_mlp:
+      lr_center: 0.022
+      budget: 120
+    loreft:
+      lr_center_r1: 0.0012
+      lr_center_r4: 0.00095
+      budget: 120
+    soft_prompt:
+      lr_center: 0.11
+      init_scales: [0.1, 0.5]
+      budget: 120
+  gen_max_new_tokens: 48
+
+suite_b1:
+  headline_dormancy_cell: margin_per_channel__ste_selective
+  eval_dtype: float32  # 2026-12-21: B1 metrics from a float32 model (bf16 floor note)
+  curve_every: 1  # registered: 0
+  random_sparse_match: trainable  # registered: edges
+  steps: 60
+  batch_size: 16
+  max_length: 32
+  last_k: 4
+  lr_adam: 0.005
+  lr_sgd: 0.05
+  lambda_dorm: 1.0
+  twin_distill_steps: 1500
+
+suite_b2:
+  h5_acc_basis: gain_above_unedited  # registered: raw
+  shared_audit_rules: true  # registered: false
+  static_applied_vector: true  # registered: false
+  static_t0_mean_vector: true  # registered: false
+  external_ppl_bos: true  # registered: false
+  cast_gain_from_checkpoint: true  # registered: false
+  t0_lora_selection: val  # registered: fixed_budget
+  t0_warmstart_steps: 120
+  steps_per_task: 50
+  batch_size: 16
+  max_length: 32
+  last_k: 4
+  lr_adam: 0.005
+  lr_sgd: 0.05
+  lr_loreft: 0.002
+  lr_lora: 0.001
+  lambda_dorm: 1.0
+  lambda_off_kl: 1.0
+  lambda_olora_orth: 0.5
+  lora_rank: 4
+  lora_alpha: 8.0
+  loreft_ranks: [4]
+  gen_max_new_tokens: 48
+
+stats:
+  bootstrap_resamples: 10000
+  seed_ddof: 1
+  eot_ddof: 0

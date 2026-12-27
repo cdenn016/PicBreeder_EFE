@@ -38,7 +38,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from efe_picbreeder.config import load_config  # noqa: E402
 from efe_picbreeder.cppn import CPPNRenderer, Genome, InnovationTracker  # noqa: E402
-from efe_picbreeder.diagnostics.selection_growth_factorial import random_sparse_dag  # noqa: E402
+from efe_picbreeder.diagnostics.selection_growth_factorial import matched_num_conns, random_sparse_dag  # noqa: E402
 from efe_picbreeder.diagnostics.selector_ufr import aggregate_selector_ufr, audit_genome_against_twins  # noqa: E402
 from efe_picbreeder.diagnostics.twin_parity import PSNR_MIN, R2_MIN  # noqa: E402
 from efe_picbreeder.provenance import build_provenance, config_matches_ignoring_code, read_provenance, write_provenance  # noqa: E402
@@ -65,8 +65,7 @@ def regenerate_r_construct(cppn_cfg: Any, seed: int, n_hidden: int, n_conns: int
     """
     tracker = InnovationTracker(initial_node_id=cppn_cfg.num_inputs + cppn_cfg.num_outputs)
     rng = random.Random(int(seed) * 104_729 + 5)
-    lo = 2 * int(n_hidden) + int(cppn_cfg.num_outputs) - 1
-    return [random_sparse_dag(cppn_cfg, tracker, rng, num_hidden=int(n_hidden), num_conns=max(int(n_conns), lo)) for _ in range(count)]
+    return [random_sparse_dag(cppn_cfg, tracker, rng, num_hidden=int(n_hidden), num_conns=matched_num_conns(n_hidden, n_conns, cppn_cfg.num_outputs)) for _ in range(count)]
 
 
 def matches_factorial_audit(audit: Mapping[str, Any], stored: Mapping[str, Any], *, tol: float = 1e-6) -> bool:

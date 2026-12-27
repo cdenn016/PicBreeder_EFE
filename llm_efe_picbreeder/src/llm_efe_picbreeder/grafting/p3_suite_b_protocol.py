@@ -606,7 +606,7 @@ def train_sae_span_graft(
         init_dorm = float(dormancy_hinge_loss(f_off0, off_cache.content_mask, margin).item())
     ste_mask = ste_channel_mask(cell.ste, int(graft.num_atoms), cold)
 
-    probe_idx = torch.arange(0, min(int(n_probe), n_tr), dtype=torch.long)
+    probe_idx = torch.arange(0, min(int(n_probe), n_tr), dtype=torch.long, device=tv["pp"].device)
     init_ce = _probe_ce(graft, runner, tv, probe_idx)
 
     tracking = track_awakening_channel is not None and isinstance(graft.router, LayerizedDAG)
@@ -636,7 +636,7 @@ def train_sae_span_graft(
         stopper.start()
 
     for st in range(int(steps)):
-        idx = torch.randperm(n_tr, generator=gen)[: min(int(batch_size), n_tr)]
+        idx = torch.randperm(n_tr, generator=gen)[: min(int(batch_size), n_tr)].to(tv["pp"].device)
         sub = cache.slice_batch(idx)
         opt.zero_grad(set_to_none=True)
         u_sub = tv["u"].index_select(0, idx) if tv["u"] is not None else None
@@ -713,6 +713,25 @@ def train_sae_span_graft(
 # ---------------------------------------------------------------------------
 
 
+def forward_changed_rows(
+    forward: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    h_new: torch.Tensor,
+    h_old: torch.Tensor,
+    base_logits: torch.Tensor,
+) -> torch.Tensor:
+    r"""Logits of a batch whose edit acts on the hidden states only: a row with ``h_new == h_old`` has the base logits.
+
+    ``forward(h_new[rows], rows)`` runs the tail on the other rows. ``base_logits`` (B, k, V) must come from the same
+    head path and dtype. Invalid when the tail weights are edited (LoRA). The rows that are run form a smaller batch, so
+    their float32 sums can differ in the last bit from those of the full batch.
+    """
+    rows = torch.nonzero((h_new != h_old).flatten(1).any(dim=1), as_tuple=False).reshape(-1)
+    out = base_logits.detach().float().clone()
+    if rows.numel():
+        out[rows.to(out.device)] = forward(h_new[rows], rows).detach().float().to(out.device)
+    return out
+
+
 def guard_row_reason(
     logits: torch.Tensor,
     *,
@@ -740,8 +759,8 @@ def guard_row_reason(
     if ref_logits is None:
         return ""
     if target_ids is not None and pred_valid is not None:
-        b_lp = F.log_softmax(ref_logits.detach().float(), dim=-1)  # (B, k, V)
         g_lp = F.log_softmax(lg, dim=-1)  # (B, k, V)
+        b_lp = F.log_softmax(ref_logits.detach().to(g_lp.device).float(), dim=-1)  # (B, k, V)
         tgt = target_ids.to(g_lp.device).long()
         mv = pred_valid.to(g_lp.device).float()  # (B, k)
         b_tok = torch.gather(b_lp, -1, tgt.unsqueeze(-1)).squeeze(-1)  # (B, k)
@@ -1663,6 +1682,7 @@ def score_p3_h5(
     me_ppl_max_per_seed: Sequence[float] | None,
     b2_dormancy_cell: Any,
     pareto_points_by_arm: Mapping[str, Sequence[Sequence[Mapping[str, Any]]]] | None = None,
+    acc_basis: str = "raw",
 ) -> dict[str, Any]:
     """P3-H5 on the pre-specified Adam Sparse-DAG arm with the registered thresholds; SGD reported without a verdict.
 
@@ -1675,7 +1695,15 @@ def score_p3_h5(
     it, ``gain_ratio_per_seed`` and ``mean_gain_ratio`` divide the gains above the unedited model (``None`` without a
     ``no_adapter`` arm or when the reference gains nothing), and a seed whose mean lift over the unedited model on
     T1..T6 is not positive never counts as confirmation.
+
+    ``acc_basis``: ``"raw"`` (registered) holds the 90%/80% bars against the raw accuracies;
+    ``"gain_above_unedited"`` holds them against the gains above the ``no_adapter`` arm (a reference that gains nothing
+    leaves no bar to fail).
     """
+    if acc_basis not in ("raw", "gain_above_unedited"):
+        raise ValueError(f"h5_acc_basis must be 'raw' or 'gain_above_unedited', got {acc_basis!r}")
+    if acc_basis != "raw" and NO_ADAPTER_ARM not in arms_per_seed:
+        raise ValueError("h5_acc_basis 'gain_above_unedited' needs the no_adapter arm")
     if resolve_headline_cell(b2_dormancy_cell) == HEADLINE_UNDECIDED:
         return {"verdict": VERDICT_REFUSED, "verdict_refused": True, "reason": "Suite B2 has no headline dormancy cell"}
     if H5_PRIMARY_ARM not in arms_per_seed:
@@ -1715,8 +1743,9 @@ def score_p3_h5(
             "paired_bwt": paired_comparison(sp["bwt_top1_incl_t0"], cols[c]["bwt_top1_incl_t0"], higher_is_better=True),
             "paired_wiki_kl": paired_comparison(sp["wiki_kl_t6"], cols[c]["wiki_kl_t6"], higher_is_better=False),
         }
+    bar = acc_ratio if acc_basis == "raw" else {r: [math.inf if g is None else g for g in v] for r, v in gain_ratio.items()}
     for i in range(n):
-        ok = all(acc_ratio[r][i] >= th["go_acc_ratio"] for r in refs)
+        ok = all(bar[r][i] >= th["go_acc_ratio"] for r in refs)
         ok = ok and all(per_comp[c]["per_seed_all_three"][i] for c in comps)
         ok = ok and sp["max_wiki_ppl_ratio_t1_t6"][i] <= th["go_max_wiki_ppl"]
         seed_ok.append(bool(ok and seed_gains[i]))
@@ -1752,7 +1781,9 @@ def score_p3_h5(
     mean_max_ppl = float(np.mean(sp["max_wiki_ppl_ratio_t1_t6"]))
     kills = {
         "loreft_or_olora_dominates_ge_kill_bar": any(d["n_dominated"] >= need_kill for d in dominance.values()),
-        "acc_below_80pct_of_loreft_or_olora": any(v < th["kill_acc_ratio"] for v in mean_acc_ratio.values()),
+        "acc_below_80pct_of_loreft_or_olora": any(
+            v is not None and v < th["kill_acc_ratio"] for v in (mean_acc_ratio if acc_basis == "raw" else mean_gain_ratio).values()
+        ),
         "wiki_ppl_collapse_gt_10pct": mean_max_ppl > th["kill_wiki_ppl"],
     }
     all_go = bool(all(checks.values()))
@@ -1771,6 +1802,7 @@ def score_p3_h5(
     return {
         "verdict": verdict,
         "verdict_refused": False,
+        "acc_basis": acc_basis,
         "primary_arm": H5_PRIMARY_ARM,
         "b2_dormancy_cell": resolve_headline_cell(b2_dormancy_cell),
         "n_seeds": n,
@@ -1858,6 +1890,7 @@ def score_h5_from_payloads(
     me_ppl_max_per_seed: Sequence[float] | None,
     pareto_by_arm: Mapping[str, Mapping[str, Sequence[Mapping[str, Any]]]] | None = None,
     seeds: Sequence[Any] | None = None,
+    acc_basis: str = "raw",
 ) -> dict[str, Any]:
     """P3-H5 from per-seed ``suite_b2`` payloads carrying ``b2_dormancy_cell`` and ``arms[arm]["canonical"]``."""
     if not b2_payloads or any("b2_dormancy_cell" not in p for p in b2_payloads):
@@ -1874,7 +1907,7 @@ def score_h5_from_payloads(
     arms_per_seed = {a: [p["arms"][a]["canonical"] for p in b2_payloads] for a in arms}
     pts = pareto_points_per_seed(pareto_by_arm, seeds) if seeds is not None else None
     out = score_p3_h5(
-        arms_per_seed, me_ppl_max_per_seed=me_ppl_max_per_seed, b2_dormancy_cell=cells.pop(), pareto_points_by_arm=pts
+        arms_per_seed, me_ppl_max_per_seed=me_ppl_max_per_seed, b2_dormancy_cell=cells.pop(), pareto_points_by_arm=pts, acc_basis=acc_basis
     )
     out["kept_arms"] = [dict(p["kept_arms"]) for p in b2_payloads if p.get("kept_arms")]
     return out
@@ -1913,7 +1946,7 @@ def stratified_t0_distill_coords(
     N = sum over skills of min(available, tokens_per_skill) + min(available_off, off_tokens).
     """
     gen = torch.Generator(device="cpu").manual_seed(int(seed))
-    skills_row = torch.as_tensor(skill_on, dtype=torch.long).reshape(-1)
+    skills_row = torch.as_tensor(skill_on, dtype=torch.long, device=u_on.device).reshape(-1)
     if skills_row.numel() != int(u_on.shape[0]):
         raise ValueError(f"skill_on has {skills_row.numel()} entries for {int(u_on.shape[0])} on-topic rows")
     m_on = mask_on.bool()
@@ -1928,11 +1961,11 @@ def stratified_t0_distill_coords(
         per_skill_available[str(k)] = int(pool.shape[0])
         per_skill[str(k)] = int(take)
         if take > 0:
-            parts.append(pool[torch.randperm(int(pool.shape[0]), generator=gen)[:take]])
+            parts.append(pool[torch.randperm(int(pool.shape[0]), generator=gen)[:take].to(pool.device)])
     tok_off = u_off[mask_off.bool()]  # (T_off, R)
     take_off = min(int(tok_off.shape[0]), int(off_tokens))
     if take_off > 0:
-        parts.append(tok_off[torch.randperm(int(tok_off.shape[0]), generator=gen)[:take_off]])
+        parts.append(tok_off[torch.randperm(int(tok_off.shape[0]), generator=gen)[:take_off].to(tok_off.device)])
     if not parts:
         raise ValueError("no content tokens available for the T0 distillation data")
     u_distill = torch.cat(parts, dim=0)
@@ -2145,6 +2178,7 @@ def protocol_report_lines(
                 f"`{r}` `{h5['mean_acc_ratio'][r]:.3f}` and " + ("`not defined`" if g is None else f"`{g:.3f}`") for r, g in h5["mean_gain_ratio"].items()
             )
             + f". Seeds with a positive lift over the unedited model: `{sum(h5['seed_gains_over_unedited'])}/{h5['n_seeds']}`."
+            + (" In this run the 90%/80% bars are held against the gains above the unedited model (`suite_b2.h5_acc_basis`)." if h5.get("acc_basis") == "gain_above_unedited" else "")
         )
     lines += dict.fromkeys(  # one line, not one per seed
         f"- Suite B2 arms kept from `{r['source']}` (`{r['source_script_version']}`): {', '.join(r['kept'])}; rerun: {', '.join(r['rerun'])}."

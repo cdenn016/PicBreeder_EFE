@@ -36,6 +36,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import argparse
 import copy
+import dataclasses
 import csv
 import hashlib
 import json
@@ -58,6 +59,10 @@ import torch
 import torch.nn.functional as F
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.provenance import build_provenance, git_commit
 from efe_picbreeder.stats import paired_t_interval
 from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
@@ -91,6 +96,7 @@ from llm_efe_picbreeder.substrates.track2_llm_mutator import (
     PropositionGenome,
     PropositionIDTracker,
     SAEScrubConfig,
+    UnifiedBatchLLMMutator,
     build_llm_mutator_hooks,
     clean_generated_proposition,
     count_proposition_words,
@@ -114,7 +120,7 @@ from llm_efe_picbreeder.teacher.discrete_eot import (
     compute_r_nat,
     compute_u_eot_sd,
 )
-from llm_efe_picbreeder.teacher.llm_sae_encoder import LLMTeacherSAEEncoder
+from llm_efe_picbreeder.teacher.llm_sae_encoder import LLMTeacherSAEEncoder, encoder_options
 from llm_efe_picbreeder.teacher.pure_sae import (
     PureTorchSAE,
     load_chanind_matryoshka_sae,
@@ -371,391 +377,6 @@ def _normalize_for_dedup(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Unified 4-Operator KV-Batched BaseLLMMutator (Exact Parity, ~3x CPU Speedup)
-# ---------------------------------------------------------------------------
-
-
-class UnifiedBatchLLMMutator(BaseLLMMutator):
-    """Exact-parity batched Gemma-3-270M mutator uniting all 4 Picbreeder operators into 1 KV batch.
-
-    Reuses the exact ``google/gemma-3-270m`` weights, exact ``MUTATION_OPERATOR_PREFIXES``
-    (zero target-concept leakage), exact top-p/temperature sampling, and exact
-    ``clean_generated_proposition`` filter while eliminating 4x sequential operator loops
-    and 4x small-batch retry overhead on CPU via native HF ``DynamicCache.batch_select_indices``
-    plus dynamic active-row pruning as sentences finish.
-
-    With ``config.retry_own_request`` a request whose text fails is repeated once, and a second failure copies the
-    parent, by the rules of ``BaseLLMMutator``. Without it the batch holds a quarter more requests, drawn at random, whose
-    texts fill the slots that fail (runs stored before 2026-12-23).
-    """
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._op_order: tuple[str, ...] = tuple(MUTATION_OPERATOR_PREFIXES.keys())
-        self._op_to_idx: dict[str, int] = {op: i for i, op in enumerate(self._op_order)}
-        self._unified_pfx_kv: Any | None = None
-        self._unified_pfx_attn: torch.Tensor | None = None
-        self._unified_max_p: int = 0
-        self._stop_punct_t: torch.Tensor | None = None
-
-        if self.model is not None and self.tokenizer is not None:
-            self._precompute_unified_prefix_kv()
-            stop_ids: set[int] = set()
-            for p_ch in (".", "!", "?"):
-                pids = self.tokenizer.encode(p_ch, add_special_tokens=False)
-                if pids:
-                    stop_ids.add(int(pids[-1]))
-            self._stop_punct_t = torch.tensor(sorted(stop_ids), dtype=torch.long) if stop_ids else None
-
-    @classmethod
-    def from_pretrained(cls, config: LLMMutatorConfig | None = None) -> "UnifiedBatchLLMMutator":
-        cfg = config or LLMMutatorConfig()
-        torch.set_num_threads(int(cfg.num_threads))
-        dtype = torch.bfloat16 if cfg.cpu_bf16 else torch.float32
-        tok = AutoTokenizer.from_pretrained(cfg.model_id, local_files_only=cfg.local_files_only)
-        model = AutoModelForCausalLM.from_pretrained(
-            cfg.model_id,
-            dtype=dtype,
-            attn_implementation="sdpa",
-            local_files_only=cfg.local_files_only,
-        )
-        model.eval()
-        for p in model.parameters():
-            p.requires_grad_(False)
-        return cls(model=model, tokenizer=tok, config=cfg)
-
-    @torch.inference_mode()
-    def _precompute_unified_prefix_kv(self) -> None:
-        assert self.model is not None and self.tokenizer is not None
-        pfx_texts = [MUTATION_OPERATOR_PREFIXES[op] for op in self._op_order]
-        enc = self.tokenizer(pfx_texts, return_tensors="pt", padding=True, add_special_tokens=True)
-        pfx_ids = enc["input_ids"]
-        pfx_attn = enc["attention_mask"]
-        pfx_pos = (pfx_attn.cumsum(dim=1) - 1).clamp_min(0)
-        out = self.model(
-            input_ids=pfx_ids,
-            attention_mask=pfx_attn,
-            position_ids=pfx_pos,
-            use_cache=True,
-        )
-        self._unified_pfx_kv = out.past_key_values
-        self._unified_pfx_attn = pfx_attn
-        self._unified_max_p = int(pfx_ids.shape[1])
-
-    @torch.inference_mode()
-    def _generate_unified_batch(
-        self,
-        op_names: Sequence[str],
-        suffixes: Sequence[str],
-        *,
-        temperature: float,
-        top_p: float,
-        seed: int,
-    ) -> list[str]:
-        if not suffixes:
-            return []
-        assert (
-            self.model is not None
-            and self.tokenizer is not None
-            and self._unified_pfx_kv is not None
-            and self._unified_pfx_attn is not None
-        )
-        n_total = len(suffixes)
-        op_idxs = torch.tensor([self._op_to_idx[op] for op in op_names], dtype=torch.long)
-
-        bkv = copy.deepcopy(self._unified_pfx_kv)
-        bkv.batch_select_indices(op_idxs)
-
-        se = self.tokenizer(
-            list(suffixes),
-            return_tensors="pt",
-            padding=True,
-            add_special_tokens=False,
-        )
-        suf_ids = se["input_ids"]
-        suf_attn = se["attention_mask"]
-
-        full_attn = torch.cat([self._unified_pfx_attn.index_select(0, op_idxs), suf_attn], dim=1)
-        pos_ids = (full_attn.cumsum(dim=1) - 1).clamp_min(0)
-        suf_pos = pos_ids[:, self._unified_max_p :]
-        cur_pos = pos_ids[:, -1:] + 1
-
-        eos_id = int(self.tokenizer.eos_token_id) if self.tokenizer.eos_token_id is not None else 1
-        nl_id = self._newline_token_id
-        gen = torch.Generator(device="cpu").manual_seed(int(seed))
-
-        out = self.model(
-            input_ids=suf_ids,
-            attention_mask=full_attn,
-            position_ids=suf_pos,
-            past_key_values=bkv,
-            use_cache=True,
-        )
-        bkv = out.past_key_values
-        next_logits = out.logits[:, -1, :].float()
-
-        active_orig: list[int] = list(range(n_total))
-        gen_tokens: list[list[int]] = [[] for _ in range(n_total)]
-        cur_finished = torch.zeros((n_total,), dtype=torch.bool)
-
-        for step_i in range(int(self.cfg.max_new_tokens)):
-            cur_bs = len(active_orig)
-            scaled = next_logits / float(temperature)
-            top_k_fast = min(128, int(scaled.shape[-1]))
-            top_vals, top_idx = torch.topk(scaled, k=top_k_fast, dim=-1)
-            probs = torch.softmax(top_vals, dim=-1)
-            cumprobs = torch.cumsum(probs, dim=-1)
-            mask = cumprobs > float(top_p)
-            mask[:, 1:] = mask[:, :-1].clone()
-            mask[:, 0] = False
-            filtered = top_vals.masked_fill(mask, -1e9)
-            sample_probs = torch.softmax(filtered, dim=-1)
-            sampled_pos = torch.multinomial(sample_probs, num_samples=1, generator=gen)
-            next_tok = top_idx.gather(-1, sampled_pos)  # (cur_bs, 1)
-
-            next_tok = torch.where(cur_finished.unsqueeze(1), torch.full_like(next_tok, eos_id), next_tok)
-            tok_flat = next_tok.squeeze(1)
-            tok_list = tok_flat.tolist()
-            for loc_j, orig_i in enumerate(active_orig):
-                if not bool(cur_finished[loc_j].item()):
-                    gen_tokens[orig_i].append(int(tok_list[loc_j]))
-
-            cur_finished = cur_finished | (tok_flat == eos_id)
-            if nl_id is not None:
-                cur_finished = cur_finished | (tok_flat == nl_id)
-            if self._stop_punct_t is not None and step_i >= 11:
-                is_punct = (tok_flat.unsqueeze(1) == self._stop_punct_t.unsqueeze(0)).any(dim=1)
-                cur_finished = cur_finished | is_punct
-            if bool(cur_finished.all().item()):
-                break
-
-            # Dynamic active-row pruning: mathematically identical while eliminating dead-row CPU decode!
-            n_rem = int((~cur_finished).sum().item())
-            if step_i >= 11 and n_rem < cur_bs and (cur_bs - n_rem) >= max(2, cur_bs // 4):
-                keep_local = torch.nonzero(~cur_finished, as_tuple=False).reshape(-1)
-                bkv.batch_select_indices(keep_local)
-                full_attn = full_attn.index_select(0, keep_local)
-                cur_pos = cur_pos.index_select(0, keep_local)
-                next_tok = next_tok.index_select(0, keep_local)
-                active_orig = [active_orig[j] for j in keep_local.tolist()]
-                cur_finished = torch.zeros((len(active_orig),), dtype=torch.bool)
-
-            full_attn = torch.cat([full_attn, (~cur_finished).long().unsqueeze(1)], dim=1)
-            out = self.model(
-                input_ids=next_tok,
-                attention_mask=full_attn,
-                position_ids=cur_pos,
-                past_key_values=bkv,
-                use_cache=True,
-            )
-            bkv = out.past_key_values
-            next_logits = out.logits[:, -1, :].float()
-            cur_pos = cur_pos + 1
-
-        return [
-            self.tokenizer.decode(toks, skip_special_tokens=True) if toks else ""
-            for toks in gen_tokens
-        ]
-
-    def apply_batch_mutations(
-        self,
-        requests: Sequence[tuple[str, PropositionGenome, PropositionGenome | None]],
-        tracker: PropositionIDTracker,
-        rng: random.Random,
-        *,
-        generation: int,
-    ) -> list[PropositionGenome]:
-        if not requests:
-            return []
-        if self._custom_generate_fn is not None or self._unified_pfx_kv is None:
-            return super().apply_batch_mutations(requests, tracker, rng, generation=generation)
-        if self.cfg.retry_own_request:
-            return self._apply_with_own_retries(requests, tracker, rng, generation=generation)
-
-        n_req = len(requests)
-        req_list = list(requests)
-        # Single-pass 1.25x oversampling avoids most of the small, slow retry batches. A spare is recorded with its own
-        # parents and operator, so the mix of parents and operators changes by the slots that it fills.
-        extra_reqs: list[tuple[str, PropositionGenome, PropositionGenome | None]] = []
-        if n_req >= 4 and self.cfg.max_retries > 0:
-            n_extra = max(2, int(math.ceil(0.25 * n_req)))
-            for _ in range(n_extra):
-                extra_reqs.append(rng.choice(req_list))
-        all_reqs = req_list + extra_reqs
-
-        op_names = [req[0] for req in all_reqs]
-        for op_n in op_names[:n_req]:
-            self.op_counts[op_n] = self.op_counts.get(op_n, 0) + 1
-        suffixes = [
-            self._format_suffix(
-                req[0],
-                req[1].text,
-                req[2].text if req[2] is not None else None,
-            )
-            for req in all_reqs
-        ]
-        seed1 = rng.randrange(1, 2**31 - 1)
-        raw_outs = self._generate_unified_batch(
-            op_names,
-            suffixes,
-            temperature=max(0.2, float(self.cfg.temperature)),
-            top_p=float(self.cfg.top_p),
-            seed=seed1,
-        )
-        self.total_generated += n_req
-
-        def _make_genome(
-            op_name: str, pa: PropositionGenome, pb: PropositionGenome | None, text: str
-        ) -> PropositionGenome:
-            p_ids = (pa.genome_id, pb.genome_id) if pb is not None else (pa.genome_id,)
-            depth = (
-                min(6, pa.elaboration_depth + 1)
-                if op_name == "elaborate_detail"
-                else (
-                    min(6, max(pa.elaboration_depth, pb.elaboration_depth) + 1)
-                    if pb is not None
-                    else pa.elaboration_depth
-                )
-            )
-            return PropositionGenome(
-                genome_id=tracker.next_genome_id(),
-                text=text,
-                parents=p_ids,
-                generation=int(generation),
-                operator=op_name,
-                elaboration_depth=depth,
-            )
-
-        # Collect clean spares from the oversampled tail first
-        spares_by_op: dict[str, list[PropositionGenome]] = {}
-        spares_any: list[PropositionGenome] = []
-        for j in range(n_req, len(all_reqs)):
-            op_name, pa, pb = all_reqs[j]
-            cleaned = clean_generated_proposition(
-                raw_outs[j],
-                min_words=self.cfg.min_words,
-                max_words=self.cfg.max_words,
-                soft_min_words=self.cfg.soft_min_words,
-            )
-            is_copy = cleaned is not None and _normalize_for_dedup(cleaned) == _normalize_for_dedup(pa.text)
-            if cleaned is not None and not is_copy:
-                g_sp = _make_genome(op_name, pa, pb, cleaned)
-                spares_by_op.setdefault(op_name, []).append(g_sp)
-                spares_any.append(g_sp)
-
-        used_spare_ids: set[int] = set()
-        results: list[PropositionGenome | None] = [None] * n_req
-        retry_idxs: list[int] = []
-
-        for i in range(n_req):
-            op_name, pa, pb = req_list[i]
-            cleaned = clean_generated_proposition(
-                raw_outs[i],
-                min_words=self.cfg.min_words,
-                max_words=self.cfg.max_words,
-                soft_min_words=self.cfg.soft_min_words,
-            )
-            is_copy = cleaned is not None and _normalize_for_dedup(cleaned) == _normalize_for_dedup(pa.text)
-            if cleaned is not None and not is_copy:
-                self.total_clean_first_try += 1
-                results[i] = _make_genome(op_name, pa, pb, cleaned)
-            else:
-                # Fill cleanly from oversampled same-operator spare (preserving spare's exact parent lineage!)
-                picked: PropositionGenome | None = None
-                for cand in spares_by_op.get(op_name, []):
-                    if cand.genome_id not in used_spare_ids:
-                        picked = cand
-                        break
-                if picked is None:
-                    for cand in spares_any:
-                        if cand.genome_id not in used_spare_ids:
-                            picked = cand
-                            break
-                if picked is not None:
-                    used_spare_ids.add(picked.genome_id)
-                    self.total_spares_used += 1
-                    self.total_clean_first_try += 1
-                    results[i] = picked
-                else:
-                    retry_idxs.append(i)
-
-        if retry_idxs and self.cfg.max_retries > 0:
-            self.total_retries += len(retry_idxs)
-            r_ops = [op_names[i] for i in retry_idxs]
-            r_sufs = [suffixes[i] for i in retry_idxs]
-            seed2 = rng.randrange(1, 2**31 - 1)
-            retry_outs = self._generate_unified_batch(
-                r_ops,
-                r_sufs,
-                temperature=max(0.2, float(self.cfg.temperature) + 0.12),
-                top_p=float(self.cfg.top_p),
-                seed=seed2,
-            )
-            for r_k, req_i in enumerate(retry_idxs):
-                op_name, pa, pb = req_list[req_i]
-                cleaned = clean_generated_proposition(
-                    retry_outs[r_k],
-                    min_words=self.cfg.min_words,
-                    max_words=self.cfg.max_words,
-                    soft_min_words=self.cfg.soft_min_words,
-                )
-                if cleaned is None:
-                    cleaned = self._fallback_variation(pa.text, op_name, rng)
-                results[req_i] = _make_genome(op_name, pa, pb, cleaned)
-        elif retry_idxs:
-            for req_i in retry_idxs:
-                op_name, pa, pb = req_list[req_i]
-                cleaned = self._fallback_variation(pa.text, op_name, rng)
-                results[req_i] = _make_genome(op_name, pa, pb, cleaned)
-
-        return self._emit(results)
-
-    def _apply_with_own_retries(
-        self,
-        requests: Sequence[tuple[str, PropositionGenome, PropositionGenome | None]],
-        tracker: PropositionIDTracker,
-        rng: random.Random,
-        *,
-        generation: int,
-    ) -> list[PropositionGenome]:
-        """One batch with every request, then one with the requests that failed; a second failure copies the parent."""
-        results: list[PropositionGenome | None] = [None] * len(requests)
-        failed = list(range(len(requests)))
-        self.total_generated += len(requests)
-        for op_name, _, _ in requests:
-            self.op_counts[op_name] = self.op_counts.get(op_name, 0) + 1
-
-        for boost in (0.0, 0.12) if self.cfg.max_retries > 0 else (0.0,):
-            if not failed:
-                break
-            if boost > 0.0:
-                self.total_retries += len(failed)
-            raw_outs = self._generate_unified_batch(
-                [requests[i][0] for i in failed],
-                [
-                    self._format_suffix(op, pa.text, pb.text if pb is not None else None)
-                    for op, pa, pb in (requests[i] for i in failed)
-                ],
-                temperature=max(0.2, float(self.cfg.temperature) + boost),
-                top_p=float(self.cfg.top_p),
-                seed=rng.randrange(1, 2**31 - 1),
-            )
-            for i, raw_text in zip(failed, raw_outs, strict=True):
-                op_name, pa, pb = requests[i]
-                results[i] = self._validate_and_build_child(
-                    raw_text=raw_text, op_name=op_name, pa=pa, pb=pb, tracker=tracker, generation=generation
-                )
-            failed = [i for i in failed if results[i] is None]
-            if boost == 0.0:
-                self.total_clean_first_try += len(requests) - len(failed)
-
-        for i in failed:
-            op_name, pa, _ = requests[i]
-            results[i] = self._fallback_copy(op_name, pa, rng, tracker=tracker, generation=generation)
-        return self._emit(results)
-
-
-# ---------------------------------------------------------------------------
 # Bit-Faithful LRU Teacher Cache (Reused Cleanly Across Gemma-3-1B & Gemma-2-2B)
 # ---------------------------------------------------------------------------
 
@@ -925,6 +546,7 @@ class SharedBankTeacherCache:
                     max_length=self.max_length,
                     return_hidden_at_hook=True,
                     return_dark_matter=False,
+                    run_sae=False,  # only the hidden states are read
                 )
                 vals = self.eot_v2.encoder.compute_tail_nll(vb_re)
                 for ki, t in enumerate(r_texts):
@@ -1784,10 +1406,28 @@ def load_or_build_gemma2_2b_prep(
             "max_concepts": scrub_cfg.max_concepts,
         },
     }
+    cur_cfg = CurationConfig(
+        target_m=256,
+        target_neg_sae=12,
+        f_min=2e-4,
+        f_max=0.10,
+        min_semantic_token_frac=0.40,
+        max_single_token_conc=0.70,
+        max_early_pos_conc=0.70,
+        dedup_threshold=0.70,
+        scale_quantile=0.75,
+        top_q=0.20,
+        batch_size=32,
+        max_length=64,
+    )
+    # Settings written in the code. A prep file that records them must match; the stored file has none and is taken.
+    whitening_kwargs = {"r_rogue": 3, "d_out": 128, "eta_shrinkage": 0.10}
+    code_settings = {"curation": dataclasses.asdict(cur_cfg), "whitening": whitening_kwargs, "n_ref": 1024, "n_val": 512}
     if prep_pt.exists():
         ckpt = torch.load(prep_pt, map_location="cpu", weights_only=False)
         if (
             ckpt.get("cache_config") == prep_cache_config
+            and ckpt.get("code_settings", code_settings) == code_settings
             and mat_key in ckpt.get("banks", {})
             and jr_key in ckpt.get("banks", {})
         ):
@@ -1830,7 +1470,7 @@ def load_or_build_gemma2_2b_prep(
     ]
     ref_res = torch.cat(ref_chunks, dim=0)
     val_res = torch.cat(val_chunks, dim=0)
-    whitening = FrozenWhiteningProjection(r_rogue=3, d_out=128, eta_shrinkage=0.10).fit(ref_res)
+    whitening = FrozenWhiteningProjection(**whitening_kwargs).fit(ref_res)
     dr = whitening.compute_isotropy_diagnostics(ref_res)
     dv = whitening.compute_isotropy_diagnostics(val_res)
 
@@ -1848,20 +1488,6 @@ def load_or_build_gemma2_2b_prep(
     degen = dict(_DEGEN_PRESEED_PROBES)
     degen["random_noise"] = noise_list
 
-    cur_cfg = CurationConfig(
-        target_m=256,
-        target_neg_sae=12,
-        f_min=2e-4,
-        f_max=0.10,
-        min_semantic_token_frac=0.40,
-        max_single_token_conc=0.70,
-        max_early_pos_conc=0.70,
-        dedup_threshold=0.70,
-        scale_quantile=0.75,
-        top_q=0.20,
-        batch_size=32,
-        max_length=64,
-    )
     saved: dict[str, Any] = {
         "model_id": "google/gemma-2-2b",
         "hook_layer": 20,
@@ -1900,6 +1526,7 @@ def load_or_build_gemma2_2b_prep(
             "bank_wdec_max_abs_cos": float(sim.max().item()),
         }
     saved["cache_config"] = prep_cache_config
+    saved["code_settings"] = code_settings
     prep_pt.parent.mkdir(parents=True, exist_ok=True)
     atomic_torch_save(prep_pt, saved)
     return load_or_build_gemma2_2b_prep(prep_pt, encoder, sae_mat, sae_jr, scrub_cfg, mat_key, jr_key)
@@ -3191,6 +2818,7 @@ def run_timing_probe(cfg: dict[str, Any], mutator: UnifiedBatchLLMMutator) -> No
     enc_a = LLMTeacherSAEEncoder.from_pretrained(
         str(ta["model_id"]), sae=sae_a, hook_layer=int(ta["hook_layer"]), hook_site=str(ta["hook_site"]),
         cpu_bf16=cpu_bf16_flag, local_files_only=True, num_threads=num_threads,
+        **encoder_options(ta),
     )
     scrub_d = cfg["sae_scrubber"]
     scrub_cfg = SAEScrubConfig(**{k: scrub_d[k] for k in scrub_d})
@@ -3233,6 +2861,7 @@ def run_timing_probe(cfg: dict[str, Any], mutator: UnifiedBatchLLMMutator) -> No
     enc_b = LLMTeacherSAEEncoder.from_pretrained(
         str(tb["model_id"]), sae=sae_m, hook_layer=int(tb["hook_layer"]), hook_site=str(tb["hook_site"]),
         cpu_bf16=cpu_bf16_flag, local_files_only=True, num_threads=num_threads,
+        **encoder_options(tb),
     )
     prep_pt = (REPO_ROOT / tb["shared_prep_pt"]).resolve()
     white_b, clean_m, _, _ = load_or_build_gemma2_2b_prep(
@@ -3357,6 +2986,7 @@ def main() -> None:
                 use_prefix_kv_cache=bool(m_cfg.get("use_prefix_kv_cache", True)),
                 # A configuration without the key is one of the stored runs.
                 retry_own_request=bool(m_cfg.get("retry_own_request", False)),
+                unified_sentence_stop=bool(m_cfg.get("unified_sentence_stop", False)),
             )
         )
         run_timing_probe(cfg, mut)
@@ -3450,6 +3080,7 @@ def main() -> None:
                 use_prefix_kv_cache=bool(m_cfg.get("use_prefix_kv_cache", True)),
                 # A configuration without the key is one of the stored runs.
                 retry_own_request=bool(m_cfg.get("retry_own_request", False)),
+                unified_sentence_stop=bool(m_cfg.get("unified_sentence_stop", False)),
             )
         )
         print(
@@ -3503,6 +3134,7 @@ def main() -> None:
             cpu_bf16=cpu_bf16_flag,
             local_files_only=bool(ta.get("local_files_only", True)),
             num_threads=num_threads,
+            **encoder_options(ta),
         )
         clean_a, scrub_rep_a = scrub_concept_bank(raw_a, config=scrub_cfg, encoder=enc_a)
         prep_meta["exp_a"] = {
@@ -3677,6 +3309,7 @@ def main() -> None:
             cpu_bf16=cpu_bf16_flag,
             local_files_only=bool(tb.get("local_files_only", True)),
             num_threads=num_threads,
+            **encoder_options(tb),
         )
         prep_pt = (REPO_ROOT / tb["shared_prep_pt"]).resolve()
         white_b, clean_mat, clean_jr, b_meta = load_or_build_gemma2_2b_prep(

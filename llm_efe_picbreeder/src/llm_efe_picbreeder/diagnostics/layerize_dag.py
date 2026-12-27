@@ -498,11 +498,13 @@ class DifferentiableDAG(nn.Module):
         values: dict[int, torch.Tensor] = {
             nid: x[:, i] for i, nid in enumerate(self.input_ids)
         }
+        # One unbind per pass: indexing edge by edge makes every backward step allocate a full-length gradient.
+        weights, biases = self.weights.unbind(0), self.biases.unbind(0)
         for nids_d in self._depth_groups:
             for nid in nids_d:
-                acc = self.biases[self._nid_to_bias_idx[nid]].expand(n_pts)
+                acc = biases[self._nid_to_bias_idx[nid]].expand(n_pts)
                 for src_id, e_idx in self._incoming[nid]:
-                    acc = acc + self.weights[e_idx] * values[src_id]
+                    acc = acc + weights[e_idx] * values[src_id]
                 values[nid] = TRACK1_ACTIVATION_FNS[self._node_act_id[nid]](acc)
         raw = torch.stack([values[oid] for oid in self.output_ids], dim=-1)
         return _map_output(raw, self.output_mode)

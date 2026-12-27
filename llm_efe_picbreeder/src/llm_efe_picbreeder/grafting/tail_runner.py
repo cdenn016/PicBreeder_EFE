@@ -658,7 +658,7 @@ class CachedTailRunner:
         """Lazily cached FP32 copies of ``lm_head`` weight/bias (G10; ~V*d*4 bytes, allocated only on first use)."""
         cache = getattr(self, "_fp32_head_cache", None)
         w_src = self.model.lm_head.weight
-        if cache is None or cache[2] is not w_src:
+        if cache is None or cache[2] is not w_src or cache[0].device != w_src.device:
             b_src = self.model.lm_head.bias
             cache = (
                 w_src.detach().float().contiguous(),
@@ -675,19 +675,20 @@ class CachedTailRunner:
         + softcap in FP32, so KL values at the 1e-4 scale are not floored by BF16 logit rounding (audit G10).
         """
         if fp32_head:
-            h32 = hidden.float()
-            try:
-                normed = self._final_norm(h32)
-            except RuntimeError:  # norm params in a different dtype (e.g. LayerNorm): fall back to model-dtype norm
-                normed = self._final_norm(hidden)
-            normed = normed.float()
-            w32, b32 = self._fp32_head_params()
-            logits = F.linear(normed, w32, b32)
-            softcap = self.final_logit_softcapping
-            if softcap is not None and float(softcap) > 0.0:
-                sc = float(softcap)
-                logits = torch.tanh(logits / sc) * sc
-            return logits
+            with torch.amp.autocast(device_type=hidden.device.type, enabled=False):  # autocast would cast back to BF16
+                h32 = hidden.float()
+                try:
+                    normed = self._final_norm(h32)
+                except RuntimeError:  # norm params in a different dtype (e.g. LayerNorm): fall back to model-dtype norm
+                    normed = self._final_norm(hidden)
+                normed = normed.float()
+                w32, b32 = self._fp32_head_params()
+                logits = F.linear(normed, w32, b32)
+                softcap = self.final_logit_softcapping
+                if softcap is not None and float(softcap) > 0.0:
+                    sc = float(softcap)
+                    logits = torch.tanh(logits / sc) * sc
+                return logits
         normed = self._final_norm(hidden)
         logits = self.model.lm_head(normed)
         softcap = self.final_logit_softcapping
@@ -714,6 +715,7 @@ class CachedTailRunner:
         store_base_logits: bool = True,
         store_base_probs: bool = False,
         texts: Sequence[str] | None = None,
+        fp32_head: bool = False,
     ) -> CachedPrefixBatch:
         """Cache layer-``l`` hidden states ``H^(l)``, masks, and optional base logits under ``no_grad()``.
 
@@ -770,6 +772,7 @@ class CachedTailRunner:
                 last_k=last_k,
                 gather_valid_last_k=gather_valid_last_k,
                 return_layer_idx=deeper_idx,
+                fp32_head=fp32_head,
             )
             logits_f32 = tail_out.logits.detach().float().clone()
             log_p = F.log_softmax(logits_f32, dim=-1)
@@ -798,6 +801,7 @@ class CachedTailRunner:
         return_deeper_layer_idx: int | None = None,
         store_base_logits: bool = True,
         store_base_probs: bool = False,
+        fp32_head: bool = False,
     ) -> CachedPrefixBatch:
         """Tokenize ``texts`` and cache prefix activations + optional base tail outputs."""
         ids, attn, cmask = self.tokenize_prompts(texts, max_length=max_length, padding_side="right")
@@ -812,6 +816,7 @@ class CachedTailRunner:
             store_base_logits=store_base_logits,
             store_base_probs=store_base_probs,
             texts=texts,
+            fp32_head=fp32_head,
         )
 
     # -----------------------------------------------------------------------

@@ -347,6 +347,7 @@ def curate_concept_bank(
             max_length=cfg.max_length,
             return_hidden_at_hook=True,
             return_dark_matter=False,
+            return_token_acts=True,
         )
         assert enc.hidden_at_hook is not None
         h_cpu = enc.hidden_at_hook.detach().cpu()
@@ -372,7 +373,8 @@ def curate_concept_bank(
         rel_pos_valid = rel_pos.reshape(-1)[valid_flat]
         early_valid = rel_pos_valid < 2
 
-        acts_valid = sae.encode(h_valid.to(encoder.device), concept_idx=None)[:, :width_limit].cpu()
+        assert enc.token_acts is not None  # the activations that encode_batch already computed on these tokens
+        acts_valid = enc.token_acts[:, :width_limit]
         active_mask = acts_valid > 0
         fire_counts += active_mask.sum(dim=0)
         if bool(early_valid.any().item()):

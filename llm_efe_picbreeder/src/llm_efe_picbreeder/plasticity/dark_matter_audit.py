@@ -545,6 +545,10 @@ class SafeTailEvaluator:
         continuation_fp32_lm_head: bool = False,
         keep_reproduced_outliers: bool = True,
         max_logged_events: int = 50,
+        fallback_fp32_norm: bool = False,
+        repeat_every: int = 1,
+        skip_unedited_rows: bool = False,
+        consensus_on_every_call: bool = False,
     ) -> None:
         self.runner = runner
         # AUDIT F2: continuation evals (Top-1, Lift, BWT, FgtKL) must be consensus-checked by
@@ -553,6 +557,15 @@ class SafeTailEvaluator:
         self.continuation_fp32_lm_head = bool(continuation_fp32_lm_head)
         self.keep_reproduced_outliers = bool(keep_reproduced_outliers)
         self.max_logged_events = int(max_logged_events)
+        # ``fallback_fp32_norm``: run the final norm of the float32 fallback in float32 as well (registered: model dtype).
+        # ``repeat_every`` n > 1: repeat a consensus-checked pass without an outlier only on every n-th call, and on
+        # every call once a mismatch was seen. ``skip_unedited_rows`` is read by the evaluation helpers of the runner.
+        if int(repeat_every) < 1:
+            raise ValueError(f"repeat_every must be at least 1, got {repeat_every}.")
+        self.fallback_fp32_norm = bool(fallback_fp32_norm)
+        self.repeat_every = int(repeat_every)
+        self.skip_unedited_rows = bool(skip_unedited_rows)
+        self.consensus_on_every_call = bool(consensus_on_every_call)  # whether or not the caller asks for consensus
         self.stats: dict[str, Any] = self._fresh_stats()
 
     @staticmethod
@@ -644,16 +657,17 @@ class SafeTailEvaluator:
         else:
             h_for_head = tail_hidden
 
-        if fp32_lm_head and fp32_final_norm:
-            logits = r.project_logits(h_for_head, fp32_head=True)
-        elif fp32_lm_head:
-            normed = r._final_norm(h_for_head).float()
-            w_head = r.model.lm_head.weight.detach().float()
-            b_head = r.model.lm_head.bias.detach().float() if r.model.lm_head.bias is not None else None
-            logits = F.linear(normed, w_head, b_head)
-            if r.final_logit_softcapping is not None and float(r.final_logit_softcapping) > 0.0:
-                sc = float(r.final_logit_softcapping)
-                logits = torch.tanh(logits / sc) * sc
+        if fp32_lm_head:
+            with torch.amp.autocast(device_type=h_for_head.device.type, enabled=False):
+                if fp32_final_norm:
+                    logits = r.project_logits(h_for_head, fp32_head=True)
+                else:
+                    normed = r._final_norm(h_for_head).float()
+                    w_head, b_head = r._fp32_head_params()  # cached: one float32 copy of the head per runner
+                    logits = F.linear(normed, w_head, b_head)
+                    if r.final_logit_softcapping is not None and float(r.final_logit_softcapping) > 0.0:
+                        sc = float(r.final_logit_softcapping)
+                        logits = torch.tanh(logits / sc) * sc
         else:
             logits = r.project_logits(h_for_head)
 
@@ -786,6 +800,7 @@ class SafeTailEvaluator:
         Every detected mismatch increments ``stats['mismatches_caught']`` (AUDIT F12).
         """
         self.stats["total_eval_calls"] += 1
+        force_consensus = force_consensus or self.consensus_on_every_call
         primary_fp32 = bool(eval_fp32_lm_head)
 
         def _once(fp32: bool) -> TailForwardOutput:
@@ -798,7 +813,7 @@ class SafeTailEvaluator:
                 gather_valid_last_k=gather_valid_last_k,
                 position_indices=position_indices,
                 fp32_lm_head=fp32,
-                fp32_final_norm=primary_fp32,
+                fp32_final_norm=primary_fp32 or (fp32 and self.fallback_fp32_norm),
             )
 
         def _anomaly(lg: torch.Tensor) -> str | None:
@@ -814,6 +829,13 @@ class SafeTailEvaluator:
         out = _once(primary_fp32)
         reason = _anomaly(out.logits)
         if reason is None and not force_consensus:
+            return out
+        if (
+            reason is None
+            and self.repeat_every > 1
+            and not self.stats.get("mismatches_caught", 0)
+            and (self.stats["total_eval_calls"] - 1) % self.repeat_every
+        ):
             return out
 
         p1 = _once(primary_fp32)
@@ -1394,6 +1416,75 @@ def split_completion_windows(token_ids: Sequence[int], edges: Sequence[int]) -> 
     return [ids[a:b] for a, b in zip(e[:-1], e[1:])]
 
 
+class _ArmRows(nn.Module):
+    """Apply module ``i`` to rows ``[i n, (i + 1) n)`` of a batch that repeats ``n`` prompts once per arm."""
+
+    def __init__(self, mods: Sequence[nn.Module], n_rows: int) -> None:
+        super().__init__()
+        self.mods, self.n_rows = list(mods), int(n_rows)  # a plain list: the arms are not this module's parameters
+        self._ctx: Any = None
+
+    def _rows(self, i: int) -> slice:
+        return slice(i * self.n_rows, (i + 1) * self.n_rows)
+
+    def set_autoregressive_context(self, ctx: Any) -> None:
+        self._ctx = ctx
+        for m in self.mods:
+            if hasattr(m, "set_autoregressive_context"):
+                m.set_autoregressive_context(ctx)  # type: ignore[operator]
+
+    def forward(self, h: torch.Tensor, content_mask: torch.Tensor | None = None) -> torch.Tensor:
+        out = h.clone()
+        for i, m in enumerate(self.mods):
+            s = self._rows(i)
+            out[s] = m(h[s], None if content_mask is None else content_mask[s]).to(dtype=h.dtype)
+        return out
+
+    def forward_delta(self, h: torch.Tensor, content_mask: torch.Tensor | None = None, **kw: Any) -> torch.Tensor:
+        """Edit under the shared decay context, computed for each arm as a run of the arm alone computes it."""
+        out = torch.zeros(h.shape, dtype=torch.float32, device=h.device)
+        for i, m in enumerate(self.mods):
+            s = self._rows(i)
+            cm = None if content_mask is None else content_mask[s]
+            if hasattr(m, "set_autoregressive_context") and hasattr(m, "forward_delta"):
+                dh = m.forward_delta(h[s], cm, **kw)  # type: ignore[operator]
+            else:
+                dh = self._ctx.step_and_scale((m(h[s], cm) - h[s]).float(), advance=False)
+            out[s] = dh.to(device=h.device, dtype=torch.float32)
+        return out
+
+
+@torch.no_grad()
+def generate_arms_batched(
+    runner: CachedTailRunner,
+    prompts: Sequence[str],
+    mods: Sequence[nn.Module],
+    *,
+    decay_gate: TokenDecayGate | None = None,
+    max_new_tokens: int = 48,
+    batch_size: int = 8,
+) -> list[list[str]]:
+    r"""Greedy completions of several hook-layer arms, one batch of ``len(mods) * batch_size`` rows per chunk.
+
+    The arms must differ only in their module at the hook layer (no changed weights) and share ``decay_gate``. Each
+    chunk repeats the same prompts per arm, so that the padding of a row is that of a run of its arm alone. Matrix
+    products of another batch size can round differently on a real model, hence an option that is off by default.
+    """
+    out: list[list[str]] = [[] for _ in mods]
+    for st in range(0, len(prompts), int(batch_size)):
+        chunk = list(prompts[st : st + int(batch_size)])
+        done = generate_grafted_with_decay(
+            runner,
+            chunk * len(mods),
+            graft_mod=_ArmRows(mods, len(chunk)),
+            decay_gate=decay_gate,
+            max_new_tokens=max_new_tokens,
+        )
+        for i in range(len(mods)):
+            out[i].extend(done[i * len(chunk) : (i + 1) * len(chunk)])
+    return out
+
+
 class BlindCrossFamilyEvaluator:
     """Reusable 48-token blind ``Pythia-160M`` & ``GPT-2`` cross-family fluency auditor."""
 
@@ -1412,6 +1503,42 @@ class BlindCrossFamilyEvaluator:
         self.local_files_only = bool(local_files_only)
         self.dtype = dtype
         self.num_threads = num_threads
+        self._loaded: dict[str, tuple[Any, nn.Module, Any]] = {}  # auditor key -> (tokenizer, model, fitted auditor)
+
+    def _auditor(
+        self, aud_key: str, model_id: str, h_layer: int, concept_refs: dict[str, list[str]], null_refs: list[str]
+    ) -> tuple[Any, nn.Module, Any]:
+        """Tokenizer, model and concept probes of one auditor; loaded and fitted on the first call only."""
+        if aud_key in self._loaded:
+            return self._loaded[aud_key]
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(model_id, local_files_only=self.local_files_only)
+        if tok.pad_token_id is None and tok.eos_token_id is not None:
+            tok.pad_token = tok.eos_token
+        ext_model = (
+            AutoModelForCausalLM.from_pretrained(model_id, dtype=self.dtype, local_files_only=self.local_files_only)
+            .to("cpu")
+            .eval()
+        )
+        for p in ext_model.parameters():
+            p.requires_grad_(False)
+        auditor = CrossFamilyTransferAuditor(
+            model_id,
+            encode_residuals_fn=lambda ts, _m=ext_model, _t=tok, _l=h_layer: _encode_hf_residuals(
+                _m, _t, ts, hook_layer=_l, max_length=128, batch_size=32
+            ),
+            max_length=128,
+            batch_size=32,
+        )
+        auditor.fit_probes(concept_refs, null_refs)
+        self._loaded[aud_key] = (tok, ext_model, auditor)
+        return self._loaded[aud_key]
+
+    def close(self) -> None:
+        """Release the auditor models."""
+        self._loaded.clear()
+        gc.collect()
 
     @torch.no_grad()
     def evaluate_generations(
@@ -1422,8 +1549,6 @@ class BlindCrossFamilyEvaluator:
         seed: int = 42,
     ) -> dict[str, Any]:
         """Audit multi-arm 48-token generations blindly on unseen Pythia-160M and GPT-2."""
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
         t0 = time.perf_counter()
         prev_threads = torch.get_num_threads()
         if self.num_threads is not None:
@@ -1447,28 +1572,7 @@ class BlindCrossFamilyEvaluator:
 
             results_by_auditor: dict[str, Any] = {}
             for aud_key, model_id, h_layer in self.auditor_specs:
-                tok = AutoTokenizer.from_pretrained(model_id, local_files_only=self.local_files_only)
-                if tok.pad_token_id is None and tok.eos_token_id is not None:
-                    tok.pad_token = tok.eos_token
-                ext_model = (
-                    AutoModelForCausalLM.from_pretrained(
-                        model_id, dtype=self.dtype, local_files_only=self.local_files_only
-                    )
-                    .to("cpu")
-                    .eval()
-                )
-                for p in ext_model.parameters():
-                    p.requires_grad_(False)
-
-                auditor = CrossFamilyTransferAuditor(
-                    model_id,
-                    encode_residuals_fn=lambda ts, _m=ext_model, _t=tok, _l=h_layer: _encode_hf_residuals(
-                        _m, _t, ts, hook_layer=_l, max_length=128, batch_size=32
-                    ),
-                    max_length=128,
-                    batch_size=32,
-                )
-                auditor.fit_probes(concept_refs, null_refs)
+                tok, ext_model, auditor = self._auditor(aud_key, model_id, h_layer, concept_refs, null_refs)
                 base_z = float(auditor.audit_elites(list(zip(on_skills, base_on_full)), seed=seed).mean_target_zscore)
 
                 arm_metrics: dict[str, Any] = {}
@@ -1520,6 +1624,33 @@ class BlindCrossFamilyEvaluator:
                         "blind_fluency_pass_rate": float(sum(flu_ok) / max(1, len(flu_ok))),
                     }
 
+                # The registered numbers above pool all on-topic prompts. Some belong to the unedited skills of T0, where a
+                # routed arm cannot differ from the base model; both groups are reported besides.
+                ids = [str(x) for x in gen_record.get("on_task_ids") or []]
+                groups = {
+                    "edited": [i for i, x in enumerate(ids) if not x.startswith("T0_")],
+                    "t0": [i for i, x in enumerate(ids) if x.startswith("T0_")],
+                }
+                if all(groups.values()):
+                    for group, rows in groups.items():
+                        base_g = float(
+                            auditor.audit_elites([(on_skills[i], base_on_full[i]) for i in rows], seed=seed).mean_target_zscore
+                        )
+                        for arm_name, rec in samples.items():
+                            comps = [rec["on_completions"][i] for i in rows]
+                            full = [f"{on_prompts[i].rstrip()} {rec['on_completions'][i].lstrip()}" for i in rows]
+                            z = auditor.audit_elites([(on_skills[i], x) for i, x in zip(rows, full)], seed=seed)
+                            me = compute_me_ppl_and_repetition(
+                                comps,
+                                nll_fn=lambda _ts, _f=full, _m=ext_model, _t=tok: _compute_external_nlls(
+                                    _m, _t, _f, max_length=128, batch_size=32
+                                ),
+                                collapse_ppl_threshold=1000.0,
+                            )
+                            arm_metrics[arm_name][f"z_lift_vs_base_{group}"] = float(z.mean_target_zscore) - base_g
+                            arm_metrics[arm_name][f"me_ppl_on_{group}"] = float(me["me_ppl"])
+                            arm_metrics[arm_name][f"rep3_on_{group}"] = float(me["mean_rep3"])
+
                 # Edit persistence (peer review M9): target-concept z-score of each generated-token offset
                 # window scored alone (no prompt) by the same concept probe, so "decay cures looping" can be
                 # separated from "decay switches the edit off" past s0.
@@ -1555,9 +1686,6 @@ class BlindCrossFamilyEvaluator:
                     "hook_layer": int(h_layer),
                     "arms": arm_metrics,
                 }
-                del ext_model, tok, auditor
-                gc.collect()
-
             return {"auditors": results_by_auditor, "audit_wall_time_s": float(time.perf_counter() - t0)}
         finally:
             if self.num_threads is not None:
@@ -1598,6 +1726,7 @@ __all__ = [
     "compute_dark_matter_audit_with_empirical_null",
     "compute_orthogonal_decomposition",
     "exact_wilcoxon_signed_rank",
+    "generate_arms_batched",
     "full_paired_comparison",
     "generate_grafted_with_decay",
     "paired_bootstrap_ci",

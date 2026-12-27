@@ -91,6 +91,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.config import CPPNConfig, ExperimentConfig, load_config, resolve_device
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import effective_rank

@@ -1371,29 +1371,6 @@ class RandomMadLibsNullGenerator:
             )
         return out
 
-    def sample_batch(
-        self,
-        n: int,
-        rng: random.Random,
-        *,
-        tracker: ConceptInnovationTracker | None = None,
-        target_nodes: int | None = None,
-        target_depth: int | None = None,
-        target_words: int | None = None,
-    ) -> list[tuple[ConceptDAG, str]]:
-        """Sample ``n`` independent random Mad-Libs null ``(dag, text)`` pairs."""
-        trk = tracker if tracker is not None else ConceptInnovationTracker()
-        return [
-            self.sample_dag(
-                rng,
-                tracker=trk,
-                target_nodes=target_nodes,
-                target_depth=target_depth,
-                target_words=target_words,
-            )
-            for _ in range(int(n))
-        ]
-
 
 __all__ = [
     "DeterministicRealizer",

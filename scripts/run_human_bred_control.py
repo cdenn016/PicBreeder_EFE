@@ -91,7 +91,7 @@ from efe_picbreeder.cppn.picbreeder_import import (  # noqa: E402
 )
 from efe_picbreeder.diagnostics.factorial_ufr import write_json_atomic  # noqa: E402
 from efe_picbreeder.diagnostics.layerize import LayerizedCPPN, float32_render_sensitivity  # noqa: E402
-from efe_picbreeder.diagnostics.selection_growth_factorial import random_sparse_dag  # noqa: E402
+from efe_picbreeder.diagnostics.selection_growth_factorial import matched_num_conns, random_sparse_dag  # noqa: E402
 from efe_picbreeder.diagnostics.selector_ufr import (  # noqa: E402
     LAYERIZE_FP32_SENSITIVITY_MAX,
     LAYERIZE_ROUNDOFF_FACTOR,
@@ -268,7 +268,6 @@ def draw_nulls(name: str, genome: Genome, counts: Mapping[str, int], renderer: C
     cfg, size = renderer.cfg, int(AUDIT["render_size"])
     n_hidden, n_conns = len(genome.hidden_ids()), len(genome.enabled_connections())
     tracker = InnovationTracker(initial_node_id=cfg.num_inputs + cfg.num_outputs)
-    least = 2 * n_hidden + int(cfg.num_outputs) - 1  # as in the stored control
     graphs: dict[str, list[dict[str, Any]]] = {}
     records: dict[str, list[dict[str, Any]]] = {}
     for arm, count in counts.items():
@@ -276,7 +275,7 @@ def draw_nulls(name: str, genome: Genome, counts: Mapping[str, int], renderer: C
         makers: dict[str, Callable[[dict[str, Any]], Genome]] = {
             "rewirings": lambda info: matched_marginal_random_genome(genome, cfg, rng, shuffle_biases=True, swap_fallback=True, info=info),
             "growths": lambda info: neutral_growth_genome(genome, rng),
-            "random_graphs": lambda info: random_sparse_dag(cfg, tracker, rng, num_hidden=n_hidden, num_conns=max(n_conns, least)),
+            "random_graphs": lambda info: random_sparse_dag(cfg, tracker, rng, num_hidden=n_hidden, num_conns=matched_num_conns(n_hidden, n_conns, cfg.num_outputs)),
         }
         drawn = [draw_usable(makers[arm], renderer, size) for _ in range(count)]
         graphs[arm] = [g.to_dict() for g, _ in drawn if g is not None]

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import math
 import re
-import zlib
 from dataclasses import dataclass
 from typing import Any, Sequence
 
@@ -100,14 +99,6 @@ def compute_ngram_repetition(text: str, ns: Sequence[int] = (2, 3)) -> float:
         if rep > max_rep:
             max_rep = rep
     return float(max(0.0, min(1.0, max_rep)))
-
-
-def compute_zlib_ratio(text: str) -> float:
-    """Diagnostic compression ratio ``len(zlib.compress(b)) / max(1, len(b))``."""
-    raw = text.encode("utf-8")
-    if not raw:
-        return 0.0
-    return float(len(zlib.compress(raw, level=6))) / float(len(raw))
 
 
 def compute_r_nat(

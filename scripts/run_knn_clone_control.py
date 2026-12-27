@@ -61,6 +61,8 @@ for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUME
 
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.config import ExperimentConfig, load_config
 from efe_picbreeder.cppn import Genome
 from efe_picbreeder.encoder import DINOv2Encoder, PixelEncoder

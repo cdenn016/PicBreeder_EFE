@@ -1,4 +1,6 @@
-# 10-seed preset of phase6_track2b_dsl.yaml: identical except experiment.seeds (five added seeds) and the output
+# Never run. Besides the seeds it takes the corrected settings of the audit of 2026-12-25 (marked "corrected" below), so
+# that it is a new campaign and not a replication of the 5-seed design.
+# 10-seed preset of phase6_track2b_dsl.yaml: apart from the corrected settings it differs only in experiment.seeds (five added seeds) and the output
 # directory (suffix _10seed).
 # Phase 6 / Track 2B (Substrate B2): Zero-Template Executable Program AST-DAG Benchmark
 # Frozen Teacher: Gemma-3-1B (L17, Trunc 18L, BF16, 6 physical CPU cores) + Gemma Scope 2 (16k JumpReLU)
@@ -14,6 +16,7 @@ experiment:
   local_files_only: true
 
 teacher:
+  length_before_truncation: true  # corrected
   model_id: google/gemma-3-1b-pt
   sae_repo_id: google/gemma-scope-2-1b-pt
   sae_layer: 17
@@ -24,11 +27,13 @@ teacher:
   hook_site: resid_post
   tau: 15.0
   top_q: 0.20
-  max_length: 128
+  max_length: 512  # corrected
   filter_subword_concepts: true
   use_neg_diffmean: false
 
 substrate:
+  crossover_keeps_fitter_inputs: true  # corrected
+  guard_operands: true  # corrected
   render_mode: ast_and_trace
   include_grid: true
   max_nodes: 24
@@ -49,7 +54,26 @@ substrate:
 # Cascading: 48 outer gens * 32 pop (1,536) + 4 bursts * 10 gens * 16 pop (640) = 2,176 evals (4,352 V=2 passes)
 # Flat:      68 outer gens * 32 pop = 2,176 evals (4,352 V=2 passes) -> 100% exact parity!
 # Direct:    68 outer gens * 32 pop = 2,176 evals (4,352 V=2 passes) -> 100% exact parity!
+exec_validity:  # corrected
+  penalty_nonfinite: 4.0
+  penalty_constant: 3.0
+  penalty_no_input: 2.0
+  min_entropy_bits: 1.0
+  eta_entropy: 1.5
+  min_unique_symbols: 3
+  eta_unique: 0.5
+  len_min: 8
+  len_max: 160
+  eta_len: 0.03
+  tau_dm: 0.72
+  eta_dm: 1.0
+  check_rendered_trace: true
+
 evolution:
+  rebase_unimproved_bursts: false  # corrected
+  register_burst_feedback: true  # corrected
+  rescore_frontier_from_mean: false  # corrected
+  burst_elite_once: true  # corrected
   outer_pop: 32
   outer_parents: 8
   outer_elitism: 2
@@ -94,6 +118,7 @@ evolution:
   random_null_samples_per_seed: 384
 
 audits:
+  sweep_fixed_view_names: true  # corrected
   v_audit: 5
   sweep_top_k_elites_per_seed: 3
   sweep_max_params_per_elite: 2
@@ -109,5 +134,6 @@ audits:
       hook_layer: 8
       hook_site: resid_pre
   cross_family_ref_docs: 320
+  cross_family_zscore_null: heldout  # corrected
   cross_family_top_k_ref: 8
   go_nogo_max_degenerate_rate: 0.10

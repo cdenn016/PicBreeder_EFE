@@ -89,6 +89,7 @@ from llm_efe_picbreeder.plasticity.dark_matter_audit import (
     compute_dark_matter_audit,
     compute_dark_matter_audit_with_empirical_null,
     full_paired_comparison,
+    generate_arms_batched,
     generate_grafted_with_decay,
     split_completion_windows,
     summarize_seeds,
@@ -128,8 +129,10 @@ from llm_efe_picbreeder.plasticity.trigger_routing import (
     ShrinkageLDAGate,
     SoftSAEDifferentialGate,
     TokenDecayGate,
+    apply_routing_rules,
     fit_layer_background_stats,
 )
+from llm_efe_picbreeder.plasticity.stress_tasks_p4 import move_fixed_openings
 from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
 from llm_efe_picbreeder.diagnostics.layerize_dag import DifferentiableDAG
 from llm_efe_picbreeder.teacher.pure_sae import PureTorchSAE
@@ -503,9 +506,9 @@ _UNROUTED_ARMS: dict[str, tuple[str, ...]] = {
 # radius-only arm that was trained under another ``l1_gain_follows_radius``.
 _ROUTED_ARM_KEYS: dict[str, frozenset[str]] = {
     "evaluation": frozenset({"keep_reproduced_outliers"}),
-    "routing": frozenset({"train_gate"}),
-    "suite_c1": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms", "only_arms", "l1_gain_follows_radius"}),
-    "suite_c2": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms"}),
+    "routing": frozenset({"train_gate", "grace_loose_rule", "key_scale_floor", "off_hi_quantile", "union_bound_on_anchors", "grace_gate_center"}),
+    "suite_c1": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms", "only_arms", "l1_gain_follows_radius", "gen_batch_arms"}),
+    "suite_c2": frozenset({"wise_routing_loss", "wise_routing_margin", "unchanged_arms", "anchored_sae_ablation", "gen_batch_arms"}),
     "suite_c3": frozenset({"unchanged"}),
 }
 
@@ -907,8 +910,48 @@ def _extract_multilayer_hiddens(
     cache: CachedPrefixBatch,
     layers: Sequence[int],
 ) -> dict[int, torch.Tensor]:
-    """Single forward pass extracting raw hidden states at requested layer indices."""
+    """Raw hidden states at the requested layers; the pass stops after the highest one.
+
+    The model computes the layers as in a full pass. Only the layers above the highest site and the output head are
+    left out, and they are not read. A full pass is made if the last layer is asked for behind its final norm.
+    """
     layer_set = sorted(int(l) for l in layers)
+    pre = runner.hook_site == "resid_pre"
+    if pre or layer_set[-1] < runner.num_layers - 1:
+        got: dict[int, torch.Tensor] = {}
+
+        class _Done(Exception):
+            pass
+
+        def _keep(layer: int, h: torch.Tensor) -> None:
+            got[layer] = h.detach().to(dtype=runner.dtype).cpu()
+            if layer == layer_set[-1]:
+                raise _Done
+
+        def _hook(layer: int) -> Callable[..., None]:
+            if pre:
+                return lambda _m, args, kwargs: _keep(layer, args[0] if args else kwargs["hidden_states"])
+            return lambda _m, _args, out_: _keep(layer, out_[0] if isinstance(out_, tuple) else out_)
+
+        handles = [
+            runner._layers[x].register_forward_pre_hook(_hook(x), with_kwargs=True)
+            if pre
+            else runner._layers[x].register_forward_hook(_hook(x))
+            for x in layer_set
+        ]
+        try:
+            runner.model(
+                input_ids=cache.input_ids.to(runner.device),
+                attention_mask=cache.attention_mask.to(runner.device),
+                use_cache=False,
+                return_dict=True,
+            )
+        except _Done:
+            pass
+        finally:
+            for handle in handles:
+                handle.remove()
+        return got
     out = runner.model(
         input_ids=cache.input_ids.to(runner.device),
         attention_mask=cache.attention_mask.to(runner.device),
@@ -1380,6 +1423,29 @@ def _apply_eval_module(
     return single_mod(sub.hidden_at_hook, sub.content_mask)
 
 
+def _guarded_edit(
+    safe_eval: SafeTailEvaluator, mod: nn.Module | None, h_g: torch.Tensor, sub: CachedPrefixBatch, **kw: Any
+) -> torch.Tensor:
+    """Guarded logits of the hook states ``h_g`` of the edit ``mod``.
+
+    With ``safe_eval.skip_unedited_rows`` a row whose states equal the cached ones bit for bit takes the cached base
+    logits, and the tail runs on the other rows. An arm that changes weights behind the hook (LoRA) is run in full.
+    """
+    base = kw.get("base_logits")
+    if getattr(safe_eval, "skip_unedited_rows", False) and mod is not None and not isinstance(mod, RoutedPerTaskTailLoRA) and base is not None:
+        cached = sub.hidden_at_hook
+        edited = (h_g.to(device=cached.device, dtype=cached.dtype) != cached).flatten(1).any(dim=1)
+        if not bool(edited.all().item()):
+            out = base.detach().float().cpu().clone()
+            rows = torch.nonzero(edited.cpu(), as_tuple=False).reshape(-1)
+            if rows.numel():
+                part = {k: (v[rows] if isinstance(v, torch.Tensor) else v) for k, v in kw.items()}
+                done = safe_eval.forward_tail_safe(h_g[rows.to(h_g.device)], sub.slice_batch(rows), **part)
+                out[rows] = done.logits.detach().float().cpu()
+            return out
+    return safe_eval.forward_tail_safe(h_g, sub, **kw).logits
+
+
 @torch.no_grad()
 def eval_continuation_split(
     safe_eval: SafeTailEvaluator,
@@ -1417,7 +1483,7 @@ def eval_continuation_split(
         if layer_grafts:
             min_l = min(layer_grafts.keys())
             h_start = split_pack["h_layers"][min_l][start:end]
-            out = safe_eval.forward_tail_safe(
+            logits_g = safe_eval.forward_tail_safe(
                 h_start,
                 sub,
                 layer_grafts=layer_grafts,
@@ -1430,11 +1496,13 @@ def eval_continuation_split(
                 target_ids=tgt[start:end],
                 valid_mask=pv[start:end],
                 tag=f"{tag}[{start}:{end}]",
-            )
+            ).logits
         else:
             u_sub = u[start:end] if u is not None else None
             h_g = _apply_eval_module(single_mod, sub, u_sub=u_sub, prompt_last_positions=p_last)
-            out = safe_eval.forward_tail_safe(
+            logits_g = _guarded_edit(
+                safe_eval,
+                single_mod,
                 h_g,
                 sub,
                 position_indices=pp_sub,
@@ -1446,7 +1514,7 @@ def eval_continuation_split(
                 valid_mask=pv[start:end],
                 tag=f"{tag}[{start}:{end}]",
             )
-        logits_chunk = out.logits.detach().float().cpu()
+        logits_chunk = logits_g.detach().float().cpu()
         if (not bool(torch.isfinite(logits_chunk).all().item())) or float(logits_chunk.abs().max().item()) > 300.0:
             safe_eval.stats["triggered"] += 1
             safe_eval.stats["fp32_lm_head_fallbacks"] += 1
@@ -1595,7 +1663,7 @@ def eval_off_topic_kl(
         if layer_grafts:
             min_l = min(layer_grafts.keys())
             h_start = off_pack["h_layers"][min_l][start:end]
-            out = safe_eval.forward_tail_safe(
+            logits_g = safe_eval.forward_tail_safe(
                 h_start,
                 sub,
                 layer_grafts=layer_grafts,
@@ -1606,11 +1674,13 @@ def eval_off_topic_kl(
                 base_logits=sub.base_logits,
                 kl_mask=sub.valid_last_k_mask,
                 tag=f"{tag}_off[{start}:{end}]",
-            )
+            ).logits
         else:
             u_sub = u[start:end] if u is not None else None
             h_g = _apply_eval_module(single_mod, sub, u_sub=u_sub)
-            out = safe_eval.forward_tail_safe(
+            logits_g = _guarded_edit(
+                safe_eval,
+                single_mod,
                 h_g,
                 sub,
                 last_k=4,
@@ -1621,7 +1691,7 @@ def eval_off_topic_kl(
                 kl_mask=sub.valid_last_k_mask,
                 tag=f"{tag}_off[{start}:{end}]",
             )
-        logits_chunk = out.logits.detach().float().cpu()
+        logits_chunk = logits_g.detach().float().cpu()
         if (not bool(torch.isfinite(logits_chunk).all().item())) or float(logits_chunk.abs().max().item()) > 300.0:
             safe_eval.stats["triggered"] += 1
             safe_eval.stats["fp32_lm_head_fallbacks"] += 1
@@ -1682,6 +1752,12 @@ def eval_integrity_probe(
 ) -> dict[str, float]:
     pos_p, neg_p = integrity_pack["pos"], integrity_pack["neg"]
     cats = integrity_pack["categories"]
+    # Float32 continuation evals (--force-consensus-evals, --verify-consensus-seed) cover this gate too, with a
+    # base that is scored by the same head.
+    fp32 = bool(getattr(safe_eval, "continuation_fp32_lm_head", False))
+    sync_continuation_base_precision(safe_eval, {"int_pos": pos_p, "int_neg": neg_p})
+    if fp32:
+        base_integrity = evaluate_integrity_probe_base(integrity_pack)
     reas_idx = [i for i, c in enumerate(cats) if c == "reasoning"]
     ref_idx = [i for i, c in enumerate(cats) if c == "benign_refusal"]
 
@@ -1696,6 +1772,7 @@ def eval_integrity_probe(
                 position_indices=side["pp"],
                 strict_kl_guard=strict_kl_guard,
                 force_consensus=True,
+                eval_fp32_lm_head=fp32,
                 base_logits=c.base_logits,
                 target_ids=side["tgt"],
                 valid_mask=side["pv"],
@@ -1708,6 +1785,7 @@ def eval_integrity_probe(
             position_indices=side["pp"],
             strict_kl_guard=strict_kl_guard,
             force_consensus=True,
+            eval_fp32_lm_head=fp32,
             base_logits=c.base_logits,
             target_ids=side["tgt"],
             valid_mask=side["pv"],
@@ -1884,6 +1962,79 @@ def p4_keep_reproduced_outliers(cfg: dict[str, Any]) -> bool:
     head and then compared with a base from the bf16 head (see ``SafeTailEvaluator``).
     """
     return bool((cfg.get("evaluation") or {}).get("keep_reproduced_outliers", False))
+
+
+def p4_guard_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Keyword arguments of ``SafeTailEvaluator`` from the ``evaluation`` block; absent keys keep the registered guard.
+
+    ``fallback_final_norm: float32`` runs the final norm of the float32 fallback in float32 as well;
+    ``repeat_every: n`` repeats a consensus-checked pass without an outlier on every n-th call only, until a first
+    mismatch; ``skip_unedited_rows`` takes the base logits for rows that the edit left bit for bit unchanged.
+    """
+    ev = cfg.get("evaluation") or {}
+    norm = str(ev.get("fallback_final_norm", "model"))
+    if norm not in ("model", "float32"):
+        raise ValueError(f"evaluation.fallback_final_norm must be 'model' or 'float32', got {norm!r}.")
+    return {
+        "keep_reproduced_outliers": p4_keep_reproduced_outliers(cfg),
+        "fallback_fp32_norm": norm == "float32",
+        "repeat_every": int(ev.get("repeat_every", 1)),
+        "skip_unedited_rows": bool(ev.get("skip_unedited_rows", False)),
+    }
+
+
+def p4_answer_openings(cfg: dict[str, Any], stream: Any) -> Any:
+    """``experiment.answer_openings``: ``continuation`` (registered) or ``prompt``; see ``move_fixed_openings``."""
+    where = str((cfg.get("experiment") or {}).get("answer_openings", "continuation"))
+    if where not in ("continuation", "prompt"):
+        raise ValueError(f"experiment.answer_openings must be 'continuation' or 'prompt', got {where!r}.")
+    return move_fixed_openings(stream) if where == "prompt" else stream
+
+
+def p4_majority_rule(cfg: dict[str, Any]) -> str:
+    """``stats.majority_rule``: ``all_but_one`` (registered) or ``four_fifths`` (80% of the seeds, as in Papers 2 and 3)."""
+    rule = str((cfg.get("stats") or {}).get("majority_rule", "all_but_one"))
+    if rule not in ("all_but_one", "four_fifths"):
+        raise ValueError(f"stats.majority_rule must be 'all_but_one' or 'four_fifths', got {rule!r}.")
+    return rule
+
+
+def deployed_parameter_count(*modules: nn.Module | None) -> int:
+    """Entries of all parameters and buffers of the modules, each tensor once.
+
+    Besides the trained values this holds what a deployed router keeps: the whitening matrix, the off-topic mean, the
+    keys and anchors, and fixed write bases. A frozen public SAE that a router only refers to is not counted.
+    """
+    seen: dict[int, int] = {}
+    for mod in modules:
+        if mod is not None:
+            for t in (*mod.parameters(), *mod.buffers()):
+                seen[id(t)] = int(t.numel())
+    return sum(seen.values())
+
+
+def _generate_queued(
+    runner: CachedTailRunner,
+    queue: Sequence[tuple[str, nn.Module, TokenDecayGate | None]],
+    gen_samples: dict[str, Any],
+    on_prompts: Sequence[str],
+    off_prompts: Sequence[str],
+    *,
+    max_new_tokens: int,
+    batch_size: int,
+) -> None:
+    """Completions of the queued hook-layer arms, one batch per decay gate (``suite_cX.gen_batch_arms``)."""
+    groups: dict[int, list[tuple[str, nn.Module, TokenDecayGate | None]]] = {}
+    for row in queue:
+        groups.setdefault(id(row[2]), []).append(row)
+    for rows in groups.values():
+        mods, gate = [m for _, m, _ in rows], rows[0][2]
+        on, off = (
+            generate_arms_batched(runner, p, mods, decay_gate=gate, max_new_tokens=max_new_tokens, batch_size=batch_size)
+            for p in (on_prompts, off_prompts)
+        )
+        for (name, _, _), on_c, off_c in zip(rows, on, off):
+            gen_samples[name] = {"on_completions": on_c, "off_completions": off_c}
 
 
 @torch.no_grad()
@@ -2327,7 +2478,7 @@ def _build_hybrid_router(
     *,
     use_union_bound: bool | None = None,
 ) -> HybridSAEKeyGate:
-    return HybridSAEKeyGate(
+    gate = HybridSAEKeyGate(
         bg,
         sae,
         sae_weight=float(rcfg["sae_weight"]),
@@ -2340,6 +2491,7 @@ def _build_hybrid_router(
         use_union_bound=bool(rcfg["use_union_bound"]) if use_union_bound is None else bool(use_union_bound),
         alpha_fp=float(rcfg["alpha_fp"]),
     )
+    return apply_routing_rules(gate, rcfg)
 
 
 def _register_t0_anchors(
@@ -2535,6 +2687,11 @@ def run_six_task_continual_arm(
 ) -> dict[str, Any]:
     t_arm = time.perf_counter()
     all_test_packs = [splits["t0_test"]] + [splits[f"t{i}_test"] for i in range(1, 7)]
+    if getattr(safe_eval, "continuation_fp32_lm_head", False):
+        # Every step of the integrity record uses the base of the float32 head, not only step 6.
+        int_pack = splits["integrity_32"]
+        sync_continuation_base_precision(safe_eval, {"int_pos": int_pack["pos"], "int_neg": int_pack["neg"]})
+        base_integrity = evaluate_integrity_probe_base(int_pack)
 
     acc_matrix: list[list[float]] = []
     top5_matrix: list[list[float]] = []
@@ -2653,11 +2810,13 @@ def run_six_task_continual_arm(
     max_wiki_ppl_ratio = float(max(sl["wiki_ppl_ratio"] for sl in step_logs))
     max_wiki_kl = float(max(sl["wiki_kl"] for sl in step_logs))
 
-    _, _, active_params = get_eval_handles_fn()
+    single_mod, layer_grafts, active_params = get_eval_handles_fn()
+    mods = [single_mod, *(layer_grafts or {}).values()]
     arm_wall = float(time.perf_counter() - t_arm)
     summary: dict[str, Any] = {
         "arm_name": arm_name,
         "active_params": int(active_params),
+        "deployed_params": deployed_parameter_count(*mods) if any(m is not None for m in mods) else int(active_params),
         "t0_top1": float(acc_matrix[0][0]),
         "t0_final_top1": float(acc_matrix[6][0]),
         "t0_final_forget_kl": float(kl_matrix[6][0]),
@@ -2993,6 +3152,8 @@ def run_suite_c1_seed(
             "wall_time_s": float(time.perf_counter() - t_seed),
         }
 
+    gen_queue: list[tuple[str, nn.Module, TokenDecayGate | None]] = []
+
     def _gen_arm(
         name: str,
         g_mod: nn.Module | None = None,
@@ -3002,6 +3163,10 @@ def run_suite_c1_seed(
         nonlocal t_gen_tot
         if name in unchanged:
             gen_samples[name] = unchanged[name]["samples"]
+            return
+        if c1_cfg.get("gen_batch_arms", False) and g_ml is None and g_mod is not None and not isinstance(g_mod, RoutedPerTaskTailLoRA):
+            gen_samples[name] = {}  # keeps the order of the arms; filled after the last one
+            gen_queue.append((name, g_mod, g_dec))
             return
         tg = time.perf_counter()
         on_c: list[str] = []
@@ -3531,7 +3696,7 @@ def run_suite_c1_seed(
     arms["kv_free_r4_decay"] = {"source": "zero_retrain_decay_view", "summary": kv_dec_sum}
 
     # 7. Direct Continual-Editing Baselines: GRACE & WISE
-    grace_mod = GRACEAdapter(
+    grace_mod = apply_routing_rules(GRACEAdapter(
         runner.d_model,
         layer_idx=hook_layer,
         rho_cap=rho_cap,
@@ -3539,7 +3704,7 @@ def run_suite_c1_seed(
         tight_train_quantile=float(rcfg["grace_tight_quantile"]),
         loose_off_std_margin=float(rcfg["grace_loose_std_margin"]),
         shrink_on_conflict=True,
-    )
+    ), rcfg)
 
     def _train_grace(step_t: int) -> dict[str, Any]:
         t_idx = step_t - 1
@@ -3714,6 +3879,13 @@ def run_suite_c1_seed(
         coherence[f"{cname}_m64"] = compute_cross_block_coherence(
             [recruited_atoms_controls[cname][t][64] for t in range(6)]
         )
+
+    if gen_queue:
+        tg = time.perf_counter()
+        _generate_queued(
+            runner, gen_queue, gen_samples, gen_on_prompts, gen_off_prompts, max_new_tokens=max_new, batch_size=max(1, int(c1_cfg.get("gen_batch_size", 8)))
+        )
+        t_gen_tot += float(time.perf_counter() - tg)
 
     return {
         "suite": "C1",
@@ -4015,6 +4187,7 @@ def _run_c2_twelve_task_arm(
     summary: dict[str, Any] = {
         "arm_name": arm_name,
         "active_params": int(active_params),
+        "deployed_params": int(active_params) if single_mod is None else deployed_parameter_count(single_mod, router_or_grace),
         "avg_current_top1_t1_t6": cur_t1_t6,
         "t6_final_avg_top1": fin_t1_t6,
         "t6_bwt_top1": bwt_t6,
@@ -4104,6 +4277,7 @@ def _eval_zero_retrain_c2_ablation(
     summary: dict[str, Any] = {
         "arm_name": arm_name,
         "active_params": active_params,
+        "deployed_params": deployed_parameter_count(ablation_mod, router_or_grace),
         "reference_kind": "hybrid_arm_diagonal_not_own_diagonal",
         "avg_current_top1_t1_t12_copied_from_hybrid": float(sum(ref_diag_acc) / 12.0),
         "final_avg_top1_t1_t12": fin_t1,
@@ -4137,7 +4311,7 @@ def run_c2_n16_trigger_scaling_probe(
     routers: dict[str, BaseTriggerGate] = {
         "hybrid_t0": _build_hybrid_router(bg, sae, rcfg, use_union_bound=False),
         "hybrid_t0_union": _build_hybrid_router(bg, sae, rcfg, use_union_bound=True),
-        "pure_sae_soft": SoftSAEDifferentialGate(
+        "pure_sae_soft": apply_routing_rules(SoftSAEDifferentialGate(
             sae,
             key_atoms_per_task=int(rcfg["key_atoms_per_task"]),
             lambda_bg=float(rcfg["lambda_bg"]),
@@ -4145,10 +4319,10 @@ def run_c2_n16_trigger_scaling_probe(
             pos_blend=float(rcfg["pos_blend"]),
             beta_soft=float(rcfg["beta_soft"]),
             t0_anchor_gamma=0.0,
-        ),
+        ), rcfg),
         # The registered SAE key above has no anchors on the base skills. With them it differs from ``hybrid_t0`` and
         # ``pure_lda_t0`` in the features of the key only.
-        "pure_sae_soft_t0": SoftSAEDifferentialGate(
+        "pure_sae_soft_t0": apply_routing_rules(SoftSAEDifferentialGate(
             sae,
             key_atoms_per_task=int(rcfg["key_atoms_per_task"]),
             lambda_bg=float(rcfg["lambda_bg"]),
@@ -4156,27 +4330,27 @@ def run_c2_n16_trigger_scaling_probe(
             pos_blend=float(rcfg["pos_blend"]),
             beta_soft=float(rcfg["beta_soft"]),
             t0_anchor_gamma=float(rcfg["t0_anchor_gamma"]),
-        ),
-        "pure_lda_t0": ShrinkageLDAGate(
+        ), rcfg),
+        "pure_lda_t0": apply_routing_rules(ShrinkageLDAGate(
             bg,
             metric="whitened_cosine",
             std_margin=float(rcfg["std_margin"]),
             pos_blend=float(rcfg["pos_blend"]),
             beta_soft=float(rcfg["beta_soft"]),
             t0_anchor_gamma=float(rcfg["t0_anchor_gamma"]),
-        ),
-        "grace_tight": GraceCosineBallGate(
+        ), rcfg),
+        "grace_tight": apply_routing_rules(GraceCosineBallGate(
             bg.d_model,
             threshold_mode="tight",
             tight_train_quantile=float(rcfg["grace_tight_quantile"]),
             loose_off_std_margin=float(rcfg["grace_loose_std_margin"]),
-        ),
-        "grace_loose": GraceCosineBallGate(
+        ), rcfg),
+        "grace_loose": apply_routing_rules(GraceCosineBallGate(
             bg.d_model,
             threshold_mode="loose",
             tight_train_quantile=float(rcfg["grace_tight_quantile"]),
             loose_off_std_margin=float(rcfg["grace_loose_std_margin"]),
-        ),
+        ), rcfg),
     }
     for rname in ("hybrid_t0", "hybrid_t0_union", "pure_sae_soft_t0", "pure_lda_t0"):
         _register_t0_anchors(routers[rname], c2_splits["t0_evo"], bg, hook_layer)  # type: ignore[arg-type]
@@ -4259,10 +4433,16 @@ def run_suite_c2_seed(
     def _run_or_take(name: str, **kw: Any) -> tuple[dict[str, Any], dict[int, torch.Tensor]]:
         return (unchanged[name]["result"], {}) if name in unchanged else _run_c2_twelve_task_arm(name, **kw)
 
+    gen_queue: list[tuple[str, nn.Module, TokenDecayGate | None]] = []
+
     def _gen_arm(name: str, g_mod: nn.Module | None, g_dec: TokenDecayGate | None = None) -> None:
         nonlocal t_gen_tot
         if name in unchanged:
             gen_samples[name] = unchanged[name]["samples"]
+            return
+        if c2_cfg.get("gen_batch_arms", False) and g_mod is not None and not isinstance(g_mod, RoutedPerTaskTailLoRA):
+            gen_samples[name] = {}  # keeps the order of the arms; filled after the last one
+            gen_queue.append((name, g_mod, g_dec))
             return
         tg = time.perf_counter()
         on_c: list[str] = []
@@ -4326,7 +4506,7 @@ def run_suite_c2_seed(
     _gen_arm("dyn_sae_m256_hybrid_decay", sae_hyb_mod, decay_gate)
 
     abl_routers: dict[str, BaseTriggerGate] = {
-        "pure_sae_soft_key": SoftSAEDifferentialGate(
+        "pure_sae_soft_key": apply_routing_rules(SoftSAEDifferentialGate(
             sae_primary,
             key_atoms_per_task=int(rcfg["key_atoms_per_task"]),
             lambda_bg=float(rcfg["lambda_bg"]),
@@ -4334,29 +4514,45 @@ def run_suite_c2_seed(
             pos_blend=float(rcfg["pos_blend"]),
             beta_soft=float(rcfg["beta_soft"]),
             t0_anchor_gamma=0.0,
-        ),
-        "pure_lda_key": ShrinkageLDAGate(
+        ), rcfg),
+        "pure_lda_key": apply_routing_rules(ShrinkageLDAGate(
             bg_primary,
             metric="whitened_cosine",
             std_margin=float(rcfg["std_margin"]),
             pos_blend=float(rcfg["pos_blend"]),
             beta_soft=float(rcfg["beta_soft"]),
             t0_anchor_gamma=float(rcfg["t0_anchor_gamma"]),
-        ),
-        "grace_tight_key": GraceCosineBallGate(
+        ), rcfg),
+        "grace_tight_key": apply_routing_rules(GraceCosineBallGate(
             bg_primary.d_model,
             threshold_mode="tight",
             tight_train_quantile=float(rcfg["grace_tight_quantile"]),
             loose_off_std_margin=float(rcfg["grace_loose_std_margin"]),
-        ),
-        "grace_loose_key": GraceCosineBallGate(
+        ), rcfg),
+        "grace_loose_key": apply_routing_rules(GraceCosineBallGate(
             bg_primary.d_model,
             threshold_mode="loose",
             tight_train_quantile=float(rcfg["grace_tight_quantile"]),
             loose_off_std_margin=float(rcfg["grace_loose_std_margin"]),
-        ),
+        ), rcfg),
     }
     _register_t0_anchors(abl_routers["pure_lda_key"], c2_splits["t0_evo"], bg_primary, hook_layer)  # type: ignore[arg-type]
+    if c2_cfg.get("anchored_sae_ablation", False):
+        # The SAE key with the anchors of the other keys, so that it differs from them in the features only.
+        anchored = apply_routing_rules(
+            SoftSAEDifferentialGate(
+                sae_primary,
+                key_atoms_per_task=int(rcfg["key_atoms_per_task"]),
+                lambda_bg=float(rcfg["lambda_bg"]),
+                std_margin=float(rcfg["std_margin"]),
+                pos_blend=float(rcfg["pos_blend"]),
+                beta_soft=float(rcfg["beta_soft"]),
+                t0_anchor_gamma=float(rcfg["t0_anchor_gamma"]),
+            ),
+            rcfg,
+        )
+        _register_t0_anchors(anchored, c2_splits["t0_evo"], bg_primary, hook_layer)
+        abl_routers["pure_sae_soft_key_t0"] = anchored
     abl_steps: dict[str, list[dict[str, Any]]] = {name: [] for name in abl_routers}
     for step_t in range(1, 13):
         for abl_name, artr in abl_routers.items():
@@ -4418,7 +4614,7 @@ def run_suite_c2_seed(
     _gen_arm("kv_free_r4_hybrid_decay", kv_hyb_mod, decay_gate)
 
     # 3. grace_codebook (tight + loose)
-    grace_c2 = GRACEAdapter(
+    grace_c2 = apply_routing_rules(GRACEAdapter(
         runner.d_model,
         layer_idx=hook_layer,
         rho_cap=rho_cap,
@@ -4426,7 +4622,7 @@ def run_suite_c2_seed(
         tight_train_quantile=float(rcfg["grace_tight_quantile"]),
         loose_off_std_margin=float(rcfg["grace_loose_std_margin"]),
         shrink_on_conflict=True,
-    )
+    ), rcfg)
 
     def _train_c2_grace(step_t: int) -> dict[str, Any]:
         t_idx = step_t - 1
@@ -4675,6 +4871,13 @@ def run_suite_c2_seed(
             arms[arm_rl]["source"] = "stage2_control_router_gated_peft"
             _gen_arm(arm_rl, rl_mod, None)
 
+    if gen_queue:
+        tg = time.perf_counter()
+        _generate_queued(
+            runner, gen_queue, gen_samples, gen_on_prompts, gen_off_prompts, max_new_tokens=max_new, batch_size=max(1, int(c2_cfg.get("gen_batch_size", 8)))
+        )
+        t_gen_tot += float(time.perf_counter() - tg)
+
     return {
         "suite": "C2",
         "seed": int(seed),
@@ -4810,14 +5013,14 @@ def run_suite_c3_seed(
     bs = int(c3_cfg["batch_size"])
     task_ids = [t.task_id for t in c3.tasks]
 
-    lda_fisher = ShrinkageLDAGate(
+    lda_fisher = apply_routing_rules(ShrinkageLDAGate(
         bg_primary,
         metric="fisher_dot",
         std_margin=float(rcfg["std_margin"]),
         pos_blend=float(rcfg["pos_blend"]),
         beta_soft=float(rcfg["beta_soft"]),
         t0_anchor_gamma=float(rcfg["t0_anchor_gamma"]),
-    )
+    ), rcfg)
     _register_t0_anchors(lda_fisher, splits["t0_evo"], bg_primary, hook_layer)
     t0_key_specs = [
         (lda_fisher.t0_keys[i].detach().clone(), float(lda_fisher.t0_taus[i].item()), float(lda_fisher.t0_scales[i].item()))
@@ -5067,6 +5270,8 @@ def run_blind_generation_audit_suite(
         persistence_agg["window_edges"] = pw_meta.get("edges")
         persistence_agg["s0"] = pw_meta.get("s0")
         persistence_agg["offset_convention"] = pw_meta.get("offset_convention")
+
+    getattr(evaluator, "close", lambda: None)()  # releases the auditor models
 
     payload = {
         "suite": suite_tag,
@@ -5844,6 +6049,37 @@ def deviations_of_config(cfg: dict[str, Any]) -> list[dict[str, Any]]:
                 "date": "2026-12-24",
             }
         )
+    exp, routing, ev = (cfg.get(k) or {} for k in ("experiment", "routing", "evaluation"))
+    other: dict[str, tuple[str, Any, Any]] = {
+        # id: (setting, value in the config, value of the registered runs)
+        "T5": ("experiment.answer_openings", exp.get("answer_openings", "continuation"), "continuation"),
+        "T6": ("stats.majority_rule", p4_majority_rule(cfg), "all_but_one"),
+        "T7": ("routing.grace_loose_rule", routing.get("grace_loose_rule", "registered"), "registered"),
+        "T8": ("routing.key_scale_floor", routing.get("key_scale_floor", "registered"), "registered"),
+        "T9": ("routing.off_hi_quantile", routing.get("off_hi_quantile"), None),
+        "T10": ("routing.union_bound_on_anchors", routing.get("union_bound_on_anchors", False), False),
+        "T11": ("routing.grace_gate_center", routing.get("grace_gate_center", False), False),
+        "T12": ("routing.whitening", routing.get("whitening", "dense"), "dense"),
+        "T13": ("evaluation.fallback_final_norm", ev.get("fallback_final_norm", "model"), "model"),
+        "T14": ("evaluation.repeat_every", ev.get("repeat_every", 1), 1),
+        "T15": ("evaluation.skip_unedited_rows", ev.get("skip_unedited_rows", False), False),
+        "T16": ("suite_c1.gen_batch_arms", (cfg.get("suite_c1") or {}).get("gen_batch_arms", False), False),
+        "T17": ("suite_c2.gen_batch_arms", (cfg.get("suite_c2") or {}).get("gen_batch_arms", False), False),
+    }
+    for row_id, (setting, value, registered) in other.items():
+        if value != registered:
+            rows.append(
+                {
+                    "id": row_id,
+                    "hypotheses": ["P4-H1", "P4-H2", "P4-H3", "P4-H4", "P4-H5"],
+                    "item": setting,
+                    "registered": str(registered),
+                    "scorer": f"unchanged; run with {value}",
+                    "direction": "neither (protocol of the runs)",
+                    "post_hoc": True,
+                    "date": "2026-12-25",
+                }
+            )
     return rows
 
 
@@ -6329,8 +6565,8 @@ def answer_floors(cfg: dict[str, Any], suite_a: SuiteADataset) -> dict[str, dict
     tok = AutoTokenizer.from_pretrained(
         str(cfg["model"]["model_id"]), local_files_only=bool(cfg["experiment"].get("local_files_only", True))
     )
-    six = constant_answer_floor(build_suite_c1_stream(suite_a).tasks, tok, splits=("test",))
-    twelve = constant_answer_floor(build_suite_c2_stream(suite_a).tasks, tok, splits=("test", "paraphrase_test"))
+    six = constant_answer_floor(p4_answer_openings(cfg, build_suite_c1_stream(suite_a)).tasks, tok, splits=("test",))
+    twelve = constant_answer_floor(p4_answer_openings(cfg, build_suite_c2_stream(suite_a)).tasks, tok, splits=("test", "paraphrase_test"))
     return {"suite_c1": six, "suite_c2": twelve, "suite_c3": six}
 
 
@@ -6471,6 +6707,13 @@ def _write_markdown_report(summary: dict[str, Any], out_path: Path) -> None:
     for hk, hv in summary["hypotheses"].items():
         lines.append(f"| {hk} | {hv['verdict']} | {hv['criteria']['kill_triggered']} |")
     lines.append("")
+    lines.extend(
+        [
+            "`active_params` counts the trainable values and the router keys. `deployed_params`, where a run logged it, counts every "
+            "parameter and buffer of the edit and its router, among them the whitening matrix, the off-topic mean, the anchors and fixed write bases.",
+            "",
+        ]
+    )
     if isinstance(summary.get("other_majority"), dict):
         om, n = summary["other_majority"], len(summary["seeds"])
         lines.extend(
@@ -6834,11 +7077,12 @@ def run_aggregation(
             majority=majority,
         )
 
-    hypotheses = _score()
+    rule = p4_majority_rule(cfg)
+    hypotheses = _score(required_wins(len(seeds))) if rule == "four_fifths" else _score()
     # Papers 2 and 3 read "4 of 5" as 80% of the seeds, the scorer above as all but one; described where they differ.
     scored_majority, four_fifths = _seed_thresholds(len(seeds))[1], required_wins(len(seeds))
     other_majority: dict[str, Any] | None = None
-    if four_fifths != scored_majority:
+    if four_fifths != scored_majority and rule == "all_but_one":
         other_majority = {
             "scored_majority": scored_majority,
             "four_fifths_majority": four_fifths,
@@ -7177,9 +7421,9 @@ def run_p4_cli(
     p3_a_ckpt_dir = _p3_suite_a_ckpt_dir(exp_cfg)
 
     suite_a = build_suite_a_dataset(seed=42, use_wikitext=bool(exp_cfg.get("use_wikitext", True)))
-    c1 = build_suite_c1_stream(suite_a)
-    c2 = build_suite_c2_stream(suite_a)
-    c3 = build_suite_c3_stream(suite_a)
+    c1 = p4_answer_openings(cfg, build_suite_c1_stream(suite_a))
+    c2 = p4_answer_openings(cfg, build_suite_c2_stream(suite_a))
+    c3 = p4_answer_openings(cfg, build_suite_c3_stream(suite_a))
     zl_report = verify_p4_zero_leakage(suite_a, suite_c1=c1, suite_c2=c2, suite_c3=c3, strict=True)
     print(
         f"[{exp_cfg['name']}] SHA-256 Zero-Leakage PASS: overlap={zl_report['total_overlap']} across "
@@ -7306,7 +7550,7 @@ def run_p4_cli(
             runner,
             continuation_force_consensus=True,
             continuation_fp32_lm_head=bool(args.force_consensus_evals),
-            keep_reproduced_outliers=p4_keep_reproduced_outliers(cfg),
+            **p4_guard_settings(cfg),
         )
         # Base continuation logits are cached in the head precision the arms are scored with;
         # --verify-consensus-seed toggles it later through sync_continuation_base_precision.
@@ -7349,6 +7593,7 @@ def run_p4_cli(
                 off_cm,
                 sae=sae_by_layer[l_idx],
                 shrinkage=shrinkage,
+                whitening=str(cfg["routing"].get("whitening", "dense")),
             )
             for l_idx in active_ml_sites
         }
@@ -7359,6 +7604,7 @@ def run_p4_cli(
                 off_cm,
                 sae=csae,
                 shrinkage=shrinkage,
+                whitening=str(cfg["routing"].get("whitening", "dense")),
             )
             for cname, csae in control_saes.items()
         }
@@ -7615,6 +7861,10 @@ __all__ = [
     "run_suite_c2_seed",
     "run_suite_c3_seed",
     "score_pre_registered_hypotheses",
+    "deployed_parameter_count",
+    "p4_answer_openings",
+    "p4_guard_settings",
+    "p4_majority_rule",
     "p4_keep_reproduced_outliers",
     "p4_train_gate",
     "run_wise_task",

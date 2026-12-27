@@ -308,7 +308,7 @@ def test_configurations_name_the_corrected_settings() -> None:
     assert sum(p.stem.endswith(CORRECTED) for p in names) == 8
     for path in names:
         cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
-        new = path.stem.endswith(CORRECTED)
+        new = path.stem.endswith(CORRECTED + ("_10seed",))  # the unrun 10-seed presets carry the corrections too
         evolutions = [cfg["evolution"]] if "evolution" in cfg else [cfg[k]["evolution"] for k in ("exp_a_horizon", "exp_b_tier2")]
         assert all(e.get("rescore_frontier_from_mean") is (False if new else None) for e in evolutions), path.name
         bursts = path.stem.startswith(("phase3b", "phase5b", "phase6"))

@@ -527,10 +527,8 @@ class LayerizedCPPN(nn.Module):
             _is_novel_mask=[t.detach().cpu() for t in self.is_novel_mask],
             _layer_specs=self.layer_specs,
         )
-        with torch.no_grad():
-            for dst, src in zip(cloned.layers, self.layers):
-                dst.weight.copy_(src.weight)
-                dst.bias.copy_(src.bias)
+        # weights, biases and every mask buffer: the masks of a trained twin differ from those of its layer specs
+        cloned.load_state_dict(self.state_dict())
         return cloned
 
     def num_parameters(self) -> int:
@@ -704,10 +702,7 @@ class ReLUCPPN(nn.Module):
             init_mode="kaiming",
             seed=0,
         )
-        with torch.no_grad():
-            for dst, src in zip(cloned.layers, self.layers):
-                dst.weight.copy_(src.weight)
-                dst.bias.copy_(src.bias)
+        cloned.load_state_dict(self.state_dict())
         return cloned
 
     def num_parameters(self) -> int:

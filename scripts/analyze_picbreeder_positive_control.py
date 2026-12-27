@@ -49,6 +49,10 @@ for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUME
 import numpy as np
 import torch  # imported here, next to numpy, so that one OpenMP runtime is initialized
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.config import load_config
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics.selector_ufr import MATCHED_EDIT_SHARES, audit_edit_learned, edit_learned, matched_forgetting_readings

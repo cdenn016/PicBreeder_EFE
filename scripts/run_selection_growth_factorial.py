@@ -62,6 +62,7 @@ from efe_picbreeder.cppn import CPPNRenderer, Genome  # noqa: E402
 from efe_picbreeder.diagnostics.selection_growth_factorial import (  # noqa: E402
     fixed_goal_prompt,
     fixed_topology_neat,
+    matched_num_conns,
     population_from_base,
     random_sparse_dag,
     topology_signature,
@@ -325,8 +326,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                             entry["matched_to"].append({"cell": src, "genome_id": int(a["genome_id"])})
                 genomes = []
                 for h, e in sizes:
-                    lo = 2 * h + int(base.cppn.num_outputs) - 1
-                    genomes.append(random_sparse_dag(base.cppn, tracker, rng, num_hidden=h, num_conns=max(e, lo)))
+                    genomes.append(random_sparse_dag(base.cppn, tracker, rng, num_hidden=h, num_conns=matched_num_conns(h, e, base.cppn.num_outputs)))
                 entry["evolution_wall_s"] = 0.0
             elif source is not None:
                 genomes = stored_genomes(source, seed, cell, args.selection)

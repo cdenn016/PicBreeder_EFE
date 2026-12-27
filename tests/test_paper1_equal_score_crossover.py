@@ -113,7 +113,8 @@ def test_new_fields_enter_a_stored_config_only_with_a_new_value() -> None:
         changed = ExperimentConfig()
         setattr(getattr(changed, section), name, not stored)
         assert changed.to_dict()[section][name] is (not stored)
-        assert phase10._compute_run_config_fingerprint(changed, regime) != before
+        # the fingerprint of a run leaves out the diagnostics, which change no part of the evolution
+        assert (phase10._compute_run_config_fingerprint(changed, regime) != before) is (section != "diagnostics")
 
 
 def _grow(rule: bool, seed: int, generations: int = 60) -> float:

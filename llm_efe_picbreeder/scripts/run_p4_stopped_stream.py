@@ -51,6 +51,9 @@ import run_p4_equal_gain as eg  # noqa: E402  (puts the src folders of this chec
 
 import torch  # noqa: E402
 
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from llm_efe_picbreeder.grafting.benchmark_suites import build_suite_a_dataset, compute_kl_divergence  # noqa: E402
 from llm_efe_picbreeder.grafting.tail_runner import CachedTailRunner  # noqa: E402
 from llm_efe_picbreeder.plasticity import p4_runner_core as core  # noqa: E402
@@ -789,7 +792,10 @@ def main(argv: list[str] | None = None) -> None:
     for repo in (mcfg["model_id"], mcfg["primary_sae"]["repo_id"]):
         print(f"[{EXPERIMENT}] found in the local cache: {eg._cached_weights(str(repo))}")
     suite_a = build_suite_a_dataset(seed=42, use_wikitext=bool(exp["use_wikitext"]))
-    streams = {int(s): eg.build_streams(suite_a, int(s), int(cfg["equal_gain"]["registered_split_seed"])) for s in exp["splits"]}
+    streams = {
+        int(s): eg.with_answer_openings(cfg, eg.build_streams(suite_a, int(s), int(cfg["equal_gain"]["registered_split_seed"])))
+        for s in exp["splits"]
+    }
     for s, st in streams.items():
         eg.verify_p4_zero_leakage(suite_a, suite_c1=st.c1, suite_c2=st.c2, strict=True)
         if any(validation_overlap(t) for t in st.tasks("c1")):

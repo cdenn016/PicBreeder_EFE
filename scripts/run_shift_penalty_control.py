@@ -76,6 +76,8 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_knn_clone_control as control  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.cppn import Genome  # noqa: E402
 from efe_picbreeder.cppn.supersample import SupersampledRenderer  # noqa: E402
 from efe_picbreeder.diagnostics.selector_ufr import parse_args_with_config  # noqa: E402

@@ -31,7 +31,7 @@ from __future__ import annotations
 import json
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -885,10 +885,12 @@ class CascadingExaptationRunner:
         self._dino_archive = IncrementalArchiveStats(
             dim=int(getattr(self.encoder, "dino_dim", self.observer.dino_dim)),
             initial_capacity=256,
+            incremental_koleo=self.cfg.diagnostics.incremental_koleo,
         )
         self._clip_archive = IncrementalArchiveStats(
             dim=int(getattr(self.encoder, "clip_dim", self.observer.clip_dim)),
             initial_capacity=256,
+            incremental_koleo=self.cfg.diagnostics.incremental_koleo,
         )
         self._all_winner_margins: list[float] = []
         self._all_winner_u_eot: list[float] = []
@@ -1470,6 +1472,7 @@ class CascadingExaptationRunner:
         breeding_parents = list(winner_idx)
         top_score = max(scores_list[i] for i in winner_idx)
         tie_break_step = max(1e-3, abs(top_score) * 1e-6)
+        tie = self.cfg.branching.archived_parents_tie
         for idx_b, entry in enumerate(branch_entries):
             archived_parent = entry.genome.clone()
             if (
@@ -1479,7 +1482,7 @@ class CascadingExaptationRunner:
                 archived_parent.species_id = -(idx_b + 1)
             breeding_parents.append(len(breeding_pop))
             breeding_pop.append(archived_parent)
-            breeding_scores.append(top_score + tie_break_step * (idx_b + 1))
+            breeding_scores.append(top_score if tie else top_score + tie_break_step * (idx_b + 1))
 
         remaining_slots = max(1, self.cfg.evolution.pop_size - len(branch_offspring))
         core_pop = reproduce_population(
@@ -1487,7 +1490,7 @@ class CascadingExaptationRunner:
             scores=breeding_scores,
             parent_indices=breeding_parents,
             pop_size=remaining_slots,
-            neat_cfg=self.cfg.neat,
+            neat_cfg=replace(self.cfg.neat, tie_inherits_both=False) if tie else self.cfg.neat,
             cppn_cfg=self.cfg.cppn,
             tracker=self.tracker,
             rng=self.rng,

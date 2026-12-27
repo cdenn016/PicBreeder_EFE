@@ -96,6 +96,11 @@ except RuntimeError:
 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.provenance import code_state
 from efe_picbreeder.provenance import file_sha256 as _shared_file_sha256
@@ -452,6 +457,8 @@ def compute_run_fingerprint(
             comps[flag] = True
     if getattr(args, "exact_model", False):
         comps["exact_model"] = True
+    if getattr(args, "paraphrase_items", "disjoint") != "disjoint":
+        comps["paraphrase_items"] = args.paraphrase_items
     if getattr(args, "use_val_early_stop", False):
         comps["val_early_stop_cadence"] = [getattr(args, "val_early_stop_every", None), getattr(args, "val_early_stop_patience", None)]
     blob = json.dumps(comps, sort_keys=True, default=str)
@@ -3552,6 +3559,7 @@ def run_b2_t6_cross_family_audit(
     *,
     num_threads: int = 6,
     ppl_bos: bool = False,
+    shared_rules: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Audit Step-T_6 48-token generations blindly on unseen Pythia-160M & GPT-2.
 
@@ -3579,6 +3587,7 @@ def run_b2_t6_cross_family_audit(
         s: {arm: {} for arm in B2_GEN_AUDIT_ARMS} for s in seeds
     }
 
+    item_nll: dict[tuple[int, str, str], list[float]] = {}
     for aud_key, model_id, h_layer in auditor_specs:
         print(f"  [Step-T6 Cross-Family Auditor] Loading unseen {model_id} @ L{h_layer}...", flush=True)
         torch.set_num_threads(int(num_threads))
@@ -3649,7 +3658,8 @@ def run_b2_t6_cross_family_audit(
                 off_full = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(off_prompts, rec["off_completions"])]
 
                 rep_full = auditor.audit_elites(list(zip(on_skills, on_full)))
-                me_on = compute_me_ppl_and_repetition(on_full, nll_fn=_nll_fn, collapse_ppl_threshold=1000.0)
+                on_nll_t = _nll_fn(on_full)
+                me_on = compute_me_ppl_and_repetition(on_full, nll_fn=lambda ts, _n=on_nll_t: _n, collapse_ppl_threshold=1000.0)
                 me_off = compute_me_ppl_and_repetition(off_full, nll_fn=_nll_fn, collapse_ppl_threshold=1000.0)
                 off_emb = auditor._encode_texts(off_full)
                 off_cos = float((off_emb * base_off_emb).sum(dim=-1).mean().item())
@@ -3657,7 +3667,8 @@ def run_b2_t6_cross_family_audit(
                     sum(1 for a_t, b_t in zip(rec["off_completions"], base_off_texts) if a_t == b_t)
                     / max(1, len(off_prompts))
                 )
-                nlls_each = _nll_fn(on_full).detach().cpu().tolist()
+                nlls_each = on_nll_t.detach().cpu().tolist()
+                item_nll[(s, arm, aud_key)] = nlls_each
                 n_col = 0
                 for tc, nl in zip(rec["on_completions"], nlls_each):
                     r3 = compute_ngram_repetition(tc, ns=(3,))
@@ -3684,13 +3695,16 @@ def run_b2_t6_cross_family_audit(
     rng_b = random.Random(20261208)
     blind_items: list[dict[str, Any]] = []
     seed0 = seeds[0]
-    for arm in B2_GEN_AUDIT_ARMS:
-        rec = gen_records_by_seed[seed0][arm]
-        for lbl, sk, prm, comp in zip(on_labels, on_skills, on_prompts, rec["on_completions"]):
+    for s_b, arm in [(s, a) for s in (seeds if shared_rules else [seed0]) for a in B2_GEN_AUDIT_ARMS]:
+        rec = gen_records_by_seed[s_b][arm]
+        for i_c, (lbl, sk, prm, comp) in enumerate(zip(on_labels, on_skills, on_prompts, rec["on_completions"])):
             r3 = compute_ngram_repetition(comp, ns=(3,))
             words = comp.strip().split()
-            py_p = per_seed_audit[seed0][arm]["pythia_160m"]["on_me_ppl"]
-            gp_p = per_seed_audit[seed0][arm]["gpt2"]["on_me_ppl"]
+            if shared_rules:  # the perplexity of this completion, not the mean of the arm
+                py_p, gp_p = (math.exp(min(20.0, item_nll[(s_b, arm, k)][i_c])) for k in ("pythia_160m", "gpt2"))
+            else:
+                py_p = per_seed_audit[seed0][arm]["pythia_160m"]["on_me_ppl"]
+                gp_p = per_seed_audit[seed0][arm]["gpt2"]["on_me_ppl"]
             blind_items.append(
                 {
                     "task_label": lbl,
@@ -3701,7 +3715,7 @@ def run_b2_t6_cross_family_audit(
                     "word_count": len(words),
                     "auto_coherent_pass": bool(len(words) >= 6 and r3 <= 0.30 and py_p < 1000.0 and gp_p < 1000.0),
                     "_hidden_arm": arm,
-                    "_seed": seed0,
+                    "_seed": s_b,
                 }
             )
     rng_b.shuffle(blind_items)
@@ -3726,6 +3740,7 @@ def run_b2_t6_cross_family_audit(
         {
             "wall_time_s": float(time.perf_counter() - t0),
             "ppl_start_token": bool(ppl_bos),
+            "shared_audit_rules": bool(shared_rules),
             "per_seed": {str(s): per_seed_audit[s] for s in seeds},
             "aggregate": agg_gen,
             "sample_generations_seed0": {
@@ -3817,6 +3832,7 @@ def aggregate_5seed_suite_b(
     layerize_atol: float = 1.0e-5,
     headline_cell: str = P3B.HEADLINE_DORMANCY_CELL_DEFAULT,
     constant_answer: Sequence[float] | None = None,
+    h5_acc_basis: str = "raw",
 ) -> dict[str, Any]:
     """Compute exact 5-seed ddof=1 SDs, paired stats, and honest P3-H4 & P3-H5 verdicts.
 
@@ -4221,6 +4237,7 @@ def aggregate_5seed_suite_b(
         [r["suite_b2"] for r in seed_runs],
         me_ppl_max_per_seed=(me_ppl_seed if len(me_ppl_seed) == n else None),
         pareto_by_arm=stage2_b2.get("pareto_points"),
+        acc_basis=h5_acc_basis,
         seeds=[int(r["seed"]) for r in seed_runs],
     )
     for hk, shared in (("P3-H4", h4_shared), ("P3-H5", h5_shared)):
@@ -5106,6 +5123,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         args.output_dir = str(REPO_ROOT / str(exp["suite_b_output_dir"]))
     args.suite_a_checkpoints_dir = str(REPO_ROOT / str(exp["suite_a_checkpoints_dir"])) if exp.get("suite_a_checkpoints_dir") else None
     args.exact_model = bool(exp.get("exact_model", False))
+    args.paraphrase_items = str((cfg.get("suite_a") or {}).get("paraphrase_items", "disjoint"))  # T0 test items as in Suite A
     # G11: CLI (default None) -> YAML -> literal fallback, for EVERY tunable below
     if args.off_batch_size is None:
         args.off_batch_size = int(sb2.get("off_batch_size", 4))
@@ -5139,6 +5157,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args.b2_steps = int(args.b2_steps_per_task)
     args.static_applied_vector = bool(sb2.get("static_applied_vector", False))
     args.external_ppl_bos = bool(sb2.get("external_ppl_bos", False))
+    args.h5_acc_basis = str(sb2.get("h5_acc_basis", "raw"))  # "gain_above_unedited": P3-H5 bars on gains, not raw top-1
+    args.shared_audit_rules = bool(sb2.get("shared_audit_rules", False))  # per-generation rules on every seed, as Gemma-3
     args.static_t0_mean_vector = bool(sb2.get("static_t0_mean_vector", False))
     args.cast_gain_from_checkpoint = bool(sb2.get("cast_gain_from_checkpoint", False))
     if args.static_applied_vector and args.b2_arms and "static_caa" not in args.b2_arms:
@@ -5287,7 +5307,7 @@ def main() -> None:
     print("========================================================================", flush=True)
 
     # 1. Build strictly disjoint Suite A, B1, B2 datasets + assert 0 SHA-256 overlap
-    suite_a = build_suite_a_dataset(seed=42, n_whitening_ref=256, use_wikitext=True)
+    suite_a = build_suite_a_dataset(seed=42, n_whitening_ref=256, use_wikitext=True, paraphrase_items=args.paraphrase_items)
     suite_b1 = build_suite_b1_dataset(suite_a)
     suite_b2 = build_suite_b2_stream(suite_a)
     zero_leak = verify_zero_leakage(suite_a, suite_b1=suite_b1, suite_b2=suite_b2, strict=True)
@@ -5571,7 +5591,7 @@ def main() -> None:
                 """Stage 2: the dataset seed only changes the WikiText off-topic pools; re-cache those packs."""
                 ds_seed = resolve_suite_a_dataset_seed(seed_i, follow_run_seed=bool(args.dataset_seed_follows_run_seed))
                 if ds_seed not in packs_by_ds_seed:
-                    sa_s = build_suite_a_dataset(seed=ds_seed, n_whitening_ref=256, use_wikitext=True)
+                    sa_s = build_suite_a_dataset(seed=ds_seed, n_whitening_ref=256, use_wikitext=True, paraphrase_items=args.paraphrase_items)
                     b2_s = build_suite_b2_stream(sa_s)
                     verify_zero_leakage(sa_s, suite_b1=build_suite_b1_dataset(sa_s), suite_b2=b2_s, strict=True)
                     assert [it.prompt for it in b2_s.tasks[0].test] == [it.prompt for it in suite_b2.tasks[0].test], (
@@ -5600,7 +5620,7 @@ def main() -> None:
                     if ds_seed == 42:
                         b2_s = suite_b2
                     else:
-                        b2_s = build_suite_b2_stream(build_suite_a_dataset(seed=ds_seed, n_whitening_ref=256, use_wikitext=True))
+                        b2_s = build_suite_b2_stream(build_suite_a_dataset(seed=ds_seed, n_whitening_ref=256, use_wikitext=True, paraphrase_items=args.paraphrase_items))
                     er = b1_eval_runner
                     b1_eval_packs_by_ds_seed[ds_seed] = {
                         "b1_compat_test": _build_pair_pack(er, w_hook, suite_b1.compatible_task.test, guard, max_length=44, compute_base_tail=True, label="ev_b1_c_te"),
@@ -5844,7 +5864,8 @@ def main() -> None:
     # 4. Run unseen Step-T_6 cross-family audit (Pythia-160M & GPT-2)
     print("\n[Cross-Family Audit] Scoring Step-T_6 48-token generations on unseen Pythia-160M & GPT-2...", flush=True)
     gen_audit, blind_payload = run_b2_t6_cross_family_audit(
-        gen_records_by_seed, gen_spec, suite_a, num_threads=int(args.num_threads), ppl_bos=bool(args.external_ppl_bos)
+        gen_records_by_seed, gen_spec, suite_a, num_threads=int(args.num_threads), ppl_bos=bool(args.external_ppl_bos),
+        shared_rules=bool(args.shared_audit_rules),
     )
     blind_path = OUT_DIR / "blind_gen_audit.json"
     atomic_write_json(blind_path, blind_payload)
@@ -5854,6 +5875,7 @@ def main() -> None:
     agg = aggregate_5seed_suite_b(
         seed_runs, gen_audit, base_refs, n_bootstrap=10_000, layerize_atol=float(args.layerize_atol),
         headline_cell=str(args.headline_dormancy_cell), constant_answer=constant_answer_floor(suite_b2.tasks, answer_tok)["test"],
+        h5_acc_basis=str(args.h5_acc_basis),
     )
 
     # 6. Write summary.csv, figure, report, & summary.json + zero-leak check

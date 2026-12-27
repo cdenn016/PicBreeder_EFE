@@ -49,6 +49,11 @@ import torch
 import torch.nn.functional as F
 import yaml
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from llm_efe_picbreeder.grafting import (
     CachedTailRunner,
     build_suite_a_dataset,
@@ -72,7 +77,7 @@ from llm_efe_picbreeder.plasticity import (
     recruit_nested_sae_atoms,
     verify_p4_zero_leakage,
 )
-from llm_efe_picbreeder.plasticity.p4_runner_core import p4_keep_reproduced_outliers
+from llm_efe_picbreeder.plasticity.p4_runner_core import p4_guard_settings
 
 PKG_ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = PKG_ROOT / "outputs" / "paper4" / "p4_phase0_preflight"
@@ -219,7 +224,7 @@ def _check_gemma3_preflight(
         local_files_only=True,
         num_threads=num_threads,
     )
-    safe_eval = SafeTailEvaluator(runner, keep_reproduced_outliers=p4_keep_reproduced_outliers(cfg))
+    safe_eval = SafeTailEvaluator(runner, **p4_guard_settings(cfg))
 
     # 1. Load all 3 cached Gemma Scope 2 16k SAEs (L13, L17, L22)
     sae_by_layer: dict[int, Any] = {}
@@ -386,7 +391,7 @@ def _check_gemma2_preflight(
         local_files_only=True,
         num_threads=num_threads,
     )
-    safe_eval = SafeTailEvaluator(runner, keep_reproduced_outliers=p4_keep_reproduced_outliers(cfg))
+    safe_eval = SafeTailEvaluator(runner, **p4_guard_settings(cfg))
 
     # 1. Load BOTH cached L20 SAEs: 32k Matryoshka (apply_b_dec=True) + 16k GS1 L0=38 (apply_b_dec=False)
     sae_mat = load_cached_sae(

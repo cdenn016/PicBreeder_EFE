@@ -1,4 +1,6 @@
-# 10-seed preset of phase2_observer_ablation.yaml: identical except experiment.seeds (five added seeds) and the output
+# Never run. Besides the seeds it takes the corrected settings of the audit of 2026-12-25 (marked "corrected" below), so
+# that it is a new campaign and not a replication of the 5-seed design.
+# 10-seed preset of phase2_observer_ablation.yaml: apart from the corrected settings it differs only in experiment.seeds (five added seeds) and the output
 # directory (suffix _10seed).
 # Phase 2 (Track 2 — Table 2 / Hypothesis H1):
 # Epistemic Observer & Anisotropy Ablation on Tier-1 Gemma-3-1B + Gemma Scope 2
@@ -48,6 +50,7 @@ naturalness:
   eta_dm: 1.00
 
 substrate:
+  legacy_operators: false  # corrected
   kind: track2_concept_dag
   lexicon_screen_disjoint: true
   min_prefix_len: 4
@@ -66,6 +69,7 @@ substrate:
   target_species: 5
 
 evolution:
+  rescore_frontier_from_mean: false  # corrected
   mode: flat_branching
   outer_gens: 150
   outer_pop: 48
@@ -95,6 +99,7 @@ evolution:
   min_r_nat: -1.0e-6
 
 observers:
+  llm_judge_project_last_position: true  # corrected
   rff_num_features: 1024
   rff_prior_precision: 1.0
   rff_sigma0_sq: 0.05

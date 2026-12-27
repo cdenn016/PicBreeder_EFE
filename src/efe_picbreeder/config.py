@@ -184,6 +184,10 @@ class BranchingConfig:
     # True assigns species before the genomes are archived. False archives first, as in the stored runs: a crossover
     # child then enters the archive without a species and, as a branch parent, is not mated within its own.
     speciate_before_archive: bool = False
+    # True gives archived branch parents the top winner's score and, in that generation, draws one parent of a tie at
+    # random for the unmatched genes. False ranks them above every current winner, as in the stored runs, so that a
+    # child of an archived and a current parent gets no gene that only the current one has.
+    archived_parents_tie: bool = False
 
 
 @dataclass
@@ -206,6 +210,9 @@ class DiagnosticsConfig:
     checkpoint_interval: int = 50
     revisit_min_gen_gap: int = 20
     revisit_cos_threshold: float = 0.95
+    # True keeps each archive row's nearest distance for the KoLeo entropy instead of forming the whole Gram matrix
+    # every generation. The value can differ from the stored runs' in the last bits.
+    incremental_koleo: bool = False
 
 
 # Fields that are newer than the stored runs, with the value that describes those runs. ``ExperimentConfig.to_dict``
@@ -217,6 +224,8 @@ _LATER_FIELDS: tuple[tuple[str, str, Any], ...] = (
     ("observer", "epistemic_kernel", "rff"),
     ("branching", "reject_frontier_copies", False),
     ("branching", "speciate_before_archive", False),
+    ("branching", "archived_parents_tie", False),
+    ("diagnostics", "incremental_koleo", False),
 )
 
 

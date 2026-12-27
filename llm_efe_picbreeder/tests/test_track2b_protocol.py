@@ -164,7 +164,7 @@ def test_configurations_select_the_protocol(phase6: ModuleType) -> None:
     assert new["teacher"]["max_length"] > 2 * limits.len_max
     assert new["substrate"]["crossover_keeps_fitter_inputs"] is True
     assert new["audits"]["sweep_fixed_view_names"] is True
-    for name in ("phase6_track2b_dsl.yaml", "phase6_track2b_dsl_l8.yaml", "phase6_track2b_dsl_10seed.yaml"):
+    for name in ("phase6_track2b_dsl.yaml", "phase6_track2b_dsl_l8.yaml"):
         old = _config(name)
         assert old["teacher"]["max_length"] == 128 and "length_before_truncation" not in old["teacher"]
         assert "exec_validity" not in old and "crossover_keeps_fitter_inputs" not in old["substrate"]

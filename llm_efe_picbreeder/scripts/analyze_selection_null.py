@@ -307,6 +307,9 @@ def analyze(root: Path) -> dict[str, Any]:
         changed = _marks([], (arm,))
         lines.append(f"- {arm} ({WHAT[arm]}), described and not tested: minus A {_interval_text(located[f'{arm} minus A'])}; minus B "
                      f"{_interval_text(located[f'{arm} minus B'])}{differs}{changed}")
+    if "D1" in runs or "D2" in runs:
+        lines.append("- Neither locating arm is a clean null for the term it replaces: D1 keeps the real novelty score in the choice of texts "
+                     "for the likelihood gate and in the rescoring of the novelty pool, and D2 keeps the two elite copies ranked by utility.")
     absent = [arm for arm in ("D1", "D2") if arm not in runs]
     if due and absent:
         lines.append(f"- A leads B by at least {GATE_LEAD:.0f} niches: {' and '.join(absent)} are due and have not been run (or not completely).")

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import random
+import warnings
 from typing import Sequence
 
 from efe_picbreeder.config import CPPNConfig, NEATConfig
@@ -25,6 +26,19 @@ from efe_picbreeder.cppn import ConnGene, Genome, InnovationTracker, NodeGene, N
 from efe_picbreeder.cppn.activations import ACTIVATION_NAME_TO_ID, get_activation_ids
 
 FIXED_GOAL_PROMPT_SALT = 7_331
+
+
+def matched_num_conns(num_hidden: int, num_conns: int, num_outputs: int) -> int:
+    r"""``num_conns``, raised with a warning to the count $2N + O - 1$ that :func:`random_sparse_dag` asks for.
+
+    A random graph matched to a genome with very few links then has more links than the genome. A graph with fewer
+    would be possible down to $N + O$ links, but the path construction does not guarantee one.
+    """
+    least = 2 * int(num_hidden) + int(num_outputs) - 1
+    if num_conns < least:
+        warnings.warn(f"random graph matched to {num_hidden} hidden nodes gets {least} links, not the genome's {num_conns}",
+                      RuntimeWarning, stacklevel=2)
+    return max(int(num_conns), least)
 
 
 def random_sparse_dag(

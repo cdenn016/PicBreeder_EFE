@@ -413,21 +413,6 @@ def matched_adaptation_comparison(
     return out
 
 
-def curves_from_sweep_points(
-    points: Sequence[Mapping[str, Any]],
-    *,
-    group_keys: Sequence[str],
-    adaptation_key: str = "adaptation",
-    interference_key: str = "interference",
-) -> dict[str, list[tuple[float, float]]]:
-    """Group sweep points into ``(adaptation, interference)`` curves keyed by ``"/".join(group_keys)``."""
-    out: dict[str, list[tuple[float, float]]] = {}
-    for p in points:
-        key = "/".join(str(p[k]) for k in group_keys)
-        out.setdefault(key, []).append((float(p[adaptation_key]), float(p[interference_key])))
-    return out
-
-
 def render_matched_adaptation_markdown(result: Mapping[str, Any], *, title: str) -> list[str]:
     """Markdown table of a :func:`matched_adaptation_comparison` result."""
     rule = {

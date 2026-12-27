@@ -21,6 +21,7 @@ few-shot base-model completion with precomputed prefix KV caches):
 from __future__ import annotations
 
 import copy
+import math
 import random
 import re
 import warnings
@@ -466,6 +467,8 @@ class LLMMutatorConfig:
     # repeats the runs stored before 2026-12-23: a spare of another request filled a failed slot, with other parents and
     # often another operator, and a retry that copied its parent was accepted.
     retry_own_request: bool = True
+    # Read by UnifiedBatchLLMMutator alone. False repeats the stored phase 5B runs.
+    unified_sentence_stop: bool = False
 
 
 class BaseLLMMutator:
@@ -560,9 +563,10 @@ class BaseLLMMutator:
     def _precompute_prefix_caches(self) -> None:
         """Precompute immutable KV caches for all 4 few-shot operator prefixes."""
         assert self.model is not None and self.tokenizer is not None
+        model_dev = next(self.model.parameters()).device
         for op_name, prefix_text in MUTATION_OPERATOR_PREFIXES.items():
             p_ids = self.tokenizer.encode(prefix_text, add_special_tokens=True)
-            p_tensor = torch.tensor([p_ids], dtype=torch.long)
+            p_tensor = torch.tensor([p_ids], dtype=torch.long, device=model_dev)
             out = self.model(input_ids=p_tensor, use_cache=True)
             self._prefix_kv_caches[op_name] = (out.past_key_values, int(p_tensor.shape[1]))
 
@@ -1040,6 +1044,407 @@ def localized_proposition_edit(
         ancestry_tags=set(genome.ancestry_tags),
         is_burst_refined=genome.is_burst_refined,
     )
+
+
+# ---------------------------------------------------------------------------
+# Unified 4-Operator KV-Batched BaseLLMMutator
+# ---------------------------------------------------------------------------
+
+
+class UnifiedBatchLLMMutator(BaseLLMMutator):
+    """Batched Gemma-3-270M mutator uniting all 4 Picbreeder operators into 1 KV batch.
+
+    Reuses the exact ``google/gemma-3-270m`` weights, exact ``MUTATION_OPERATOR_PREFIXES``
+    (zero target-concept leakage), exact top-p/temperature sampling, and exact
+    ``clean_generated_proposition`` filter while eliminating 4x sequential operator loops
+    and 4x small-batch retry overhead on CPU via native HF ``DynamicCache.batch_select_indices``
+    plus dynamic active-row pruning as sentences finish.
+
+    With ``config.retry_own_request`` a request whose text fails is repeated once, and a second failure copies the
+    parent, by the rules of ``BaseLLMMutator``. Its samples differ from those of ``BaseLLMMutator`` (one padded batch
+    and one random stream). By default it also stops at any ``.!?`` token from the twelfth on, and the base class only at
+    a complete sentence; ``config.unified_sentence_stop`` takes the base rule. Without ``retry_own_request`` the batch holds a quarter more requests, drawn at random, whose
+    texts fill the slots that fail (runs stored before 2026-12-23).
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._op_order: tuple[str, ...] = tuple(MUTATION_OPERATOR_PREFIXES.keys())
+        self._op_to_idx: dict[str, int] = {op: i for i, op in enumerate(self._op_order)}
+        self._unified_pfx_kv: Any | None = None
+        self._unified_pfx_attn: torch.Tensor | None = None
+        self._unified_max_p: int = 0
+        self._stop_punct_t: torch.Tensor | None = None
+
+        if self.model is not None and self.tokenizer is not None:
+            self._precompute_unified_prefix_kv()
+            stop_ids: set[int] = set()
+            for p_ch in (".", "!", "?"):
+                pids = self.tokenizer.encode(p_ch, add_special_tokens=False)
+                if pids:
+                    stop_ids.add(int(pids[-1]))
+            self._stop_punct_t = torch.tensor(sorted(stop_ids), dtype=torch.long) if stop_ids else None
+
+    @classmethod
+    def from_pretrained(cls, config: LLMMutatorConfig | None = None) -> "UnifiedBatchLLMMutator":
+        cfg = config or LLMMutatorConfig()
+        torch.set_num_threads(int(cfg.num_threads))
+        dtype = torch.bfloat16 if cfg.cpu_bf16 else torch.float32
+        tok = AutoTokenizer.from_pretrained(cfg.model_id, local_files_only=cfg.local_files_only)
+        model = AutoModelForCausalLM.from_pretrained(
+            cfg.model_id,
+            dtype=dtype,
+            attn_implementation="sdpa",
+            local_files_only=cfg.local_files_only,
+        )
+        model.eval()
+        for p in model.parameters():
+            p.requires_grad_(False)
+        return cls(model=model, tokenizer=tok, config=cfg)
+
+    @torch.inference_mode()
+    def _precompute_unified_prefix_kv(self) -> None:
+        assert self.model is not None and self.tokenizer is not None
+        pfx_texts = [MUTATION_OPERATOR_PREFIXES[op] for op in self._op_order]
+        enc = self.tokenizer(pfx_texts, return_tensors="pt", padding=True, add_special_tokens=True)
+        pfx_ids = enc["input_ids"]
+        pfx_attn = enc["attention_mask"]
+        pfx_pos = (pfx_attn.cumsum(dim=1) - 1).clamp_min(0)
+        model_dev = next(self.model.parameters()).device
+        pfx_ids, pfx_attn, pfx_pos = pfx_ids.to(model_dev), pfx_attn.to(model_dev), pfx_pos.to(model_dev)
+        out = self.model(
+            input_ids=pfx_ids,
+            attention_mask=pfx_attn,
+            position_ids=pfx_pos,
+            use_cache=True,
+        )
+        self._unified_pfx_kv = out.past_key_values
+        self._unified_pfx_attn = pfx_attn
+        self._unified_max_p = int(pfx_ids.shape[1])
+
+    @torch.inference_mode()
+    def _generate_unified_batch(
+        self,
+        op_names: Sequence[str],
+        suffixes: Sequence[str],
+        *,
+        temperature: float,
+        top_p: float,
+        seed: int,
+    ) -> list[str]:
+        if not suffixes:
+            return []
+        assert (
+            self.model is not None
+            and self.tokenizer is not None
+            and self._unified_pfx_kv is not None
+            and self._unified_pfx_attn is not None
+        )
+        n_total = len(suffixes)
+        model_dev = self._unified_pfx_attn.device
+        op_idxs = torch.tensor([self._op_to_idx[op] for op in op_names], dtype=torch.long, device=model_dev)
+
+        bkv = copy.deepcopy(self._unified_pfx_kv)
+        bkv.batch_select_indices(op_idxs)
+
+        se = self.tokenizer(
+            list(suffixes),
+            return_tensors="pt",
+            padding=True,
+            add_special_tokens=False,
+        )
+        suf_ids = se["input_ids"].to(model_dev)
+        suf_attn = se["attention_mask"].to(model_dev)
+
+        full_attn = torch.cat([self._unified_pfx_attn.index_select(0, op_idxs), suf_attn], dim=1)
+        pos_ids = (full_attn.cumsum(dim=1) - 1).clamp_min(0)
+        suf_pos = pos_ids[:, self._unified_max_p :]
+        cur_pos = pos_ids[:, -1:] + 1
+
+        raw_eos = self.tokenizer.eos_token_id
+        eos_list = list(raw_eos) if isinstance(raw_eos, (list, tuple)) else [1 if raw_eos is None else raw_eos]
+        eos_id = int(eos_list[0])
+        more_eos = [int(x) for x in eos_list[1:]]
+        stop_punct_t = None if self._stop_punct_t is None else self._stop_punct_t.to(model_dev)
+        nl_id = self._newline_token_id
+        gen = torch.Generator(device="cpu").manual_seed(int(seed))
+
+        out = self.model(
+            input_ids=suf_ids,
+            attention_mask=full_attn,
+            position_ids=suf_pos,
+            past_key_values=bkv,
+            use_cache=True,
+        )
+        bkv = out.past_key_values
+        next_logits = out.logits[:, -1, :].float()
+
+        active_orig: list[int] = list(range(n_total))
+        gen_tokens: list[list[int]] = [[] for _ in range(n_total)]
+        cur_finished = torch.zeros((n_total,), dtype=torch.bool, device=model_dev)
+
+        for step_i in range(int(self.cfg.max_new_tokens)):
+            cur_bs = len(active_orig)
+            scaled = next_logits / float(temperature)
+            top_k_fast = min(128, int(scaled.shape[-1]))
+            top_vals, top_idx = torch.topk(scaled, k=top_k_fast, dim=-1)
+            probs = torch.softmax(top_vals, dim=-1)
+            cumprobs = torch.cumsum(probs, dim=-1)
+            mask = cumprobs > float(top_p)
+            mask[:, 1:] = mask[:, :-1].clone()
+            mask[:, 0] = False
+            filtered = top_vals.masked_fill(mask, -1e9)
+            sample_probs = torch.softmax(filtered, dim=-1)
+            sampled_pos = torch.multinomial(sample_probs.cpu(), num_samples=1, generator=gen).to(model_dev)
+            next_tok = top_idx.gather(-1, sampled_pos)  # (cur_bs, 1)
+
+            next_tok = torch.where(cur_finished.unsqueeze(1), torch.full_like(next_tok, eos_id), next_tok)
+            tok_flat = next_tok.squeeze(1)
+            tok_list = tok_flat.tolist()
+            done_list = cur_finished.tolist()
+            for loc_j, orig_i in enumerate(active_orig):
+                if not done_list[loc_j]:
+                    gen_tokens[orig_i].append(int(tok_list[loc_j]))
+
+            cur_finished = cur_finished | (tok_flat == eos_id)
+            for other_eos in more_eos:
+                cur_finished = cur_finished | (tok_flat == other_eos)
+            if nl_id is not None:
+                cur_finished = cur_finished | (tok_flat == nl_id)
+            if stop_punct_t is not None and step_i >= 11:
+                is_punct = (tok_flat.unsqueeze(1) == stop_punct_t.unsqueeze(0)).any(dim=1)
+                if self.cfg.unified_sentence_stop:
+                    for loc_j in torch.nonzero(is_punct & ~cur_finished, as_tuple=False).reshape(-1).tolist():
+                        decoded = self.tokenizer.decode(gen_tokens[active_orig[loc_j]], skip_special_tokens=True)
+                        is_punct[loc_j] = _ends_with_complete_sentence(decoded, min_words=self.cfg.soft_min_words)
+                cur_finished = cur_finished | is_punct
+            if bool(cur_finished.all().item()):
+                break
+
+            # Dynamic active-row pruning: mathematically identical while eliminating dead-row CPU decode!
+            n_rem = int((~cur_finished).sum().item())
+            if step_i >= 11 and n_rem < cur_bs and (cur_bs - n_rem) >= max(2, cur_bs // 4):
+                keep_local = torch.nonzero(~cur_finished, as_tuple=False).reshape(-1)
+                bkv.batch_select_indices(keep_local)
+                full_attn = full_attn.index_select(0, keep_local)
+                cur_pos = cur_pos.index_select(0, keep_local)
+                next_tok = next_tok.index_select(0, keep_local)
+                active_orig = [active_orig[j] for j in keep_local.tolist()]
+                cur_finished = torch.zeros((len(active_orig),), dtype=torch.bool, device=model_dev)
+
+            full_attn = torch.cat([full_attn, (~cur_finished).long().unsqueeze(1)], dim=1)
+            out = self.model(
+                input_ids=next_tok,
+                attention_mask=full_attn,
+                position_ids=cur_pos,
+                past_key_values=bkv,
+                use_cache=True,
+            )
+            bkv = out.past_key_values
+            next_logits = out.logits[:, -1, :].float()
+            cur_pos = cur_pos + 1
+
+        return [
+            self.tokenizer.decode(toks, skip_special_tokens=True) if toks else ""
+            for toks in gen_tokens
+        ]
+
+    def apply_batch_mutations(
+        self,
+        requests: Sequence[tuple[str, PropositionGenome, PropositionGenome | None]],
+        tracker: PropositionIDTracker,
+        rng: random.Random,
+        *,
+        generation: int,
+    ) -> list[PropositionGenome]:
+        if not requests:
+            return []
+        if self._custom_generate_fn is not None or self._unified_pfx_kv is None:
+            return super().apply_batch_mutations(requests, tracker, rng, generation=generation)
+        if self.cfg.retry_own_request:
+            return self._apply_with_own_retries(requests, tracker, rng, generation=generation)
+
+        n_req = len(requests)
+        req_list = list(requests)
+        # Single-pass 1.25x oversampling avoids most of the small, slow retry batches. A spare is recorded with its own
+        # parents and operator, so the mix of parents and operators changes by the slots that it fills.
+        extra_reqs: list[tuple[str, PropositionGenome, PropositionGenome | None]] = []
+        if n_req >= 4 and self.cfg.max_retries > 0:
+            n_extra = max(2, int(math.ceil(0.25 * n_req)))
+            for _ in range(n_extra):
+                extra_reqs.append(rng.choice(req_list))
+        all_reqs = req_list + extra_reqs
+
+        op_names = [req[0] for req in all_reqs]
+        for op_n in op_names[:n_req]:
+            self.op_counts[op_n] = self.op_counts.get(op_n, 0) + 1
+        suffixes = [
+            self._format_suffix(
+                req[0],
+                req[1].text,
+                req[2].text if req[2] is not None else None,
+            )
+            for req in all_reqs
+        ]
+        seed1 = rng.randrange(1, 2**31 - 1)
+        raw_outs = self._generate_unified_batch(
+            op_names,
+            suffixes,
+            temperature=max(0.2, float(self.cfg.temperature)),
+            top_p=float(self.cfg.top_p),
+            seed=seed1,
+        )
+        self.total_generated += n_req
+
+        def _make_genome(
+            op_name: str, pa: PropositionGenome, pb: PropositionGenome | None, text: str
+        ) -> PropositionGenome:
+            p_ids = (pa.genome_id, pb.genome_id) if pb is not None else (pa.genome_id,)
+            depth = (
+                min(6, pa.elaboration_depth + 1)
+                if op_name == "elaborate_detail"
+                else (
+                    min(6, max(pa.elaboration_depth, pb.elaboration_depth) + 1)
+                    if pb is not None
+                    else pa.elaboration_depth
+                )
+            )
+            return PropositionGenome(
+                genome_id=tracker.next_genome_id(),
+                text=text,
+                parents=p_ids,
+                generation=int(generation),
+                operator=op_name,
+                elaboration_depth=depth,
+            )
+
+        # Collect clean spares from the oversampled tail first
+        spares_by_op: dict[str, list[PropositionGenome]] = {}
+        spares_any: list[PropositionGenome] = []
+        for j in range(n_req, len(all_reqs)):
+            op_name, pa, pb = all_reqs[j]
+            cleaned = clean_generated_proposition(
+                raw_outs[j],
+                min_words=self.cfg.min_words,
+                max_words=self.cfg.max_words,
+                soft_min_words=self.cfg.soft_min_words,
+            )
+            is_copy = cleaned is not None and _normalize_for_dedup(cleaned) == _normalize_for_dedup(pa.text)
+            if cleaned is not None and not is_copy:
+                g_sp = _make_genome(op_name, pa, pb, cleaned)
+                spares_by_op.setdefault(op_name, []).append(g_sp)
+                spares_any.append(g_sp)
+
+        used_spare_ids: set[int] = set()
+        results: list[PropositionGenome | None] = [None] * n_req
+        retry_idxs: list[int] = []
+
+        for i in range(n_req):
+            op_name, pa, pb = req_list[i]
+            cleaned = clean_generated_proposition(
+                raw_outs[i],
+                min_words=self.cfg.min_words,
+                max_words=self.cfg.max_words,
+                soft_min_words=self.cfg.soft_min_words,
+            )
+            is_copy = cleaned is not None and _normalize_for_dedup(cleaned) == _normalize_for_dedup(pa.text)
+            if cleaned is not None and not is_copy:
+                self.total_clean_first_try += 1
+                results[i] = _make_genome(op_name, pa, pb, cleaned)
+            else:
+                # Fill cleanly from oversampled same-operator spare (preserving spare's exact parent lineage!)
+                picked: PropositionGenome | None = None
+                for cand in spares_by_op.get(op_name, []):
+                    if cand.genome_id not in used_spare_ids:
+                        picked = cand
+                        break
+                if picked is None:
+                    for cand in spares_any:
+                        if cand.genome_id not in used_spare_ids:
+                            picked = cand
+                            break
+                if picked is not None:
+                    used_spare_ids.add(picked.genome_id)
+                    self.total_spares_used += 1
+                    self.total_clean_first_try += 1
+                    results[i] = picked
+                else:
+                    retry_idxs.append(i)
+
+        if retry_idxs and self.cfg.max_retries > 0:
+            self.total_retries += len(retry_idxs)
+            r_ops = [op_names[i] for i in retry_idxs]
+            r_sufs = [suffixes[i] for i in retry_idxs]
+            seed2 = rng.randrange(1, 2**31 - 1)
+            retry_outs = self._generate_unified_batch(
+                r_ops,
+                r_sufs,
+                temperature=max(0.2, float(self.cfg.temperature) + 0.12),
+                top_p=float(self.cfg.top_p),
+                seed=seed2,
+            )
+            for r_k, req_i in enumerate(retry_idxs):
+                op_name, pa, pb = req_list[req_i]
+                cleaned = clean_generated_proposition(
+                    retry_outs[r_k],
+                    min_words=self.cfg.min_words,
+                    max_words=self.cfg.max_words,
+                    soft_min_words=self.cfg.soft_min_words,
+                )
+                if cleaned is None:
+                    cleaned = self._fallback_variation(pa.text, op_name, rng)
+                results[req_i] = _make_genome(op_name, pa, pb, cleaned)
+        elif retry_idxs:
+            for req_i in retry_idxs:
+                op_name, pa, pb = req_list[req_i]
+                cleaned = self._fallback_variation(pa.text, op_name, rng)
+                results[req_i] = _make_genome(op_name, pa, pb, cleaned)
+
+        return self._emit(results)
+
+    def _apply_with_own_retries(
+        self,
+        requests: Sequence[tuple[str, PropositionGenome, PropositionGenome | None]],
+        tracker: PropositionIDTracker,
+        rng: random.Random,
+        *,
+        generation: int,
+    ) -> list[PropositionGenome]:
+        """One batch with every request, then one with the requests that failed; a second failure copies the parent."""
+        results: list[PropositionGenome | None] = [None] * len(requests)
+        failed = list(range(len(requests)))
+        self.total_generated += len(requests)
+        for op_name, _, _ in requests:
+            self.op_counts[op_name] = self.op_counts.get(op_name, 0) + 1
+
+        for boost in (0.0, 0.12) if self.cfg.max_retries > 0 else (0.0,):
+            if not failed:
+                break
+            if boost > 0.0:
+                self.total_retries += len(failed)
+            raw_outs = self._generate_unified_batch(
+                [requests[i][0] for i in failed],
+                [
+                    self._format_suffix(op, pa.text, pb.text if pb is not None else None)
+                    for op, pa, pb in (requests[i] for i in failed)
+                ],
+                temperature=max(0.2, float(self.cfg.temperature) + boost),
+                top_p=float(self.cfg.top_p),
+                seed=rng.randrange(1, 2**31 - 1),
+            )
+            for i, raw_text in zip(failed, raw_outs, strict=True):
+                op_name, pa, pb = requests[i]
+                results[i] = self._validate_and_build_child(
+                    raw_text=raw_text, op_name=op_name, pa=pa, pb=pb, tracker=tracker, generation=generation
+                )
+            failed = [i for i in failed if results[i] is None]
+            if boost == 0.0:
+                self.total_clean_first_try += len(requests) - len(failed)
+
+        for i in failed:
+            op_name, pa, _ = requests[i]
+            results[i] = self._fallback_copy(op_name, pa, rng, tracker=tracker, generation=generation)
+        return self._emit(results)
 
 
 # ---------------------------------------------------------------------------

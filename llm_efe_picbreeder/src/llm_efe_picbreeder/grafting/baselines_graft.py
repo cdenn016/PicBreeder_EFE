@@ -740,7 +740,7 @@ class _DenseRouterMLP(nn.Module):
             layer.bias.zero_()
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
-        h = coords.float()
+        h = coords.float().to(self.layers[0].bias.device)  # no-op on the CPU
         for idx, layer in enumerate(self.layers):
             h = layer(h)
             if idx < self.num_layers - 1:
@@ -970,7 +970,7 @@ class _RandomSparseRouter(nn.Module):
         self.layers = layers
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
-        h = coords.float()
+        h = coords.float().to(self.layers[0].bias.device)  # no-op on the CPU
         for idx, layer in enumerate(self.layers):
             h = layer(h)
             if idx < self.num_layers - 1:
@@ -1047,7 +1047,7 @@ class _RewiredGraphRouter(nn.Module):
         return torch.cat(parts, dim=1).index_select(1, order)
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
-        h = coords.float()
+        h = coords.float().to(self.layers[0].bias.device)  # no-op on the CPU
         for idx, layer in enumerate(self.layers):
             h = self._activate(idx, layer(h))
         return h
@@ -1136,6 +1136,10 @@ class RandomSparseMaskControl(SAESpanResidualGraft):
         """Nominal count: every trained edge and bias, also those of units without a path to an output."""
         assert isinstance(self.router, (_RandomSparseRouter, _RewiredGraphRouter))
         return self.router.num_active_parameters()
+
+    def num_trainable_parameters(self) -> int:
+        """The same count: the masked entries of the dense weight tensors are never trained."""
+        return self.num_active_parameters()
 
     def parameter_counts(self) -> dict[str, Any]:
         """Nominal and live trainable parameters of the control and, when known, of the evolved graph it controls for."""

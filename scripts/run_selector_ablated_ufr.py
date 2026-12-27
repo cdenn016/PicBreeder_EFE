@@ -61,6 +61,8 @@ if __name__ == "__main__":
 
 import torch  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.config import ExperimentConfig, load_config, resolve_device  # noqa: E402
 from efe_picbreeder.cppn import CPPNRenderer, Genome  # noqa: E402
 from efe_picbreeder.diagnostics.twin_parity import parity_criterion  # noqa: E402
@@ -104,6 +106,7 @@ def build_arm_config(
     update_steps: int,
     device: str,
     rff_dim: int | None = None,
+    uniform_one_parent: bool = False,
 ) -> ExperimentConfig:
     """Arm config: observer and encoder from the arm's YAML, everything evolutionary from ``base_cfg``."""
     cfg = load_config(REPO_ROOT / arm.config)
@@ -112,6 +115,8 @@ def build_arm_config(
     cfg.selection = copy.deepcopy(base_cfg.selection)
     if arm.selection_mode is not None:
         cfg.selection.mode = arm.selection_mode
+        if uniform_one_parent and arm.selection_mode == "uniform":
+            cfg.neat.tie_inherits_both = False  # otherwise every child gets all genes of both parents, and networks grow
     cfg.selection.num_parents = int(num_parents)
     cfg.evolution.seed = int(seed)
     cfg.evolution.generations = int(generations)
@@ -177,6 +182,9 @@ def _audit_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         "sparse_twin_steps": int(args.sparse_twin_steps),
         "sparse_twin_lr": float(args.sparse_twin_lr),
         "sparse_twin_target_psnr": float(args.sparse_twin_target_psnr),
+        # recorded only when set, so that the settings of stored runs still match
+        **({"sparse_depth_blocks": True} if getattr(args, "depth_blocked_sparse_twins", False) else {}),
+        **({"twin_workers": int(args.twin_workers)} if getattr(args, "twin_workers", 1) > 1 else {}),
     }
 
 
@@ -245,6 +253,7 @@ def run_selector_ablated_ufr(
                 update_steps=args.update_steps,
                 device=str(device),
                 rff_dim=args.rff_dim,
+                uniform_one_parent=bool(getattr(args, "uniform_one_parent", False)),
             )
             enc = evolution_encoders["pixel" if cfg.encoder.backend == "pixel" else "dinov2"]
             run_dir = out_dir / "runs" / f"{arm.name}_seed{seed}"
@@ -453,6 +462,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sparse-twin-steps", type=int, default=1500)
     p.add_argument("--sparse-twin-lr", type=float, default=0.02)
     p.add_argument("--sparse-twin-target-psnr", type=float, default=40.0)
+    p.add_argument("--depth-blocked-sparse-twins", action="store_true", help="Faster sparse-twin training; other rounding.")
+    p.add_argument("--twin-workers", type=int, default=1, help="Train the twins of a genome in this many single-thread processes (at most 8).")
+    p.add_argument("--uniform-one-parent", action="store_true",
+                   help="Uniform-random arm: one parent supplies the unmatched genes of a tie, so that its networks stay matched in size.")
     p.add_argument("--num-sweeps", type=int, default=16)
     p.add_argument("--forget-steps", type=int, default=150)
     p.add_argument("--forget-lr", type=float, default=3e-3, help="Learning rate of the masked fine-tuning (stored runs: 3e-3).")

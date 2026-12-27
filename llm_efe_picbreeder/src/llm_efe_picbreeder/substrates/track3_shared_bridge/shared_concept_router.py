@@ -13,8 +13,10 @@ whose Phase 5B continual-edit test operated on separate text strings):
    - Encodes all passages ONCE via frozen ``Gemma-3-1B (L17)`` + ``Gemma Scope 2 (16k)``
      + frozen Phase-0 whitening, projecting passage-level centered L17 residuals into
      train-fitted frozen ZCA-whitened inputs ``X in R^{N x 8}`` (exact identity train
-     covariance) and calibrated SAE concept targets ``Y in [0, 1)^{N x 8}``
-     (``tanh(a_k / s_k^+)``) for each seed's top ``C_bridge = 8`` discovered concepts.
+     covariance) and calibrated SAE concept targets ``Y in [0, 1)^{N x 8}`` (``tanh(a_k / s_k^+)``)
+     for each seed's top ``C_bridge = 8`` discovered concepts. The projection is onto the SAE encoder
+     directions of the 8 target concepts, so that the inputs span the targets' own directions;
+     ``input_basis="residual_pca"`` takes principal axes instead.
 
 2. **Single Unified Multi-Output Shared-Weight NEAT Router (ZERO Separate Models!):**
    - Evolves ONE unified sparse feedforward DAG ``g: R^8 -> (0, 1)^8`` sharing a single
@@ -488,6 +490,7 @@ def build_seed_bridge_dataset(
     num_concepts: int = 8,
     d_epi: int = 32,
     zca_eps: float = 1e-4,
+    input_basis: Literal["target_encoder", "residual_pca"] = "target_encoder",
 ) -> Track3SeedDataset:
     """Build per-seed frozen (X_train, Y_train, X_val, Y_val) for Track-2A's top concepts."""
     run_path = phase3b_runs_dir / f"llm_mut_cascading_efe_seed{int(seed)}.json"
@@ -545,8 +548,19 @@ def build_seed_bridge_dataset(
     mu_ref = corpus_cache["mu_ref"].float()
     W_enc_8 = corpus_cache["W_enc_127"][:, c_indices].float()  # (d_model, 8)
 
-    raw_tr = (corpus_cache["H_train"].float() - mu_ref.unsqueeze(0)) @ W_enc_8  # (N_tr, 8)
-    raw_va = (corpus_cache["H_val"].float() - mu_ref.unsqueeze(0)) @ W_enc_8  # (N_va, 8)
+    h_tr = corpus_cache["H_train"].float() - mu_ref.unsqueeze(0)  # (N_tr, d_model)
+    h_va = corpus_cache["H_val"].float() - mu_ref.unsqueeze(0)  # (N_va, d_model)
+    if input_basis == "target_encoder":
+        basis = W_enc_8  # the encoder directions of the targets themselves, as in the stored runs
+    elif input_basis == "residual_pca":
+        # Leading principal axes of the training residuals, fitted without the targets.
+        _, _, vh = torch.linalg.svd(h_tr - h_tr.mean(dim=0, keepdim=True), full_matrices=False)
+        basis = vh[: W_enc_8.shape[1]].T  # (d_model, 8)
+    else:
+        raise ValueError(f"input_basis must be 'target_encoder' or 'residual_pca', got {input_basis!r}")
+
+    raw_tr = h_tr @ basis  # (N_tr, 8)
+    raw_va = h_va @ basis  # (N_va, 8)
 
     zca_mean, zca_mat = _fit_zca_whitening(raw_tr, eps=zca_eps)
     x_tr = ((raw_tr - zca_mean.unsqueeze(0)) @ zca_mat).clamp(-6.0, 6.0).float()
@@ -1095,6 +1109,14 @@ class Track3EvolutionConfig:
     sigma0_sq: float = 0.05
     alpha_jit: float = 1.5
     device: str = "cpu"
+    # One-component removals of Arm 1; the defaults are the stored runs. The connection cost is removed by
+    # ``lambda_conn = 0``. ``curriculum=False`` scores all concepts from generation 0; ``floor_term=False`` drops the
+    # worst-concept term; ``split_halves=False`` scores on R^2 over the whole corpus instead of the two-half score;
+    # ``sampled_parents=False`` takes the best ``num_parents`` instead of sampling them.
+    curriculum: bool = True
+    floor_term: bool = True
+    split_halves: bool = True
+    sampled_parents: bool = True
 
 
 @dataclass
@@ -1295,7 +1317,7 @@ def run_shared_router_evolution(
         )
 
     # Incremental stepping-stone concept recruitment state (Arm 1) vs all-8 fixed (Arm 2)
-    if arm == "efe_modular_router":
+    if arm == "efe_modular_router" and ecfg.curriculum:
         # Start with the highest-variance autonomously discovered concept as stepping-stone #1
         c_vars = y_tr.var(dim=0, unbiased=False)
         first_c = int(torch.argmax(c_vars).item())
@@ -1346,7 +1368,7 @@ def run_shared_router_evolution(
             # protection so earlier stepping-stone concepts are preserved while adding new ones.
             # During active recruitment (< num_out), grant a modest 1.5x epistemic focus weight
             # to the newly recruited stepping-stone concept so each new sub-circuit wires cleanly.
-            act_eot = r2_eot.index_select(1, act_t)  # (B, K_act)
+            act_eot = (r2_eot if ecfg.split_halves else r2_full).index_select(1, act_t)  # (B, K_act)
             if len(active_concepts) < num_out and len(active_concepts) > 1:
                 c_w = torch.ones((len(active_concepts),), dtype=torch.float32, device=preds.device)
                 c_w[-1] = 1.75
@@ -1355,7 +1377,8 @@ def run_shared_router_evolution(
             else:
                 prag_mean = act_eot.mean(dim=1)
             prag_floor = act_eot.min(dim=1).values
-            prag_raw = (1.0 - ecfg.min_floor_weight) * prag_mean + ecfg.min_floor_weight * prag_floor
+            floor_w = ecfg.min_floor_weight if ecfg.floor_term else 0.0
+            prag_raw = (1.0 - floor_w) * prag_mean + floor_w * prag_floor
 
             # Clune-Mouret-Lipson biological connection-cost parsimony
             conn_pen = float(ecfg.lambda_conn) * conns_t
@@ -1400,7 +1423,9 @@ def run_shared_router_evolution(
             k_par = min(ecfg.num_parents, len(population))
             top_el = sorted(range(len(population)), key=lambda i: elite_scores[i], reverse=True)[: ecfg.elitism]
             rem = k_par - len(top_el)
-            if rem > 0:
+            if not ecfg.sampled_parents:
+                parents = sorted(range(len(population)), key=lambda i: scores_list[i], reverse=True)[:k_par]
+            elif rem > 0:
                 sampled = torch.multinomial(probs, num_samples=k_par, replacement=False, generator=torch_gen).tolist()
                 parents = list(top_el)
                 for idx in sampled:
@@ -1422,7 +1447,7 @@ def run_shared_router_evolution(
             )
 
             # Track best full-8-concept elite once all 8 concepts are recruited
-            full_8_score = (r2_eot.mean(dim=1) - conn_pen).detach().cpu()
+            full_8_score = ((r2_eot if ecfg.split_halves else r2_full).mean(dim=1) - conn_pen).detach().cpu()
             best_gen_i = int(torch.argmax(full_8_score).item())
             if len(active_concepts) == num_out:
                 cand_sc = float(full_8_score[best_gen_i].item())

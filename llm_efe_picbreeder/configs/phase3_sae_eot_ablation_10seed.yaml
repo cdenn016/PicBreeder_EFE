@@ -1,4 +1,6 @@
-# 10-seed preset of phase3_sae_eot_ablation.yaml: identical except experiment.seeds (five added seeds), the output
+# Never run. Besides the seeds it takes the corrected settings of the audit of 2026-12-25 (marked "corrected" below), so
+# that it is a new campaign and not a replication of the 5-seed design.
+# 10-seed preset of phase3_sae_eot_ablation.yaml: apart from the corrected settings it differs only in experiment.seeds (five added seeds), the output
 # directory (suffix _10seed) and the moments cache, which lives in that directory.
 # Phase 3 (Table 3 / Hypothesis H2): Broad SAE Concept Prior Calibration,
 # Anti-Mad-Libs & Discrete EoT Ablation on Track-2 Concept-DAG
@@ -41,6 +43,7 @@ naturalness:
   eta_dm: 1.00
 
 substrate:
+  legacy_operators: false  # corrected
   max_nodes: 24
   max_depth: 6
   salience_threshold: 0.25
@@ -49,6 +52,7 @@ substrate:
   min_prefix_len_screening: 4
 
 evolution:
+  rescore_frontier_from_mean: false  # corrected
   outer_gens: 150
   outer_pop: 48
   outer_parents: 12
@@ -123,6 +127,9 @@ naive_zscore_corpus:
   moments_cache: llm_efe_picbreeder/outputs/paper2/phase3_sae_eot_10seed/naive_zscore_moments.pt
 
 audit:
+  words_from_text: true  # corrected
+  common_archive: true  # corrected
+  null_match_active_nodes: true  # corrected
   v_audit_views: 5
   smoothllm_char_rate: 0.05
   smoothllm_token_drop_count: 1

@@ -1,4 +1,6 @@
-# 10-seed preset of phase5b_tier2_and_horizon.yaml: identical except experiment.seeds (five added seeds) and the output
+# Never run. Besides the seeds it takes the corrected settings of the audit of 2026-12-25 (marked "corrected" below), so
+# that it is a new campaign and not a replication of the 5-seed design.
+# 10-seed preset of phase5b_tier2_and_horizon.yaml: apart from the corrected settings it differs only in experiment.seeds (five added seeds) and the output
 # directory (suffix _10seed).
 # Phase 5B: Track-2A Longer-Horizon Scaleup (3,600 Evals) & Tier-2 Gemma-2-2B Matryoshka vs. JumpReLU
 #
@@ -24,6 +26,8 @@ experiment:
   cpu_bf16: true
 
 mutator:
+  retry_own_request: true  # corrected
+  unified_sentence_stop: true  # corrected
   model_id: google/gemma-3-270m
   local_files_only: true
   cpu_bf16: true
@@ -85,6 +89,9 @@ exp_a_horizon:
     tau_dm: 0.65
     eta_dm: 1.00
   evolution:
+    rebase_unimproved_bursts: false  # corrected
+    register_burst_feedback: true  # corrected
+    rescore_frontier_from_mean: false  # corrected
     # 64 outer gens x 36 pop (2,304) + 6 bursts x 9 gens x 24 pop (1,296) = 3,600 exact evals
     # Every burst = 216 evals = exactly 6 outer gens of 36! Flat = (64 + 6 * b_act) x 36 = 3,600 exact evals (7,200 V=2 passes)
     outer_gens_cascading: 64
@@ -211,6 +218,9 @@ exp_b_tier2:
     tau_dm: 0.65
     eta_dm: 1.00
   evolution:
+    rebase_unimproved_bursts: false  # corrected
+    register_burst_feedback: true  # corrected
+    rescore_frontier_from_mean: false  # corrected
     # 24 outer gens x 24 pop (576) + 4 bursts x 8 gens x 12 pop (384) = 960 exact evals (1,920 V=2 passes)
     outer_gens_cascading: 24
     outer_pop: 24
@@ -278,6 +288,8 @@ audit:
   ista_lr: 0.2
   ista_top_k_per_seed: 16
   cross_family_ref_n: 1024
+  cross_family_null_n: 512  # corrected
+  cross_family_zscore_null: heldout  # corrected
   cross_family_top_k_ref_per_concept: 12
   cross_family_models:
     - name: pythia-160m

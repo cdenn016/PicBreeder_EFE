@@ -56,6 +56,11 @@ import torch
 import torch.nn.functional as F
 import yaml
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.observer.base import ObserverScores
 from efe_picbreeder.observer.semantic_efe import zscore_1d
 
@@ -122,7 +127,7 @@ from llm_efe_picbreeder.teacher.discrete_eot import (
     NaturalnessConfig,
     compute_rkhs_eot_variance,
 )
-from llm_efe_picbreeder.teacher.llm_sae_encoder import LLMTeacherSAEEncoder
+from llm_efe_picbreeder.teacher.llm_sae_encoder import LLMTeacherSAEEncoder, encoder_options
 from llm_efe_picbreeder.teacher.pure_sae import load_gemma_scope2_sae
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
@@ -348,6 +353,7 @@ def build_teacher_stack(
         device="cpu",
         cpu_bf16=cpu_bf16,
         num_threads=num_threads,
+        **encoder_options(t_cfg),
     )
     encoder.tail_nll_block_rows = t_cfg.get("tail_nll_block_rows")  # absent in the stored runs
 

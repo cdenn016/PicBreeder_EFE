@@ -32,6 +32,7 @@ import torch.nn.functional as F
 
 from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.cppn.renderer import CPPNRenderer
+from efe_picbreeder.device import cuda_has_native_bf16
 from efe_picbreeder.diagnostics.layerize import (
     LayerColumnSweepReport,
     LayerMapsAndPCAReport,
@@ -323,12 +324,16 @@ class CLIPSemanticScorer(BaseEncoder):
         else:
             self.skull_idx = -1
             self.skull_text_embed = self.encode_texts([self.skull_prompt])[0].detach().cpu()
+        if self.device.type == "cuda":  # the prompts are encoded; the text tower need not stay on the GPU
+            self.model.text_model.to("cpu")
+            self.model.text_projection.to("cpu")
 
     @torch.no_grad()
     def encode_texts(self, texts: Sequence[str]) -> torch.Tensor:
         """Encode text prompts into L2-normalized CLIP text embeddings ``(K, 512)``."""
         inputs = self.processor(text=list(texts), return_tensors="pt", padding=True, truncation=True)
-        inputs = {k: v.to(self.device) for k, v in inputs.items()}
+        device = next(self.model.text_model.parameters()).device
+        inputs = {k: v.to(device) for k, v in inputs.items()}
         feats = self.model.get_text_features(**inputs)
         if not isinstance(feats, torch.Tensor):
             feats = feats.text_embeds if hasattr(feats, "text_embeds") else feats.pooler_output
@@ -350,7 +355,8 @@ class CLIPSemanticScorer(BaseEncoder):
         pixel_values = (x - self._mean) / self._std
 
         if self.device.type == "cuda" and self.use_amp_bf16:
-            amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            dtype = torch.bfloat16 if cuda_has_native_bf16() else torch.float16
+            amp_ctx = torch.amp.autocast("cuda", dtype=dtype)
         elif self.device.type == "cpu" and self.cpu_bf16:
             amp_ctx = torch.amp.autocast("cpu", dtype=torch.bfloat16)
         else:

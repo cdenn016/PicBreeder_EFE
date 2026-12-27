@@ -47,6 +47,7 @@ import torch  # noqa: E402
 
 from efe_picbreeder.stats import holm_adjust, paired_t_interval, sample_sd, sign_flip_pvalues  # noqa: E402
 from llm_efe_picbreeder.plasticity import p4_runner_core as core  # noqa: E402
+from llm_efe_picbreeder.plasticity.equal_gain_reading import SMALL_GAIN, Reading, first_crossing, read_at, read_power  # noqa: E402,F401
 
 DEFAULT_CONFIGS = [f"llm_efe_picbreeder/configs/p4_equal_gain_{m}.yaml" for m in ("gemma3_1b", "gemma2_2b")]
 DEFAULT_OUT = "llm_efe_picbreeder/outputs/paper4/p4_equal_gain"
@@ -63,7 +64,6 @@ SECOND_TESTS = {SLOWED: 1.5, ("routed_lora_r4", "span64"): 2.0}
 MODELS = ("gemma3_1b", "gemma2_2b")
 SECOND_SEED = 137  # with the registered split seed; the design is fixed here and not read from the configuration
 OWN_FILES = {"analysis.json", "P4_EQUAL_GAIN_REPORT.md", "equal_gain_curves.png", "equal_gain_curves.pdf", "c1_equal_gain.png"}
-SMALL_GAIN = 0.05  # nats; second reading: below it a measured gain does not fix the exponent of the next interval
 FIXED_FORMAT = {("c1", 1), ("c1", 3), ("c2", 1), ("c2", 9), ("c2", 11)}  # tasks whose answers have a fixed format
 
 # Six tasks of C1; the conflicting pairs T1/T2 to T7/T8 of C2 count once; T9 to T12 and T13 to T16 are single.
@@ -87,28 +87,6 @@ def cluster_of(suite: str, step: int) -> str:
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class Reading:
-    ln_kl: float
-    test_lift: float
-    before_first: bool  # the level is passed before the first snapshot
-
-
-def read_at(level: float, lift: Sequence[float], kl: Sequence[float], test: Sequence[float]) -> Reading:
-    """Value of the curve where the lift first reaches ``level > 0``; see the module docstring."""
-    if any(k is None or not (math.isfinite(k) and k > 0.0) for k in kl):
-        raise ValueError(f"a T0 KL is zero or missing, which is an error and not a number: {list(kl)}")
-    i = next((j for j, x in enumerate(lift) if x >= level), None)
-    if i is None:
-        raise ValueError(f"the curve never reaches {level}")
-    if i == 0:
-        f = level / lift[0]
-        return Reading(math.log(kl[0]) + 2.0 * math.log(f), f * test[0], bool(level < lift[0]))
-    f = (level - lift[i - 1]) / (lift[i] - lift[i - 1])
-    lo, hi = math.log(kl[i - 1]), math.log(kl[i])
-    return Reading(lo + f * (hi - lo), test[i - 1] + f * (test[i] - test[i - 1]), False)
-
-
 def compare_pair(a: Curve, b: Curve) -> dict[str, Any]:
     """Mean of $\\ln K_a - \\ln K_b$ over the four levels, with and without levels read before a first snapshot."""
     l_star = min(max(a["lift"]), max(b["lift"]))
@@ -128,28 +106,6 @@ def compare_pair(a: Curve, b: Curve) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Second reading
 # ---------------------------------------------------------------------------
-
-
-def first_crossing(level: float, lift: Sequence[float]) -> int:
-    """Index of the first snapshot whose lift reaches ``level``."""
-    i = next((j for j, x in enumerate(lift) if x >= level), None)
-    if i is None:
-        raise ValueError(f"the curve never reaches {level}")
-    return i
-
-
-def read_power(level: float, lift: Sequence[float], values: Sequence[float], exponent: float) -> tuple[float, bool]:
-    r"""$\ln v$ where the lift first reaches ``level > 0``, and whether the law of small edits was used for it.
-
-    Between two snapshots $v$ is a power of the lift through both points. Where the earlier lift is below
-    ``SMALL_GAIN`` or there is no earlier snapshot, $v \propto \mathrm{lift}^{p}$ with ``exponent`` $p$: to leading
-    order the lift and the norm of a small edit are linear in its size (norm: $p = 1$) and the KL is quadratic ($p = 2$).
-    """
-    i = first_crossing(level, lift)
-    if i == 0 or lift[i - 1] < SMALL_GAIN:
-        return math.log(values[i]) + exponent * math.log(level / lift[i]), True
-    share = math.log(level / lift[i - 1]) / math.log(lift[i] / lift[i - 1])
-    return math.log(values[i - 1]) + share * math.log(values[i] / values[i - 1]), False
 
 
 def best_snapshot(c: Curve) -> int:

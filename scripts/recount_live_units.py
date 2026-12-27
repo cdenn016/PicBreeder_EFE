@@ -47,7 +47,7 @@ from efe_picbreeder.diagnostics.layerize import (  # noqa: E402
     sweep_activity,
     sweep_layer_column,
 )
-from efe_picbreeder.diagnostics.selection_growth_factorial import random_sparse_dag  # noqa: E402
+from efe_picbreeder.diagnostics.selection_growth_factorial import matched_num_conns, random_sparse_dag  # noqa: E402
 from efe_picbreeder.diagnostics.selector_ufr import canonicalize_for_renderer, render_is_fp32_determined  # noqa: E402
 
 RENDER_SIZE, NUM_SWEEPS = 112, 16  # of every stored run read here
@@ -100,7 +100,7 @@ def random_cell(cell: str, seed: int, cells: dict[str, Any], cfg: CPPNConfig, pr
         sizes = [(int(protocol["n_hidden"]), int(protocol["n_conns"]))] * int(protocol["genomes_per_cell"])
     else:
         sizes = [(int(a["num_hidden_nodes"]), int(a["num_enabled_conns"])) for src in ("G-EFE", "G-FG", "G-DRIFT") if src in cells for a in cells[src]["audits"]]
-    return [random_sparse_dag(cfg, tracker, rng, num_hidden=h, num_conns=max(e, 2 * h + cfg.num_outputs - 1)) for h, e in sizes]
+    return [random_sparse_dag(cfg, tracker, rng, num_hidden=h, num_conns=matched_num_conns(h, e, cfg.num_outputs)) for h, e in sizes]
 
 
 def factorial_config(summary: dict[str, Any]) -> CPPNConfig:
