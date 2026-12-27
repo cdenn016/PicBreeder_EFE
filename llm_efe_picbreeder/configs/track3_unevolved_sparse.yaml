@@ -1,0 +1,30 @@
+# Track 3: the three edits of the equal-learning run in sparse networks that were not evolved
+# (scripts/run_track3_unevolved_sparse.py, where the reading rule is written). The routers, passages, edits, learning
+# rates and step counts are those of the config named under inputs; nothing is evolved.
+
+inputs:
+  equal_learning_config: phase7_shared_bridge_equal_learning.yaml  # in the folder of this file
+
+experiment:
+  name: phase7_shared_bridge_unevolved_sparse
+  output_dir: llm_efe_picbreeder/outputs/paper2/phase7_shared_bridge_unevolved_sparse
+  workers: 5  # seeds at a time
+  threads_per_worker: 1
+
+networks:
+  pruned: 5  # networks per seed
+  same_wiring: 3
+  admit_r2: 0.90  # mean R^2 to the router over the learned channels; set after a trial of the fit, before any edit
+
+pruning:
+  lr: 0.012
+  dense_steps: 600
+  rounds: 8
+  steps_per_round: 150
+
+# As for the dense SGD twin of the stored run.
+training:
+  steps: 2000
+  lr: 0.012
+  max_restarts: 3
+  polish_steps: 1000
