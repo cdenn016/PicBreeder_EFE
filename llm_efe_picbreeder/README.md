@@ -156,6 +156,13 @@ python llm_efe_picbreeder/scripts/run_phase7_shared_bridge.py --config llm_efe_p
 python llm_efe_picbreeder/scripts/run_phase3_sae_eot_ablation.py --config llm_efe_picbreeder/configs/phase3_sae_eot_ablation_null_active_nodes.yaml --regimes full_curated_sae_eot random_madlibs_null
 ```
 
+The three edits of Track 3 in sparse networks that were not evolved were run on 27 December 2026. The script holds the rule by which the result is read; `configs/track3_unevolved_sparse.yaml` holds the settings. The second command was added after the result of the first was known; its networks may keep every connection that reaches an output of the evolved one.
+
+```bash
+python llm_efe_picbreeder/scripts/run_track3_unevolved_sparse.py
+python llm_efe_picbreeder/scripts/run_track3_unevolved_sparse.py --config llm_efe_picbreeder/configs/track3_unevolved_sparse_all_connections.yaml
+```
+
 The Paper 3 and Paper 4 steps are listed in [`GRAFTING_README.md`](GRAFTING_README.md#3-reproduction-through-the-orchestrator) and [`PLASTICITY_README.md`](PLASTICITY_README.md#3-reproduction-through-the-orchestrator).
 
 ## 7. Tests
