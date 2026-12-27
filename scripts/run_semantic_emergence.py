@@ -984,7 +984,8 @@ def audit_regime_ufr(
     print(
         f"    Top-1: NovelMaps={top1_audit.num_novel_maps}/{top1_audit.total_hidden_neurons} "
         f"({top1_audit.novel_map_fraction*100:.1f}%) | PCA_Sym={top1_audit.pca_active_hidden_sym_energy:.3f} "
-        f"| ColStr={top1_audit.col_sweep_straightness:.3f} | ColJit={top1_audit.col_sweep_mid_jitter:.4f}",
+        f"| ColStr={top1_audit.col_sweep_straightness:.3f} | ColJit={top1_audit.col_sweep_mid_jitter:.4f} "
+        f"| active sweeps only ({top1_audit.col_sweep_num_active}): ColStr={top1_audit.col_sweep_active_straightness:.3f}",
         flush=True,
     )
     print(
@@ -1430,6 +1431,14 @@ def compute_multiseed_statistics(
         "col_sweep_min_id_retention",
         "col_sweep_sym_energy",
     )
+    # The sweeps that change the picture, reported beside the all-sweep values. They enter no paired test.
+    active_keys = (
+        "col_sweep_num_active",
+        "col_sweep_active_straightness",
+        "col_sweep_active_mid_jitter",
+        "col_sweep_active_min_id_retention",
+        "col_sweep_active_sym_preservation",
+    )
     pooled_ufr_elites: dict[str, Any] = {}
     for r in REGIME_ORDER:
         top5_all: list[dict[str, Any]] = []
@@ -1452,6 +1461,14 @@ def compute_multiseed_statistics(
                     "std_pop": float(np.std(arr, ddof=0)) if n > 0 else 0.0,
                     "min": float(np.min(arr)),
                     "max": float(np.max(arr)),
+                }
+            for uk in active_keys:
+                arr = np.asarray([float(d.get(uk, float("nan"))) for d in dicts], dtype=np.float64)
+                arr = arr[np.isfinite(arr)]  # an elite without an active sweep has no value
+                out[uk] = {
+                    "mean": float(np.mean(arr)) if arr.size else float("nan"),
+                    "std": float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0,
+                    "n": int(arr.size),
                 }
             return out
 

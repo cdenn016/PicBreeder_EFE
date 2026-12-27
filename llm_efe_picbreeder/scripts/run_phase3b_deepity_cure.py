@@ -57,6 +57,10 @@ import torch
 import torch.nn.functional as F
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.provenance import build_provenance, git_commit
 from efe_picbreeder.stats import paired_t_interval
 
@@ -117,6 +121,7 @@ from llm_efe_picbreeder.substrates.track2_llm_mutator import (
     PropositionGenome,
     PropositionIDTracker,
     SAEScrubConfig,
+    UnifiedBatchLLMMutator,
     build_llm_mutator_hooks,
     count_proposition_words,
     load_phase0_bank_readonly,
@@ -134,7 +139,7 @@ from llm_efe_picbreeder.teacher.discrete_eot import (
     compute_r_nat,
     compute_u_eot_sd,
 )
-from llm_efe_picbreeder.teacher.llm_sae_encoder import LLMTeacherSAEEncoder
+from llm_efe_picbreeder.teacher.llm_sae_encoder import LLMTeacherSAEEncoder, encoder_options
 from llm_efe_picbreeder.teacher.pure_sae import load_gemma_scope2_sae
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
@@ -603,6 +608,7 @@ class SharedBankTeacherCache:
                     max_length=self.max_length,
                     return_hidden_at_hook=True,
                     return_dark_matter=False,
+                    run_sae=False,  # only the hidden states are read
                 )
                 vals = self.eot_v2.encoder.compute_tail_nll(vb_re)
                 for ki, t in enumerate(r_texts):
@@ -1649,7 +1655,10 @@ def run_continual_edit_audit(
             genome: PropositionGenome, spec: ConceptEditSpec, local_rng: random.Random
         ) -> PropositionGenome:
             # Generate localized refinements of the target text / genome and pick highest target SAE score
-            target_ref = PropositionGenome(genome_id=tracker_s.next_genome_id(), text=spec.target_texts[0])
+            # continual_edit_cold_start: refine the library's own neutral entry, so that this method starts where the
+            # others do and sees the target text only through the score. The stored runs refine the target text itself.
+            start_text = genome.text if bool(p5_cfg.get("continual_edit_cold_start", False)) else spec.target_texts[0]
+            target_ref = PropositionGenome(genome_id=tracker_s.next_genome_id(), text=start_text)
             reqs = [
                 ("local_refine" if k % 2 == 0 else "elaborate_detail", target_ref, None)
                 for k in range(max(1, n_track2_cands - 1))
@@ -1768,6 +1777,7 @@ def run_continual_edit_audit(
         }
 
     return {
+        **({"cold_start": True} if bool(p5_cfg.get("continual_edit_cold_start", False)) else {}),
         "summary_5seed": summary_5seed,
         "paired_vs_track2": paired_vs_track2,
         "unrelated_drift_testable": drift_testable,
@@ -2737,9 +2747,14 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
                 f"| {_ms(ms['selectivity_ratio'], '.1f', '.1f')} |"
             )
         lines.append("")
+        library_start = (
+            "the library reworks its own neutral sentence and sees the target only through the score"
+            if ce.get("cold_start")
+            else "the library replaces a neutral sentence by a stored text of the target or a variant of it"
+        )
         lines.append(
-            "The target gains have different starting points: the library replaces a neutral sentence by a stored text of the target or a variant "
-            "of it, LoRA is probed on that text itself, which already activates the target, and the other two rework one neutral sentence."
+            f"The target gains have different starting points: {library_start}, LoRA is probed on that text itself, which already "
+            "activates the target, and the other two rework one neutral sentence."
         )
         if "token_swap_pool" not in ce:
             lines.append(
@@ -3114,6 +3129,7 @@ def main() -> None:
             cpu_bf16=bool(exp_cfg.get("cpu_bf16", True)),
             local_files_only=bool(t_cfg.get("local_files_only", True)),
             num_threads=num_threads,
+            **encoder_options(t_cfg),
         )
         clean_bank, scrub_rep = scrub_concept_bank(raw_bank, config=scrub_cfg, encoder=encoder)
         scrub_report_dict = scrub_rep.to_dict(include_all_features=True)
@@ -3132,7 +3148,9 @@ def main() -> None:
         if any(arm_run_spec(a)["gen"] == "llm" for a, _ in pending_runs) or need_phase5:
             m_cfg = cfg["mutator"]
             t_m = time.perf_counter()
-            mutator = BaseLLMMutator.from_pretrained(
+            # unified_batch decodes the four operators in one batch; its samples differ from those of the stored runs.
+            mutator_cls = UnifiedBatchLLMMutator if bool(m_cfg.get("unified_batch", False)) else BaseLLMMutator
+            mutator = mutator_cls.from_pretrained(
                 LLMMutatorConfig(
                     model_id=str(m_cfg["model_id"]),
                     local_files_only=bool(m_cfg.get("local_files_only", True)),
@@ -3146,6 +3164,7 @@ def main() -> None:
                     soft_min_words=int(m_cfg["soft_min_words"]),
                     max_retries=int(m_cfg["max_retries"]),
                     use_prefix_kv_cache=bool(m_cfg.get("use_prefix_kv_cache", True)),
+                    unified_sentence_stop=bool(m_cfg.get("unified_sentence_stop", False)),
                 )
             )
             print(

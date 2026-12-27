@@ -81,6 +81,8 @@ from scipy.stats import wilcoxon
 import torch
 import torch.nn.functional as F
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.config import load_config, resolve_device
 from efe_picbreeder.cppn import CPPNRenderer, Genome
 from efe_picbreeder.diagnostics import (
@@ -361,6 +363,9 @@ def _paired_wilcoxon(diffs: np.ndarray) -> tuple[float | None, float]:
         return None, 1.0
 
 
+PIXEL_REGIME: str = "baseline_a_pixel_surprisal"
+
+
 def _paired_t_ci95(diffs: np.ndarray) -> tuple[float, float]:
     """Paired Student-t 95% interval on the mean difference; ``(nan, nan)`` if any diff is non-finite."""
     d = np.asarray(diffs, dtype=np.float64).reshape(-1)
@@ -412,7 +417,10 @@ def compute_paired_comparisons(
             w_stat, w_p = _paired_wilcoxon(diffs)
             ci_lo, ci_hi = _paired_t_ci95(diffs)
 
+            # the pixel regime's native archive is in pixel space; its DINOv2 values are the uniform_archive_* metrics
+            cross_space = k.startswith("archive_") and PIXEL_REGIME in (reg_a, reg_b)
             comp_metrics[k] = {
+                **({"cross_space": True} if cross_space else {}),
                 "direction": "lower_is_better" if lower_better else "higher_is_better",
                 "mean_a": mean_a,
                 "mean_b": mean_b,

@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 import torch
 import torch.nn as nn
@@ -75,13 +75,23 @@ class LayerBackgroundStats:
     off_sae_std: torch.Tensor | None = None  # (d_sae,)
     off_sae_fire_rate: torch.Tensor | None = None  # (d_sae,)
     shrinkage: float = 1.0
+    white_low_rank: tuple[float, torch.Tensor, torch.Tensor] | None = None  # (a, V (d, r), delta (r,))
 
     def whiten_unit(self, h: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
         """Compute exact Theorem 3 ``phi_LDA(h) = normalize(Sigma^{-1/2}(h_hat - mu_off))``."""
         dev = h.device
         xn = unit_norm_h(h) - self.mu_off.to(dev)
-        w = torch.matmul(xn, self.inv_cov_sqrt.to(dev).T)
+        if self.white_low_rank is not None:
+            a, v, delta = self.white_low_rank
+            w = _low_rank_whiten(xn, a, v.to(dev), delta.to(dev))
+        else:
+            w = torch.matmul(xn, self.inv_cov_sqrt.to(dev).T)
         return w / (torch.linalg.vector_norm(w, dim=-1, keepdim=True) + float(eps))
+
+
+def _low_rank_whiten(x: torch.Tensor, a: float, v: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+    r"""$x (a I + V \mathrm{diag}(\delta) V^\top)$, the whitening factor without the $d \times d$ matrix."""
+    return x * a + torch.matmul(torch.matmul(x, v) * delta, v.T)
 
 
 @torch.no_grad()
@@ -94,6 +104,7 @@ def fit_layer_background_stats(
     shrinkage: float = 1.0,
     max_cal_tokens: int = 512,
     sae_batch_size: int = 256,
+    whitening: str = "dense",
 ) -> LayerBackgroundStats:
     """Fit Shrinkage-LDA inverse covariance, whitening factor, & SAE stats on ``off_dorm``.
 
@@ -144,16 +155,29 @@ def fit_layer_background_stats(
     mu_off = x_cov.mean(dim=0)
     xc = (x_cov - mu_off).double()
     denom = max(1, int(xc.shape[0]) - 1)
-    cov = (xc.T @ xc) / float(denom)
-    tr_mean = float(cov.trace().item()) / float(max(1, d_model))
-    reg_scale = max(1e-6, float(shrinkage) * max(tr_mean, 1e-6))
-    cov_reg = cov + reg_scale * torch.eye(d_model, dtype=torch.float64)
-    # Symmetrize before eigh for numerical exactness
-    cov_reg = 0.5 * (cov_reg + cov_reg.T)
-    eigvals, eigvecs = torch.linalg.eigh(cov_reg)
-    eigvals = eigvals.clamp_min(1e-8)
-    inv_cov = ((eigvecs * (1.0 / eigvals).unsqueeze(0)) @ eigvecs.T).float()
-    inv_cov_sqrt = ((eigvecs * torch.rsqrt(eigvals).unsqueeze(0)) @ eigvecs.T).float()
+    if whitening not in ("dense", "low_rank"):
+        raise ValueError(f"whitening must be 'dense' or 'low_rank', got {whitening!r}.")
+    low_rank: tuple[float, torch.Tensor, torch.Tensor] | None = None
+    if whitening == "low_rank" and 2 * int(xc.shape[0]) < d_model:
+        # The covariance has rank <= N < d/2: an SVD of the data gives its eigenpairs; the rest is the ridge c I.
+        _, sing, vh = torch.linalg.svd(xc / math.sqrt(float(denom)), full_matrices=False)
+        ridge = max(1e-6, float(shrinkage) * max(float((sing * sing).sum().item()) / d_model, 1e-6))
+        lam = (sing * sing + ridge).clamp_min(1e-8)
+        v = vh.T
+        inv_cov = (torch.eye(d_model, dtype=torch.float64) / ridge + (v * (1.0 / lam - 1.0 / ridge)) @ v.T).float()
+        low_rank = (ridge**-0.5, v.float(), (torch.rsqrt(lam) - ridge**-0.5).float())
+        inv_cov_sqrt = torch.zeros((0, d_model), dtype=torch.float32)
+    else:
+        cov = (xc.T @ xc) / float(denom)
+        tr_mean = float(cov.trace().item()) / float(max(1, d_model))
+        reg_scale = max(1e-6, float(shrinkage) * max(tr_mean, 1e-6))
+        cov_reg = cov + reg_scale * torch.eye(d_model, dtype=torch.float64)
+        # Symmetrize before eigh for numerical exactness
+        cov_reg = 0.5 * (cov_reg + cov_reg.T)
+        eigvals, eigvecs = torch.linalg.eigh(cov_reg)
+        eigvals = eigvals.clamp_min(1e-8)
+        inv_cov = ((eigvecs * (1.0 / eigvals).unsqueeze(0)) @ eigvecs.T).float()
+        inv_cov_sqrt = ((eigvecs * torch.rsqrt(eigvals).unsqueeze(0)) @ eigvecs.T).float()
 
     off_mean: torch.Tensor | None = None
     off_std: torch.Tensor | None = None
@@ -191,6 +215,7 @@ def fit_layer_background_stats(
         off_sae_std=off_std,
         off_sae_fire_rate=off_fr,
         shrinkage=float(shrinkage),
+        white_low_rank=low_rank,
     )
 
 
@@ -407,13 +432,74 @@ def _union_bound_z_bump(num_tasks: int, alpha_fp: float) -> float:
     return float(math.sqrt(2.0 * math.log(float(n) / a)))
 
 
+# Keys of the ``routing`` block that change how keys are fitted or applied; an absent key is the registered rule.
+ROUTING_RULE_DEFAULTS: dict[str, Any] = {
+    "grace_loose_rule": "registered",  # "off_topic": the loose threshold depends on off-topic tokens alone
+    "key_scale_floor": "registered",  # "off_std": divide by at least the off-topic deviation of the key's score
+    "off_hi_quantile": None,  # e.g. 0.995: this quantile of the off-topic scores in place of their maximum
+    "union_bound_on_anchors": False,  # the union bound also raises the thresholds of the T0 anchors
+    "grace_gate_center": False,  # GraceCosineBallGate removes the off-topic mean, as GRACEAdapter does
+}
+
+
+def apply_routing_rules(gate: Any, rcfg: Mapping[str, Any]) -> Any:
+    """Set the optional rules of the ``routing`` block on a gate (or ``GRACEAdapter``) before its first key."""
+    for name, default in ROUTING_RULE_DEFAULTS.items():
+        setattr(gate, name, rcfg.get(name, default))
+    if gate.grace_loose_rule not in ("registered", "off_topic"):
+        raise ValueError(f"routing.grace_loose_rule must be 'registered' or 'off_topic', got {gate.grace_loose_rule!r}.")
+    if gate.key_scale_floor not in ("registered", "off_std"):
+        raise ValueError(f"routing.key_scale_floor must be 'registered' or 'off_std', got {gate.key_scale_floor!r}.")
+    if gate.off_hi_quantile is not None and not 0.0 < float(gate.off_hi_quantile) <= 1.0:
+        raise ValueError(f"routing.off_hi_quantile must lie in (0, 1], got {gate.off_hi_quantile!r}.")
+    return gate
+
+
 class BaseTriggerGate(nn.Module):
     """Abstract base class for Paper 4 dormant trigger routers."""
 
     router_family: str = "base"
 
+    grace_loose_rule: str = ROUTING_RULE_DEFAULTS["grace_loose_rule"]
+    key_scale_floor: str = ROUTING_RULE_DEFAULTS["key_scale_floor"]
+    off_hi_quantile: float | None = ROUTING_RULE_DEFAULTS["off_hi_quantile"]
+    union_bound_on_anchors: bool = ROUTING_RULE_DEFAULTS["union_bound_on_anchors"]
+    grace_gate_center: bool = ROUTING_RULE_DEFAULTS["grace_gate_center"]
+
+    def _register_whitening(self, bg: LayerBackgroundStats) -> None:
+        self._white_a: float | None = None
+        if bg.white_low_rank is not None:
+            a, v, delta = bg.white_low_rank
+            self._white_a = a
+            self.register_buffer("white_v", v.detach().clone())
+            self.register_buffer("white_delta", delta.detach().clone())
+
+    def _apply_whitening(self, xn: torch.Tensor) -> torch.Tensor:
+        dev = xn.device
+        if self._white_a is None:
+            return torch.matmul(xn, self.inv_cov_sqrt.to(dev).T)
+        return _low_rank_whiten(xn, self._white_a, self.white_v.to(dev), self.white_delta.to(dev))
+
+    def _off_high(self, s_cal: torch.Tensor) -> float:
+        q = self.off_hi_quantile
+        return float(s_cal.max().item()) if q is None else float(torch.quantile(s_cal, float(q)).item())
+
+    def _key_scale(self, pos_med: float, tau: float, off_std: float) -> float:
+        floor = off_std if self.key_scale_floor == "off_std" else 1e-3
+        return max(floor, pos_med - tau)
+
+    def _anchor_taus(self, device: torch.device) -> torch.Tensor:
+        """Thresholds of the T0 anchors, raised by the union bound only where ``union_bound_on_anchors`` asks."""
+        base = self.t0_taus.to(device)
+        if not (self.union_bound_on_anchors and self.use_union_bound and self.num_tasks > 0):
+            return base
+        z_b = _union_bound_z_bump(self.num_tasks, self.alpha_fp)
+        ub = [m + sd * z_b for m, sd in self._anchor_off]
+        return torch.maximum(base, torch.tensor(ub, dtype=torch.float32, device=device))
+
     def __init__(self, d_model: int) -> None:
         super().__init__()
+        self._anchor_off: list[tuple[float, float]] = []  # off-topic mean and deviation of each anchor's score
         self.d_model = int(d_model)
 
     @property
@@ -501,9 +587,13 @@ class GraceCosineBallGate(BaseTriggerGate):
     ) -> dict[str, float]:
         """Fit a raw unit-residual centroid key and tight/loose epsilon-ball radii."""
         x_pos = unit_norm_h(h_pos.reshape(-1, self.d_model)).cpu()
+        x_cal = bg.x_cal.cpu().float()
+        if self.grace_gate_center:
+            self._center = bg.mu_off.detach().cpu().float()
+            x_pos, x_cal = self._key_space(x_pos), self._key_space(x_cal)
         key = F.normalize(x_pos.mean(dim=0), p=2, dim=0, eps=1e-12)
         s_pos = x_pos @ key
-        s_cal = bg.x_cal.cpu().float() @ key
+        s_cal = x_cal @ key
 
         off_mean = float(s_cal.mean().item())
         off_std = max(1e-5, float(s_cal.std(unbiased=False).item()))
@@ -518,7 +608,7 @@ class GraceCosineBallGate(BaseTriggerGate):
             tau_loose = min(tau_max_valid, float(1.0 - 0.5 * (float(explicit_eps_loose) ** 2)))
         else:
             raw_loose = float(off_max + self.loose_off_std_margin * off_std)
-            if raw_loose <= q_pos:
+            if self.grace_loose_rule == "off_topic" or raw_loose <= q_pos:
                 tau_loose = raw_loose
             elif off_max < q_pos:
                 tau_loose = 0.5 * (off_max + q_pos)
@@ -552,6 +642,10 @@ class GraceCosineBallGate(BaseTriggerGate):
             "off_max_cos": off_max,
         }
 
+    def _key_space(self, x_unit: torch.Tensor) -> torch.Tensor:
+        """Unit residuals without the off-topic mean, renormalized (``grace_gate_center``)."""
+        return F.normalize(x_unit - self._center.to(x_unit.device), p=2, dim=-1, eps=1e-12)
+
     def _active_taus(self, device: torch.device) -> torch.Tensor:
         base = (self.taus_tight if self.threshold_mode == "tight" else self.taus_loose).to(device)
         if self.use_union_bound and self.num_tasks > 0:
@@ -581,6 +675,8 @@ class GraceCosineBallGate(BaseTriggerGate):
             )
 
         xh = unit_norm_h(h_at_hook)
+        if self.grace_gate_center:
+            xh = self._key_space(xh)
         scores = torch.matmul(xh, self.task_keys.to(dev).T)  # (..., N)
         taus = self._active_taus(dev)
         excess = scores - taus  # (..., N)
@@ -655,6 +751,7 @@ class ShrinkageLDAGate(BaseTriggerGate):
 
         self.register_buffer("mu_off", bg.mu_off.detach().clone())
         self.register_buffer("inv_cov_sqrt", bg.inv_cov_sqrt.detach().clone())
+        self._register_whitening(bg)
 
         self.register_buffer("task_keys", torch.zeros((0, self.d_model), dtype=torch.float32))
         self.register_buffer("task_taus", torch.zeros((0,), dtype=torch.float32))
@@ -675,7 +772,7 @@ class ShrinkageLDAGate(BaseTriggerGate):
         dev = h.device
         xn = unit_norm_h(h) - self.mu_off.to(dev)
         if self.metric == "whitened_cosine":
-            w = torch.matmul(xn, self.inv_cov_sqrt.to(dev).T)
+            w = self._apply_whitening(xn)
             return w / (torch.linalg.vector_norm(w, dim=-1, keepdim=True) + 1e-8)
         return xn
 
@@ -707,11 +804,11 @@ class ShrinkageLDAGate(BaseTriggerGate):
 
         off_mean = float(s_cal.mean().item())
         off_std = max(1e-5, float(s_cal.std(unbiased=False).item()))
-        off_hi = float(s_cal.max().item()) + sm * off_std
+        off_hi = self._off_high(s_cal) + sm * off_std
         pos_q10 = float(torch.quantile(s_pos, 0.10).item())
         pos_med = float(s_pos.median().item())
         tau = max(off_hi, (1.0 - pb) * off_hi + pb * pos_q10)
-        scale = max(1e-3, pos_med - tau)
+        scale = self._key_scale(pos_med, tau, off_std)
         return key, float(tau), float(scale), pos_med, off_mean, off_std
 
     @torch.no_grad()
@@ -726,6 +823,7 @@ class ShrinkageLDAGate(BaseTriggerGate):
         key, tau, scale, pos_med, off_m, off_s = self._fit_single_key(
             h_t0, bg, std_margin=std_margin, pos_blend=pos_blend
         )
+        self._anchor_off.append((off_m, off_s))
         dev = self.t0_keys.device
         self.t0_keys = torch.cat([self.t0_keys, key.view(1, -1).to(dev)], dim=0)
         self.t0_taus = torch.cat([self.t0_taus, torch.tensor([tau], dtype=torch.float32, device=dev)], dim=0)
@@ -793,7 +891,7 @@ class ShrinkageLDAGate(BaseTriggerGate):
         best_z, best_idx = z_tasks.max(dim=-1)
         if int(self.t0_keys.shape[0]) > 0 and self.t0_anchor_gamma > 0.0:
             s_t0 = torch.matmul(phi, self.t0_keys.to(dev).T)
-            z_t0 = (s_t0 - self.t0_taus.to(dev)) / self.t0_scales.to(dev)
+            z_t0 = (s_t0 - self._anchor_taus(dev)) / self.t0_scales.to(dev)
             best_t0 = z_t0.max(dim=-1).values
             active = (best_z > 0.0) & (best_z > self.t0_anchor_gamma * best_t0)
         else:
@@ -992,11 +1090,11 @@ class SoftSAEDifferentialGate(BaseTriggerGate):
 
         off_mean = float(s_cal.mean().item())
         off_std = max(1e-5, float(s_cal.std(unbiased=False).item()))
-        off_hi = float(s_cal.max().item()) + sm * off_std
+        off_hi = self._off_high(s_cal) + sm * off_std
         pos_q10 = float(torch.quantile(s_pos, 0.10).item())
         pos_med = float(s_pos.median().item())
         tau = max(off_hi, (1.0 - pb) * off_hi + pb * pos_q10)
-        scale = max(1e-3, pos_med - tau)
+        scale = self._key_scale(pos_med, tau, off_std)
         return top_idx, w_diff, mu_key, float(c0), float(tau), float(scale), pos_med, off_mean, off_std
 
     @torch.no_grad()
@@ -1011,6 +1109,7 @@ class SoftSAEDifferentialGate(BaseTriggerGate):
         top_idx, w_diff, mu_key, c0, tau, scale, pos_med, off_m, off_s = self._fit_sae_key(
             h_t0, bg, std_margin=std_margin, pos_blend=pos_blend
         )
+        self._anchor_off.append((off_m, off_s))
         dev = self.t0_w_diff.device
         self.t0_atom_idx = torch.cat([self.t0_atom_idx, top_idx.view(1, -1).to(dev)], dim=0)
         self.t0_w_diff = torch.cat([self.t0_w_diff, w_diff.view(1, -1).to(dev)], dim=0)
@@ -1106,7 +1205,7 @@ class SoftSAEDifferentialGate(BaseTriggerGate):
 
         best_z, best_idx = z_tasks.max(dim=-1)
         if t0_flat is not None and self.t0_anchor_gamma > 0.0:
-            z_t0 = (t0_flat.reshape(*lead, -1) - self.t0_taus.to(dev)) / self.t0_scales.to(dev)
+            z_t0 = (t0_flat.reshape(*lead, -1) - self._anchor_taus(dev)) / self.t0_scales.to(dev)
             best_t0 = z_t0.max(dim=-1).values
             active = (best_z > 0.0) & (best_z > self.t0_anchor_gamma * best_t0)
         else:
@@ -1199,6 +1298,7 @@ class HybridSAEKeyGate(BaseTriggerGate):
 
         self.register_buffer("mu_off", bg.mu_off.detach().clone())
         self.register_buffer("inv_cov_sqrt", bg.inv_cov_sqrt.detach().clone())
+        self._register_whitening(bg)
 
         k = self.key_atoms_per_task
         # Task hybrid prototypes
@@ -1257,7 +1357,7 @@ class HybridSAEKeyGate(BaseTriggerGate):
     def _whiten_unit(self, h: torch.Tensor) -> torch.Tensor:
         dev = h.device
         xn = unit_norm_h(h) - self.mu_off.to(dev)
-        w = torch.matmul(xn, self.inv_cov_sqrt.to(dev).T)
+        w = self._apply_whitening(xn)
         return w / (torch.linalg.vector_norm(w, dim=-1, keepdim=True) + 1e-8)
 
     @torch.no_grad()
@@ -1321,11 +1421,11 @@ class HybridSAEKeyGate(BaseTriggerGate):
 
         off_mean = float(s_cal.mean().item())
         off_std = max(1e-5, float(s_cal.std(unbiased=False).item()))
-        off_hi = float(s_cal.max().item()) + sm * off_std
+        off_hi = self._off_high(s_cal) + sm * off_std
         pos_q10 = float(torch.quantile(s_pos, 0.10).item())
         pos_med = float(s_pos.median().item())
         tau = max(off_hi, (1.0 - pb) * off_hi + pb * pos_q10)
-        scale = max(1e-3, pos_med - tau)
+        scale = self._key_scale(pos_med, tau, off_std)
         return {
             "lda_key": lda_key,
             "top_idx": top_idx,
@@ -1351,6 +1451,7 @@ class HybridSAEKeyGate(BaseTriggerGate):
     ) -> dict[str, float]:
         """Register a base-domain ``T0`` protection anchor (routes matching prompts to dormant!)."""
         info = self._fit_hybrid_key(h_t0, bg, std_margin=std_margin, pos_blend=pos_blend)
+        self._anchor_off.append((info["off_mean"], info["off_std"]))
         dev = self.t0_lda_keys.device
         self.t0_lda_keys = torch.cat([self.t0_lda_keys, info["lda_key"].view(1, -1).to(dev)], dim=0)
         self.t0_atom_idx = torch.cat([self.t0_atom_idx, info["top_idx"].view(1, -1).to(dev)], dim=0)
@@ -1491,7 +1592,7 @@ class HybridSAEKeyGate(BaseTriggerGate):
                 s_t0_flat = (1.0 - om) * s_t0_lda + om * s_t0_sae
             else:
                 s_t0_flat = s_t0_lda
-            z_t0 = (s_t0_flat.reshape(*lead, -1) - self.t0_taus.to(dev)) / self.t0_scales.to(dev)
+            z_t0 = (s_t0_flat.reshape(*lead, -1) - self._anchor_taus(dev)) / self.t0_scales.to(dev)
             best_t0 = z_t0.max(dim=-1).values
             active = (best_z > 0.0) & (best_z > self.t0_anchor_gamma * best_t0)
         else:

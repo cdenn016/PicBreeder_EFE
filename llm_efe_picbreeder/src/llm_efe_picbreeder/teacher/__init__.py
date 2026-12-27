@@ -19,7 +19,6 @@ from llm_efe_picbreeder.teacher.discrete_eot import (
     compute_r_nat,
     compute_rkhs_eot_variance,
     compute_u_eot_sd,
-    compute_zlib_ratio,
 )
 from llm_efe_picbreeder.teacher.llm_sae_encoder import (
     LLMTeacherSAEEncoder,
@@ -68,7 +67,6 @@ __all__ = [
     "compute_rbf_gram_erank",
     "compute_rkhs_eot_variance",
     "compute_u_eot_sd",
-    "compute_zlib_ratio",
     "curate_concept_bank",
     "fit_diffmean_probes",
     "load_chanind_matryoshka_sae",

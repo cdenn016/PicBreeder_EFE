@@ -52,6 +52,10 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.diagnostics import effective_rank, koleo_entropy
 from efe_picbreeder.diagnostics.metrics import IncrementalArchiveStats
 from efe_picbreeder.provenance import build_provenance, write_provenance

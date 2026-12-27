@@ -369,7 +369,9 @@ class EvolutionRunner:
         ]
 
         # Incremental winner archive for O(1)-append coverage and revisit diagnostics
-        self._archive_stats = IncrementalArchiveStats(dim=self.encoder.dim, initial_capacity=256)
+        self._archive_stats = IncrementalArchiveStats(
+            dim=self.encoder.dim, initial_capacity=256, incremental_koleo=cfg.diagnostics.incremental_koleo
+        )
 
     def _encode_with_encoder(self, enc: BaseEncoder, images: torch.Tensor) -> EncodedBatch:
         # Views are needed when the shift penalty is on, and also when the observer consumes the views

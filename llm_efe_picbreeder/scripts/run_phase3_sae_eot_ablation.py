@@ -60,6 +60,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 import yaml
+
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.stats import paired_t_interval
 from llm_efe_picbreeder.diagnostics.h4_gates import required_wins
 from llm_efe_picbreeder.diagnostics.run_records import (
@@ -126,7 +132,7 @@ from llm_efe_picbreeder.teacher.discrete_eot import (
     compute_r_nat,
     compute_u_eot_sd,
 )
-from llm_efe_picbreeder.teacher.llm_sae_encoder import LLMTeacherSAEEncoder
+from llm_efe_picbreeder.teacher.llm_sae_encoder import LLMTeacherSAEEncoder, encoder_options
 from llm_efe_picbreeder.teacher.pure_sae import load_gemma_scope2_sae
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
@@ -650,11 +656,12 @@ class SharedCuratedTeacherCache:
                 vb_re = self.eot_v2.encoder.encode_batch(
                     re_texts,
                     prefix_kv=self.eot_v2.prefix_caches[0],
-                    concept_idx=self.bank.all_sae_indices,  # only the hidden states are used; None would encode all features
+                    concept_idx=self.bank.all_sae_indices,
                     top_q=self.top_q,
                     max_length=self.max_length,
                     return_hidden_at_hook=True,
                     return_dark_matter=False,
+                    run_sae=False,  # only the hidden states are read
                 )
                 nll_re = self.eot_v2.encoder.compute_tail_nll(vb_re)
                 for k_i, t in enumerate(re_texts):
@@ -2120,12 +2127,15 @@ def run_random_madlibs_null_seed(
     null_dags: list[ConceptDAG] = []
     null_texts: list[str] = []
     null_gens: list[int] = []
+    # The null has every node active. True matches it on the active nodes of the archived DAGs, inactive ones left out;
+    # the stored runs match on all nodes.
+    node_key = "num_active_nodes" if bool(aud_cfg.get("null_match_active_nodes", False)) else "num_nodes"
     for i in range(n_null):
         sp = specs[i % len(specs)]
         dag, txt = null_gen.sample_dag(
             rng,
             tracker=tracker,
-            target_nodes=int(sp["num_nodes"]),
+            target_nodes=int(sp[node_key]),
             target_depth=int(sp["max_depth"]),
             target_words=int(sp["num_words"]),
             max_attempts=10,
@@ -2142,7 +2152,7 @@ def run_random_madlibs_null_seed(
         _, txt = null_gen.sample_dag(
             rng,
             tracker=tracker,
-            target_nodes=int(sp["num_nodes"]),
+            target_nodes=int(sp[node_key]),
             target_depth=int(sp["max_depth"]),
             target_words=int(sp["num_words"]),
             max_attempts=6,
@@ -3376,6 +3386,7 @@ def main() -> None:
             cpu_bf16=bool(exp_cfg.get("cpu_bf16", True)),
             local_files_only=bool(t_cfg.get("local_files_only", True)),
             num_threads=num_threads,
+            **encoder_options(t_cfg),
         )
         encoder.tail_nll_block_rows = t_cfg.get("tail_nll_block_rows")  # absent in the stored runs
         eot_v2 = MultiWrapperDiscreteEoT(encoder, DEFAULT_EOT_WRAPPERS_V2, naturalness_config=nat_cfg)

@@ -44,11 +44,25 @@ from llm_efe_picbreeder.teacher.pure_sae import PureTorchSAE
 HookSite = Literal["resid_pre", "resid_post"]
 
 
-def _clone_cache_for_batch(cache: DynamicCache, batch_size: int) -> DynamicCache:
-    """Return a fresh batch-repeated clone of ``cache`` without mutating the original."""
-    cloned = copy.deepcopy(cache)
-    if batch_size > 1:
-        cloned.batch_repeat_interleave(batch_size)
+def _clone_cache_for_batch(cache: DynamicCache, batch_size: int, layers: range | None = None) -> DynamicCache:
+    """Return a fresh batch-repeated clone of ``cache`` without mutating the original.
+
+    With ``layers`` only those layers are copied; the others are the original objects, so the caller must not run them.
+    """
+    if layers is None or not hasattr(cache, "layers"):
+        cloned = copy.deepcopy(cache)
+        if batch_size > 1:
+            cloned.batch_repeat_interleave(batch_size)
+        return cloned
+    cloned = copy.copy(cache)
+    cloned.layers = list(cache.layers)
+    for i in layers:
+        if i >= len(cloned.layers):
+            break
+        layer = copy.deepcopy(cache.layers[i])
+        if batch_size > 1:
+            layer.batch_repeat_interleave(batch_size)
+        cloned.layers[i] = layer
     return cloned
 
 
@@ -77,6 +91,41 @@ class TeacherEncodedBatch:
     content_mask: torch.Tensor  # (B, S_suffix) bool (True strictly on artifact content tokens)
     hidden_at_hook: torch.Tensor | None = None  # (B, S_suffix, d_model) model dtype
     prefix_kv: PrefixKVCache | None = None
+    token_acts: torch.Tensor | None = None  # (N_valid, M) SAE activations of the content tokens, on request
+
+
+def _pool_span(item_acts: torch.Tensor, q: float) -> torch.Tensor:
+    """Mean of the ``max(1, ceil(q L))`` largest values per column of ``item_acts`` ``(L, M)``."""
+    length = int(item_acts.shape[0])
+    m_q = max(1, min(length, int(math.ceil(q * length))))
+    if m_q == length:
+        return item_acts.mean(dim=0)
+    return torch.topk(item_acts, k=m_q, dim=0).values.mean(dim=0)
+
+
+def _pool_packed(acts_valid: torch.Tensor, lengths: Sequence[int], q: float) -> torch.Tensor:
+    """:func:`trimmed_top_q_pool` on activations ``(N_valid, M)`` packed row after row, without the dense array."""
+    if not (0.0 < q <= 1.0):
+        raise ValueError(f"q must lie in (0, 1], got {q}")
+    out = torch.zeros((len(lengths), int(acts_valid.shape[-1])), device=acts_valid.device, dtype=torch.float32)
+    for i, span in enumerate(acts_valid.split(list(lengths))):
+        if span.shape[0]:
+            out[i] = _pool_span(span.float(), q)
+    return out
+
+
+def encoder_options(teacher_cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Optional ``LLMTeacherSAEEncoder`` arguments of a ``teacher`` config block; absent keys repeat the stored runs.
+
+    ``length_group_size`` encodes the texts in groups of similar length, which cuts padding and changes rounding.
+    ``float32_buffers`` casts the model parameters alone, so that buffers such as the rotary frequencies keep float32.
+    """
+    out: dict[str, Any] = {}
+    if teacher_cfg.get("length_group_size"):
+        out["length_group_size"] = int(teacher_cfg["length_group_size"])
+    if teacher_cfg.get("float32_buffers"):
+        out["cast_buffers"] = False
+    return out
 
 
 @torch.no_grad()
@@ -108,13 +157,7 @@ def trimmed_top_q_pool(
         length = int(valid_pos.numel())
         if length == 0:
             continue
-        m_q = max(1, min(length, int(math.ceil(q * length))))
-        item_acts = acts[i].index_select(0, valid_pos)  # (L, M)
-        if m_q == length:
-            out[i] = item_acts.mean(dim=0)
-        else:
-            top_vals = torch.topk(item_acts, k=m_q, dim=0).values  # (m_q, M)
-            out[i] = top_vals.mean(dim=0)
+        out[i] = _pool_span(acts[i].index_select(0, valid_pos), q)
     return out
 
 
@@ -132,10 +175,19 @@ class LLMTeacherSAEEncoder:
         prepend_bos: bool = True,
         device: str | torch.device = "cpu",
         dtype: torch.dtype = torch.bfloat16,
+        length_group_size: int | None = None,
+        cast_buffers: bool = True,
     ) -> None:
         self.device = torch.device(device)
         self.dtype = dtype
-        self.model = model.to(device=self.device, dtype=self.dtype)
+        self.length_group_size = length_group_size
+        if cast_buffers:
+            self.model = model.to(device=self.device, dtype=self.dtype)
+        else:
+            self.model = model.to(device=self.device)
+            for p in self.model.parameters():
+                if p.is_floating_point():
+                    p.data = p.data.to(self.dtype)
         self.model.eval()
         for p in self.model.parameters():
             p.requires_grad_(False)
@@ -256,6 +308,8 @@ class LLMTeacherSAEEncoder:
         dtype: torch.dtype | None = None,
         local_files_only: bool = False,
         num_threads: int | None = None,
+        length_group_size: int | None = None,
+        cast_buffers: bool = True,
     ) -> "LLMTeacherSAEEncoder":
         """Load frozen HuggingFace CausalLM + tokenizer on CPU (Zen 5 BF16 default)."""
         if num_threads is not None:
@@ -280,6 +334,8 @@ class LLMTeacherSAEEncoder:
             prepend_bos=prepend_bos,
             device=device,
             dtype=resolved_dtype,
+            length_group_size=length_group_size,
+            cast_buffers=cast_buffers,
         )
 
     def _tokenize_prefix(self, prefix_text: str) -> list[int]:
@@ -617,6 +673,8 @@ class LLMTeacherSAEEncoder:
         max_length: int = 128,
         return_hidden_at_hook: bool = False,
         return_dark_matter: bool = False,
+        run_sae: bool = True,
+        return_token_acts: bool = False,
     ) -> TeacherEncodedBatch:
         """Encode ``texts`` via early-exit truncated LLM + PureTorchSAE.
 
@@ -628,6 +686,14 @@ class LLMTeacherSAEEncoder:
         if not text_list:
             raise ValueError("texts must be non-empty.")
 
+        group = self.length_group_size
+        if group and len(text_list) > group and not return_token_acts:  # token activations need one batch
+            return self._encode_in_length_groups(
+                text_list, group, prefix_kv=prefix_kv, concept_idx=concept_idx, top_q=top_q, max_length=max_length,
+                return_hidden_at_hook=return_hidden_at_hook, return_dark_matter=return_dark_matter, run_sae=run_sae,
+                return_token_acts=return_token_acts,
+            )
+
         has_prefix = prefix_kv is not None
         suffix_ids, suffix_attn, content_mask, content_lengths = self._tokenize_contents(
             text_list, has_prefix=has_prefix, max_length=max_length
@@ -636,7 +702,7 @@ class LLMTeacherSAEEncoder:
 
         if prefix_kv is not None:
             past_seen = prefix_kv.prefix_len
-            pkv_work = _clone_cache_for_batch(prefix_kv.past_key_values, b_size)
+            pkv_work = _clone_cache_for_batch(prefix_kv.past_key_values, b_size, range(self.num_prefix_layers))
             prefix_ones = torch.ones((b_size, past_seen), dtype=suffix_attn.dtype, device=self.device)
             full_attn_mask = torch.cat([prefix_ones, suffix_attn], dim=1)
         else:
@@ -661,7 +727,8 @@ class LLMTeacherSAEEncoder:
 
         sae_pooled: torch.Tensor | None = None
         dark_matter: torch.Tensor | None = None
-        if self.sae is not None:
+        token_acts: torch.Tensor | None = None
+        if self.sae is not None and run_sae:
             b_sz, s_len = int(content_mask.shape[0]), int(content_mask.shape[1])
             valid_mask = content_mask.to(device=hidden_at_hook.device, dtype=torch.bool)
             has_valid = bool(valid_mask.any().item())
@@ -672,21 +739,12 @@ class LLMTeacherSAEEncoder:
                     acts_valid = self.sae.encode_concepts(h_valid, concept_idx)
                 else:
                     acts_valid = self.sae.encode(h_valid, concept_idx=None)
-                m_dim = int(acts_valid.shape[-1])
-                per_tok_acts = torch.zeros(
-                    (b_sz, s_len, m_dim),
-                    device=acts_valid.device,
-                    dtype=acts_valid.dtype,
-                )
-                per_tok_acts[valid_mask] = acts_valid
+                sae_pooled = _pool_packed(acts_valid, valid_mask.sum(dim=1).tolist(), top_q)
+                if return_token_acts:
+                    token_acts = acts_valid.detach().cpu()
             else:
                 m_dim = int(len(concept_idx)) if concept_idx is not None else self.sae.d_sae
-                per_tok_acts = torch.zeros(
-                    (b_sz, s_len, m_dim),
-                    device=hidden_at_hook.device,
-                    dtype=torch.float32,
-                )
-            sae_pooled = trimmed_top_q_pool(per_tok_acts, content_mask, q=top_q)
+                sae_pooled = torch.zeros((b_sz, m_dim), device=hidden_at_hook.device, dtype=torch.float32)
 
             if return_dark_matter:
                 dark_matter = torch.zeros(
@@ -720,6 +778,39 @@ class LLMTeacherSAEEncoder:
             content_mask=content_mask.detach().cpu(),
             hidden_at_hook=hidden_at_hook.detach() if return_hidden_at_hook else None,
             prefix_kv=prefix_kv,
+            token_acts=token_acts,
+        )
+
+    def _encode_in_length_groups(self, texts: list[str], group: int, **kwargs: Any) -> TeacherEncodedBatch:
+        """``encode_batch`` on groups of ``group`` texts sorted by length, put back in the order given and padded."""
+        kwargs.pop("return_token_acts")
+        lengths = [len(self.tokenizer.encode(t, add_special_tokens=False)) for t in texts]
+        order = sorted(range(len(texts)), key=lambda i: (lengths[i], i))
+        parts = [self.encode_batch([texts[i] for i in order[s : s + group]], **kwargs) for s in range(0, len(order), group)]
+        back = torch.argsort(torch.tensor(order))
+        width = max(int(p.suffix_input_ids.shape[1]) for p in parts)
+
+        def _join(name: str, fill: float = 0) -> torch.Tensor | None:
+            values = [getattr(p, name) for p in parts]
+            if values[0] is None:
+                return None
+            if name in ("suffix_input_ids", "suffix_attention_mask", "content_mask", "hidden_at_hook"):
+                values = [F.pad(v, (0, 0) * (v.dim() - 2) + (0, width - v.shape[1]), value=fill) for v in values]
+            joined = torch.cat(values, dim=0)
+            return joined.index_select(0, back.to(joined.device))
+
+        pad_id = int(self.tokenizer.pad_token_id)
+        return TeacherEncodedBatch(
+            texts=texts,
+            pooled_residual=_join("pooled_residual"),
+            sae_pooled=_join("sae_pooled"),
+            content_lengths=_join("content_lengths"),
+            dark_matter=_join("dark_matter"),
+            suffix_input_ids=_join("suffix_input_ids", pad_id),
+            suffix_attention_mask=_join("suffix_attention_mask"),
+            content_mask=_join("content_mask", False),
+            hidden_at_hook=_join("hidden_at_hook"),
+            prefix_kv=kwargs["prefix_kv"],
         )
 
     @torch.inference_mode()
@@ -760,7 +851,9 @@ class LLMTeacherSAEEncoder:
 
         if encoded.prefix_kv is not None:
             past_seen = encoded.prefix_kv.prefix_len
-            pkv_work = _clone_cache_for_batch(encoded.prefix_kv.past_key_values, k_cand)
+            pkv_work = _clone_cache_for_batch(
+                encoded.prefix_kv.past_key_values, k_cand, range(self.num_prefix_layers, self.num_layers)
+            )
             prefix_ones = torch.ones((k_cand, past_seen), dtype=suf_attn.dtype, device=self.device)
             full_attn = torch.cat([prefix_ones, suf_attn], dim=1)
         else:

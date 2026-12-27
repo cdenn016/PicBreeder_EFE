@@ -11,7 +11,8 @@ of the archive (:func:`file_pictures`); the three released Picbreeder networks a
 
 Primary test, ten Cascading runs against ten random-parent runs: exact two-sided permutation test for the difference of
 the mean shares and a Welch 95% interval, which decides. Refuted if its upper limit is below 0.10, else supported if its
-lower limit is above zero, else undecided. A second interval resamples runs and names together and decides nothing.
+lower limit is above zero, else undecided. A second interval resamples runs and names together and decides nothing: it is a percentile bootstrap, which with few
+runs covers less than its nominal level.
 By-product: archive spacing of RFF-BLR over that of random parents among 1,500 distinct winners, copies barred in both.
 
 Every arm and seed is one JSON file under ``<output-dir>/units``. ``--resume`` reuses the units whose fingerprint

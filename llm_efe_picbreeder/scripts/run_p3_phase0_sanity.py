@@ -51,6 +51,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
 
 from llm_efe_picbreeder.diagnostics.layerize_dag import LayerizedDAG

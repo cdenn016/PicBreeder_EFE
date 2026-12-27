@@ -547,6 +547,36 @@ PRESETS = (
 )
 
 
+# Keys of the 10-seed presets that carry corrections of the audit of 2026-12-25; the runs were never made.
+CORRECTED_KEYS = {
+    "phase2_observer_ablation": ("substrate.legacy_operators", "evolution.rescore_frontier_from_mean",
+                                 "observers.llm_judge_project_last_position"),
+    "phase3_sae_eot_ablation": ("substrate.legacy_operators", "evolution.rescore_frontier_from_mean", "audit.words_from_text",
+                                "audit.common_archive", "audit.null_match_active_nodes"),
+    "phase3b_deepity_cure": ("dag_substrate.legacy_operators", "evolution.rebase_unimproved_bursts",
+                             "evolution.register_burst_feedback", "evolution.rescore_frontier_from_mean",
+                             "phase5_validation.continual_edit_cold_start", "phase5_validation.cross_family_null_n",
+                             "phase5_validation.cross_family_zscore_null"),
+    "phase5b_tier2_and_horizon": ("mutator.retry_own_request", "mutator.unified_sentence_stop", "audit.cross_family_null_n",
+                                  "audit.cross_family_zscore_null") + tuple(
+        f"{exp}.evolution.{key}" for exp in ("exp_a_horizon", "exp_b_tier2")
+        for key in ("rebase_unimproved_bursts", "register_burst_feedback", "rescore_frontier_from_mean")),
+    "phase6_track2b_dsl": ("teacher.length_before_truncation", "teacher.max_length", "substrate.crossover_keeps_fitter_inputs",
+                           "substrate.guard_operands", "exec_validity", "evolution.rebase_unimproved_bursts",
+                           "evolution.register_burst_feedback", "evolution.rescore_frontier_from_mean",
+                           "evolution.burst_elite_once", "audits.sweep_fixed_view_names", "audits.cross_family_zscore_null"),
+    "phase7_shared_bridge": ("audit.edit_learned_r2_min", "audit.xor_edit_on_learned_channels", "audit.count_all_twin_units",
+                             "audit.count_output_nodes_as_hidden", "audit.gate_rules"),
+}
+
+
+def _drop(cfg: dict, path: str) -> None:
+    *head, leaf = path.split(".")
+    for part in head:
+        cfg = cfg[part]
+    cfg.pop(leaf, None)
+
+
 @pytest.mark.parametrize("stem", PRESETS)
 def test_ten_seed_presets_differ_only_in_seeds_and_outputs(stem: str) -> None:
     import yaml
@@ -558,6 +588,9 @@ def test_ten_seed_presets_differ_only_in_seeds_and_outputs(stem: str) -> None:
     assert ten["experiment"]["seeds"][:5] == base["experiment"]["seeds"]
     assert ten["experiment"]["output_dir"] == base["experiment"]["output_dir"] + "_10seed"
     b2, t2 = json.loads(json.dumps(base)), json.loads(json.dumps(ten))
+    for path in CORRECTED_KEYS.get(stem, ()):
+        _drop(b2, path)
+        _drop(t2, path)
     if "fixed_single_concept_target_sae_ids" in t2:
         # Phase 3: the 10-seed preset adds drawn targets for the five new seeds (draw_phase3_targets.py).
         tt = t2["fixed_single_concept_target_sae_ids"]

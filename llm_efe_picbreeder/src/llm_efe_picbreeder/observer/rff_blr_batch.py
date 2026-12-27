@@ -63,6 +63,15 @@ class BatchSelectionResult:
     elapsed_ms: float
 
 
+def _same_argument(a: object, b: object) -> bool:
+    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+        return (
+            isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor)
+            and a.shape == b.shape and a.dtype == b.dtype and a.device == b.device and torch.equal(a, b)
+        )
+    return a == b
+
+
 class WhitenedBatchRffBlrObserver:
     """Exact float64 Multi-Scale RFF-BLR + sequential rank-1 Woodbury BatchBALD/DPP."""
 
@@ -146,7 +155,31 @@ class WhitenedBatchRffBlrObserver:
         Supports both single-view ``(B, D)`` and multi-view ``(B, V, D)`` inputs!
         For multi-view inputs, computes RKHS EoT aleatoric variance directly from
         ``psi(T_v(o))`` (Eq. M7 / Proposition 4).
+
+        The last result is kept and returned for equal arguments, so that ``select_batch_parents`` and ``update`` on the
+        same candidates whiten and project them once. The projection and the features are frozen.
         """
+        key = (raw_or_whitened, already_whitened, jitter_var, layer_var, float(alpha_layer), r_nat, float(alpha_nat))
+        cached = getattr(self, "_psi_cache", None)
+        if cached is not None and all(_same_argument(a, b) for a, b in zip(cached[0], key)):
+            return tuple(t.clone() for t in cached[1])
+        out = self._compute_psi_and_aleatoric(*key)
+        self._psi_cache = (
+            tuple(a.detach().clone() if isinstance(a, torch.Tensor) else a for a in key),
+            tuple(t.detach().clone() for t in out),
+        )
+        return out
+
+    def _compute_psi_and_aleatoric(
+        self,
+        raw_or_whitened: torch.Tensor,
+        already_whitened: bool,
+        jitter_var: torch.Tensor | None,
+        layer_var: torch.Tensor | None,
+        alpha_layer: float,
+        r_nat: torch.Tensor | None,
+        alpha_nat: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         z = raw_or_whitened.to(self.device, dtype=torch.float64) if already_whitened else self.project(raw_or_whitened)
         if z.ndim == 3:
             psi_views = self.rff_features(z)  # (B, V, p)

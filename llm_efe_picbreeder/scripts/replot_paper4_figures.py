@@ -645,8 +645,9 @@ def plot_fig_cross_model(
     own = [r for r in rows if not r.get("exchanged")]
     stats["n_arms_own_kl"] = float(len(own))
     stats.update({f"{k}_own_kl": v for k, v in _rank_correlations(own).items()})
-    for sk, _, _ in suite_styles:
-        sub = [r for r in own if r["suite"] == sk]
+    # Suites C1 and C3 report the same quantity (T0 to T5); Suite C2 reports another one (T1 to T11).
+    for sk, kinds in (("c1", ("c1",)), ("c2", ("c2",)), ("c3", ("c3",)), ("c1c3", ("c1", "c3"))):
+        sub = [r for r in own if r["suite"] in kinds]
         stats[f"n_arms_{sk}"] = float(len(sub))
         stats.update({f"{k}_{sk}": v for k, v in _rank_correlations(sub).items()})
 
@@ -699,7 +700,8 @@ def main(argv: list[str] | None = None) -> int:
     print("Spearman correlation between the models (descriptive; the arms are not independent):")
     for label, n_key, tail in (
         ("all arms, five of which repeat trained values behind exchanged keys", "n_arms", ""),
-        ("arms whose output change is their own", "n_arms_own_kl", "_own_kl"),
+        ("arms whose output change is their own (two KL quantities pooled)", "n_arms_own_kl", "_own_kl"),
+        ("of these, six-task suite and shared bank (T0 to T5)", "n_arms_c1c3", "_c1c3"),
         ("of these, six-task suite", "n_arms_c1", "_c1"),
         ("of these, twelve-task suite", "n_arms_c2", "_c2"),
         ("of these, shared bank", "n_arms_c3", "_c3"),

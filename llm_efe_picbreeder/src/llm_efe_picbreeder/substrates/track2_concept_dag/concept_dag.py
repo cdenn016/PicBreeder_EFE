@@ -1696,36 +1696,43 @@ def crossover(
 
     # Protect MACRO_CALL arg completeness: every MACRO_CALL node in child must retain
     # all enabled arg_* roles that it had in its source parent; otherwise prune it cleanly.
-    incomplete_macros: list[int] = []
-    for nid, node in list(child.nodes.items()):
-        if node.kind != ConceptNodeKind.MACRO_CALL:
-            continue
-        src_p = p1 if (nid in p1.nodes and p1.nodes[nid].kind == ConceptNodeKind.MACRO_CALL) else (
-            p2 if (nid in p2.nodes and p2.nodes[nid].kind == ConceptNodeKind.MACRO_CALL) else None
-        )
-        if src_p is None:
-            continue
-        expected_roles = {
-            e.role for e in src_p.incoming_edges(nid, enabled_only=True) if e.role.startswith("arg_")
-        }
-        # First try re-enabling any matching disabled edge already in child
-        child_en_roles = {
-            e.role for e in child.incoming_edges(nid, enabled_only=True) if e.role.startswith("arg_")
-        }
-        if not expected_roles.issubset(child_en_roles):
-            for e in child.incoming_edges(nid, enabled_only=False):
-                if (not e.enabled) and e.role in (expected_roles - child_en_roles):
-                    if _can_enable_edge_dag(child, e):
-                        e.enabled = True
-                        child_en_roles.add(e.role)
-        # Check contiguity and completeness
-        arg_idxs = sorted(int(r[4:]) for r in child_en_roles if r.startswith("arg_") and r[4:].isdigit())
-        if (not expected_roles.issubset(child_en_roles)) or (
-            arg_idxs and arg_idxs != list(range(len(arg_idxs)))
-        ):
-            incomplete_macros.append(nid)
-
-    if incomplete_macros:
+    # Pruning one macro call can take an argument from another, so repeat until none is incomplete.
+    while True:
+        incomplete_macros: list[int] = []
+        for nid, node in list(child.nodes.items()):
+            if node.kind != ConceptNodeKind.MACRO_CALL:
+                continue
+            # The parent whose node the child took: the two parents may call different macros under one node id.
+            src_p = next(
+                (
+                    p for p in (p1, p2)
+                    if nid in p.nodes and p.nodes[nid].kind == ConceptNodeKind.MACRO_CALL and p.nodes[nid].macro_id == node.macro_id
+                ),
+                None,
+            )
+            if src_p is None:
+                continue
+            expected_roles = {
+                e.role for e in src_p.incoming_edges(nid, enabled_only=True) if e.role.startswith("arg_")
+            }
+            # First try re-enabling any matching disabled edge already in child
+            child_en_roles = {
+                e.role for e in child.incoming_edges(nid, enabled_only=True) if e.role.startswith("arg_")
+            }
+            if not expected_roles.issubset(child_en_roles):
+                for e in child.incoming_edges(nid, enabled_only=False):
+                    if (not e.enabled) and e.role in (expected_roles - child_en_roles):
+                        if _can_enable_edge_dag(child, e):
+                            e.enabled = True
+                            child_en_roles.add(e.role)
+            # Check contiguity and completeness
+            arg_idxs = sorted(int(r[4:]) for r in child_en_roles if r.startswith("arg_") and r[4:].isdigit())
+            if (not expected_roles.issubset(child_en_roles)) or (
+                arg_idxs and arg_idxs != list(range(len(arg_idxs)))
+            ):
+                incomplete_macros.append(nid)
+        if not incomplete_macros:
+            break
         drop_set = set(incomplete_macros)
         for nid in drop_set:
             child.nodes.pop(nid, None)

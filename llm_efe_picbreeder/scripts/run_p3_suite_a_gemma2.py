@@ -29,6 +29,12 @@ import argparse
 import dataclasses
 from typing import Sequence
 
+import sys
+from pathlib import Path
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from llm_efe_picbreeder.grafting.p3_suite_a_protocol import (  # noqa: F401  (re-exported for tests and tools)
     GEMMA2_2B_SPEC,
     P3_SUITE_A_CKPT_VERSION,

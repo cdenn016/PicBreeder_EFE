@@ -443,8 +443,11 @@ class DynamicModularSAEGraft(nn.Module):
         prompt_last_positions: torch.Tensor | None = None,
         step_offset: int | None = None,
         advance_ar_context: bool = True,
+        routing: Any = None,
     ) -> torch.Tensor:
-        """Compute continual residual perturbation ``delta_h`` (exact bitwise ``0.0`` when dormant!)."""
+        """Compute continual residual perturbation ``delta_h`` (exact bitwise ``0.0`` when dormant!).
+
+        ``routing`` is the output of ``self.router`` on these states, for a caller that has it already."""
         if self._ar_decay_ctx is not None and advance_ar_context and h_at_hook.ndim >= 2:
             self._ar_decay_ctx.advance_for_seq_len(int(h_at_hook.shape[1]))
 
@@ -453,7 +456,7 @@ class DynamicModularSAEGraft(nn.Module):
             return torch.zeros_like(h_at_hook, dtype=torch.float32)
 
         orig_dev = h_at_hook.device
-        rout = self.router.route(h_at_hook, top1_only=True)
+        rout = self.router.route(h_at_hook, top1_only=True) if routing is None else routing
         active = rout.active_mask
         if not bool(active.any().item()):
             return torch.zeros_like(h_at_hook, dtype=torch.float32)
@@ -467,12 +470,12 @@ class DynamicModularSAEGraft(nn.Module):
         best_gate_flat = rout.best_task_gate.reshape(-1, 1)
 
         dh_flat = torch.zeros_like(xn_flat)
-        for t_idx, mod in enumerate(self.modules_list):
-            assert isinstance(mod, SAESpanTaskValueModule)
-            sel = active_flat & (best_idx_flat == t_idx)
-            if not bool(sel.any().item()):
+        for t_idx in torch.unique(best_idx_flat[active_flat]).tolist():  # ascending, one host transfer
+            if t_idx >= n_tasks:
                 continue
-            pos_idx = torch.nonzero(sel, as_tuple=False).reshape(-1)
+            mod = self.modules_list[t_idx]
+            assert isinstance(mod, SAESpanTaskValueModule)
+            pos_idx = torch.nonzero(active_flat & (best_idx_flat == t_idx), as_tuple=False).reshape(-1)
             x_sel = xn_flat.index_select(0, pos_idx)
             hn_sel = hn_flat.index_select(0, pos_idx)
             g_sel = best_gate_flat.index_select(0, pos_idx)

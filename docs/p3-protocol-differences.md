@@ -175,3 +175,21 @@ The Suite B2 arms that the two rerun configs take over keep the selection of the
 The reports also contain readings that were added after the registered runs and that no verdict uses: P3-H2 with the KL of a static arm as a power of its lift between two swept strengths, beside the registered linear interpolation; the lift that each graft of Suite B1 keeps on the untouched skills, with a mark for ratios in which one of the two runs keeps less than half of it; the fit of the random sparse control, with a mark below an R2 of 0.8; and the accuracy of an answer that ignores the prompt. Forgetting KL divided by lift is no longer tabulated, because the KL grows with the square of the gain and the quotient therefore ranks arms by how much they learned.
 
 One difference between the two scripts remains by choice and is printed in both reports: the threshold of a task gate of `conditional_cast` is at most the 92nd percentile of its scores on off-topic tokens on Gemma-2 and at most the 95th on Gemma-3.
+
+## Corrections of the audit of 23 December that change a number or a verdict
+
+A config that does not name a key gets the registered behavior. `p3_gemma2_2b_corrected.yaml` and `p3_gemma3_1b_corrected.yaml` name the corrected values with ten seeds and folders of their own, and have not been run. They also set the keys of the first table above and `suite_a.steering_fit_tokens: content`. The registered and ten-seed configs are unchanged.
+
+| Key | Registered | Corrected |
+|---|---|---|
+| `suite_a.paraphrase_items` | `disjoint`: `test_para` has subjects and continuations of its own | `same_as_test_std`: the items of `test_std` in the `test_para` templates; both Suite B scripts read the key for their T0 test set |
+| `suite_a.ppl_pooling` | `split_mean`: mean of the two perplexity ratios of the test halves | `pooled`: exponential of the token-weighted mean NLL difference |
+| `suite_a.p_nat_unit` | `pack`: `P_nat` of the mean NLL and entropy of a test half | `prompt`: mean of the `P_nat` of each prompt |
+| `suite_a.h1_fluency_source` | `target_tokens`: perplexity ratio and `P_nat` on the scored continuation | `off_topic`: WikiText perplexity ratio. Validation selection of the baselines keeps the registered gate |
+| `suite_a.h1_collapse_rule` | `absolute`: at most 15% collapsed generations | `excess_over_base`: at most 15 points above the unedited model (the rate of the unedited model is printed in both cases) |
+| `suite_a.collapse_nll_scope` | `prompt_and_completion` | `completion`: auditor NLL of the generated tokens given the prompt |
+| `suite_a.h3_win_needs_positive_para_lift` | `false` | `true`: a zero paraphrase gap of a graft without a positive paraphrase lift is neither a win nor a kill |
+| `suite_b2.h5_acc_basis` | `raw`: the 90% and 80% bars of P3-H5 divide raw top-1 | `gain_above_unedited`: they divide the gains above the unedited model |
+| `suite_b2.shared_audit_rules` | `false` | `true`: Gemma-3 counts collapse as Suite A and Gemma-2 do; the Gemma-2 blind packet covers every seed and uses the perplexity of each completion. The choice of audit prompts still differs between the scripts |
+| `suite_b1.reuse_unchanged_rows` (Gemma-3, a speed switch, `false` in every config) | every row runs through the tail | rows that the graft leaves unchanged take the logits of the unedited model; the other rows form a smaller batch, so their float32 sums can differ in the last bit |
+

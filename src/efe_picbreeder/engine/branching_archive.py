@@ -29,7 +29,7 @@ import math
 import random
 import time
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Collection, Sequence
 
@@ -225,7 +225,8 @@ class MultiNicheBranchingArchive:
     - Frontier pool: keeps up to ``max_frontier_size`` highest-``bald_score`` stepping-stone
       genomes regardless of margin, preserving open-ended pre-object stepping stones. Elitism clones
       get new ids, so copies of one genotype can fill it; with ``reject_frontier_copies`` a genome
-      whose :func:`genotype_signature` the pool already holds is not added.
+      whose :func:`genotype_signature` the pool already holds is not added, unless it ranks higher, in which case it
+      replaces the entry that holds it.
     - Branching: ``sample_branch_parents(k, rng)`` prioritizes under-explored niches
       (fewest historical branch injections) so no single motif crowds out the population.
     """
@@ -392,6 +393,7 @@ class MultiNicheBranchingArchive:
         # D2: Compare on stationary frontier_score (e.g. within-gen BALD z-score) instead
         # of raw decaying insertion-time BALD so the frontier pool does not freeze after ~gen 12.
         will_add_frontier = False
+        twin_idx: int | None = None  # entry of the same genotype, replaced by a better copy
         if include_in_frontier and all(e.genome.genome_id != gid for e in self.frontier_pool):
             if len(self.frontier_pool) < self.max_frontier_size or (f_val, m_val) > self._frontier_rank_key(
                 self.frontier_pool[-1]
@@ -399,7 +401,8 @@ class MultiNicheBranchingArchive:
                 will_add_frontier = True
                 if self.reject_frontier_copies:
                     sig = genotype_signature(genome)
-                    will_add_frontier = all(e.signature() != sig for e in self.frontier_pool)
+                    twin_idx = next((i for i, e in enumerate(self.frontier_pool) if e.signature() == sig), None)
+                    will_add_frontier = twin_idx is None or (f_val, m_val) > self._frontier_rank_key(self.frontier_pool[twin_idx])
 
         if not will_add_niche and not will_add_frontier:
             return {
@@ -462,7 +465,9 @@ class MultiNicheBranchingArchive:
                 u_detail_eot=d_val,
                 frontier_score=f_val,
             )
-            if len(self.frontier_pool) < self.max_frontier_size:
+            if twin_idx is not None:
+                self.frontier_pool[twin_idx] = f_entry
+            elif len(self.frontier_pool) < self.max_frontier_size:
                 self.frontier_pool.append(f_entry)
             else:
                 self.frontier_pool[-1] = f_entry
@@ -898,10 +903,12 @@ class BranchingEvolutionRunner:
         self._dino_archive = IncrementalArchiveStats(
             dim=int(getattr(self.encoder, "dino_dim", self.observer.dino_dim)),
             initial_capacity=256,
+            incremental_koleo=self.cfg.diagnostics.incremental_koleo,
         )
         self._clip_archive = IncrementalArchiveStats(
             dim=int(getattr(self.encoder, "clip_dim", self.observer.clip_dim)),
             initial_capacity=256,
+            incremental_koleo=self.cfg.diagnostics.incremental_koleo,
         )
         self._all_winner_margins: list[float] = []
         self._all_winner_u_eot: list[float] = []
@@ -1268,6 +1275,7 @@ class BranchingEvolutionRunner:
         breeding_parents = list(winner_idx)
         top_score = max(scores_list[i] for i in winner_idx)
         tie_break_step = max(1e-3, abs(top_score) * 1e-6)
+        tie = self.cfg.branching.archived_parents_tie
         for idx_b, entry in enumerate(branch_entries):
             archived_parent = entry.genome.clone()
             if (
@@ -1277,7 +1285,7 @@ class BranchingEvolutionRunner:
                 archived_parent.species_id = -(idx_b + 1)
             breeding_parents.append(len(breeding_pop))
             breeding_pop.append(archived_parent)
-            breeding_scores.append(top_score + tie_break_step * (idx_b + 1))
+            breeding_scores.append(top_score if tie else top_score + tie_break_step * (idx_b + 1))
 
         remaining_slots = max(1, self.cfg.evolution.pop_size - len(branch_offspring))
         core_pop = reproduce_population(
@@ -1285,7 +1293,7 @@ class BranchingEvolutionRunner:
             scores=breeding_scores,
             parent_indices=breeding_parents,
             pop_size=remaining_slots,
-            neat_cfg=self.cfg.neat,
+            neat_cfg=replace(self.cfg.neat, tie_inherits_both=False) if tie else self.cfg.neat,
             cppn_cfg=self.cfg.cppn,
             tracker=self.tracker,
             rng=self.rng,

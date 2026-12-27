@@ -60,10 +60,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
 from efe_picbreeder.provenance import code_state, json_sha256
 from efe_picbreeder.stats import paired_comparison as _shared_paired_comparison
 from efe_picbreeder.stats import paired_t_interval
+from llm_efe_picbreeder.grafting.p3_suite_a_protocol import generation_collapsed
 from llm_efe_picbreeder.grafting import p3_suite_b_protocol as P3B
 from llm_efe_picbreeder.grafting.p3_suite_b_protocol import (
     B1_STEPS_DEFAULT,
@@ -452,6 +458,7 @@ class SafeTailEvaluator:
         self.stats: dict[str, Any] = _fresh_guard_stats()
         self.triggers = GuardTriggerCounts()
         self.force_consensus = False  # BF16 head only: run the 2-pass consensus on every call (outer re-measure)
+        self.reuse_unchanged_rows = False  # set while Suite B1 runs: its arms edit hidden states only
 
     def set_fp32_lm_head(self, flag: bool) -> None:
         self.fp32_lm_head = bool(flag)
@@ -1269,17 +1276,22 @@ def _eval_continuation_split_once(
         u_sub = u[start:end] if u is not None else None
         h_g = _forward_adapter_hidden(mod, sub, u_coords=u_sub)
         base_list.append(_chunk_base_logits(safe_eval, c, sub, pp, start, end))
-        out = safe_eval.forward_tail_safe(
-            h_g,
-            sub,
-            position_indices=pp[start:end],
-            is_bounded_graft=is_bounded_graft,
-            base_logits=sub.base_logits,
-            target_ids=tgt[start:end],
-            valid_mask=pv[start:end],
-            tag=f"{tag}[{start}:{end}]",
-        )
-        logits_list.append(out.logits.detach().float().cpu())
+
+        def _tail(h: torch.Tensor, rows: torch.Tensor | None = None) -> torch.Tensor:
+            r = slice(None) if rows is None else rows
+            return safe_eval.forward_tail_safe(
+                h,
+                sub if rows is None else sub.slice_batch(rows),
+                position_indices=pp[start:end][r],
+                is_bounded_graft=is_bounded_graft,
+                base_logits=None if sub.base_logits is None else sub.base_logits[r],
+                target_ids=tgt[start:end][r],
+                valid_mask=pv[start:end][r],
+                tag=f"{tag}[{start}:{end}]",
+            ).logits
+
+        lg = P3B.forward_changed_rows(_tail, h_g, sub.hidden_at_hook, base_list[-1]) if safe_eval.reuse_unchanged_rows else _tail(h_g)
+        logits_list.append(lg.detach().float().cpu())
     all_logits = torch.cat(logits_list, dim=0)
     base_all = torch.cat([b.detach().float().cpu() for b in base_list], dim=0) if safe_eval.fp32_lm_head else c.base_logits
     cm = compute_continuation_metrics(base_all, all_logits, tgt, pv)
@@ -1341,19 +1353,23 @@ def _eval_wiki_off_topic_once(
     base_w = safe_eval.base_logits_for(
         c, last_k=4, gather_valid_last_k=True, memo_key=(id(c), "wiki"), memo_owner=c
     )
-    out = safe_eval.forward_tail_safe(
-        h_g,
-        c,
-        last_k=4,
-        gather_valid_last_k=True,
-        is_bounded_graft=is_bounded_graft,
-        base_logits=c.base_logits,
-        kl_mask=c.valid_last_k_mask,
-        tag=f"{tag}_wiki",
-    )
-    kd = compute_kl_divergence(base_w, out.logits, c.valid_last_k_mask)
+    def _tail(h: torch.Tensor, rows: torch.Tensor | None = None) -> torch.Tensor:
+        r = slice(None) if rows is None else rows
+        return safe_eval.forward_tail_safe(
+            h,
+            c if rows is None else c.slice_batch(rows),
+            last_k=4,
+            gather_valid_last_k=True,
+            is_bounded_graft=is_bounded_graft,
+            base_logits=c.base_logits[r],
+            kl_mask=c.valid_last_k_mask[r],
+            tag=f"{tag}_wiki",
+        ).logits
+
+    logits = P3B.forward_changed_rows(_tail, h_g, c.hidden_at_hook, base_w) if safe_eval.reuse_unchanged_rows else _tail(h_g)
+    kd = compute_kl_divergence(base_w, logits, c.valid_last_k_mask)
     ppl_r = _off_ppl_ratio(
-        base_w, out.logits, c.input_ids, c.valid_last_k_indices, c.valid_last_k_mask, attention_mask=c.attention_mask
+        base_w, logits, c.input_ids, c.valid_last_k_indices, c.valid_last_k_mask, attention_mask=c.attention_mask
     )
     return {
         "mean_kl": float(kd["mean_kl"]),
@@ -3087,6 +3103,7 @@ def run_cross_family_generation_audit(
     ds: SuiteADataset,
     *,
     num_threads: int = 6,
+    shared_rules: bool = False,
 ) -> dict[str, Any]:
     """Audit all Step-T6 48-token generations blindly on unseen Pythia-160M & GPT-2.
 
@@ -3154,11 +3171,8 @@ def run_cross_family_generation_audit(
                 off_full = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(off_prompts, off_comps)]
 
                 rep_on = auditor.audit_elites(list(zip(on_skills, on_full)), seed=int(seed))
-                me_on = compute_me_ppl_and_repetition(
-                    on_full,
-                    nll_fn=lambda ts, _m=ext_model, _t=tok: _compute_external_nlls(_m, _t, ts),
-                    collapse_ppl_threshold=1000.0,
-                )
+                on_nll_t = _compute_external_nlls(ext_model, tok, on_full)
+                me_on = compute_me_ppl_and_repetition(on_full, nll_fn=lambda ts, _n=on_nll_t: _n, collapse_ppl_threshold=1000.0)
                 me_off = compute_me_ppl_and_repetition(
                     off_full,
                     nll_fn=lambda ts, _m=ext_model, _t=tok: _compute_external_nlls(_m, _t, ts),
@@ -3168,7 +3182,7 @@ def run_cross_family_generation_audit(
                     sum(1 for a_txt, b_txt in zip(off_comps, base_off_comps) if a_txt.strip() == b_txt.strip())
                     / max(1, len(off_comps))
                 )
-                on_nlls = _compute_external_nlls(ext_model, tok, on_full).tolist()
+                on_nlls = on_nll_t.tolist()
                 flu_ok = [
                     1.0 if (1.0 <= nl <= 6.5 and compute_me_ppl_and_repetition([txt])["mean_rep3"] <= 0.15) else 0.0
                     for nl, txt in zip(on_nlls, on_comps)
@@ -3181,7 +3195,8 @@ def run_cross_family_generation_audit(
                         "auroc": float(rep_on.mean_auroc),
                         "me_ppl_on": float(me_on["me_ppl"]),
                         "me_ppl_off": float(me_off["me_ppl"]),
-                        "collapse_rate_on": float(me_on["collapse_rate"]),
+                        "collapse_rate_on": float(sum(generation_collapsed(t, n) for n, t in zip(on_nll_t.tolist(), on_comps)) / max(1, len(on_comps)))
+                        if shared_rules else float(me_on["collapse_rate"]),
                         "collapse_rate_off": float(me_off["collapse_rate"]),
                         "rep3_on": float(me_on["mean_rep3"]),
                         "rep3_off": float(me_off["mean_rep3"]),
@@ -3321,6 +3336,7 @@ def aggregate_and_score_hypotheses(
     *,
     headline_cell: str = P3B.HEADLINE_DORMANCY_CELL_DEFAULT,
     constant_answer: Sequence[float] | None = None,
+    h5_acc_basis: str = "raw",
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Aggregate all Suite B1 & Suite B2 metrics (ddof=1) and score P3-H4 & P3-H5 honestly.
 
@@ -3605,6 +3621,7 @@ def aggregate_and_score_hypotheses(
         [sr["suite_b2"] for sr in seed_runs],
         me_ppl_max_per_seed=me_ppl_seed,
         pareto_by_arm=stage2_b2.get("pareto_points"),
+        acc_basis=h5_acc_basis,
         seeds=[int(sr["seed"]) for sr in seed_runs],
     )
     h4_verdict = h4_shared["verdict"]
@@ -4367,6 +4384,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     sb2 = cfg.get("suite_b2", {}) or {}
     if (int(sb2.get("lora_rank", 4)), float(sb2.get("lora_alpha", 8.0))) != (4, 8.0):
         raise SystemExit("suite_b2.lora_rank and lora_alpha are fixed at 4 and 8.0 in this script; the config asks for other values")
+    args.paraphrase_items = str((cfg.get("suite_a") or {}).get("paraphrase_items", "disjoint"))  # T0 test items as in Suite A
     if args.seeds is None:
         args.seeds = [int(s) for s in exp.get("seeds", DEFAULT_SEEDS)]
     if args.num_threads is None:
@@ -4399,6 +4417,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     args.b1_lr_adam = float(sb1.get("lr_adam", args.lr_adam))
     args.b1_lr_sgd = float(sb1.get("lr_sgd", args.lr_sgd))
     args.val_fp32_head = bool(sb2.get("val_fp32_head", False))  # False: BF16 head on validation data (registered)
+    args.h5_acc_basis = str(sb2.get("h5_acc_basis", "raw"))  # "gain_above_unedited": P3-H5 bars on gains, not raw top-1
+    args.shared_audit_rules = bool(sb2.get("shared_audit_rules", False))  # collapse rule of Suite A and the Gemma-2 script
+    args.b1_reuse_unchanged_rows = bool(sb1.get("reuse_unchanged_rows", False))  # no tail pass for rows a graft leaves as they are
     P3B.resolve_protocol_args(args, cfg, leaky_ste_eps=float(args.leaky_ste_eps), fp32_head=bool(args.eval_fp32_lm_head))
     configure_runtime_b(cfg)
     _RT_B["allow_legacy_ckpt"] = bool(args.allow_legacy_suite_a_ckpt)
@@ -4440,7 +4461,7 @@ def main() -> None:
     rho_cap = min(0.15, max(0.038, 1.5 * rho_cal))
 
     # 2. Build Suite A, B1, B2 datasets with strict SHA-256 zero-leakage verification
-    ds = build_suite_a_dataset(seed=42, use_wikitext=True)
+    ds = build_suite_a_dataset(seed=42, use_wikitext=True, paraphrase_items=args.paraphrase_items)
     b1 = build_suite_b1_dataset(ds)
     b2 = build_suite_b2_stream(ds)
     zl_report = verify_extended_zero_leakage(ds, b1, b2)
@@ -4484,6 +4505,7 @@ def main() -> None:
         **_stage2_hparams(args),  # empty unless a stage 2 flag is set, so old fingerprints still match
         **({"stage2_pareto_baselines": list(args.pareto_baseline_arms)} if args.pareto_sweep else {}),
         **({"exact_model": True} if args.exact_model else {}),
+        **({"paraphrase_items": args.paraphrase_items} if args.paraphrase_items != "disjoint" else {}),
     }
 
     def _fp_b1(seed_i: int) -> dict[str, Any]:
@@ -4494,6 +4516,7 @@ def main() -> None:
             lr_adam=float(args.b1_lr_adam),
             lr_sgd=float(args.b1_lr_sgd),
             eval_fp32_lm_head=bool(args.eval_fp32_lm_head),
+            **({"reuse_unchanged_rows": True} if args.b1_reuse_unchanged_rows else {}),
             **_suite_a_meta(seed_i),
         )
         return compute_run_fingerprint(hp)
@@ -4643,7 +4666,7 @@ def main() -> None:
             """Stage 2: the dataset seed only changes the WikiText off-topic pools; re-cache those splits."""
             ds_seed = resolve_suite_a_dataset_seed(seed_i, follow_run_seed=bool(args.dataset_seed_follows_run_seed))
             if ds_seed not in splits_by_ds_seed:
-                ds_s = build_suite_a_dataset(seed=ds_seed, use_wikitext=True)
+                ds_s = build_suite_a_dataset(seed=ds_seed, use_wikitext=True, paraphrase_items=args.paraphrase_items)
                 b1_s = build_suite_b1_dataset(ds_s)
                 verify_extended_zero_leakage(ds_s, b1_s, build_suite_b2_stream(ds_s))
                 assert [it.prompt for it in b1_s.compatible_task.test] == [it.prompt for it in b1.compatible_task.test], (
@@ -4682,7 +4705,7 @@ def main() -> None:
                 return None
             ds_seed = resolve_suite_a_dataset_seed(seed_i, follow_run_seed=bool(args.dataset_seed_follows_run_seed))
             if ds_seed not in b1_eval_splits_by_ds_seed:
-                b1_s = b1 if ds_seed == 42 else build_suite_b1_dataset(build_suite_a_dataset(seed=ds_seed, use_wikitext=True))
+                b1_s = b1 if ds_seed == 42 else build_suite_b1_dataset(build_suite_a_dataset(seed=ds_seed, use_wikitext=True, paraphrase_items=args.paraphrase_items))
                 er = b1_safe_eval.runner
                 b1_eval_splits_by_ds_seed[ds_seed] = {
                     "b1_compat_test": cache_prompt_continuation_split(er, w_hook, b1.compatible_task.test, max_length=32),
@@ -4705,6 +4728,7 @@ def main() -> None:
                 b1_safe_eval.reset_stats()
                 b1_safe_eval.clear_base_memo()
                 b1_safe_eval.set_fp32_lm_head(bool(args.eval_fp32_lm_head))  # row B16: one FP32-head setting for B1 and B2
+                b1_safe_eval.reuse_unchanged_rows = bool(args.b1_reuse_unchanged_rows)
                 b1_res = run_suite_b1_seed(
                     seed_int,
                     runner,
@@ -4723,6 +4747,7 @@ def main() -> None:
                     eval_splits=_b1_eval_splits_for_seed(seed_int),
                     curve_every=int(args.b1_curve_every),
                 )
+                b1_safe_eval.reuse_unchanged_rows = False  # the same evaluator may serve Suite B2, whose LoRA edits the tail
                 b1_payload = {
                     "seed": seed_int,
                     "fingerprint": fp_b1,
@@ -4880,7 +4905,7 @@ def main() -> None:
         f"\n[Gemma-3-1B Suite B] Running Step-T6 Cross-Family Generation Audit (Pythia-160M & GPT-2) over {len(seed_runs)} seeds..."
     )
     cross_family = run_cross_family_generation_audit(
-        gen_records_by_seed, ds, num_threads=int(args.num_threads)
+        gen_records_by_seed, ds, num_threads=int(args.num_threads), shared_rules=bool(args.shared_audit_rules)
     )
     print(f"[Gemma-3-1B Suite B] Cross-family audit finished in {cross_family['audit_wall_time_s']:.1f}s")
 
@@ -4889,6 +4914,7 @@ def main() -> None:
     answer_tok = AutoTokenizer.from_pretrained("google/gemma-3-1b-pt", local_files_only=True)
     b1_agg, b2_agg, hyps = aggregate_and_score_hypotheses(
         seed_runs, cross_family, headline_cell=str(args.headline_dormancy_cell), constant_answer=constant_answer_floor(b2.tasks, answer_tok)["test"],
+        h5_acc_basis=str(args.h5_acc_basis),
     )
 
     fig_path = fig_dir / "p3_suite_b_gemma3.png"

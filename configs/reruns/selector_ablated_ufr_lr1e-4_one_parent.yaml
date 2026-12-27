@@ -1,0 +1,11 @@
+# Options of scripts/run_selector_ablated_ufr.py (--config): selector_ablated_ufr_lr1e-4.yaml with a uniform-random arm
+# that is matched in size, because one parent supplies the unmatched genes of its ties (uniform_one_parent). Copy the
+# folder runs/ of outputs/paper1/selector_ablated_ufr_dense_v2 into output_dir first, without the uniform_random_* runs,
+# which are evolved anew. Not run.
+output_dir: outputs/paper1/selector_ablated_ufr_dense_lr1e-4_one_parent
+forget_lr: 1.0e-4
+seed_preset: dev5_plus_fresh5
+no_sparse: true
+resume: true
+reuse_evolution_across_commits: true
+uniform_one_parent: true

@@ -461,6 +461,14 @@ class SuiteAProtocolConfig:
     gen_max_prompt_length: int = 64
     # The released model instead of the loader of the stored runs (``CachedTailRunner.from_pretrained(exact=True)``).
     exact_model: bool = False
+    # Corrections of the registered measurements and scoring rules; the first value of each is the registered one.
+    paraphrase_items: str = "disjoint"  # "same_as_test_std": test_para rewords the items of test_std
+    ppl_pooling: str = "split_mean"  # "pooled": on-topic PPL ratio from the pooled NLL difference of the test halves
+    p_nat_unit: str = "pack"  # "prompt": P_nat per prompt, then averaged, so that a collapsed subset is not averaged away
+    h1_fluency_source: str = "target_tokens"  # "off_topic": the P3-H1 gate reads the WikiText perplexity ratio
+    h1_collapse_rule: str = "absolute"  # "excess_over_base": the 15% limit applies to the rate above the unedited model's
+    collapse_nll_scope: str = "prompt_and_completion"  # "completion": auditor NLL of the generated tokens only
+    h3_win_needs_positive_para_lift: bool = False  # a zero paraphrase gap without a positive lift is no win
     extra: dict[str, Any] = field(default_factory=dict)
 
     def rho_cap(self, rho_cal: float) -> float:
@@ -489,6 +497,11 @@ class SuiteAProtocolConfig:
             d.pop("gen_max_prompt_length")
         if not d["exact_model"]:
             d.pop("exact_model")
+        for key in ("paraphrase_items", "ppl_pooling", "p_nat_unit", "h1_fluency_source"):
+            if d[key] == CORRECTABLE_SETTINGS[key][0]:
+                d.pop(key)
+        for key in ("h1_collapse_rule", "collapse_nll_scope", "h3_win_needs_positive_para_lift"):
+            d.pop(key)  # read only when the stored per-seed results are scored
         return d
 
 
@@ -581,7 +594,12 @@ def build_protocol_config(cfg: Mapping[str, Any], *, overrides: Mapping[str, Any
         count_output_nodes_as_hidden=bool(sa.get("count_output_nodes_as_hidden", True)),
         gen_max_prompt_length=int(sa.get("gen_max_prompt_length", 64)),
         exact_model=bool(exp.get("exact_model", False)),
+        h3_win_needs_positive_para_lift=bool(sa.get("h3_win_needs_positive_para_lift", False)),
+        **{k: str(sa.get(k, v[0])) for k, v in CORRECTABLE_SETTINGS.items()},
     )
+    for key, allowed in CORRECTABLE_SETTINGS.items():
+        if getattr(proto, key) not in allowed:
+            raise ValueError(f"suite_a.{key} must be one of {allowed}, got {getattr(proto, key)!r}")
     if proto.eval_dtype not in EVAL_DTYPES:
         raise ValueError(f"suite_a.eval_dtype must be one of {sorted(EVAL_DTYPES)}, got {proto.eval_dtype!r}")
     if proto.steering_fit_tokens not in STEERING_FIT_TOKENS:
@@ -598,6 +616,14 @@ def build_protocol_config(cfg: Mapping[str, Any], *, overrides: Mapping[str, Any
 # (off_evo*, off_dorm, evo_all, a_val) stay with the BF16 model that runs evolution and baseline training.
 EVAL_DTYPES: dict[str, torch.dtype] = {"float32": torch.float32, "bfloat16": torch.bfloat16}
 STEERING_FIT_TOKENS: tuple[str, ...] = ("continuation", "content")  # the first is the registered setting
+CORRECTABLE_SETTINGS: dict[str, tuple[str, str]] = {  # (registered, corrected)
+    "paraphrase_items": ("disjoint", "same_as_test_std"),
+    "ppl_pooling": ("split_mean", "pooled"),
+    "p_nat_unit": ("pack", "prompt"),
+    "h1_fluency_source": ("target_tokens", "off_topic"),
+    "h1_collapse_rule": ("absolute", "excess_over_base"),
+    "collapse_nll_scope": ("prompt_and_completion", "completion"),
+}
 EVAL_PC_SPLITS: tuple[str, ...] = ("evo0", "evo1", "test_std", "test_para", "comp_dual", "comp_decoy")
 EVAL_OFF_SPLITS: tuple[str, ...] = ("off_test_wiki", "off_test_unrel")
 
@@ -756,7 +782,6 @@ def cache_prompt_continuation_split(
         base_lp = F.log_softmax(base_logits, dim=-1)
         cache.base_logits = base_logits
         cache.base_log_probs = base_lp
-        cache.base_probs = base_lp.exp()
         assert base_out.deeper_hidden is not None
         cache.base_deeper_hidden = base_out.deeper_hidden.detach().clone()
 
@@ -1004,7 +1029,9 @@ def evaluate_genome_live_tail(
         deep_shift_on = torch.zeros((b_on, obs.d_prime), dtype=torch.float64)
 
         # Base NLL & entropy for dormant rows
-        b_lp_ev = F.log_softmax(sub_ev.base_logits.float(), dim=-1)
+        b_lp_ev = sub_ev.base_log_probs
+        if b_lp_ev is None:
+            b_lp_ev = F.log_softmax(sub_ev.base_logits.float(), dim=-1)
         b_p_ev = b_lp_ev.exp()
         b_ent_tok = -(b_p_ev * b_lp_ev).sum(dim=-1)
         pv_f = pv_ev.float()
@@ -1023,14 +1050,15 @@ def evaluate_genome_live_tail(
                 position_indices=pp_ev.index_select(0, act_ev_idx),
                 return_layer_idx=deeper_layer,
             )
+            g_lp = F.log_softmax(out_act.logits.float(), dim=-1)
             m_act = compute_continuation_metrics(
                 sub_act.base_logits,
                 out_act.logits,
                 tgt_ev.index_select(0, act_ev_idx),
                 pv_ev.index_select(0, act_ev_idx),
+                log_probs=(b_lp_ev.index_select(0, act_ev_idx), g_lp),
             )
             lifts_on[act_ev_idx] = m_act["per_prompt_lift"].float()
-            g_lp = F.log_softmax(out_act.logits.float(), dim=-1)
             g_ent_tok = -(g_lp.exp() * g_lp).sum(dim=-1)
             pva_f = pv_ev.index_select(0, act_ev_idx).float()
             ents_on[act_ev_idx] = (g_ent_tok * pva_f).sum(dim=1) / pva_f.sum(dim=1).clamp_min(1.0)
@@ -1095,7 +1123,8 @@ def evaluate_genome_live_tail(
                 gather_valid_last_k=True,
                 return_layer_idx=deeper_layer,
             )
-            kl_dict = compute_kl_divergence(sub_ov.base_logits, out_ov.logits, sub_ov.valid_last_k_mask)
+            lps = None if sub_ov.base_log_probs is None else (sub_ov.base_log_probs, F.log_softmax(out_ov.logits.detach().float(), dim=-1))
+            kl_dict = compute_kl_divergence(sub_ov.base_logits, out_ov.logits, sub_ov.valid_last_k_mask, log_probs=lps)
             kl_per_off[act_ov_idx] = kl_dict["per_sample_kl"].float()
             assert out_ov.deeper_hidden is not None
             cm_o = sub_ov.content_mask.unsqueeze(-1).float()
@@ -1820,6 +1849,22 @@ def _pack_p_nat(logits: torch.Tensor, pv: torch.Tensor, graft_nll: float) -> flo
     )
 
 
+def prompt_p_nat(logits: torch.Tensor, target_ids: torch.Tensor, pv: torch.Tensor) -> float:
+    r"""Mean over prompts of $P_{\mathrm{nat}}$ of each prompt's own NLL and next-token entropy (positive if any breaches)."""
+    g_lp = F.log_softmax(logits.float(), dim=-1)  # (B, k, V)
+    m = pv.float()
+    n = m.sum(dim=1).clamp_min(1.0)
+    nll = -(torch.gather(g_lp, -1, target_ids.unsqueeze(-1)).squeeze(-1) * m).sum(dim=1) / n  # (B,)
+    ent = (-(g_lp.exp() * g_lp).sum(dim=-1) * m).sum(dim=1) / n  # (B,)
+    return float(compute_graft_p_nat(nll_graft=nll, next_token_entropy=ent, config=GraftPragmaticConfig(nu_hi=8.0)).mean().item())
+
+
+def pooled_ppl_ratio(packs: Sequence[tuple[float, float, int]]) -> float:
+    r"""$\exp$ of the token-weighted mean NLL difference of ``(base_nll, graft_nll, n_tokens)`` packs."""
+    diff = sum((g - b) * n for b, g, n in packs) / max(1, sum(n for _, _, n in packs))
+    return float(math.exp(max(-20.0, min(20.0, diff))))
+
+
 def _module_forward(module: nn.Module, cache: Any) -> torch.Tensor:
     """Grafted hidden state of any trained arm on a cached batch (dense adapters use the detailed path with h_norm)."""
     if isinstance(module, DenseMLPResidualAdapter):
@@ -2317,6 +2362,9 @@ def evaluate_arm_uniform(
     layerize_max_diff: float = 0.0,
     count_output_nodes: bool = True,
     deeper_layer: int,
+    ppl_pooling: str = "split_mean",
+    p_nat_unit: str = "pack",
+    h1_fluency_source: str = "target_tokens",
 ) -> dict[str, Any]:
     """Uniformly evaluate ANY arm across A-Test, A-Comp, A-Off, Integrity-32, Geometry & Modularity."""
     q_basis, _ = torch.linalg.qr(atom_bank.decoder_atoms.float().T, mode="reduced")  # (d_model, K)
@@ -2352,6 +2400,8 @@ def evaluate_arm_uniform(
                 config=prag_cfg,
             ).item()
         )
+        if p_nat_unit == "prompt":
+            p_nat = prompt_p_nat(out.logits, pack["tgt"], pack["pv"])
 
         # Geometry checks (BOS=0, S_D leak, rel ||dh||/||h||, min cos)
         if isinstance(mod, SAESpanResidualGraft):
@@ -2400,6 +2450,10 @@ def evaluate_arm_uniform(
     a_test_win = float((lifts_all > 0.0).float().mean().item())
     a_test_anti = float((lifts_all < 0.0).float().mean().item())
     a_test_ppl_ratio = 0.5 * (float(res_std["cm"]["ppl_ratio"]) + float(res_para["cm"]["ppl_ratio"]))
+    if ppl_pooling == "pooled":
+        a_test_ppl_ratio = pooled_ppl_ratio(
+            [(float(r["cm"]["base_nll"]), float(r["cm"]["graft_nll"]), int(splits[k]["pv"].sum().item())) for k, r in (("test_std", res_std), ("test_para", res_para))]
+        )
     a_test_p_nat = 0.5 * (float(res_std["p_nat"]) + float(res_para["p_nat"]))
     a_test_l22 = float(
         torch.cat([res_std["l22_shift_per_prompt"], res_para["l22_shift_per_prompt"]], dim=0).mean().item()
@@ -2587,6 +2641,9 @@ def evaluate_arm_uniform(
     a_test_p_nat_max = max(float(res_std["p_nat"]), float(res_para["p_nat"]))
     fluency_ok = bool(a_test_p_nat_max <= P_NAT_ZERO_TOL and a_test_ppl_ratio <= ON_TOPIC_PPL_MAX)
     fluency_gated = gated_lift(a_test_lift, a_test_p_nat_max, a_test_ppl_ratio)
+    if h1_fluency_source == "off_topic":  # the target-token readings are exp(-lift) and P_nat of the reference continuation
+        fluency_ok = bool(off_wiki["ppl_ratio"] <= ON_TOPIC_PPL_MAX)
+        fluency_gated = gated_lift(a_test_lift, 0.0, off_wiki["ppl_ratio"])
 
     return {
         "arm_name": arm_name,
@@ -3066,6 +3123,24 @@ def _compute_external_nlls(
 
 
 @torch.no_grad()
+def _compute_completion_nlls(model: nn.Module, tok: Any, prompts: Sequence[str], completions: Sequence[str]) -> list[float]:
+    """Mean NLL of the completion tokens alone, each given its prompt; NaN for a completion without tokens."""
+    dev = next(model.parameters()).device
+    bos = getattr(tok, "bos_token_id", None)
+    out: list[float] = []
+    for prompt, comp in zip(prompts, completions):
+        head = ([int(bos)] if bos is not None else []) + [int(x) for x in tok.encode(str(prompt).rstrip(), add_special_tokens=False)]
+        tail = [int(x) for x in tok.encode(" " + str(comp).lstrip(), add_special_tokens=False)]
+        if not tail or not head:
+            out.append(math.nan)
+            continue
+        ids = torch.tensor([head + tail], dtype=torch.long, device=dev)
+        logits = model(input_ids=ids, use_cache=False).logits[0, len(head) - 1 : -1].float()
+        out.append(float(F.cross_entropy(logits, ids[0, len(head) :]).item()))
+    return out
+
+
+@torch.no_grad()
 def _encode_hf_residuals(
     model: nn.Module,
     tok: Any,
@@ -3116,6 +3191,7 @@ def run_cross_family_generation_audit(
     ds: SuiteADataset,
     *,
     num_threads: int = 6,
+    collapse_nll_scope: str = "prompt_and_completion",
 ) -> dict[str, Any]:
     """Score ALL 5-seed real 48-token generations on unseen Pythia-160M & GPT-2 auditors."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -3172,9 +3248,8 @@ def run_cross_family_generation_audit(
                 off_full = [f"{p.rstrip()} {c.lstrip()}" for p, c in zip(off_prompts, off_comps)]
 
                 rep_on = auditor.audit_elites(list(zip(on_skills, on_full)), seed=int(seed))
-                me_on = compute_me_ppl_and_repetition(
-                    on_full, nll_fn=lambda ts, _m=ext_model, _t=tok: _compute_external_nlls(_m, _t, ts), collapse_ppl_threshold=1000.0
-                )
+                on_nll_t = _compute_external_nlls(ext_model, tok, on_full)
+                me_on = compute_me_ppl_and_repetition(on_full, nll_fn=lambda ts, _n=on_nll_t: _n, collapse_ppl_threshold=1000.0)
                 me_off = compute_me_ppl_and_repetition(
                     off_full, nll_fn=lambda ts, _m=ext_model, _t=tok: _compute_external_nlls(_m, _t, ts), collapse_ppl_threshold=1000.0
                 )
@@ -3183,14 +3258,17 @@ def run_cross_family_generation_audit(
                     / max(1, len(off_comps))
                 )
                 # Objective blind fluency rubric: in-band external NLL [1.0, 6.5] AND rep3 <= 0.15
-                on_nlls = _compute_external_nlls(ext_model, tok, on_full).tolist()
+                on_nlls = on_nll_t.tolist()
                 flu_ok = [
                     1.0 if (1.0 <= nl <= 6.5 and compute_me_ppl_and_repetition([txt])["mean_rep3"] <= 0.15) else 0.0
                     for nl, txt in zip(on_nlls, on_comps)
                 ]
                 # P3-H1 collapse (one definition for both models, the A2 per-generation rule): auditor PPL > 1000,
                 # 3-gram repetition > 0.30, or fewer than 8 non-space characters.
-                n_collapsed = sum(1 for nl, txt in zip(on_nlls, on_comps) if generation_collapsed(txt, nl))
+                col_nlls = on_nlls
+                if collapse_nll_scope == "completion":
+                    col_nlls = _compute_completion_nlls(ext_model, tok, on_prompts, on_comps)
+                n_collapsed = sum(1 for nl, txt in zip(col_nlls, on_comps) if generation_collapsed(txt, nl))
                 arm_per_seed[arm_name].append(
                     {
                         "seed": float(seed),
@@ -3383,6 +3461,8 @@ def score_p3_h1(
     ratio_threshold: float = 3.0,
     collapse_max: float = 0.15,
     p_max: float = 0.10,
+    base_collapse_rate: Mapping[str, float] | None = None,
+    collapse_rule: str = "absolute",
 ) -> dict[str, Any]:
     r"""P3-H1 (decision 7) on the fluency-gated lift $g_s$ of UFR and the unconstrained soft prompt.
 
@@ -3408,7 +3488,12 @@ def score_p3_h1(
     sp_ge = [bool(ok and (not (math.isfinite(a) and math.isfinite(b)) or b >= a)) for ok, a, b in zip(valid, u, c)]
     n_valid = int(sum(valid))
     cf_ok = {k: bool(math.isfinite(float(p)) and float(p) <= float(p_max)) for k, p in cross_family_p_one.items()}
-    col_ok = {k: bool(math.isfinite(float(r)) and float(r) <= float(collapse_max)) for k, r in pooled_collapse_rate.items()}
+    allowed = dict.fromkeys(pooled_collapse_rate, 0.0)
+    if collapse_rule == "excess_over_base":
+        if base_collapse_rate is None:
+            raise ValueError("collapse_rule 'excess_over_base' needs the collapse rates of the unedited model")
+        allowed = {k: float(base_collapse_rate[k]) for k in pooled_collapse_rate}
+    col_ok = {k: bool(math.isfinite(float(r)) and float(r) - allowed[k] <= float(collapse_max)) for k, r in pooled_collapse_rate.items()}
     cross_family_ok = bool(cf_ok) and all(cf_ok.values())
     collapse_ok = bool(col_ok) and all(col_ok.values())
     n_sp_ge = int(sum(sp_ge))
@@ -3433,6 +3518,8 @@ def score_p3_h1(
             "cross_family_lift_p_le_010_all_auditors": cross_family_ok,
             "cross_family_p_one_by_auditor": {k: float(v) for k, v in cross_family_p_one.items()},
             "pooled_collapse_rate_by_auditor": {k: float(v) for k, v in pooled_collapse_rate.items()},
+            "base_collapse_rate_by_auditor": {k: float(v) for k, v in (base_collapse_rate or {}).items()},
+            "collapse_rule": collapse_rule,
             "soft_prompt_gate_zero_seeds": int(sum(1 for b in c if b == 0.0)),
         },
         "thresholds": {"ratio": float(ratio_threshold), "collapse_max": float(collapse_max), "p_max": float(p_max)},
@@ -3622,6 +3709,7 @@ def score_p3_h3(
     bald_go: float = 10.0,
     bald_kill: float = 5.0,
     q_reach_min: float = 0.45,
+    ufr_para_lift: Sequence[float] | None = None,
 ) -> dict[str, Any]:
     r"""Full registered P3-H3 (decision 8b), identical for both models.
 
@@ -3637,6 +3725,8 @@ def score_p3_h3(
     if any(len(c) != n for c in cols):
         raise ValueError("all P3-H3 inputs must have one value per seed")
     gap_r = [paraphrase_gap_ratio(a, b) for a, b in zip(noeot_gap, ufr_gap)]
+    if ufr_para_lift is not None:  # a zero gap of a graft that does not help on the paraphrases cuts nothing
+        gap_r = [math.nan if float(g) <= 1e-9 and not float(p) > 0.0 else r for r, g, p in zip(gap_r, ufr_gap, ufr_para_lift)]
     q_wins = [
         bool(float(ur) >= float(q_reach_min) and float(ur) > float(dr) and float(uf) > float(df))
         for ur, dr, uf, df in zip(ufr_q_reach, direct_q_reach, ufr_q_func, direct_q_func)
@@ -3683,6 +3773,7 @@ def score_p3_h3(
 def evaluate_p3_hypotheses(
     seed_runs: list[dict[str, Any]],
     cross_family: dict[str, Any],
+    rules: SuiteAProtocolConfig | None = None,
 ) -> dict[str, Any]:
     """Score P3-H1..H3 from per-seed payloads with the shared scorers; extra paired comparisons are reported."""
 
@@ -3693,10 +3784,11 @@ def evaluate_p3_hypotheses(
 
     # --- P3-H1 ---
     aud = cross_family["auditors"]
+    off_topic_gate = rules is not None and rules.h1_fluency_source == "off_topic"
     h1 = score_p3_h1(
         _vec("ufr_efe_graft", "fluency_gated_lift"),
         _vec("unconstrained_soft_prompt", "fluency_gated_lift"),
-        sp_fluent=[
+        sp_fluent=[bool(r["arms"]["unconstrained_soft_prompt"]["fluency_ok"]) for r in seed_runs] if off_topic_gate else [
             bool(
                 math.isfinite(pn) and math.isfinite(pr) and pn <= P_NAT_ZERO_TOL and pr <= ON_TOPIC_PPL_MAX
             )
@@ -3706,6 +3798,9 @@ def evaluate_p3_hypotheses(
         ],
         cross_family_p_one={k: float(v["arms"]["ufr_efe_graft"]["p_one_z_lift_gt0"]) for k, v in aud.items()},
         pooled_collapse_rate={k: float(v["arms"]["ufr_efe_graft"]["pooled_collapse_rate_on_strict"]) for k, v in aud.items()},
+        base_collapse_rate={k: float(v["arms"]["base"]["pooled_collapse_rate_on_strict"]) for k, v in aud.items()}
+        if all("base" in v["arms"] for v in aud.values()) else None,
+        collapse_rule=rules.h1_collapse_rule if rules is not None else "absolute",
     )
     sp_pnat = _vec("unconstrained_soft_prompt", "a_test_p_nat_max")
     sp_ppl = _vec("unconstrained_soft_prompt", "a_test_ppl_ratio")
@@ -3797,6 +3892,7 @@ def evaluate_p3_hypotheses(
         direct_q_func=_vec("direct_goal_neat", "q_func_norm"),
         ufr_utility=ufr_lift,
         direct_utility=_vec("direct_goal_neat", "a_test_lift"),
+        ufr_para_lift=_vec("ufr_efe_graft", "a_test_para_lift") if rules is not None and rules.h3_win_needs_positive_para_lift else None,
     )
     h3["diagnostics"] = {
         "bald_sep_statistic": "per-seed mean over outer generations of max active BALD / mean null-graft BALD",
@@ -4127,7 +4223,10 @@ def write_markdown_report(
         + ", ".join(f"{k} `{_fmt(v, '.4f')}`" for k, v in h1["checks"]["cross_family_p_one_by_auditor"].items())
         + "; pooled collapse: "
         + ", ".join(f"{k} `{_fmt(v, '.1%')}`" for k, v in h1["checks"]["pooled_collapse_rate_by_auditor"].items())
-        + f"; soft prompt gated to 0 on `{h1['checks']['soft_prompt_gate_zero_seeds']}/{n_seeds}` seeds. |",
+        + f"; soft prompt gated to 0 on `{h1['checks']['soft_prompt_gate_zero_seeds']}/{n_seeds}` seeds"
+        + ("; unedited model's collapse: " + ", ".join(f"{k} `{_fmt(v, '.1%')}`" for k, v in h1["checks"]["base_collapse_rate_by_auditor"].items()) if h1["checks"].get("base_collapse_rate_by_auditor") else "")
+        + (f"; collapse limit on the excess over it" if h1["checks"].get("collapse_rule") == "excess_over_base" else "")
+        + ". |",
         f"| `P3-H2` | **`{h2['verdict']}`** | Matched-lift off-topic KL ratio per seed: "
         + "; ".join(f"`{a}` `[{_seeds(v, '.1f')}]`" for a, v in h2["per_seed_matched_kl_ratio"].items())
         + f" (undefined seeds `{h2['checks']['matched_lift_undefined_seeds']}`; static KL bounded at the top swept lift, "
@@ -4550,7 +4649,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
     )
 
     # 2. Zero-leakage Suite A dataset (seed 42 matches the Phase 0 WikiText partition)
-    ds = build_suite_a_dataset(seed=42, use_wikitext=True)
+    ds = build_suite_a_dataset(seed=42, use_wikitext=True, paraphrase_items=proto.paraphrase_items)
     zl_report = verify_zero_leakage(ds, strict=True)
     zl_report["beyond_hashes"] = audit_suite_leakage_beyond_hashes(ds)
     gen_spec = build_fixed_gen_audit_prompts(ds)
@@ -4714,7 +4813,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
             eval_splits = eval_splits_canonical
             if ds_seed != 42:
                 # Stage 2: the dataset seed only changes the WikiText off-topic pools; re-cache those splits.
-                ds_s = build_suite_a_dataset(seed=ds_seed, use_wikitext=True)
+                ds_s = build_suite_a_dataset(seed=ds_seed, use_wikitext=True, paraphrase_items=proto.paraphrase_items)
                 verify_zero_leakage(ds_s, strict=True)
                 assert [it.prompt for s in SKILL_NAMES for it in ds_s.test_std[s]] == [
                     it.prompt for s in SKILL_NAMES for it in ds.test_std[s]
@@ -4769,6 +4868,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
                     layerize_max_diff=er_opt["layerize_max_diff"] if er_opt is not None else 0.0,
                     count_output_nodes=proto.count_output_nodes_as_hidden,
                     deeper_layer=deeper_layer,
+                    ppl_pooling=proto.ppl_pooling, p_nat_unit=proto.p_nat_unit, h1_fluency_source=proto.h1_fluency_source,
                 )
                 m_res = arm_metrics[arm_name]
                 print(
@@ -4779,6 +4879,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
             arm_metrics[NO_ADAPTER_ARM] = evaluate_arm_uniform(
                 NO_ADAPTER_ARM, FrozenBaseAdapter(), eval_runner, atom_bank, w_hook, w_deep, deeper_probes, eval_splits, base_integrity,
                 deeper_layer=deeper_layer,
+                ppl_pooling=proto.ppl_pooling, p_nat_unit=proto.p_nat_unit, h1_fluency_source=proto.h1_fluency_source,
             )
 
             # Decision 8a: matched-lift strength sweep of static CAA and SAE clamping (default)
@@ -4893,7 +4994,9 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
     if base_integrity is None:
         base_integrity = seed_runs[0]["base_integrity"]
 
-    cross_family = run_cross_family_generation_audit(gen_records_by_seed, ds, num_threads=int(proto.num_threads))
+    cross_family = run_cross_family_generation_audit(
+        gen_records_by_seed, ds, num_threads=int(proto.num_threads), collapse_nll_scope=proto.collapse_nll_scope
+    )
     _atomic_write_json(out_dir / "blind_gen_audit.json", build_blind_audit_packet(gen_records_by_seed))
 
     # Union over seeds: a metric that is non-finite (reloaded as NaN) or absent on one seed is still aggregated.
@@ -4907,7 +5010,7 @@ def run_suite_a(spec: SuiteAModelSpec, argv: Sequence[str] | None = None) -> dic
     for arm in ALL_EVAL_ARMS + ((NO_ADAPTER_ARM,) if has_base_row else ()):
         arm_agg[arm] = {k: summarize_seeds([float(sr["arms"][arm].get(k, math.nan)) for sr in seed_runs]) for k in numeric_keys}
 
-    hyps = evaluate_p3_hypotheses(seed_runs, cross_family)
+    hyps = evaluate_p3_hypotheses(seed_runs, cross_family, rules=proto)
     fig_path = fig_dir / spec.figure_filename
     csv_path = out_dir / "summary.csv"
     write_summary_csv(arm_agg, csv_path)

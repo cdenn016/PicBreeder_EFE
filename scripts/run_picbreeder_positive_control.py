@@ -65,6 +65,8 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 import numpy as np
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.config import CPPNConfig, load_config
 from efe_picbreeder.cppn import CPPNRenderer, Genome, InnovationTracker
 from efe_picbreeder.cppn.picbreeder_import import (
@@ -73,7 +75,7 @@ from efe_picbreeder.cppn.picbreeder_import import (
     picbreeder_graph_to_genome,
     reference_forward,
 )
-from efe_picbreeder.diagnostics.selection_growth_factorial import random_sparse_dag
+from efe_picbreeder.diagnostics.selection_growth_factorial import matched_num_conns, random_sparse_dag
 from efe_picbreeder.diagnostics.selector_ufr import audit_genome_against_twins, parse_args_with_config
 from efe_picbreeder.provenance import build_provenance, write_provenance
 
@@ -221,11 +223,10 @@ def main() -> None:
 
         tracker = InnovationTracker(initial_node_id=cppn_cfg.num_inputs + cppn_cfg.num_outputs)
         rngs = {"r1": random.Random(RNG_BASE + 1000 * gi + 1), "r2": random.Random(RNG_BASE + 1000 * gi + 2)}
-        lo = 2 * n_hidden + int(cppn_cfg.num_outputs) - 1
 
         def _draw(cell: str, index: int) -> Genome:
             if cell == "r1":
-                return random_sparse_dag(cppn_cfg, tracker, rngs["r1"], num_hidden=n_hidden, num_conns=max(n_conns, lo))
+                return random_sparse_dag(cppn_cfg, tracker, rngs["r1"], num_hidden=n_hidden, num_conns=matched_num_conns(n_hidden, n_conns, cppn_cfg.num_outputs))
             return matched_marginal_random_genome(genome, cppn_cfg, rngs["r2"], genome_id=index)
 
         for cell in ("r1", "r2"):

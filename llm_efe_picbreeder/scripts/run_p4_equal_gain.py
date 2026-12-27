@@ -297,6 +297,11 @@ def permuted_cases(seed: int) -> Iterator[dict[str, int]]:
         benchmark_suites._expand_split_disjoint_rows, stress_tasks_p4._pack_stress_task = expand, pack
 
 
+def with_answer_openings(cfg: dict[str, Any], streams: Streams) -> Streams:
+    """The streams under ``experiment.answer_openings``."""
+    return Streams(core.p4_answer_openings(cfg, streams.c1), core.p4_answer_openings(cfg, streams.c2), streams.moved)
+
+
 def build_streams(suite_a: SuiteADataset, seed: int, registered_seed: int) -> Streams:
     if int(seed) == int(registered_seed):
         return Streams(build_suite_c1_stream(suite_a), build_suite_c2_stream(suite_a), {})
@@ -422,7 +427,7 @@ class Bench:
             runner,
             continuation_force_consensus=True,
             continuation_fp32_lm_head=False,
-            keep_reproduced_outliers=core.p4_keep_reproduced_outliers(cfg),
+            **core.p4_guard_settings(cfg),
         )
         self.off_dorm = core.cache_off_topic_split(
             runner, self.safe_eval, suite_a.off_dormancy_train, max_length=32, last_k=4, tag="off_dorm"
@@ -433,6 +438,7 @@ class Bench:
             self.off_dorm["cache"].content_mask,
             sae=sae,
             shrinkage=float(cfg["routing"]["shrinkage"]),
+            whitening=str(cfg["routing"].get("whitening", "dense")),
         )
         evo = [it for s in SKILL_NAMES for it in (suite_a.evo_v0[s] + suite_a.evo_v1[s])]
         self.t0_evo = self._pack(evo, 32, base_tail=False, tag="t0_evo")
@@ -500,7 +506,7 @@ class Bench:
         r32._layers = list(r._layers[: r.num_prefix_layers]) + [copy.deepcopy(blk).float() for blk in r.tail_layers]
         r32._final_norm = copy.deepcopy(r._final_norm).float()
         r32.model = SimpleNamespace(config=r.model.config, lm_head=copy.deepcopy(r.model.lm_head).float())
-        se32 = SafeTailEvaluator(r32, keep_reproduced_outliers=core.p4_keep_reproduced_outliers(self.cfg))
+        se32 = SafeTailEvaluator(r32, **core.p4_guard_settings(self.cfg))
         c = self.t0_snapshot["cache"]
         h32 = c.hidden_at_hook.float()
         cache = dataclasses.replace(c, hidden_at_hook=h32, tail_ctx=r32._build_layer_ctx(h32, c.attention_mask))
@@ -833,7 +839,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"the registered run needed for the reproduction check is missing: {stored}")
 
     suite_a = build_suite_a_dataset(seed=42, use_wikitext=bool(exp["use_wikitext"]))
-    streams = {s: build_streams(suite_a, s, registered_seed) for s in seeds}
+    streams = {s: with_answer_openings(cfg, build_streams(suite_a, s, registered_seed)) for s in seeds}
     for s in streams.values():
         verify_p4_zero_leakage(suite_a, suite_c1=s.c1, suite_c2=s.c2, strict=True)
     print_plan(cfg, units, streams, out_dir)

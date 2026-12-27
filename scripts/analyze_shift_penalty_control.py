@@ -63,6 +63,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import analyze_knn_clone_control as clone  # noqa: E402
 import measure_shift_penalty_variants as var  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.config import load_config  # noqa: E402
 from efe_picbreeder.cppn import Genome  # noqa: E402
 from efe_picbreeder.cppn.renderer import CPPNRenderer  # noqa: E402
@@ -148,11 +150,14 @@ def archive_in_both_renderings(
     other_renderer = renderer if evolved_aa else aa
     own_renderer = aa if evolved_aa else renderer
     cache = run_dir / f"archive_rerender_{'point' if evolved_aa else f'aa{aa.factor}'}.pt"
-    if cache.exists():
-        other = torch.load(cache, map_location="cpu", weights_only=True)["archive_embeddings"].float()
+    source = file_sha256(run_dir / "winner_genomes.json.gz")
+    payload = torch.load(cache, map_location="cpu", weights_only=True) if cache.exists() else None
+    # a cache written before the hash was stored is taken if it covers the same winners
+    if payload is not None and payload.get("winner_genomes_sha256", source) == source and list(payload["archive_gens"]) == list(gens):
+        other = payload["archive_embeddings"].float()
     else:
         other = encode_genomes(genomes, other_renderer, dinov2)
-        torch.save({"archive_embeddings": other, "archive_gens": gens}, cache)
+        torch.save({"archive_embeddings": other, "archive_gens": gens, "winner_genomes_sha256": source}, cache)
     roundtrip = float((encode_genomes(genomes[:96], own_renderer, dinov2) - stored[:96]).abs().max())
     point, smooth = (other, stored) if evolved_aa else (stored, other)
     return point, smooth, [int(g) for g in gens], roundtrip

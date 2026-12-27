@@ -37,6 +37,8 @@ for _var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUME
 import numpy as np
 import torch  # linear algebra is torch; numpy is used elementwise only (one OpenMP runtime)
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.provenance import build_provenance, write_provenance
 from efe_picbreeder.stats import holm_adjust, paired_comparison, sample_sd
 

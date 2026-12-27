@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -507,6 +508,8 @@ def audit_genome_against_twins(
     sparse_twin_target_psnr: float = 40.0,
     sparse_twin_max_restarts: int = 2,
     twin_dir: str | Path | None = None,
+    sparse_depth_blocks: bool = False,
+    twin_workers: int = 1,
 ) -> dict[str, Any]:
     """Structural-only UFR audit of ``genome`` against ``num_twins`` independently seeded SGD twins.
 
@@ -519,6 +522,9 @@ def audit_genome_against_twins(
     comparisons if any of its $K$ dense (or, for sparse metrics, sparse) twins misses parity.
     ``*_twin_target_psnr`` only steer training restarts; they are not the parity threshold.
 
+    ``sparse_depth_blocks`` trains the sparse twins with the faster forward pass of :class:`DifferentiableCPPN`, and
+    ``twin_workers`` above 1 trains the twins side by side in that many single-thread processes. Both change the last
+    bits of the trained parameters, which the stored runs did not.
     With ``twin_dir`` every twin is kept there, so that a probe can be repeated without training again:
     ``dense_twin_<k>.pt`` holds the ``state_dict`` of a clone of the layerized genome, ``sparse_twin_<k>.json`` a genome.
     """
@@ -565,22 +571,31 @@ def audit_genome_against_twins(
     if include_sparse:
         evolved.update(_sparse_forgetting(g, renderer, encoder, **sparse_kw))
 
+    dense_kw: dict[str, Any] = dict(steps=dense_twin_steps, lr=dense_twin_lr, render_size=render_size,
+                                    target_psnr=dense_twin_target_psnr, early_stop_psnr=dense_twin_target_psnr + 4.0,
+                                    max_restarts=dense_twin_max_restarts, polish_steps=dense_twin_polish_steps)
+    sparse_train_kw: dict[str, Any] = dict(steps=sparse_twin_steps, lr=sparse_twin_lr, render_size=render_size,
+                                           target_psnr=sparse_twin_target_psnr, max_restarts=sparse_twin_max_restarts,
+                                           **({"depth_blocks": True} if sparse_depth_blocks else {}))
+    seeds_k = [int(twin_seed_base) + 7919 * k for k in range(max(0, int(num_twins)) if fp32_determined else 0)]
+    trained: list[dict[str, Any]] = []
+    if int(twin_workers) > 1 and len(seeds_k) > 1:
+        if type(renderer) is not CPPNRenderer:
+            raise ValueError("twin_workers above 1 rebuilds the renderer in each process and needs a plain CPPNRenderer")
+        jobs = [{"genome": g, "cfg": renderer.cfg, "device": str(renderer.device), "seed": s, "dense_kw": dense_kw,
+                 "sparse_kw": sparse_train_kw if include_sparse else None} for s in seeds_k]
+        with TWIN_POOL(max_workers=min(int(twin_workers), 8), initializer=torch.set_num_threads, initargs=(1,)) as pool:
+            trained = list(pool.map(_train_twin_job, jobs))
+
     twins: list[dict[str, Any]] = []
     # An ill-conditioned genome is excluded from every metric, so its twins would never be used.
-    for k in range(max(0, int(num_twins)) if fp32_determined else 0):
-        t_seed = int(twin_seed_base) + 7919 * k
-        dense_model, dense_info = train_layerized_sgd_twin(
-            genome=g,
-            renderer=renderer,
-            steps=dense_twin_steps,
-            lr=dense_twin_lr,
-            render_size=render_size,
-            seed=t_seed,
-            target_psnr=dense_twin_target_psnr,
-            early_stop_psnr=dense_twin_target_psnr + 4.0,
-            max_restarts=dense_twin_max_restarts,
-            polish_steps=dense_twin_polish_steps,
-        )
+    for k, t_seed in enumerate(seeds_k):
+        if trained:
+            dense_model = oracle.clone_model()
+            dense_model.load_state_dict(trained[k]["dense_state"])
+            dense_info = trained[k]["dense_info"]
+        else:
+            dense_model, dense_info = train_layerized_sgd_twin(genome=g, renderer=renderer, seed=t_seed, **dense_kw)
         rec: dict[str, Any] = {
             "twin_index": k,
             "twin_seed": t_seed,
@@ -595,16 +610,10 @@ def audit_genome_against_twins(
         )["genome_ok"]
         rec.update(_structural_metrics(dense_model, renderer, encoder, specs, **common))
         if include_sparse:
-            sparse_genome, sparse_info = train_sgd_twin(
-                target_genome=g,
-                renderer=renderer,
-                steps=sparse_twin_steps,
-                lr=sparse_twin_lr,
-                render_size=render_size,
-                seed=t_seed,
-                target_psnr=sparse_twin_target_psnr,
-                max_restarts=sparse_twin_max_restarts,
-            )
+            if trained:
+                sparse_genome, sparse_info = trained[k]["sparse_genome"], trained[k]["sparse_info"]
+            else:
+                sparse_genome, sparse_info = train_sgd_twin(target_genome=g, renderer=renderer, seed=t_seed, **sparse_train_kw)
             if twin_dir is not None:
                 (Path(twin_dir) / f"sparse_twin_{k}.json").write_text(json.dumps(sparse_genome.to_dict(), default=float), encoding="utf-8")
             rec["sparse_twin_psnr"] = float(sparse_info["psnr"])
@@ -635,6 +644,24 @@ def audit_genome_against_twins(
         "parity": audit_parity(twins, include_sparse=include_sparse),
         "edit_learned": audit_edit_learned({"evolved": evolved, "twins": twins}),
     }
+
+
+TWIN_POOL = ProcessPoolExecutor
+
+
+def _train_twin_job(job: Mapping[str, Any]) -> dict[str, Any]:
+    """Train the dense and, if asked, the sparse twin of one seed (a process-pool worker)."""
+    from efe_picbreeder.diagnostics.layerize import train_layerized_sgd_twin
+    from efe_picbreeder.diagnostics.weight_space import train_sgd_twin
+
+    renderer = CPPNRenderer(job["cfg"], torch.device(job["device"]))
+    dense, dense_info = train_layerized_sgd_twin(genome=job["genome"], renderer=renderer, seed=job["seed"], **job["dense_kw"])
+    out: dict[str, Any] = {"dense_state": dense.state_dict(), "dense_info": dense_info}
+    if job["sparse_kw"] is not None:
+        out["sparse_genome"], out["sparse_info"] = train_sgd_twin(
+            target_genome=job["genome"], renderer=renderer, seed=job["seed"], **job["sparse_kw"]
+        )
+    return out
 
 
 def audit_edit_learned(audit: Mapping[str, Any]) -> dict[str, dict[str, Any] | None]:

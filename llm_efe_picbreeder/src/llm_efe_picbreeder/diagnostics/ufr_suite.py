@@ -80,6 +80,8 @@ class HiddenMapsPCAReport:
     per_layer_novel_counts: list[int]
     per_layer_pca_sym: list[float]
     num_active_pca_components: int = 0
+    # Novel maps over the structural units alone, the pass-through copies left out of count and denominator.
+    novel_map_fraction_no_pass_through: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -99,6 +101,7 @@ class HiddenMapsPCAReport:
             "per_layer_novel_counts": self.per_layer_novel_counts,
             "per_layer_pca_sym": self.per_layer_pca_sym,
             "num_active_pca_components": self.num_active_pca_components,
+            "novel_map_fraction_no_pass_through": self.novel_map_fraction_no_pass_through,
         }
 
 
@@ -332,6 +335,10 @@ def analyze_hidden_maps_and_pca(
     total_hidden = sum(int(h.shape[1]) for h in raw_layers)
     num_struct_novel = sum(int(m.sum().item()) for m in model.hidden_is_novel_masks)
     out_sym = _unit_sym_energy_eq42(out_base, trans_out_per_g, eps=eps, center_even_part=center_even_part)
+    masks = [m.detach().cpu().bool() for m in model.hidden_is_novel_masks]
+    num_novel_struct, _ = _deduplicate_novel_vectors(
+        [h[:, m] for h, m in zip(raw_layers, masks)], x, corr_threshold=corr_threshold, const_std_eps=const_std_eps
+    )
 
     return HiddenMapsPCAReport(
         layer_widths=list(model.layer_widths),
@@ -350,6 +357,7 @@ def analyze_hidden_maps_and_pca(
         per_layer_novel_counts=per_layer_novel,
         per_layer_pca_sym=per_layer_pca_sym,
         num_active_pca_components=len(pca_active_syms),
+        novel_map_fraction_no_pass_through=float(num_novel_struct / max(1, num_struct_novel)),
     )
 
 

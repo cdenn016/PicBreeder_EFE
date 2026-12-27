@@ -139,6 +139,7 @@ class GenomeWeightSpaceReport:
     mean_mid_sweep_jitter: float
     base_jitter: float
     axis_effective_rank: float
+    num_valid_axes: int
     axis_effective_rank_norm: float
     mean_off_diag_cosine: float
     cosine_matrix: list[list[float]]
@@ -154,6 +155,7 @@ class GenomeWeightSpaceReport:
             "mean_mid_sweep_jitter": self.mean_mid_sweep_jitter,
             "base_jitter": self.base_jitter,
             "axis_effective_rank": self.axis_effective_rank,
+            "num_valid_axes": self.num_valid_axes,
             "axis_effective_rank_norm": self.axis_effective_rank_norm,
             "mean_off_diag_cosine": self.mean_off_diag_cosine,
             "cosine_matrix": self.cosine_matrix,
@@ -226,7 +228,8 @@ def compute_axis_disentanglement(
         eps: Numerical stability epsilon.
 
     Returns:
-        Dict with ``axis_effective_rank``, ``axis_effective_rank_norm``,
+        Dict with ``axis_effective_rank``, ``num_valid_axes`` (tangents longer than ``eps``, the number that the
+        normalized rank is divided by), ``axis_effective_rank_norm``,
         ``mean_off_diag_cosine``, and ``cosine_matrix``. The mean cosine and the normalized rank
         describe pairs of axes and are NaN when fewer than two tangents are longer than ``eps``.
     """
@@ -242,6 +245,7 @@ def compute_axis_disentanglement(
     if k == 0:
         return {
             "axis_effective_rank": 0.0,
+            "num_valid_axes": 0,
             "axis_effective_rank_norm": math.nan,
             "mean_off_diag_cosine": math.nan,
             "cosine_matrix": [],
@@ -253,6 +257,7 @@ def compute_axis_disentanglement(
     if k == 1:
         return {
             "axis_effective_rank": 1.0,
+            "num_valid_axes": 1,
             "axis_effective_rank_norm": math.nan,
             "mean_off_diag_cosine": math.nan,
             "cosine_matrix": [[1.0]],
@@ -275,6 +280,7 @@ def compute_axis_disentanglement(
 
     return {
         "axis_effective_rank": erank,
+        "num_valid_axes": k,
         "axis_effective_rank_norm": erank / float(k),
         "mean_off_diag_cosine": float(mean_off_diag),
         "cosine_matrix": [[float(x) for x in row] for row in cos_abs.tolist()],
@@ -491,6 +497,7 @@ def analyze_genome_weight_space(
         mean_mid_sweep_jitter=mean_jitter,
         base_jitter=base_jitter,
         axis_effective_rank=axis["axis_effective_rank"],
+        num_valid_axes=axis["num_valid_axes"],
         axis_effective_rank_norm=axis["axis_effective_rank_norm"],
         mean_off_diag_cosine=axis["mean_off_diag_cosine"],
         cosine_matrix=axis["cosine_matrix"],
@@ -504,12 +511,17 @@ class DifferentiableCPPN(nn.Module):
     Matches ``CPPNRenderer.render_batch`` numerically (including RGB and HSV color mapping)
     while exposing enabled connection weights and non-input node biases as trainable
     ``nn.Parameter``s for SGD reconstruction experiments.
+
+    With ``depth_blocks`` only the nodes of one depth are computed at each step, one weight block per depth.
+    The function is the same, but sums are taken in another order, so trained parameters differ from those of
+    the default, which the stored runs used.
     """
 
     def __init__(
         self,
         genome: Genome,
         renderer: CPPNRenderer,
+        depth_blocks: bool = False,
     ) -> None:
         super().__init__()
         self.renderer = renderer
@@ -557,7 +569,56 @@ class DifferentiableCPPN(nn.Module):
         out_slots = [self.id_to_slot[oid] for oid in genome.output_ids()]
         self.register_buffer("out_slots", torch.tensor(out_slots, dtype=torch.long))
 
+        self.depth_blocks = bool(depth_blocks)
+        if self.depth_blocks:
+            self._plan_blocks(genome, depths, inputs, others)
+
         self.to(self.device)
+
+    def _plan_blocks(self, genome: Genome, depths: dict[int, int], inputs: list[int], others: list[int]) -> None:
+        """Column order inputs, unfed nodes (always zero), then depth by depth with equal activations adjacent."""
+        unfed = [n for n in others if depths[n] == 0]
+        layers = [
+            sorted((n for n in others if depths[n] == d), key=lambda n: (genome.nodes[n].activation_id, n))
+            for d in range(1, self.l_max + 1)
+        ]
+        col = {nid: i for i, nid in enumerate(inputs + unfed + [n for layer in layers for n in layer])}
+        bias_index = {nid: i for i, nid in enumerate(others)}
+        self._num_unfed = len(unfed)
+        # per depth: (edge ids, source columns, destination positions, bias ids, [(activation, first, end)], width)
+        self._plans: list[tuple[list[int], list[int], list[int], list[int], list[tuple[int, int, int]], int]] = []
+        for nodes_d in layers:
+            local = {nid: j for j, nid in enumerate(nodes_d)}
+            edges = [k for k, c in enumerate(self.enabled_conns) if c.out_id in local]
+            groups: list[tuple[int, int, int]] = []
+            for j, nid in enumerate(nodes_d):
+                a = int(genome.nodes[nid].activation_id)
+                if groups and groups[-1][0] == a:
+                    groups[-1] = (a, groups[-1][1], j + 1)
+                else:
+                    groups.append((a, j, j + 1))
+            self._plans.append((
+                edges,
+                [col[self.enabled_conns[k].in_id] for k in edges],
+                [local[self.enabled_conns[k].out_id] for k in edges],
+                [bias_index[n] for n in nodes_d],
+                groups,
+                len(nodes_d),
+            ))
+        self._out_cols = [col[o] for o in genome.output_ids()]
+
+    def _forward_blocks(self, grid: torch.Tensor) -> torch.Tensor:
+        """Raw outputs ``(P, num_outputs)`` from one weight block per depth."""
+        state = torch.cat([grid, grid.new_zeros((grid.shape[0], self._num_unfed))], dim=1)  # (P, n_in + n_unfed)
+        for edges, src, dst, biases, groups, width in self._plans:
+            block = state.new_zeros((state.shape[1], width)).index_put(
+                (torch.tensor(src, device=self.device), torch.tensor(dst, device=self.device)),
+                self.edge_weights[edges],
+                accumulate=True,
+            )  # (n_<d, n_d)
+            pre = state @ block + self.node_biases[biases]  # (P, n_d)
+            state = torch.cat([state, *(self._act_fns[a](pre[:, s:t]) for a, s, t in groups)], dim=1)
+        return state[:, self._out_cols]
 
     @torch.no_grad()
     def randomize_parameters(
@@ -578,6 +639,9 @@ class DifferentiableCPPN(nn.Module):
         size = self.renderer.cfg.render_size if render_size is None else render_size
         grid = self.renderer._get_grid(size)  # (P, 4)
         num_pixels = size * size
+        if self.depth_blocks:
+            raw = self._forward_blocks(grid).transpose(0, 1).reshape(1, self.num_outputs, size, size)
+            return self.renderer._map_color(raw)
 
         # Build dense weight matrix and bias vector differentiably
         W = torch.zeros((self.num_nodes, self.num_nodes), dtype=torch.float32, device=self.device)
@@ -640,6 +704,7 @@ def train_sgd_twin(
     max_restarts: int = 3,
     weight_init_std: float = 1.0,
     bias_init_std: float = 0.5,
+    depth_blocks: bool = False,
 ) -> tuple[Genome, dict[str, Any]]:
     """Fit a freshly-initialized exact-topology CPPN twin via Adam pixel MSE.
 
@@ -658,6 +723,7 @@ def train_sgd_twin(
         max_restarts: Maximum independent random restarts if ``target_psnr`` is not met.
         weight_init_std: Initial weight std for fresh randomization.
         bias_init_std: Initial bias std for fresh randomization.
+        depth_blocks: Use the faster forward pass of :class:`DifferentiableCPPN`; the stored runs did not.
 
     Returns:
         ``(twin_genome, info_dict)`` where ``info_dict`` reports verified ``psnr``, ``r2``
@@ -678,7 +744,7 @@ def train_sgd_twin(
 
     for restart in range(max(1, max_restarts)):
         restarts_used = restart + 1
-        model = DifferentiableCPPN(target_genome, renderer)
+        model = DifferentiableCPPN(target_genome, renderer, depth_blocks=depth_blocks)
         model.randomize_parameters(
             seed=seed + restart * 997,
             weight_std=weight_init_std,

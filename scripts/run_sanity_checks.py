@@ -37,6 +37,8 @@ from typing import Any
 
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))  # this checkout, not the installed one
+
 from efe_picbreeder.config import CPPNConfig, NEATConfig, resolve_device, seed_everything
 from efe_picbreeder.cppn import (
     CPPNRenderer,

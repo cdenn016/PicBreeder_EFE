@@ -42,6 +42,9 @@ import yaml  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_phase6_track2b_dsl as phase6  # noqa: E402
 
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.provenance import build_provenance, file_sha256, json_sha256, write_provenance  # noqa: E402
 from llm_efe_picbreeder.diagnostics.ufr_suite import paired_seed_stats  # noqa: E402
 from llm_efe_picbreeder.substrates.track2b_dsl import ASTMacroLibrary, ProgramAST  # noqa: E402

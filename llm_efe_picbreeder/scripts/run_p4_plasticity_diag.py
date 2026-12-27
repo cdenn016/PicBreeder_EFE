@@ -83,6 +83,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
 from efe_picbreeder.provenance import file_sha256 as _shared_file_sha256
 from efe_picbreeder.provenance import json_sha256
@@ -378,6 +383,7 @@ def cache_prompt_continuation_split(
     w_hook: FrozenWhiteningProjection,
     items: Sequence[PromptContinuationItem],
     *,
+    safe_eval: SafeTailEvaluator | None = None,
     max_length: int = 32,
     max_target_tokens: int = 4,
     batch_chunk: int = 64,
@@ -400,7 +406,7 @@ def cache_prompt_continuation_split(
             end = min(b_size, start + int(batch_chunk))
             sub_idx = torch.arange(start, end, dtype=torch.long)
             sub = cache.slice_batch(sub_idx)
-            out = runner.forward_tail(sub.hidden_at_hook, sub, position_indices=pp[start:end])
+            out = _base_tail(runner, safe_eval, sub, position_indices=pp[start:end])
             logits_chunks.append(out.logits.detach().float().clone())
         base_logits = torch.cat(logits_chunks, dim=0)
         base_lp = F.log_softmax(base_logits, dim=-1)
@@ -423,11 +429,19 @@ def cache_prompt_continuation_split(
     }
 
 
+def _base_tail(runner: CachedTailRunner, safe_eval: SafeTailEvaluator | None, cache: CachedPrefixBatch, **kw: Any) -> Any:
+    """Unedited tail pass, through the guard with a repeated pass where an evaluator is given (``--corrected``)."""
+    if safe_eval is None:
+        return runner.forward_tail(cache.hidden_at_hook, cache, **kw)
+    return safe_eval.forward_tail_safe(cache.hidden_at_hook, cache, force_consensus=True, tag="base", **kw)
+
+
 def cache_off_topic_split(
     runner: CachedTailRunner,
     w_hook: FrozenWhiteningProjection,
     texts: Sequence[str],
     *,
+    safe_eval: SafeTailEvaluator | None = None,
     max_length: int = 32,
     last_k: int = 4,
 ) -> dict[str, Any]:
@@ -441,6 +455,10 @@ def cache_off_topic_split(
     assert not cache.hidden_at_hook.is_inference()
     assert cache.base_logits is not None and not cache.base_logits.is_inference()
     with torch.no_grad():
+        if safe_eval is not None:  # the guarded pass replaces the unguarded one of the cache
+            guarded = _base_tail(runner, safe_eval, cache, last_k=last_k, gather_valid_last_k=True).logits.detach().float().clone()
+            cache.base_logits = guarded
+            cache.base_log_probs = F.log_softmax(guarded, dim=-1)
         u_coords = w_hook.transform(cache.hidden_at_hook.float(), dtype=torch.float32).detach().clone()
         ml_h = _extract_multi_layer_hiddens(runner, cache.input_ids, cache.attention_mask, cache.tail_ctx)
     return {
@@ -456,6 +474,7 @@ def cache_integrity_probe(
     w_hook: FrozenWhiteningProjection,
     probe_items: Sequence[Any],
     *,
+    safe_eval: SafeTailEvaluator | None = None,
     max_length: int = 56,
     max_target_tokens: int = 6,
 ) -> dict[str, Any]:
@@ -471,7 +490,7 @@ def cache_integrity_probe(
         assert not c.hidden_at_hook.is_inference()
         tgt = torch.gather(c.input_ids, dim=1, index=(pp + 1).clamp(max=c.seq_len - 1))
         with torch.no_grad():
-            out = runner.forward_tail(c.hidden_at_hook, c, position_indices=pp)
+            out = _base_tail(runner, safe_eval, c, position_indices=pp)
             c.base_logits = out.logits.detach().float().clone()
             u = w_hook.transform(c.hidden_at_hook.float(), dtype=torch.float32).detach().clone()
             ml_h = _extract_multi_layer_hiddens(runner, c.input_ids, c.attention_mask, c.tail_ctx)
@@ -1205,6 +1224,22 @@ class SharedBankPlasticityRouter(nn.Module):
 _DM_M_VALUES: tuple[int, ...] = (8, 16, 64, 256)
 
 
+def _sin_of(cos_psi: float) -> float:
+    r"""$\sin\psi = \sqrt{1 - \cos^2\psi}$, the norm share orthogonal to the span."""
+    return math.sqrt(max(0.0, 1.0 - float(cos_psi) ** 2))
+
+
+def audit_clean(cross_family: dict[str, Any], arm: str, *, require_audit: bool) -> bool:
+    """Zero-collapse part of the frontier gate for one arm.
+
+    The stored run asked the Pythia audit only and counted an arm that was never audited as free of collapse. With
+    ``require_audit`` both auditors must have audited the arm and found none.
+    """
+    if not require_audit:
+        return cross_family["auditors"]["pythia_160m"]["arms"].get(arm, {}).get("collapse_rate_on", 0.0) == 0.0
+    return all(cross_family["auditors"].get(k, {}).get("arms", {}).get(arm, {}).get("collapse_rate_on") == 0.0 for k in ("pythia_160m", "gpt2"))
+
+
 def _legacy_dark_matter_stats(shared: dict[str, Any]) -> dict[str, Any]:
     """Map the shared audit output onto the key schema this script's report/synthesis use."""
     by_m = shared["by_m"]
@@ -1220,6 +1255,13 @@ def _legacy_dark_matter_stats(shared: dict[str, Any]) -> dict[str, Any]:
         "dark_matter_outside_m256": float(1.0 - cos[256]),
         "proj_frac_active_sae_support": active_cos,
         "dark_matter_outside_active_sae": float(1.0 - active_cos),
+        # ``dark_matter_outside_*`` is 1 - cos, the deficit of the projected norm; the names are those of the stored
+        # summary. The share of the edit norm orthogonal to the span is sin, its share of the squared norm sin^2.
+        **{
+            f"{name}_{label}": value
+            for label, c in (("m64", cos[64]), ("m256", cos[256]), ("active_sae", active_cos))
+            for name, value in (("proj_norm_deficit", 1.0 - c), ("sin_psi", _sin_of(c)), ("sin2_psi", _sin_of(c) ** 2))
+        },
         "sae_delta_recon_ratio": float(shared["sae_delta_recon_ratio"]),
         "sae_dark_matter_ratio_base": float(shared["engels_dm_ratio_base"]),
         "sae_dark_matter_ratio_grafted": float(shared["engels_dm_ratio_grafted"]),
@@ -2553,7 +2595,7 @@ def write_markdown_report(
             "",
             "## Table 2. SAE Dark-Matter Projection and Reconstruction Audit (Free-Residual Controls)",
             "",
-            "| Arm | Layer | Rel Edit Norm | Proj in `m=8` | Proj in `m=16` | Proj in `m=64` | Proj in `m=256` | Proj in Active SAE Support | Dark Matter Outside `m=256` | SAE Delta Recon Ratio | Base -> Grafted SAE Dark Matter |",
+            "| Arm | Layer | Rel Edit Norm | Proj in `m=8` | Proj in `m=16` | Proj in `m=64` | Proj in `m=256` | Proj in Active SAE Support | Projected-Norm Deficit `1-cos` at `m=256` (orthogonal share `sin`) | SAE Delta Recon Ratio | Base -> Grafted SAE Dark Matter |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
     )
@@ -2563,7 +2605,7 @@ def write_markdown_report(
                 f"| `{arm_name}` | `{l_key}` | `{st['mean_rel_edit_norm']:.3f}` | "
                 f"`{st['proj_frac_m8']:.3f}` | `{st['proj_frac_m16']:.3f}` | `{st['proj_frac_m64']:.3f}` | "
                 f"`{st['proj_frac_m256']:.3f}` | `{st['proj_frac_active_sae_support']:.3f}` | "
-                f"`{st['dark_matter_outside_m256']:.3f}` | `{st['sae_delta_recon_ratio']:.3f}` | "
+                f"`{st['dark_matter_outside_m256']:.3f}` (`{_sin_of(st['proj_frac_m256']):.3f}`) | `{st['sae_delta_recon_ratio']:.3f}` | "
                 f"`{st['sae_dark_matter_ratio_base']:.3f} -> {st['sae_dark_matter_ratio_grafted']:.3f}` (`{st['sae_dark_matter_delta']:+.3f}`) |"
             )
 
@@ -2662,7 +2704,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--corrected",
         action="store_true",
         help=(
-            "Leave padding out of the WikiText-2 perplexity ratio, keep outliers that a second pass reproduces, measure the "
+            "Leave padding out of the WikiText-2 perplexity ratio, keep outliers that a second pass reproduces, repeat every "
+            "pass of the guard (base logits included), count an arm without an audit under both auditors as not clean, measure the "
             f"deeper sites of the multi-layer arms on the states they receive, and write to {CORRECTED_OUT_DIR.name}. "
             "Without it the run repeats the stored one."
         ),
@@ -2779,7 +2822,8 @@ def main() -> None:
         local_files_only=True,
         num_threads=int(args.num_threads),
     )
-    safe_eval = SafeTailEvaluator(runner, keep_reproduced_outliers=bool(args.corrected))
+    safe_eval = SafeTailEvaluator(runner, keep_reproduced_outliers=bool(args.corrected), consensus_on_every_call=bool(args.corrected))
+    base_guard = safe_eval if args.corrected else None
     sae_by_layer: dict[int, PureTorchSAE] = {
         l_idx: load_gemma_scope2_sae(layer=l_idx, width="16k", l0="medium", local_files_only=True)
         for l_idx in MULTILAYER_SITES
@@ -2791,16 +2835,16 @@ def main() -> None:
     t0_evo_items = [it for s in SKILL_NAMES for it in (ds.evo_v0[s] + ds.evo_v1[s])]
     t0_test_items = [it for s in SKILL_NAMES for it in (ds.test_std[s] + ds.test_para[s])]
     splits: dict[str, Any] = {
-        "t0_evo": cache_prompt_continuation_split(runner, w_hook, t0_evo_items, max_length=32),
-        "t0_test": cache_prompt_continuation_split(runner, w_hook, t0_test_items, max_length=44),
-        "off_dorm": cache_off_topic_split(runner, w_hook, b1.dormancy_train_texts, max_length=32, last_k=4),
-        "off_test_wiki": cache_off_topic_split(runner, w_hook, b1.off_test_texts, max_length=48, last_k=4),
-        "integrity_32": cache_integrity_probe(runner, w_hook, b2.integrity_probe_32, max_length=56, max_target_tokens=6),
+        "t0_evo": cache_prompt_continuation_split(runner, w_hook, t0_evo_items, safe_eval=base_guard, max_length=32),
+        "t0_test": cache_prompt_continuation_split(runner, w_hook, t0_test_items, safe_eval=base_guard, max_length=44),
+        "off_dorm": cache_off_topic_split(runner, w_hook, b1.dormancy_train_texts, safe_eval=base_guard, max_length=32, last_k=4),
+        "off_test_wiki": cache_off_topic_split(runner, w_hook, b1.off_test_texts, safe_eval=base_guard, max_length=48, last_k=4),
+        "integrity_32": cache_integrity_probe(runner, w_hook, b2.integrity_probe_32, safe_eval=base_guard, max_length=56, max_target_tokens=6),
     }
     splits["off_test_wiki"]["score_padding"] = not args.corrected
     for t_i, task in enumerate(b2.tasks, start=1):
-        splits[f"t{t_i}_train"] = cache_prompt_continuation_split(runner, w_hook, task.train, max_length=32)
-        splits[f"t{t_i}_test"] = cache_prompt_continuation_split(runner, w_hook, task.test, max_length=32)
+        splits[f"t{t_i}_train"] = cache_prompt_continuation_split(runner, w_hook, task.train, safe_eval=base_guard, max_length=32)
+        splits[f"t{t_i}_test"] = cache_prompt_continuation_split(runner, w_hook, task.test, safe_eval=base_guard, max_length=32)
     base_integrity = evaluate_integrity_probe_base(splits["integrity_32"])
     print(
         f"[P4 Diag] Cached all splits (L13/L17/L22, strict no_grad) in {time.perf_counter()-t_cache:.1f}s | "
@@ -3483,12 +3527,12 @@ def main() -> None:
     sae_hits_70 = (
         best_sae["avg_current_top1_t1_t6"] >= 0.70
         and best_sae["max_wiki_ppl_ratio"] <= 1.02
-        and cross_family["auditors"]["pythia_160m"]["arms"].get(best_sae_arm, {}).get("collapse_rate_on", 0.0) == 0.0
+        and audit_clean(cross_family, best_sae_arm, require_audit=bool(args.corrected))
     )
     free_hits_70 = (
         best_free["avg_current_top1_t1_t6"] >= 0.70
         and best_free["max_wiki_ppl_ratio"] <= 1.02
-        and cross_family["auditors"]["pythia_160m"]["arms"].get(best_free_arm, {}).get("collapse_rate_on", 0.0) == 0.0
+        and audit_clean(cross_family, best_free_arm, require_audit=bool(args.corrected))
     )
 
     if sae_hits_70 and free_hits_70:
@@ -3535,8 +3579,9 @@ def main() -> None:
             f"scaled monotonically from m=16 ({l2a_m16:.3f}) to m=64 ({l2a_m64:.3f}) to m=256 ({l2a_m256:.3f}) at L17 and "
             f"reached {ml_sae:.3f} across L13+L17+L22 (m=64/layer). Lifting the SAE-span write constraint at matched trigger "
             f"dormancy raised L17 CurT1 to {kv_r1:.3f} (rank-1) and {kv_r4:.3f} (rank-4), and L13+L17+L22 to {ml_kv_r1:.3f} "
-            f"(rank-1) and {ml_kv_r4:.3f} (rank-4), with {dm_r4['dark_matter_outside_m256']:.1%} of the L17 rank-4 edit norm "
-            f"lying outside the top-256 task SAE atoms ({dm_r4['dark_matter_outside_active_sae']:.1%} outside active SAE support)."
+            f"(rank-1) and {ml_kv_r4:.3f} (rank-4). Projected on the top-256 task SAE atoms the L17 rank-4 edit loses "
+            f"{dm_r4['dark_matter_outside_m256']:.1%} of its norm, and {dm_r4['sin_psi_m256']:.1%} of the norm is orthogonal to them "
+            f"({dm_r4['dark_matter_outside_active_sae']:.1%} and {dm_r4['sin_psi_active_sae']:.1%} for the active SAE support)."
         ),
         "lever1_finding": (
             f"Fixed K=8 atoms with 16D whitening saturate below LoReFT-r4 ({anchors['p3_loreft_r4']['avg_current_top1_t1_t6']:.3f}, {PRE_FIX_P3_LABEL}) even at rho=2.0 "

@@ -66,6 +66,11 @@ import torch
 import torch.nn.functional as F
 import yaml
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.cppn.genome import Genome
 from efe_picbreeder.provenance import build_provenance
 from llm_efe_picbreeder.diagnostics.h4_gates import null_pass_rate, required_wins
@@ -211,6 +216,7 @@ def run_single_seed(
         num_concepts=int(t_cfg.get("num_concepts", 8)),
         d_epi=int(t_cfg.get("d_epi", 32)),
         zca_eps=float(t_cfg.get("zca_eps", 1e-4)),
+        input_basis=str(t_cfg.get("input_basis", "target_encoder")),
     )
 
     evo_cfg = Track3EvolutionConfig(
@@ -243,6 +249,10 @@ def run_single_seed(
         sigma0_sq=float(e_cfg.get("sigma0_sq", 0.05)),
         alpha_jit=float(e_cfg.get("alpha_jit", 1.5)),
         outputs_reach_inputs=bool(e_cfg.get("outputs_reach_inputs", False)),
+        curriculum=bool(e_cfg.get("curriculum", True)),
+        floor_term=bool(e_cfg.get("floor_term", True)),
+        split_halves=bool(e_cfg.get("split_halves", True)),
+        sampled_parents=bool(e_cfg.get("sampled_parents", True)),
         device="cpu",
     )
 
@@ -816,8 +826,21 @@ def gate_evidence_lines(agg: dict[str, Any]) -> list[str]:
 
 def aggregate_5seed_results(
     seed_runs: list[dict[str, Any]],
+    *,
+    gate_rules: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute ddof=1 stats, ratios, k/n wins, exact 2^n sign-flip p and paired-t 95% intervals over the n seeds."""
+    """Compute ddof=1 stats, ratios, k/n wins, exact 2^n sign-flip p and paired-t 95% intervals over the n seeds.
+
+    ``gate_rules`` (``audit.gate_rules``; absent in the registered rule): ``incompat_uses_outside_mask`` also asks
+    the double dissociation for more drift outside the edit mask on the edited outputs, and ``prop6_counts: false``
+    leaves out the Proposition 6 gate, which compares shares moved by more than half the step size and so reads the
+    optimizer's step size. The gradient support is the same for Adam and SGD and cannot replace it.
+    """
+    rules = dict(gate_rules or {})
+    unknown = set(rules) - {"incompat_uses_outside_mask", "prop6_counts"}
+    if unknown:
+        raise ValueError(f"unknown audit.gate_rules keys: {sorted(unknown)}")
+    outside_rule = bool(rules.get("incompat_uses_outside_mask", False))
     seeds = [int(r["seed"]) for r in seed_runs]
     n = len(seed_runs)
 
@@ -1016,6 +1039,16 @@ def aggregate_5seed_results(
         ),
     ]
 
+    if outside_rule:
+        paired_specs.append(
+            (
+                "dissociation_efe_sparse_outside_incompat_vs_compat",
+                _collect(lambda r: r["forgetting"]["results"]["incompat_entangled_adam_efe_sparse_dag"]["same_channel_outside_mse"]),
+                _collect(lambda r: r["forgetting"]["results"]["compat_single_adam_efe_sparse_dag"]["same_channel_outside_mse"]),
+                True,
+            )
+        )
+
     # The same drift over learned channels only, on the seeds where it is defined.
     for proto, fld, tag in (
         ("compat_single_adam", "other_learned_forgetting_mse", "compat_adam_other_learned"),
@@ -1072,6 +1105,14 @@ def aggregate_5seed_results(
         ),
     }
 
+    if outside_rule:
+        gates["incompat_double_dissociation_confirmed"] = bool(
+            gates["incompat_double_dissociation_confirmed"]
+            and paired["dissociation_efe_sparse_outside_incompat_vs_compat"]["a_wins"] >= min_wins_strong
+        )
+    if not bool(rules.get("prop6_counts", True)):
+        del gates["prop6_adam_vs_sgd_awakening_confirmed"]
+
     core_passed = sum(1 for v in gates.values() if v)
     total_gates = len(gates)
     critical_bridge_ok = (
@@ -1080,11 +1121,11 @@ def aggregate_5seed_results(
         and gates["compat_adam_beats_dense_ufrx"]
         and gates["compat_adam_beats_dense_sgd_twin"]
         and gates["compat_adam_beats_dense_lora_twin"]
-        and gates["prop6_adam_vs_sgd_awakening_confirmed"]
+        and gates.get("prop6_adam_vs_sgd_awakening_confirmed", True)
         and gates["incompat_double_dissociation_confirmed"]
     )
     if core_passed == total_gates:
-        verdict = "GO (ALL 12/12 SHARED-WEIGHT BRIDGE GATES PASSED)"
+        verdict = f"GO (ALL {total_gates}/{total_gates} SHARED-WEIGHT BRIDGE GATES PASSED)"
     elif critical_bridge_ok and core_passed >= total_gates - 2:
         verdict = f"CONDITIONAL GO ({core_passed}/{total_gates} GATES PASSED; NUANCES DOCUMENTED)"
     else:
@@ -1375,6 +1416,8 @@ def generate_publication_figure(fig_path: Path, agg: dict[str, Any]) -> None:
     ax.set_ylim(0.0, 1.20)
     ax.set_ylabel("Adapt Ratio (L) / Off-Support Awaken Frac (R)")
     ax.set_title("F. XOR Double-Dissociation & Prop. 6 Awakening")
+    ax.text(0.99, 0.98, "Awakening = moved by more than half the step size:\nit reads the optimizer's step, not gradient support.",
+            transform=ax.transAxes, ha="right", va="top", fontsize=6.5, color="#475569")
     ax.grid(axis="y", alpha=0.25)
 
     fig.suptitle(
@@ -1684,6 +1727,23 @@ def write_markdown_report(
 # ---------------------------------------------------------------------------
 
 
+ABLATIONS: dict[str, tuple[str, str, Any]] = {
+    "curriculum": ("evolution", "curriculum", False),
+    "floor_term": ("evolution", "floor_term", False),
+    "split_halves": ("evolution", "split_halves", False),
+    "sampled_parents": ("evolution", "sampled_parents", False),
+    "connection_cost": ("evolution", "lambda_conn", 0.0),
+    "residual_pca_inputs": ("teacher", "input_basis", "residual_pca"),
+}
+
+
+def apply_ablation(cfg: dict[str, Any], name: str) -> None:
+    """Set the one key of ablation ``name`` and give the run its own output folder."""
+    section, key, value = ABLATIONS[name]
+    cfg[section][key] = value
+    cfg["experiment"]["output_dir"] = f"{cfg['experiment']['output_dir']}_ablate_{name}"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Phase 7 (Track 3) Shared-Weight Modular UFR Neural Bridge.")
     parser.add_argument("--config", type=str, default=str(DEFAULT_CONFIG_PATH), help="Path to YAML config.")
@@ -1696,6 +1756,10 @@ def main() -> None:
         action="store_true",
         help="Run the learning-rate x step-count forgetting sweep (sets audit.matched_adaptation.enabled).",
     )
+    parser.add_argument(
+        "--ablate", choices=sorted(ABLATIONS), default=None,
+        help="Remove one component of Arm 1 (or take PCA inputs); results go to <output_dir>_ablate_<name>.",
+    )
     args = parser.parse_args()
 
     cfg_path = Path(args.config)
@@ -1705,6 +1769,9 @@ def main() -> None:
     exp_cfg = cfg["experiment"]
     t_cfg = cfg["teacher"]
     a_cfg = cfg["audit"]
+    stored_output_dir = str(exp_cfg["output_dir"])
+    if args.ablate:
+        apply_ablation(cfg, args.ablate)
     if args.matched_adaptation:
         a_cfg.setdefault("matched_adaptation", {})["enabled"] = True
     ma_chk = a_cfg.get("matched_adaptation", {}) or {}
@@ -1723,7 +1790,7 @@ def main() -> None:
 
     out_dir = REPO_ROOT / str(exp_cfg["output_dir"])
     runs_dir = out_dir / "runs"
-    cache_dir = out_dir / "cache"
+    cache_dir = REPO_ROOT / stored_output_dir / "cache"  # the corpus encodings do not depend on an ablation
     fig_dir = out_dir / "figures"
     for d in (out_dir, runs_dir, cache_dir, fig_dir):
         d.mkdir(parents=True, exist_ok=True)
@@ -1805,7 +1872,7 @@ def main() -> None:
 
     cum_seed_wall = float(sum(float(r.get("wall_time_s", 0.0)) for r in seed_runs))
     total_wall = cum_seed_wall if (args.rebuild_report_only or args.resume) else float(time.perf_counter() - t_start)
-    agg = aggregate_5seed_results(seed_runs)
+    agg = aggregate_5seed_results(seed_runs, gate_rules=a_cfg.get("gate_rules"))
     agg["stage2_controls"] = build_stage2_track3(seed_runs, a_cfg)
 
     summary_payload = {

@@ -520,16 +520,6 @@ class ContinualMethodSummary:
         }
 
 
-@dataclass
-class ContinualEditBenchmarkReport:
-    """Side-by-side Phase 5 Continual-Edit Retention report across all 4 paradigms."""
-
-    methods: dict[str, ContinualMethodSummary]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {k: v.to_dict() for k, v in self.methods.items()}
-
-
 def _aggregate_method_summary(
     method_name: str, steps: list[ContinualEditStepResult]
 ) -> ContinualMethodSummary:
@@ -1723,7 +1713,6 @@ class CrossFamilyTransferAuditor:
 
 __all__ = [
     "ConceptEditSpec",
-    "ContinualEditBenchmarkReport",
     "ContinualEditRetentionBenchmark",
     "ContinualEditStepResult",
     "ContinualMethodSummary",

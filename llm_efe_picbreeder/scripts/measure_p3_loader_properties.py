@@ -27,6 +27,11 @@ from typing import Any, Mapping, Sequence
 
 import torch
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.provenance import STATUS_CURRENT, build_provenance, config_matches_ignoring_code, file_sha256, provenance_status
 from llm_efe_picbreeder.grafting import SKILL_NAMES, CachedTailRunner, build_suite_a_dataset, build_suite_b2_stream
 from llm_efe_picbreeder.grafting import p3_suite_a_protocol as P3A

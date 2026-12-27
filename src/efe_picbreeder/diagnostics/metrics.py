@@ -316,7 +316,7 @@ class IncrementalArchiveStats:
         without copying the full archive.
     """
 
-    def __init__(self, dim: int, initial_capacity: int = 256) -> None:
+    def __init__(self, dim: int, initial_capacity: int = 256, incremental_koleo: bool = False) -> None:
         if int(dim) < 1:
             raise ValueError(f"dim must be >= 1, got {dim}")
         self.dim: int = int(dim)
@@ -326,6 +326,8 @@ class IncrementalArchiveStats:
         self._norm_buf: torch.Tensor = torch.empty((cap, self.dim), dtype=torch.float32)
         self._gens_buf: torch.Tensor = torch.empty((cap,), dtype=torch.int64)
         self._n: int = 0
+        self.incremental_koleo = bool(incremental_koleo)
+        self._min_sq: torch.Tensor = torch.empty(0, dtype=torch.float64)  # nearest squared distance per row
         self._has_gens: bool = False
         self._gens_monotonic: bool = True
 
@@ -473,6 +475,7 @@ class IncrementalArchiveStats:
     def reset(self) -> None:
         """Clear all archived entries and reset sufficient statistics (retaining capacity)."""
         self._n = 0
+        self._min_sq = torch.empty(0, dtype=torch.float64)
         self._has_gens = False
         self._gens_monotonic = True
         self._mean.zero_()
@@ -529,7 +532,21 @@ class IncrementalArchiveStats:
             z = self._norm_buf.index_select(0, idx)
         else:
             z = self._norm_buf[: self._n]
+        if self.incremental_koleo and self._n <= max_samples:
+            return float(torch.log(self._nearest_sq().sqrt() + eps).mean().item())
         return _koleo_from_unit(z.double(), eps)
+
+    def _nearest_sq(self) -> torch.Tensor:
+        r"""$\min_{j \ne i} \lVert z_i - z_j \rVert^2$ of every row, computing only the distances to rows added since."""
+        done = int(self._min_sq.numel())
+        if done < self._n:
+            z = F.normalize(self._norm_buf[: self._n].double(), p=2, dim=-1, eps=1e-12)
+            d_sq = (2.0 - 2.0 * (z[done:] @ z.T)).clamp(min=0.0)  # (new, n)
+            d_sq = torch.where(d_sq <= 64.0 * torch.finfo(torch.float64).eps, torch.zeros_like(d_sq), d_sq)
+            d_sq[torch.arange(self._n - done), torch.arange(done, self._n)] = float("inf")
+            old = torch.minimum(self._min_sq, d_sq[:, :done].min(dim=0).values) if done else self._min_sq
+            self._min_sq = torch.cat([old, d_sq.min(dim=1).values])
+        return self._min_sq
 
     @torch.no_grad()
     def revisit_rate(

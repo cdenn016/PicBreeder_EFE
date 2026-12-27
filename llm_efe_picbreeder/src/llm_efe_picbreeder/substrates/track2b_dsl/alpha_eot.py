@@ -35,6 +35,7 @@ from llm_efe_picbreeder.substrates.track2b_dsl.executor import (
     ExecutionResult,
     RenderMode,
     execute_program_ast,
+    render_execution_trace,
     render_program_phenotype,
 )
 from llm_efe_picbreeder.substrates.track2b_dsl.program_ast import (
@@ -92,11 +93,19 @@ class ExecValidityConfig:
     eta_len: float = 0.03
     tau_dm: float = 0.72
     eta_dm: float = 1.0
+    # True also applies the constant penalty when only the compact trace that the teacher reads is constant.
+    check_rendered_trace: bool = False
     # Optional calibrated NLL gate (disabled by default when nu_hi is None; enabled only if calibrated)
     nu_lo: float | None = None
     nu_hi: float | None = None
     eta_lo: float = 0.20
     eta_hi: float = 0.15
+
+
+def _rendered_is_constant(ex: ExecutionResult) -> bool:
+    """True if the compact trace (every second value and row, four glyphs) shows one symbol per part."""
+    seq, grid = render_execution_trace(ex).split(" | ")
+    return len(set(seq.strip("[]").split(","))) <= 1 and len(set(grid) - {"/"}) <= 1
 
 
 def compute_r_exec(
@@ -116,7 +125,7 @@ def compute_r_exec(
         pen = 0.0
         if ex.has_nonfinite:
             pen += float(cfg.penalty_nonfinite)
-        if ex.is_constant:
+        if ex.is_constant or (cfg.check_rendered_trace and _rendered_is_constant(ex)):
             pen += float(cfg.penalty_constant)
         if not ex.has_input_dependence:
             pen += float(cfg.penalty_no_input)

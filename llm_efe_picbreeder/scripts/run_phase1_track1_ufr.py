@@ -57,6 +57,11 @@ import numpy as np
 import torch
 import yaml
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.provenance import build_provenance
 from llm_efe_picbreeder.diagnostics.layerize_dag import (
     LayerizedDAG,
@@ -583,6 +588,13 @@ def run_benchmark_for_dataset(
     scorer = Track1FieldScorer(dataset, device="cpu")
     n_boot = int(audit_cfg.get("bootstrap_resamples", 10_000))
     drop_undefined = bool(audit_cfg.get("undefined_as_nan", False))
+    # True takes the novel-map share of the evolved circuits, and with it the gate, over the structural units alone;
+    # the pass-through copies of a layerized circuit add nothing to the count but stand in the stored denominator.
+    novel_key = (
+        "novel_map_fraction_no_pass_through"
+        if bool(audit_cfg.get("gate_novel_maps_without_pass_through", False))
+        else "novel_map_fraction"
+    )
 
     def _defined_mean_sd(vals: Sequence[float]) -> tuple[float, float]:
         return _sample_mean_sd([v for v in vals if math.isfinite(v)] if drop_undefined else vals)
@@ -689,7 +701,10 @@ def run_benchmark_for_dataset(
                 "relu_psnr": _mean_path(lambda a: a["relu_twin_parity"]["psnr"]),
                 "off_support_fraction": _mean_path(lambda a: a["off_support_fraction"]),
                 # Criterion 2: Novel maps & PCA L_G^PCA
-                "efe_novel_frac": _mean_path(lambda a: a["maps_efe"]["novel_map_fraction"]),
+                "efe_novel_frac": _mean_path(lambda a: a["maps_efe"][novel_key]),
+                "efe_novel_frac_no_pass_through": _mean_path(
+                    lambda a: a["maps_efe"].get("novel_map_fraction_no_pass_through", float("nan"))
+                ),
                 "sgd_novel_frac": _mean_path(lambda a: a["maps_sgd"]["novel_map_fraction"]),
                 "relu_novel_frac": _mean_path(lambda a: a["maps_relu"]["novel_map_fraction"]),
                 "efe_novel_count": _mean_path(lambda a: a["maps_efe"]["num_novel_maps"]),
@@ -912,6 +927,9 @@ def run_benchmark_for_dataset(
             "outer_cascades_mean_sd": list(_defined_mean_sd(_evo_col(recs, "outer_only_cascades"))),
             "in_burst_shifts_mean_sd": list(_defined_mean_sd(_evo_col(recs, "in_burst_shifts"))),
             "efe_novel_frac_mean_sd": list(_defined_mean_sd(_col(recs, "efe_novel_frac"))),
+            "efe_novel_frac_no_pass_through_mean_sd": list(
+                _defined_mean_sd([float(r.get("efe_novel_frac_no_pass_through", float("nan"))) for r in recs])
+            ),
             "sgd_novel_frac_mean_sd": list(_defined_mean_sd(_col(recs, "sgd_novel_frac"))),
             "relu_novel_frac_mean_sd": list(_defined_mean_sd(_col(recs, "relu_novel_frac"))),
             "efe_pca_sym_mean_sd": list(_defined_mean_sd(_col(recs, "efe_pca_sym"))),
@@ -1470,6 +1488,18 @@ def _write_markdown_report(summary: dict[str, Any], report_path: Path) -> None:
             f"| **{g_ok}** |"
         )
 
+    shares = {
+        t_key: td["arm_summary"]["cascading_efe"].get("efe_novel_frac_no_pass_through_mean_sd") for t_key, td in teachers.items()
+    }
+    if any(v is not None and math.isfinite(v[0]) for v in shares.values()):
+        listed = "; ".join(f"`{k}`: `{_pm(v)}`" for k, v in shares.items() if v is not None)
+        lines.extend(
+            [
+                "",
+                "Novel-map share of the Cascading EFE circuits over their structural units alone, pass-through copies left out "
+                f"of count and denominator: {listed}.",
+            ]
+        )
     lines.extend(
         [
             "",

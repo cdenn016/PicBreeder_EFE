@@ -260,6 +260,6 @@ def test_bursts_reproduce_with_their_own_rates_and_hold_each_elite_once(phase6: 
 
 
 def test_stored_configurations_do_not_set_the_new_keys() -> None:
-    for name in ("phase6_track2b_dsl", "phase6_track2b_dsl_10seed", "phase6_track2b_dsl_l8", "phase6_track2b_dsl_full_input", "phase6_track2b_dsl_random_full_budget"):
+    for name in ("phase6_track2b_dsl", "phase6_track2b_dsl_l8", "phase6_track2b_dsl_full_input", "phase6_track2b_dsl_random_full_budget"):
         cfg = _config(f"{name}.yaml")
         assert "guard_operands" not in cfg["substrate"] and "configured_burst_operators" not in cfg["evolution"]

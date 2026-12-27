@@ -149,6 +149,10 @@ class Track2CascadingConfig:
     # of a burst elite now counts as burst-refined, and that the hooks for programs no longer make the elite a parent of
     # every hybrid.
     register_burst_feedback: bool = True
+    # Inside a burst, hooks without ``reproduce_burst`` get the elites as ``injected_genomes`` and ``reproduce`` adds
+    # them a second time through its elitism. True passes ``elitism=0`` there, so that each elite enters once. False,
+    # as in the stored runs, keeps both copies.
+    burst_elite_once: bool = False
 
     # Symmetric archive hyperparameters (Proposition 5)
     slots_per_niche: int = 3
@@ -231,6 +235,8 @@ class Track2CascadingConfig:
             "clone_cos_threshold": float(self.clone_cos_threshold),
             "clone_deadband": float(self.clone_deadband),
             "min_r_nat": float(self.min_r_nat),
+            # Written only when set, so that the records of stored runs keep their keys.
+            **({"burst_elite_once": True} if self.burst_elite_once else {}),
         }
 
 
@@ -1621,7 +1627,7 @@ class Track2CascadingRunner:
                     self.cfg.burst_pop,
                     burst_rng,
                     generation=b_gen + 1,
-                    elitism=len(elites),
+                    elitism=0 if self.cfg.burst_elite_once and self.hooks.reproduce_burst is None else len(elites),
                     branch_parents=None,
                     injected_genomes=elites,
                 )

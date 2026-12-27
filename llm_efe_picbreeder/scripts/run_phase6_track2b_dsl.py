@@ -56,6 +56,11 @@ import torch.nn.functional as F
 import yaml
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+import sys
+
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from llm_efe_picbreeder.diagnostics.compositional_ufr import (
     CrossFamilyTransferAuditor,
     split_null_reference_texts,
@@ -112,7 +117,7 @@ from llm_efe_picbreeder.teacher.discrete_eot import (
     compute_rkhs_eot_variance,
     compute_u_eot_sd,
 )
-from llm_efe_picbreeder.teacher.llm_sae_encoder import LLMTeacherSAEEncoder
+from llm_efe_picbreeder.teacher.llm_sae_encoder import LLMTeacherSAEEncoder, encoder_options
 from llm_efe_picbreeder.teacher.pure_sae import load_gemma_scope2_sae
 from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
@@ -2240,6 +2245,7 @@ def load_evaluator(cfg: dict[str, Any], phase0_path: Path) -> tuple[Track2BAlpha
         cpu_bf16=bool(cfg["experiment"].get("cpu_bf16", True)),
         local_files_only=local_only,
         num_threads=n_threads,
+        **encoder_options(cfg["teacher"]),
     )
     print(f"[Phase 6] Loaded Gemma-3-1B + Gemma Scope 2 16k in {time.perf_counter() - t_load:.2f}s", flush=True)
 
@@ -2533,6 +2539,7 @@ def main() -> None:
                         burst_pop=int(ev_c["burst_pop"]),
                         burst_parents=int(ev_c["burst_parents"]),
                         burst_elitism=int(ev_c["burst_elitism"]),
+                        burst_elite_once=bool(ev_c.get("burst_elite_once", False)),
                         burst_lambda_prag=float(ev_c["burst_lambda_prag"]),
                         burst_lambda_epi=float(ev_c["burst_lambda_epi"]),
                         burst_boltzmann_beta=float(ev_c["burst_boltzmann_beta"]),

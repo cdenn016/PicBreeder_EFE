@@ -58,6 +58,9 @@ import yaml  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_phase7_shared_bridge as phase7  # noqa: E402
 
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.provenance import build_provenance, file_sha256, json_sha256, write_provenance  # noqa: E402
 from efe_picbreeder.stats import exact_sign_flip_test, paired_t_interval  # noqa: E402
 

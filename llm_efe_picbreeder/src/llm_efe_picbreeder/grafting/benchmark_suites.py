@@ -858,8 +858,16 @@ def build_suite_a_dataset(
     seed: int = 42,
     n_whitening_ref: int = 256,
     use_wikitext: bool = True,
+    paraphrase_items: str = "disjoint",
 ) -> SuiteADataset:
-    """Build deterministic zero-leakage Suite A dataset (8 skills + A-Comp + A-Off + Integrity 32)."""
+    """Build deterministic zero-leakage Suite A dataset (8 skills + A-Comp + A-Off + Integrity 32).
+
+    ``paraphrase_items``: ``"disjoint"`` (registered) gives ``test_para`` subjects and continuations of its own;
+    ``"same_as_test_std"`` renders those of ``test_std`` with the ``test_para`` templates, so that the two splits differ
+    in wording only.
+    """
+    if paraphrase_items not in ("disjoint", "same_as_test_std"):
+        raise ValueError(f"paraphrase_items must be 'disjoint' or 'same_as_test_std', got {paraphrase_items!r}")
     cal: dict[str, list[PromptContinuationItem]] = {}
     evo_v0: dict[str, list[PromptContinuationItem]] = {}
     evo_v1: dict[str, list[PromptContinuationItem]] = {}
@@ -880,6 +888,8 @@ def build_suite_a_dataset(
         rows = _SKILL_CORPUS_SEEDS[sname]
         assert len(rows) == 52, f"Expected 52 items for {sname}, got {len(rows)}."
         for sp_name, lo, hi, bucket in split_slices:
+            if sp_name == "test_para" and paraphrase_items == "same_as_test_std":
+                lo, hi = 36, 44  # the rows of test_std
             tmpls = _SPLIT_TEMPLATES[sp_name]
             items: list[PromptContinuationItem] = []
             for local_i, (subj, cont) in enumerate(rows[lo:hi]):
@@ -1527,6 +1537,21 @@ def build_suite_b2_stream(suite_a: SuiteADataset) -> SuiteB2Stream:
 # ---------------------------------------------------------------------------
 
 
+def _shared_continuations(suite_a: SuiteADataset) -> dict[str, int]:
+    """Number of continuations that any two Suite A skill splits have in common, by pair of splits."""
+    conts = {
+        n: {_norm_hash(it.continuation) for items in getattr(suite_a, n).values() for it in items}
+        for n in ("calibration", "evo_v0", "evo_v1", "val", "test_std", "test_para")
+    }
+    names = list(conts)
+    return {
+        f"{a}__vs__{b}": len(conts[a] & conts[b])
+        for i, a in enumerate(names)
+        for b in names[i + 1 :]
+        if conts[a] & conts[b]
+    }
+
+
 def verify_zero_leakage(
     suite_a: SuiteADataset,
     *,
@@ -1673,6 +1698,14 @@ def verify_zero_leakage(
         "overlaps": overlaps,
         "prefix_cue_hits": int(prefix_cue_hits),
         "bucket_sizes": {k: len(v) for k, v in buckets.items()},
+        # Reported, not part of the pass criterion: Suite A continuations that two skill splits share, and the number of
+        # test items of every Suite B task beside the number of distinct (stem, continuation) pairs behind them.
+        "suite_a_shared_continuations": _shared_continuations(suite_a),
+        "independent_test_items": {
+            t.task_id: (len(t.test), len({_norm_hash(it.continuation) for it in t.test}))
+            for t in ([suite_b1.compatible_task, suite_b1.incompatible_task] if suite_b1 is not None else [])
+            + (list(suite_b2.tasks) if suite_b2 is not None else [])
+        },
     }
     if strict and total_overlap > 0:
         raise AssertionError(f"Zero-leakage audit FAILED with overlaps: {overlaps}")
@@ -1739,10 +1772,18 @@ def compute_continuation_metrics(
     graft_logits: torch.Tensor,  # (B, k, V)
     target_ids: torch.Tensor,  # (B, k)
     valid_mask: torch.Tensor,  # (B, k) bool
+    *,
+    log_probs: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> dict[str, Any]:
-    """Compute log-prob lift, top-1/top-5 acc, Tan-2024 anti-steering rate, & PPL ratio."""
-    b_lp = F.log_softmax(base_logits.detach().float(), dim=-1)
-    g_lp = F.log_softmax(graft_logits.detach().to(device=b_lp.device, dtype=torch.float32), dim=-1)
+    """Compute log-prob lift, top-1/top-5 acc, Tan-2024 anti-steering rate, & PPL ratio.
+
+    ``log_probs``: the float32 log-softmax of the two logit tensors, when the caller has them already.
+    """
+    if log_probs is None:
+        b_lp = F.log_softmax(base_logits.detach().float(), dim=-1)
+        g_lp = F.log_softmax(graft_logits.detach().to(device=b_lp.device, dtype=torch.float32), dim=-1)
+    else:
+        b_lp, g_lp = log_probs[0].detach(), log_probs[1].detach()
     tgt = target_ids.to(device=b_lp.device, dtype=torch.long)
     m = valid_mask.to(device=b_lp.device, dtype=torch.float32)
 

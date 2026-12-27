@@ -28,6 +28,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import run_p3_suite_b_gemma2 as g2  # noqa: E402
 
+for _src in (Path(__file__).resolve().parents[2] / "src", Path(__file__).resolve().parents[1] / "src"):
+    sys.path.insert(0, str(_src))  # this checkout, not the installed one
+
 from efe_picbreeder.stats import paired_comparison  # noqa: E402
 
 P3B = g2.P3B

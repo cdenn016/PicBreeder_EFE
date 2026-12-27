@@ -178,6 +178,7 @@ class OffspringEfeObserver(BaseObserver):
         self.scale_history: list[torch.Tensor] = []
         self.content_scale_history: list[torch.Tensor] = []  # the same scales without the view noise; single_view_noise only
         self._chol: tuple[torch.Tensor, torch.Tensor] | None = None  # (precision, its Cholesky factor)
+        self._scales: tuple[tuple[Any, ...], torch.Tensor] | None = None  # (history it was taken from, quantiles)
         self._moment_evals: tuple[tuple[Any, ...], torch.Tensor] | None = None  # (state, eigenvalues of the second moment)
         self.jitter_cp: float = 0.0
         self.jitter_pp: float = 0.0
@@ -234,7 +235,12 @@ class OffspringEfeObserver(BaseObserver):
 
     def mixture_scales(self) -> torch.Tensor:
         r"""The $\tau_k^2$: ``num_scales`` quantiles of the past plug-in scales, or one unit scale."""
-        return self._quantile_scales(self.content_scale_history if self.single_view_noise else self.scale_history)
+        history = self.content_scale_history if self.single_view_noise else self.scale_history
+        key = (history, len(history), history[-1] if history else None)
+        old = self._scales
+        if old is None or old[0][0] is not history or old[0][1] != key[1] or old[0][2] is not key[2]:
+            self._scales = old = (key, self._quantile_scales(history))
+        return old[1]
 
     def _quantile_scales(self, history: list[torch.Tensor]) -> torch.Tensor:
         if not history:
