@@ -140,6 +140,18 @@ Paper 2 prints Track 1 from the ten-seed folder of this table. Its other results
 
 The longer-horizon results are printed from `phase5b_tier2_and_horizon_l8`, whose config differs from the registered one in the output folder only. `phase5b_tier2_and_horizon_reserved_null.yaml` sets the null passages aside before the probe positives are chosen and turns on the corrections of the bursts and of the novelty pool; it had not been run by 24 December 2026.
 
+Three further measurements were started on 27 December 2026 and are not printed in the paper:
+
+```bash
+# text library of the continual edits started from the neutral sentence of the other methods
+python llm_efe_picbreeder/scripts/run_edits_common_start.py
+# Track 3 without one component; first the unmodified network again, then one run per name
+python llm_efe_picbreeder/scripts/run_phase7_shared_bridge.py --config llm_efe_picbreeder/configs/phase7_shared_bridge_learned_edits_repeat.yaml
+python llm_efe_picbreeder/scripts/run_phase7_shared_bridge.py --config llm_efe_picbreeder/configs/phase7_shared_bridge_learned_edits.yaml --ablate curriculum
+# template null matched on active nodes
+python llm_efe_picbreeder/scripts/run_phase3_sae_eot_ablation.py --config llm_efe_picbreeder/configs/phase3_sae_eot_ablation_null_active_nodes.yaml --regimes full_curated_sae_eot random_madlibs_null
+```
+
 The Paper 3 and Paper 4 steps are listed in [`GRAFTING_README.md`](GRAFTING_README.md#3-reproduction-through-the-orchestrator) and [`PLASTICITY_README.md`](PLASTICITY_README.md#3-reproduction-through-the-orchestrator).
 
 ## 7. Tests

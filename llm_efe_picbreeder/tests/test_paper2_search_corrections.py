@@ -69,7 +69,7 @@ from llm_efe_picbreeder.teacher.whitening import FrozenWhiteningProjection
 
 torch.set_num_threads(2)
 PKG_ROOT = Path(__file__).resolve().parents[1]
-CORRECTED = ("_corrected", "_full_input", "_reserved_null", "native_archives", "random_full_budget", "judge_whole_prompt")
+CORRECTED = ("_corrected", "_full_input", "_reserved_null", "native_archives", "random_full_budget", "judge_whole_prompt", "null_active_nodes")
 
 
 def _script(stem: str) -> ModuleType:
@@ -305,7 +305,7 @@ def test_configurations_name_the_corrected_settings() -> None:
         assert _source(stem).count('.get("register_burst_feedback", False)') == 1
     assert _source("run_phase5b_tier2_and_horizon").count('.get("retry_own_request", False)') == 2
     names = [p for phase in ("2", "3", "3b", "5b", "6") for p in (PKG_ROOT / "configs").glob(f"phase{phase}_*.yaml")]
-    assert sum(p.stem.endswith(CORRECTED) for p in names) == 8
+    assert sum(p.stem.endswith(CORRECTED) for p in names) == 9
     for path in names:
         cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
         new = path.stem.endswith(CORRECTED + ("_10seed",))  # the unrun 10-seed presets carry the corrections too
