@@ -1,4 +1,4 @@
-# What remains before the three Picbreeder papers are publishable
+# What remains before the Picbreeder papers are publishable
 
 Status on 2026-12-28. The status columns were compared with `outputs/INDEX.md` (state of 28 December), `docs/audit-results_2026-12-28.md`, `docs/rerun-manifest_2026-12-09.md`, `docs/supplementary-measurements_2026-12-24.md`, `docs/audit-remaining_2026-12-27.md`, the status table in `docs/hypotheses_2026-12-21_protocols.md` and the git history since 22 December.
 
@@ -7,19 +7,28 @@ Status on 2026-12-28. The status columns were compared with `outputs/INDEX.md` (
 - **Runs of 27 December.** PR #72 added their rows to the index and checked each folder on the author's computer: the expected seeds and the final summary or analysis are there. The check of 28 December read their outcomes from the stored files and confirms what this file says about them.
 - **Runs of 28 December.** Three short runs on the author's computer: the exact kernel over 1,000 generations and the search regimes with elite copies barred (Paper 1), and the judge that keeps its rubric (Paper 2). Each was read by a rule written before it was run. They have index rows, the check of the same day read them again from their files, and they are in Papers 1 and 2 (Vault PR #308). Two further short jobs only gave printed values of the merged draft a stored file (`p3_cast_gain_gemma2_2b_bos` and `p4_equal_gain_reanalysis`, PR #78); both reproduce what the draft prints.
 - **Records.** The sections "Status update" of 15, 17, 21 and 22 December are kept as they were written. Where they differ from the tables, the tables hold. The designs and decision rules of the eleven protocols are in `docs/hypotheses_2026-12-21.md` and its protocol file; the sentence "No experiment has been run" in the first of these is out of date.
-- **What is left.** The last section lists, for each paper, what still blocks submission.
+- **What is left.** The last section lists, for each of the two planned papers, what still blocks submission. "Paper 1", "Paper 2" and "merged draft" name the three existing manuscripts throughout.
 
 ## Overall decision
 
-There are three papers. Papers 3 and 4 were merged into one draft (`manuscripts/sae_span_grafting`), and the two originals carry a notice that they are superseded and should not be cited.
+On 28 December the author decided to rework the three manuscripts into two papers. None of the three is to be submitted as it stands.
 
-| Paper | Title | What it shows now |
+| Planned paper | Subject | Source |
+|---|---|---|
+| Editing paper | Whether confining an edit to a span of SAE atoms protects untouched skills once edits are compared at equal gain | Cut from the merged draft |
+| Measurement paper | What counts of distinct feature maps and related proxies say about how a network was found, with matched controls as the framing | The network sections of Papers 1 and 2 |
+
+Paper 2 stops being a separate document. The finding and the title that were chosen for it earlier on 28 December are superseded; its framing, what matched controls remove, passes to the measurement paper. The parts of the manuscripts that neither paper uses stay as records.
+
+The three manuscripts are the sources. Papers 3 and 4 were merged into one draft (`manuscripts/sae_span_grafting`), and the two originals carry a notice that they are superseded and should not be cited.
+
+| Manuscript | Title | What it shows now |
 |---|---|---|
 | 1 | Picbreeder Without People: Open-Ended Visual Evolution with a Closed-Form Novelty Selector | The selector beats neural ensembles and pixel surprisal and has no advantage over nearest-neighbor novelty. Gains in objectness and refinement exist only on the search's own encoder. The proxies for factored representations do not separate the three released Picbreeder networks from rewirings of their own parts, in a test with little power, and rewirings beat their trained twins in the published forgetting test too. The comparison therefore says nothing about selection in either direction |
 | 2 | LLM Latent-Space Picbreeder: What Matched Controls Remove from an Open-Ended Search Against a Frozen Language Model | Rebuilt on 28 December around what matched controls remove. Random rewirings of the evolved graphs show most of the gap in distinct internal maps, and the advantage in forgetting after a fixed number of steps is not detectable at equal learning. Four of five registered hypotheses are refuted. H4 is refuted on two teachers by its own clauses and on all three by the plan's table of milestones, which the paper scores since 2026-12-22. The difference in distinct internal maps holds on every teacher |
 | 3 | What Sparse-Autoencoder Span Confinement Buys in Continual Editing of Frozen Language Models | Eight of ten registered hypotheses are refuted. Most protection of earlier skills comes from routing and separate storage. One comparison favors confinement: after equal numbers of training steps a span of 64 atoms changes untouched skills about five times less than an unconfined edit behind the same router. The unconfined edit was trained to a much lower loss in those steps, so the comparison at equal gain decides what the result is worth. That comparison has since been run (protocol 3, `p4_equal_gain`), and its stored verdict is that the claim of protection at equal gain is refuted |
 
-The third column was written on 22 December, before the results of protocols 1 to 4, 6, 8 and 11 and of the corrected runs of 23 to 25 December. Since then only the row of Paper 2 and the last sentence on Paper 3 have been revised.
+The third column was written on 22 December, before the results of protocols 1 to 4, 6, 8 and 11 and of the corrected runs of 23 to 25 December. Since then only the row of Paper 2 and the last sentence on Paper 3 have been revised, before the decision for two papers.
 
 No result of any paper shows that novelty-driven search produces networks that are better organized or that forget less, and no paper should be framed around that thesis.
 
@@ -43,7 +52,7 @@ Runs and dates are those of the status table in `docs/hypotheses_2026-12-21_prot
 
 ## Paper 1: Picbreeder Without People
 
-Target: a GECCO or ALIFE full paper, Artificial Life (journal), or an open-endedness workshop at NeurIPS or ICLR.
+Target: none of its own since 28 December. Its network sections go into the measurement paper. Whether the comparison of selectors becomes a short paper is not decided.
 
 ### Experiments
 
@@ -65,7 +74,7 @@ Target: a GECCO or ALIFE full paper, Artificial Life (journal), or an open-ended
 
 - **Related work.** Done (Vault PR #279): Sheppard et al. engaged, literature sweep added.
 - **Abstract and framing.** Rewritten on 2026-12-21: the selector is described as nearest-neighbor novelty with a shift penalty in a Bayesian parametrization, and the network section as a result about proxies.
-- **Length.** 51 pages with appendices after Vault PR #308 (28 December); choosing a venue and fitting its limit remains.
+- **Length.** 51 pages with appendices after Vault PR #308 (28 December); no longer a target, since the network sections are to be cut into the measurement paper.
 - **Selector table.** Done (Vault PR #282).
 - **Memory test.** Done (2026-12-21): the protocol section reports the four-pass test as clean.
 - **Controls of 20 and 21 December.** Done (2026-12-21): the comparison of selectors is reported with NEAT's elite copies barred, and the shift-penalty, feature-saturation, offspring-model, positive-control and cyclic-forgetting runs are in the paper. The spacing ratios of 12 and 10, the revisit contrast of 80.5% and the "collapse" without the score are listed as withdrawn.
@@ -79,7 +88,7 @@ Target: a GECCO or ALIFE full paper, Artificial Life (journal), or an open-ended
 
 ## Papers 3 and 4: merge into one negative-results paper on SAE-span adapter grafting
 
-Target: a negative-results or failure-modes workshop ("I Can't Believe It's Not Better", workshops on mechanistic interpretability and model editing), or TMLR as a careful negative result.
+Target: none of its own since 28 December. The editing paper is cut from this draft, around the comparison at equal gain. Its venue is open; the earlier candidates were a negative-results or failure-modes workshop and TMLR.
 
 ### Thesis of the merged draft
 
@@ -94,7 +103,7 @@ An edit confined to eight fixed SAE atoms is selective mainly because it is smal
 | 3.3 | Lift-matched comparisons as the headline: collateral KL at equal lift across all arms | The defensible version of the "selective edit" question. Partly computed already (static steering costs 0.8 to 6 times the KL at matched lift) | From existing sweeps. Add small-strength sweep points (P3-11) where lifts fall outside the range | Done in part. Suite C: equal gain (`p4_equal_gain`, two seeds per model) and early stopping (`p4_stopped_stream`). Suite B1: forgetting at a matched drop in loss (the two folders of 3.2). Suite A: the stored grafts of both models, five seeds each, were scored in float32 on 27 December (`p3_suite_a_fp32_labelfree`, protocol 7); before that a wider sweep in float32 existed for one seed on Gemma-2 only (`p3_suite_a_gemma2_2b_pilot_v5`). By `docs/p3-11-matched-lift-design_2026-12-20.md` the stored Gemma-2 ratios compare two rounding floors, so the range of 0.8 to 6 should not be a headline. Steering without the skill label is part of the same run: whether it costs less than five times the graft's KL is undecided, equal blends of SAE atoms cannot be told apart from the graft, and the registered tenfold factor (P3-H2) stays refuted on both models. The breakdown by atom (`run_suite_a_atom_breakdown.py`) was added after the results were seen |
 | 4.1 | Regenerate the Paper 4 figures from the rerun summaries | The manuscript's five figures are from the earlier campaign. The rerun's own figures are single-panel bar charts that match none of them | Plotting code only: hours | Done for the registered runs (see below). The figures of the merged draft come from `replot_merged_figures.py` (`manuscript_figures` under Papers 3 and 4) |
 | 4.2 | Repeat the seed-42 three-lever diagnostic with the fixed script (P4-4) | The motivating 25.8% to 79.0% numbers come from an earlier run with no rerun counterpart | Under an hour | Done (`p4_plasticity_diag`, one seed; commit not stored) |
-| 4.3 | Test whether the token-decay cure holds on more prompts and longer generations | It is the merged paper's main positive finding, and its pass criterion is now 4/5 on Gemma-3 | Hours | Not done. No listed run has more prompts or longer texts: the deployed-gate reruns (`p4_gemma3_1b_deployed_gate`, `p4_gemma2_2b_deployed_gate`) generate 48 new tokens, as the registered runs do. The thesis above no longer counts token decay as a finding, so this item blocks submission only if the author wants to claim it again |
+| 4.3 | Test whether the token-decay cure holds on more prompts and longer generations | It is the merged paper's main positive finding, and its pass criterion is now 4/5 on Gemma-3 | Hours | Not done. No listed run has more prompts or longer texts: the deployed-gate reruns (`p4_gemma3_1b_deployed_gate`, `p4_gemma2_2b_deployed_gate`) generate 48 new tokens, as the registered runs do. The thesis above no longer counts token decay as a finding, so this item does not block the editing paper |
 
 Later runs that no item above asked for, all listed as finished: routed arms trained through the deployed gate (`p4_*_deployed_gate`), the radius control with a gain that follows the radius (`p4_*_radius_control`; on Gemma-2-2B a check failed and its outcome is not read; the repeat at twice the gain, `p4_gemma2_2b_radius_control_gain2` (index row in PR #72), passes every check, so that the levels 4 and 8 were not run, and reads "not lifted"; it is not registered and was decided after the failed check was known), the registered runs scored again (`p4_*_rescored`), conditional steering at the gain of Suite A (`p3_cast_gain_gemma2_2b`, scored again with a start token in `p3_cast_gain_gemma2_2b_bos`) and the properties of the model loader (`p3_loader_properties`).
 
@@ -113,7 +122,7 @@ Done (2026-12-21): the merged draft has one theory section, one protocol section
 
 ## Paper 2: LLM latent Picbreeder
 
-Target: open. The main finding is decided: on 28 December the author chose what matched controls remove, led by the random rewirings and the comparison at equal learning, and accepted the new title. Item 2.1 was not carried out, and the claims that rested on blind ratings have been withdrawn. By the earlier rule this leaves a workshop paper on what holds; the author has to confirm the venue.
+Target: none since 28 December. The manuscript stops being a separate document, and its network section goes into the measurement paper. Earlier that day the author had chosen what matched controls remove as its main finding, with a new title, and the text was rebuilt around it; that choice is superseded. Item 2.1 was not carried out, and the claims that rested on blind ratings have been withdrawn.
 
 ### Experiments
 
@@ -151,7 +160,7 @@ These entries date from 15 December. The numbers under 2.3 belong to a run that 
 
 ### What survives
 
-Not the three hypotheses that this section listed until 2026-12-21. With the Matryoshka dictionary the search does fill more niches (58.8 against 37.8 of 128, 5/5 seeds), but the 24 starting sentences already fill 11 against 7, the ratio does not grow, and the dictionaries differ in more than nesting. The evolved concepts transfer to two other models, and so do the templates, over which no advantage is found on shared concepts. Track 2B fails its own registered rule. What holds on every teacher is a difference in the number of distinct internal maps, which random sparse graphs share in Paper 1. The two candidates for a finding of its own have been run since: rewirings of the evolved graphs on Paper 2's own teachers (protocol 4, `phase1_track1_random_graphs`) and what selection adds to the mutator (protocol 6, `phase3b_selection_null`). Their outcomes are in `docs/audit-results_2026-12-28.md`, section "Candidates for the main finding", and the paper is built on the first two points below since 28 December.
+Not the three hypotheses that this section listed until 2026-12-21. With the Matryoshka dictionary the search does fill more niches (58.8 against 37.8 of 128, 5/5 seeds), but the 24 starting sentences already fill 11 against 7, the ratio does not grow, and the dictionaries differ in more than nesting. The evolved concepts transfer to two other models, and so do the templates, over which no advantage is found on shared concepts. Track 2B fails its own registered rule. What holds on every teacher is a difference in the number of distinct internal maps, which random sparse graphs share in Paper 1. The two candidates for a finding of its own have been run since: rewirings of the evolved graphs on Paper 2's own teachers (protocol 4, `phase1_track1_random_graphs`) and what selection adds to the mutator (protocol 6, `phase3b_selection_null`). Their outcomes are in `docs/audit-results_2026-12-28.md`, section "Candidates for the main finding", and the rebuilt text of 28 December rests on the first two points below. They are also what this manuscript brings to the measurement paper.
 
 - **Rewirings.** Random rewirings show 93% of the gap in distinct internal maps by the registered statistic. Without pass-through units they show 54%, the rule is undecided there, and the evolved networks keep a small lead. A control with growth and no selection has not been run.
 - **Equal learning.** The dense twins forget more after a fixed number of steps on ten of ten seeds. At equal learning no difference is shown after correction for multiple tests. This is not an equivalence test, and the comparison was added after the first campaign.
@@ -159,12 +168,12 @@ Not the three hypotheses that this section listed until 2026-12-21. With the Mat
 
 ### Manuscript
 
-Done (2026-12-21): every registered refutation clause is scored in one table, the departures from the plan are listed in one section, and the claims that rested on blind ratings are gone. The factor of 4.24 (Gate 1a, finding P2SEARLY-18) is no longer in the text. The check of 28 December found no table value that disagrees with its stored file, and four passages elsewhere that did or claimed too much. The paper was then rebuilt around the chosen finding and the passages were corrected (Vault PR #312, 65 pages); the -7e-15 eigenvalue was reported to be no error. The rebuilt text was merged before the author had read it, and it has not been compared with the stored results as a whole.
+Done (2026-12-21): every registered refutation clause is scored in one table, the departures from the plan are listed in one section, and the claims that rested on blind ratings are gone. The factor of 4.24 (Gate 1a, finding P2SEARLY-18) is no longer in the text. The check of 28 December found no table value that disagrees with its stored file, and four passages elsewhere that did or claimed too much. The paper was then rebuilt around the chosen finding and the passages were corrected (Vault PR #312, 65 pages); the -7e-15 eigenvalue was reported to be no error. The rebuilt text has not been compared with the stored results as a whole. It is now a source for the measurement paper and not a paper to submit.
 
 ## Program-level tasks
 
 - **One commit for every reported table.** Run all reruns at one code commit; the orchestrator now records the commit of each step. Not met: the printed folders come from several commits, some with uncommitted changes ("+" in the index, e.g. `knn_clone_control_10seed`) and some with no stored commit (`semantic_emergence_10seed_f64`, `phase5b_tier2_and_horizon_l8`). The author has to accept this and disclose it, or rerun.
-- **Order.** Protocols 1 to 4, 6 to 8 and 11 have been run. Of the rest, 9 needs a script and raters, 10 raters, and the condition for running 5 is not met.
+- **Order.** Protocols 1 to 4, 6 to 8 and 11 have been run. Of the rest, 9 needs a script and raters, 10 raters, and the condition for running 5 is not met. Next is the first run of the editing paper (last section).
 - **Seed counts.** Five seeds give an exact sign-flip floor of 0.0625, so nothing is significant at 0.05 with a single test. Where a claim needs significance, use ten seeds; Paper 3 and 4 ten-seed runs need ten-seed Paper 3 Suite A checkpoints first. No ten-seed run of Papers 3 and 4 exists. In Paper 2 only Track 1 has one, and its other ten-seed presets now hold corrected settings, so they would be new campaigns and not replications.
 - **Compute.** Concurrent heavy runs need sign-off.
 - **Vault rule 0.** The vault keeps the manuscripts only. Wiki ingest of these results needs an explicit request.
@@ -199,31 +208,29 @@ Done (2026-12-21): every registered refutation clause is scored in one table, th
 
 ## What still blocks submission (2026-12-28)
 
-"Blocks" means that a claim or table of the paper depends on it. Runs that would only strengthen a paper are named as optional.
+"Blocks" means that a claim or table of the paper depends on it. The earlier lists for the three manuscripts are replaced by the two below. Item 3.1 (the full rerun of Suite A), token decay (4.3), a run with `experiment.exact_model: true`, the selector audit at 1e-4, the cascading runs with copies barred, Phase 5b with a reserved null set and the random sentences at an equal number of texts belong to parts that neither paper is planned to use, so none of them blocks submission.
 
-### Paper 1
+### Editing paper
 
-- **Runs.** None that the documents require. Optional: the selector audit at a fine-tuning rate of 1e-4 (about 18 h) and the cascading runs with copies barred, which the paper names as not repeated.
-- **Author decisions.** Venue, and with it the length. Whether to hold the naming study (protocol 10: five raters, and first the question of an ethics review) or to submit without a human rating. Permission of the Picbreeder archive's authors before results on its genomes are published (protocol 8); the license text was provisional on 22 December.
-- **Writing.** Cut to the venue's limit. Protocol 1 had said that the ablation table would gain a row for random parents with copies barred; the check of 28 December found the numbers in the prose and no such row.
+- **Runs.** The first run asks whether atoms chosen by gradient attribution protect at equal gain where atoms chosen by activation do not. The author approved it on 28 December; its code and its reading rule are being prepared, and the rule is to be committed before the run. The outcome can change the claim of the paper. Further runs are planned and not approved.
+- **Author decisions.** Approval of the further runs. Venue and length.
+- **Writing.** The paper has to be cut from the merged draft, after the first run has been read.
 
-### Paper 2
+### Measurement paper
 
-- **Runs.** None that the documents require. Optional: Phase 5b with a reserved null set (3 to 3.5 h) and random sentences at an equal number of distinct texts (about 0.75 h).
-- **Author decisions.** Venue and length. Whether the texts are rated (protocol 9: script and three raters) or the paper keeps saying that they were not. Whether the Phase 1 "NO-GO" row of the plan was meant as a condition for refutation; the paper reads it that way.
-- **Writing.** The author's reading of the rebuilt text (Vault PR #312). Three remarks of the check of 28 December, if the rebuild did not take them up: the departures table does not list the rule by which 19 of 20 bursts count as retained, "We conclude" is drawn from the common-start edits, which had no rule, and the uncertainty of the Track 3 comparison is missing in the abstract, introduction, limitations and conclusion. Then cut to the venue's limit.
-
-### Merged draft (Papers 3 and 4)
-
-- **Runs.** None that the documents require. The review of 21 December asked for Suite A's KL values in float32; protocol 7 gives them for the stored grafts. Optional: item 3.1, a new Suite A with the fixed code, which alone gives the pooled arm and corrected modularity values.
-- **Author decisions.** Whether the stored grafts scored in float32 are enough for Suite A, or item 3.1 is run as well; that also calls for a new Suite B from the new checkpoints (about 70 h for both models at ten seeds). The advice so far is to run it only if a reviewer asks. Whether token decay is claimed at all (item 4.3). Whether the measurement of the model loader calls for a run with `experiment.exact_model: true`. Venue and length.
-- **Writing.** Say in the introduction that the test of protocol 7 is undecided, if it does not yet. Cut to the venue's limit.
+- **Runs.** Planned and not approved. They compare networks from independent searches, and the human-bred networks, with controls made from their own parts, and count maps by one rule in both sets of networks.
+- **Author decisions.** Approval of the runs. Venue and length.
+- **Permission.** Settled by the author's report of 28 December: the authors of the Picbreeder archive have approved publishing results on its genomes (protocol 8). This repository holds no copy and no terms. The archive itself must still not be redistributed.
+- **Writing.** The paper has to be assembled from the network sections of Papers 1 and 2, with one definition of the measures.
 
 ### For the author to confirm
 
-1. Whether the stored results have been backed up outside the computer that holds them. The advice of 22 December has no recorded follow-up. The paper drafts of one worktree were copied to a second disk of the same computer on 28 December; the results were not.
-2. Whether protocol 5 is recorded as dropped. The condition for running it is not met.
-3. What the Phase 1 "NO-GO" row of the plan of Paper 2 was meant to be.
-4. These numbers, for which the check of 28 December found no source: the wall time of 52.8 min and the parity of L13 to L25 under 4.2, the 39 pages of Paper 1 on 22 December, and the counts of checked numbers in the update of 21 December.
+1. That the written approval of the archive's authors is kept on file, and whether it sets terms, such as wording of credit.
+2. Whether the stored results have been backed up outside the computer that holds them. The advice of 22 December has no recorded follow-up. The paper drafts of one worktree were copied to a second disk of the same computer on 28 December; the results were not. Both papers rest on stored genomes and checkpoints.
+3. Whether protocol 5 is recorded as dropped. The condition for running it is not met.
+4. What the Phase 1 "NO-GO" row of the plan of Paper 2 was meant to be. It matters only if the measurement paper scores that hypothesis.
+5. That the two human ratings (protocols 9 and 10) are left out. The two papers as planned make no claim that needs them.
+6. Whether the comparison of selectors in Paper 1 becomes a short paper.
+7. These numbers, for which the check of 28 December found no source: the wall time of 52.8 min and the parity of L13 to L25 under 4.2, the 39 pages of Paper 1 on 22 December, and the counts of checked numbers in the update of 21 December.
 
 The other points of the earlier list were answered on 28 December (`docs/audit-results_2026-12-28.md`, items 1 to 4 and 6): the folders that the index lists as finished exist with their output files, the outcomes of 27 and 28 December and the verdict of protocol 3 agree with the stored files, the vault holds the installed text, and the remaining numbers without a source were traced. The two p values under 2.5 do not conflict; 0.671 is one-sided and 0.660 two-sided.
