@@ -59,6 +59,8 @@ REPRODUCTION_TOLERANCE = 0.05
 TEST_LIFT_TOLERANCE = 0.1  # nats
 OLORA_KL_T0_T5 = {"gemma3_1b": 0.772, "gemma2_2b": 1.362}  # stored five-seed means, equal steps, no router
 PRIMARY = ("free_r4", "span64")
+# The arms of experiment 3. Arms added to the runner later are read by their own analyses.
+PROTOCOL_ARMS = ("span64", "free_r4", "free_r4_slow", "routed_lora_r4", "routed_loreft_r4")
 SLOWED = ("free_r4", "free_r4_slow")  # same direction as the primary test: does slowing alone protect by a factor of 1.5?
 SECOND_TESTS = {SLOWED: 1.5, ("routed_lora_r4", "span64"): 2.0}
 MODELS = ("gemma3_1b", "gemma2_2b")
@@ -312,10 +314,17 @@ def model_tag(cfg: dict[str, Any]) -> str:
     return str(cfg["experiment"]["name"]).replace(f"{run.EXPERIMENT}_", "")
 
 
-def load_units(cfg: dict[str, Any], out_dir: Path) -> tuple[dict[run.Unit, dict[str, Any]], list[str]]:
+def load_units(
+    cfg: dict[str, Any],
+    out_dir: Path,
+    *,
+    arms: Sequence[str] = PROTOCOL_ARMS,
+    seeds: Sequence[int] | None = None,
+    suites: Sequence[str] | None = None,
+) -> tuple[dict[run.Unit, dict[str, Any]], list[str]]:
     """Units made under the settings of ``cfg``, and the list of planned units that are missing or stale."""
     registered = int(cfg["equal_gain"]["registered_split_seed"])
-    units = run.plan_units(list(run.ARMS), [registered, SECOND_SEED], registered)
+    units = run.plan_units(list(arms), list(seeds or (registered, SECOND_SEED)), registered, suites)
     rows, absent = {}, []
     for u in units:
         row = core._read_json_or_none(out_dir / f"{u.stem}.json")

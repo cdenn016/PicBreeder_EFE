@@ -236,6 +236,53 @@ def recruit_nested_sae_atoms(
 
 
 @torch.no_grad()
+def recruit_attributed_sae_atoms(
+    bg: LayerBackgroundStats,
+    sae: PureTorchSAE,
+    grad_h: torch.Tensor,  # (n_tok, d_model): dL/dh of the task loss at the unedited model, content tokens
+    *,
+    top_m: int,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
+    r"""Top-``m`` SAE decoder atoms by the gradient of the task loss (experiment E1).
+
+    With unit decoder directions $\hat d_j$ and the gradient $g_t = \partial L / \partial h_t$ of the task's training
+    loss at the unedited model,
+
+    $$ s_j = \frac{1}{\sigma_{\mathrm{off},j} + 1} \, \frac{1}{n} \sum_{t=1}^{n} \lvert \langle g_t, \hat d_j \rangle \rvert , $$
+
+    where $t$ runs over the content tokens of the training prompts, the tokens on which the edit writes, and
+    $\sigma_{\mathrm{off},j}$ is the standard deviation of latent $j$ on off-topic text. The sum of absolute values is
+    the first-order change of the loss that a token-dependent coefficient of bounded size on $\hat d_j$ can reach.
+    It follows the gradient attribution of SAE-Locked LoRA (arXiv:2612.31107, Eq. 1) with the $\sigma + 1$
+    denominator of ``recruit_differential_sae_atoms``.
+
+    Returns:
+      ``(top_idx [m], unit_atoms [m, d_model], stats_dict)``.
+    """
+    if sae.W_dec is None:
+        raise RuntimeError("PureTorchSAE must include W_dec for atom recruitment.")
+    if bg.off_sae_std is None or bg.off_sae_fire_rate is None:
+        raise RuntimeError("LayerBackgroundStats must be fitted with sae!=None before recruiting SAE atoms.")
+    g = grad_h.detach().cpu().float().reshape(-1, sae.d_model)  # (n_tok, d)
+    if int(g.shape[0]) == 0:
+        raise ValueError("grad_h must contain at least 1 token.")
+    decoder = F.normalize(sae.W_dec.detach().cpu().float(), p=2, dim=-1, eps=1e-12)  # (d_sae, d)
+    score = (g @ decoder.T).abs().mean(dim=0) / (bg.off_sae_std.cpu().float() + 1.0)  # (d_sae,)
+    k = min(int(top_m), int(sae.d_sae))
+    top_vals, top_idx = torch.topk(score, k=k)
+    atoms = decoder.index_select(0, top_idx)  # (m, d)
+    svals = torch.linalg.svdvals(atoms)
+    stats = {
+        "m": float(k),
+        "mean_score": float(top_vals.mean().item()),
+        "mean_off_fire_rate": float(bg.off_sae_fire_rate.cpu().index_select(0, top_idx).mean().item()),
+        "sigma_min": float(svals[-1].item()),
+        "sigma_max": float(svals[0].item()),
+    }
+    return top_idx.detach().clone(), atoms.detach().clone(), stats
+
+
+@torch.no_grad()
 def random_orthonormal_atom_basis(m: int, d_model: int, *, seed: int) -> torch.Tensor:
     r"""Random-subspace control basis: ``m`` orthonormal rows spanning a Haar-random subspace of ``R^d``.
 
