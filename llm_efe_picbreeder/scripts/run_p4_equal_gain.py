@@ -14,6 +14,11 @@ Arms (all behind the same router, one module per task, frozen after its task):
 ``routed_lora_r4``    LoRA of rank 4 on the q and v projections of the tail, seed 42.
 ``routed_loreft_r4``  LoReFT-style edit of rank 4, Suite C1 only, seed 42, described and not tested.
 
+One arm was added later, for experiment E1 (``docs/reading-rules_2026-12-28_e1.md``) and is not part of experiment 3:
+
+``span64_attr``       ``span64`` with its 64 atoms chosen by the gradient of the task loss instead of by activation,
+                      seeds 42 and 137.
+
 Tasks are the outer loop and arms the inner one. The router registers a task before any arm trains on it, and
 since registration reads the data only, the arms share one router per suite and seed. Seed 42 keeps the
 registered split of the cases; any other seed permutes the case list of every task before the split.
@@ -98,6 +103,7 @@ from llm_efe_picbreeder.plasticity.baselines_p4 import RoutedPerTaskLoReFTGraft,
 from llm_efe_picbreeder.plasticity.dark_matter_audit import SafeTailEvaluator  # noqa: E402
 from llm_efe_picbreeder.plasticity.dynamic_sae_graft import (  # noqa: E402
     DynamicModularSAEGraft,
+    recruit_attributed_sae_atoms,
     recruit_differential_sae_atoms,
     recruit_nested_sae_atoms,
 )
@@ -146,6 +152,7 @@ ARMS: dict[str, ArmSpec] = {
         ArmSpec("free_r4_slow", "free", slowed=True),
         ArmSpec("routed_lora_r4", "lora"),
         ArmSpec("routed_loreft_r4", "loreft", suites=("c1",)),
+        ArmSpec("span64_attr", "span", every_seed=True, basis="attributed"),  # experiment E1
     ]
 }
 # Module seeds of the registered code are seed * 100 + step * k, plus an offset (p4_runner_core.py).
@@ -166,12 +173,17 @@ class Unit:
         return f"units/seed_{self.seed}/{self.suite}_{middle}_{self.arm}"
 
 
-def plan_units(arms: Sequence[str], seeds: Sequence[int], registered_seed: int) -> list[Unit]:
-    """All units in the order in which they run: seed, suite, task, arm; then the routed evaluations of Suite C1."""
+def plan_units(arms: Sequence[str], seeds: Sequence[int], registered_seed: int, suites: Sequence[str] | None = None) -> list[Unit]:
+    """All units in the order in which they run: seed, suite, task, arm; then the routed evaluations of Suite C1.
+
+    ``suites`` restricts the plan to some of the suites; a unit does not depend on which other units are planned.
+    """
     units: list[Unit] = []
     for seed in seeds:
         active = [ARMS[a] for a in arms if ARMS[a].every_seed or int(seed) == int(registered_seed)]
         for suite, n_tasks in N_TASKS.items():
+            if suites is not None and suite not in suites:
+                continue
             here = [a for a in active if suite in a.suites]
             units += [Unit("train", suite, step, int(seed), a.name) for step in range(1, n_tasks + 1) for a in here]
             if suite == "c1" and int(seed) == int(registered_seed):
@@ -577,8 +589,41 @@ def _recruited_atoms(bench: Bench, suite: str, train_pack: dict[str, Any]) -> to
     return recruit_differential_sae_atoms(bench.bg, bench.sae, h, top_m=m, lambda_bg=lam)[1]
 
 
+def task_loss_gradient(runner: CachedTailRunner, train_pack: dict[str, Any], *, batch_size: int = 12) -> torch.Tensor:
+    r"""$\partial L / \partial h_t$ of the task's training loss at the unedited model, on content tokens ``(n_tok, d)``.
+
+    $L$ is the loss of ``train_with_snapshots`` over all training prompts at once, the cross-entropy on the
+    continuation tokens divided by their number. The model is frozen; only the hook activation takes a gradient.
+    """
+    cache, pp, pv, tgt = (train_pack[k] for k in ("cache", "pp", "pv", "tgt"))
+    total = pv.float().sum().clamp_min(1.0)
+    grads: list[torch.Tensor] = []
+    for start in range(0, cache.batch_size, int(batch_size)):
+        idx = torch.arange(start, min(start + int(batch_size), cache.batch_size))
+        sub = cache.slice_batch(idx)
+        h = sub.hidden_at_hook.detach().float().clone().requires_grad_(True)  # (B, S, d)
+        with torch.enable_grad():
+            logits = runner.forward_tail(h.to(sub.hidden_at_hook.dtype), sub, position_indices=pp.index_select(0, idx)).logits
+            logits = logits.float()  # (B, k, V)
+            targets = tgt.index_select(0, idx)
+            ce = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1), reduction="none")
+            loss = (ce.reshape_as(targets) * pv.index_select(0, idx).float()).sum() / total
+            (grad,) = torch.autograd.grad(loss, h)
+        grads.append(grad[sub.content_mask.bool()])  # (n_content, d)
+    return torch.cat(grads, dim=0)
+
+
+def _attributed_atoms(bench: Bench, suite: str, train_pack: dict[str, Any]) -> torch.Tensor:
+    """The task's atoms ``(m, d)`` ranked by the gradient of its training loss at the unedited model."""
+    grad = task_loss_gradient(bench.runner, train_pack)
+    return recruit_attributed_sae_atoms(bench.bg, bench.sae, grad, top_m=int(bench.cfg["equal_gain"]["span_atoms"]))[1]
+
+
 # A further span (experiment 5) needs an entry here and an ArmSpec that names it.
-WRITE_BASES: dict[str, Callable[[Bench, str, dict[str, Any]], torch.Tensor]] = {"recruited": _recruited_atoms}
+WRITE_BASES: dict[str, Callable[[Bench, str, dict[str, Any]], torch.Tensor]] = {
+    "recruited": _recruited_atoms,
+    "attributed": _attributed_atoms,
+}
 
 
 # ---------------------------------------------------------------------------
@@ -815,6 +860,8 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--arms", nargs="+", default=None, help="default: the arms of the config")
     ap.add_argument("--seeds", nargs="+", type=int, default=None, help="default: the seeds of the config")
     ap.add_argument("--num-threads", type=int, default=DEFAULT_THREADS, help=f"at most {MAX_THREADS}")
+    ap.add_argument("--suites", nargs="+", choices=tuple(N_TASKS), default=None, help="default: both suites")
+    ap.add_argument("--output-root", default=None, help="write the units here instead of experiment.output_root")
     ap.add_argument("--resume", action="store_true", help="continue a campaign; units with the current fingerprint are kept")
     ap.add_argument("--dry-run", action="store_true", help="check settings, inputs and output folder and print the plan; loads no model")
     args = ap.parse_args(argv)
@@ -827,8 +874,8 @@ def main(argv: list[str] | None = None) -> None:
     seeds = list(dict.fromkeys(int(s) for s in (args.seeds or exp["seeds"])))
     check_config(cfg)
     registered_seed = int(cfg["equal_gain"]["registered_split_seed"])
-    units = plan_units(exp["arms"], seeds, registered_seed)
-    out_dir = core._resolve_repo_path(exp["output_root"])
+    units = plan_units(exp["arms"], seeds, registered_seed, args.suites)
+    out_dir = core._resolve_repo_path(args.output_root or exp["output_root"])
     check_output_dir(cfg, out_dir)
     if not args.dry_run:
         check_no_overwrite(cfg, units, out_dir, resume=args.resume)
