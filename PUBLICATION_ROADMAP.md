@@ -42,7 +42,7 @@ Runs and dates are those of the status table in `docs/hypotheses_2026-12-21_prot
 | 2. Score ablation with copies barred | 1 | Run 22 December | `phase10_ablation_10seed_barred`, `phase10_ablation_10seed_barred_analysis` |
 | 3. Span of 64 atoms at equal gain | Merged | Run 22 December, two seeds per model as designed | `p4_equal_gain` |
 | 4. Rewired random graphs in Track 1 | 2 | Run 22 December | `phase1_track1_random_graphs` |
-| 5. Random directions in place of SAE atoms | Merged | Not run. It was to run only if protocol 3 supported confinement or left it undecided. Protocol 3 is stored as refuted, so the condition is not met (`docs/audit-results_2026-12-28.md`, item 3) | Nothing to run; whether it is recorded as dropped is for the author to say |
+| 5. Random directions in place of SAE atoms | Merged | Dropped by the author on 28 December, not run. It was to run only if protocol 3 supported confinement or left it undecided. Protocol 3 is stored as refuted, so the condition is not met (`docs/audit-results_2026-12-28.md`, item 3) | Nothing to run |
 | 6. What selection adds to the mutator | 2 | Run 22 to 23 December | `phase3b_selection_null` |
 | 7. Static steering that is not told the skill | Merged | Run 27 December on both models with the stored grafts in float32; index row in PR #72. The main test is stored as undecided | `paper3/p3_suite_a_fp32_labelfree`; `eval_suite_a_fp32.py` (829d50c, PR #71); reading rules in `docs/reading-rules_2026-12-27.md` |
 | 8. Human-bred networks against rewirings and growths | 1 | Run 23 December | `human_bred_control`, `human_bred_extras`, `cyclic_forgetting_human_bred` |
@@ -114,7 +114,7 @@ Later runs that no item above asked for, all listed as finished: routed arms tra
 
 ### Hypotheses for the merged paper
 
-Protocols 3, 7 and 11 have been run, and the condition for running 5 is not met (table of the eleven protocols). The earlier list is settled: 1) at matched lift the span graft has 1.3 to 6.0 times lower off-topic KL than static steering, below the registered factor of ten; 2) off-span energy does not explain repetition, and decay lowers the effect of the edit together with the repetition; 3) under momentum SGD on Gemma-3-1B the block mask beats the random mask in accuracy on 4/5 seeds and in KL on 3/5, unresolved.
+Protocols 3, 7 and 11 have been run, and 5 is dropped (table of the eleven protocols). The earlier list is settled: 1) at matched lift the span graft has 1.3 to 6.0 times lower off-topic KL than static steering, below the registered factor of ten; 2) off-span energy does not explain repetition, and decay lowers the effect of the edit together with the repetition; 3) under momentum SGD on Gemma-3-1B the block mask beats the random mask in accuracy on 4/5 seeds and in KL on 3/5, unresolved.
 
 ### Manuscript
 
@@ -173,7 +173,7 @@ Done (2026-12-21): every registered refutation clause is scored in one table, th
 ## Program-level tasks
 
 - **One commit for every reported table.** Run all reruns at one code commit; the orchestrator now records the commit of each step. Not met: the printed folders come from several commits, some with uncommitted changes ("+" in the index, e.g. `knn_clone_control_10seed`) and some with no stored commit (`semantic_emergence_10seed_f64`, `phase5b_tier2_and_horizon_l8`). The author has to accept this and disclose it, or rerun.
-- **Order.** Protocols 1 to 4, 6 to 8 and 11 have been run. Of the rest, 9 needs a script and raters, 10 raters, and the condition for running 5 is not met. Next is the first run of the editing paper (last section).
+- **Order.** Protocols 1 to 4, 6 to 8 and 11 have been run. Of the rest, 9 needs a script and raters, 10 raters, and 5 is dropped. Next is the first run of the editing paper (last section).
 - **Seed counts.** Five seeds give an exact sign-flip floor of 0.0625, so nothing is significant at 0.05 with a single test. Where a claim needs significance, use ten seeds; Paper 3 and 4 ten-seed runs need ten-seed Paper 3 Suite A checkpoints first. No ten-seed run of Papers 3 and 4 exists. In Paper 2 only Track 1 has one, and its other ten-seed presets now hold corrected settings, so they would be new campaigns and not replications.
 - **Compute.** Concurrent heavy runs need sign-off.
 - **Vault rule 0.** The vault keeps the manuscripts only. Wiki ingest of these results needs an explicit request.
@@ -220,17 +220,16 @@ Done (2026-12-21): every registered refutation clause is scored in one table, th
 
 - **Runs.** Planned and not approved. They compare networks from independent searches, and the human-bred networks, with controls made from their own parts, and count maps by one rule in both sets of networks.
 - **Author decisions.** Approval of the runs. Venue and length.
-- **Permission.** Settled by the author's report of 28 December: the authors of the Picbreeder archive have approved publishing results on its genomes (protocol 8). This repository holds no copy and no terms. The archive itself must still not be redistributed.
+- **Permission.** Settled by the author's report of 28 December: the authors of the Picbreeder archive have approved publishing results on its genomes (protocol 8). They set no specific terms. This repository holds no copy of the approval. The archive itself must still not be redistributed.
 - **Writing.** The paper has to be assembled from the network sections of Papers 1 and 2, with one definition of the measures.
 
 ### For the author to confirm
 
-1. That the written approval of the archive's authors is kept on file, and whether it sets terms, such as wording of credit.
+1. That the written approval of the archive's authors is kept on file.
 2. Whether the stored results have been backed up outside the computer that holds them. The advice of 22 December has no recorded follow-up. The paper drafts of one worktree were copied to a second disk of the same computer on 28 December; the results were not. Both papers rest on stored genomes and checkpoints.
-3. Whether protocol 5 is recorded as dropped. The condition for running it is not met.
-4. What the Phase 1 "NO-GO" row of the plan of Paper 2 was meant to be. It matters only if the measurement paper scores that hypothesis.
-5. That the two human ratings (protocols 9 and 10) are left out. The two papers as planned make no claim that needs them.
-6. Whether the comparison of selectors in Paper 1 becomes a short paper.
-7. These numbers, for which the check of 28 December found no source: the wall time of 52.8 min and the parity of L13 to L25 under 4.2, the 39 pages of Paper 1 on 22 December, and the counts of checked numbers in the update of 21 December.
+3. What the Phase 1 "NO-GO" row of the plan of Paper 2 was meant to be. It matters only if the measurement paper scores that hypothesis.
+4. That the two human ratings (protocols 9 and 10) are left out. The two papers as planned make no claim that needs them.
+5. Whether the comparison of selectors in Paper 1 becomes a short paper.
+6. These numbers, for which the check of 28 December found no source: the wall time of 52.8 min and the parity of L13 to L25 under 4.2, the 39 pages of Paper 1 on 22 December, and the counts of checked numbers in the update of 21 December.
 
 The other points of the earlier list were answered on 28 December (`docs/audit-results_2026-12-28.md`, items 1 to 4 and 6): the folders that the index lists as finished exist with their output files, the outcomes of 27 and 28 December and the verdict of protocol 3 agree with the stored files, the vault holds the installed text, and the remaining numbers without a source were traced. The two p values under 2.5 do not conflict; 0.671 is one-sided and 0.660 two-sided.
