@@ -100,6 +100,7 @@ from efe_picbreeder.diagnostics.metrics import (
     koleo_entropy,
     late_revisit_rate_single_space,
     mean_pairwise_cosine_distance,
+    repeated_rows,
 )
 from efe_picbreeder.diagnostics.semantic_emergence import (
     ABSTRACT_PROMPTS,
@@ -117,6 +118,7 @@ from efe_picbreeder.diagnostics.semantic_emergence import (
 from efe_picbreeder.encoder.dinov2 import DINOv2Encoder
 from efe_picbreeder.encoder.multi import MultiBackboneEncoder
 from efe_picbreeder.engine.runner import EvolutionRunner, make_trivial_stimuli
+from efe_picbreeder.observer.clone_bar import ELITISM_CLONE_FLAG, CloneBarredObserver
 from efe_picbreeder.observer.rff_blr import RffBlrObserver
 
 REGIME_ORDER: tuple[str, ...] = (
@@ -616,17 +618,25 @@ def run_single_regime(
     clip_scorer: CLIPSemanticScorer,
     out_dir: Path,
     preseed_broad: bool = False,
+    bar_elite_copies: bool = False,
 ) -> RegimeRunOutput:
-    """Execute one evolutionary regime and capture full semantic + embedding telemetry."""
+    """Execute one evolutionary regime and capture full semantic + embedding telemetry.
+
+    With ``bar_elite_copies`` NEAT's unmutated elite copies stay in the population but are neither scored
+    nor selectable (:class:`CloneBarredObserver`), in every regime alike.
+    """
     print(f"\n[Stage 2 | seed={cfg.evolution.seed}] Running {title} ({regime_key})...", flush=True)
     run_dir = out_dir / "runs" / f"{regime_key}_seed{cfg.evolution.seed}"
 
+    barred = CloneBarredObserver(observer) if bar_elite_copies else None
     runner = EvolutionRunner(
         cfg=cfg,
         encoder=encoder,
-        observer=observer,
+        observer=observer if barred is None else barred,
         run_dir=run_dir,
     )
+    if barred is not None:
+        barred.bind(lambda: runner.population)
     # Post-Wave 2/3 EvolutionRunner already pre-seeds any observer with `.preseed()`
     # once using `encoder.dinov2`. Only fall back here if not yet pre-seeded.
     if (
@@ -652,6 +662,7 @@ def run_single_regime(
     seen_concepts_pos: set[str] = set()
 
     final_state: dict[str, Any] = {}
+    elite_copy_winners = 0
 
     @torch.no_grad()
     def _on_gen_end(
@@ -663,12 +674,15 @@ def run_single_regime(
         images: torch.Tensor,
         record: dict[str, Any],
     ) -> None:
+        nonlocal elite_copy_winners
+        elite_copy_winners += sum(bool(getattr(population[i], ELITISM_CLONE_FLAG, False)) for i in winner_idx)
         win_imgs = images[winner_idx]
         z_dino_w = dinov2_encoder.encode(win_imgs).detach().cpu()
         z_clip_w = clip_scorer.encode(win_imgs).detach().cpu()
         sem_w = clip_scorer.score_embeddings(z_clip_w)
 
         s_vec = scores.score.detach().float().cpu()
+        s_scored = s_vec[torch.isfinite(s_vec)]  # a barred copy has the score -inf
         for local_i, pop_i in enumerate(winner_idx):
             winner_genomes.append(population[pop_i].clone())
             winner_gens.append(int(gen))
@@ -688,8 +702,8 @@ def run_single_regime(
         gen_curves.append(
             {
                 "gen": int(gen),
-                "score_mean": float(s_vec.mean().item()),
-                "score_max": float(s_vec.max().item()),
+                "score_mean": float(s_scored.mean().item()),
+                "score_max": float(s_scored.max().item()),
                 "winner_margin_mean": float(sem_w.objectness_margin.mean().item()),
                 "winner_margin_max": float(sem_w.objectness_margin.max().item()),
                 "winner_pos_frac": float((sem_w.objectness_margin > 0.0).float().mean().item()),
@@ -779,6 +793,21 @@ def run_single_regime(
         "final_winner_mean_conns": last_curve["winner_mean_conns"],
         "final_winner_mean_depth": last_curve["winner_mean_depth"],
     }
+    if barred is not None:
+        # Only in barred runs, so that the summaries of stored runs keep their keys.
+        repeated = repeated_rows(all_dino)  # (N,)
+        summary.update(
+            {
+                "bar_elite_copies": True,
+                "elite_copies_barred_total": int(barred.total_barred),
+                "elite_copy_winners_total": int(elite_copy_winners),
+                "dinov2_repeated_rows": int(repeated.sum().item()),
+                "dinov2_archive_effective_rank_without_repeats": effective_rank(all_dino[~repeated]),
+                "clip_archive_effective_rank_without_repeats": effective_rank(all_clip[~repeated]),
+                "dinov2_archive_koleo_without_repeats": koleo_entropy(all_dino[~repeated]),
+                "clip_archive_koleo_without_repeats": koleo_entropy(all_clip[~repeated]),
+            }
+        )
     print(
         f"  -> [s{cfg.evolution.seed}] {title} DONE in {wall_s:.1f}s | "
         f"MeanMargin={sem_sum['mean_margin']:+.4f} (Max={sem_sum['max_margin']:+.4f}, "
@@ -2341,7 +2370,25 @@ def _compute_run_fingerprint(args: argparse.Namespace, seed: int, regime_key: st
         "top_k_ufr": int(args.top_k_ufr),
         "ufr_sweeps": int(args.ufr_sweeps),
     }
+    if getattr(args, "bar_elite_copies", False):  # only when set, so the fingerprints of stored runs do not change
+        payload["bar_elite_copies"] = True
     return json_sha256(payload, compact=True)
+
+
+def check_output_dir(output_dir: Path, bar_elite_copies: bool) -> None:
+    """Refuse to mix runs with and without the elite-copy bar in one folder, since stale runs are overwritten."""
+    for path in sorted((output_dir / "per_seed").glob("seed_*.json")):
+        stored = bool(json.loads(path.read_text(encoding="utf-8")).get("run_config", {}).get("bar_elite_copies", False))
+        if stored != bool(bar_elite_copies):
+            raise SystemExit(
+                f"{output_dir} holds runs with bar_elite_copies={stored}; choose another --output-dir for "
+                f"bar_elite_copies={bool(bar_elite_copies)}."
+            )
+
+
+def save_winner_embeddings(run: RegimeRunOutput, path: Path) -> None:
+    """Store the winners' DINOv2 and CLIP embeddings and generations, in archive order."""
+    torch.save({"dinov2": run.winner_dino_embs, "clip": run.winner_clip_embs, "gens": list(run.winner_gens)}, path)
 
 
 def _deserialize_saved_genomes(raw: dict[str, Any]) -> dict[str, Any]:
@@ -2424,6 +2471,7 @@ def _run_or_resume_seed_regime(
         clip_scorer=clip_scorer,
         out_dir=out_dir,
         preseed_broad=preseed_broad,
+        bar_elite_copies=args.bar_elite_copies,
     )
 
     ufr = audit_regime_ufr(
@@ -2473,6 +2521,7 @@ def _run_or_resume_seed_regime(
             "tau": float(args.tau),
             "top_k_ufr": int(args.top_k_ufr),
             "ufr_sweeps": int(args.ufr_sweeps),
+            "bar_elite_copies": bool(args.bar_elite_copies),
         },
         "summary": run.summary,
         "ufr_audit": ufr,
@@ -2491,6 +2540,8 @@ def _run_or_resume_seed_regime(
         "gallery_5": [g.to_dict() for g in saved_genomes["gallery_5"]],
     }
 
+    if args.bar_elite_copies:
+        save_winner_embeddings(run, cache_dir / f"seed_{seed}_{regime_key}_winner_embeddings.pt")
     json_cache.write_text(json.dumps(rec, indent=2), encoding="utf-8")
     torch.save(saved_genomes_serialized, pt_cache)
     print(
@@ -2535,6 +2586,11 @@ def main() -> None:
         type=int,
         default=3,
         help="CPU intra-op thread count (sets OMP/MKL/OPENBLAS + torch.set_num_threads, interop=1).",
+    )
+    parser.add_argument(
+        "--bar-elite-copies",
+        action="store_true",
+        help="Keep NEAT's unmutated elite copies out of scoring and selection in all three regimes.",
     )
     parser.add_argument("--device", type=str, default="auto", help="Compute device ('auto', 'cpu', 'cuda').")
     parser.add_argument(
@@ -2581,6 +2637,7 @@ def main() -> None:
     out_dir = Path(args.output_dir)
     if not out_dir.is_absolute():
         out_dir = ROOT / out_dir
+    check_output_dir(out_dir, args.bar_elite_copies)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.seed_preset:
@@ -2751,6 +2808,7 @@ def main() -> None:
                 "jitter_views": args.jitter_views,
                 "lambda_prag": args.lambda_prag,
                 "tau": args.tau,
+                "bar_elite_copies": bool(args.bar_elite_copies),
                 "top_k_ufr_per_seed": args.top_k_ufr,
                 "ufr_elites_per_regime_total": args.top_k_ufr * len(seeds),
                 "ufr_sweeps": args.ufr_sweeps,
@@ -2855,6 +2913,7 @@ def main() -> None:
                 "jitter_views": args.jitter_views,
                 "lambda_prag": args.lambda_prag,
                 "tau": args.tau,
+                "bar_elite_copies": bool(args.bar_elite_copies),
                 "threads": args.num_threads,
                 "output_dir": _repo_rel_posix(out_dir),
                 "object_prompts": list(OBJECT_PROMPTS),
