@@ -184,6 +184,32 @@ def test_the_decision_on_the_larger_radius(runs: SimpleNamespace, lifts: list[fl
     assert next(x for x in lines if x.startswith("decision, ")).endswith("[NOT TO BE READ, A CHECK FAILED]")
 
 
+def test_a_gain_factor_multiplies_the_gain_and_names_it_in_the_checks(runs: SimpleNamespace, tiny: SimpleNamespace) -> None:  # noqa: F811
+    cfg = copy.deepcopy(runs.alone)
+    cfg["experiment"]["output_root"] = "alone_x4"
+    cfg["suite_c1"]["l1_gain_factor"] = 4.0
+    core._unchanged_source(cfg)  # the factor is a setting of this arm alone
+    run = _run_c1(tiny, cfg)
+    summ = run["arms"][ARM]["summary"]
+    assert (summ["gain_factor"], summ["gamma_tilde"], summ["rho_cap"]) == (4.0, pytest.approx(4.0 / 1.5), 1.0)
+    assert "gain_factor" not in runs.single["arms"][ARM]["summary"]
+    reading = core.radius_control_reading([json.loads(json.dumps(core._sanitize_json(run)))], [runs.stored])
+    assert reading["checks"]["gain is 4 times the cap over 1.5 on every seed"] and reading["gain_factor"] == 4.0
+    assert "gain is the cap over 1.5 on every seed" not in reading["checks"]
+    wrong = json.loads(json.dumps(core._sanitize_json(run)))
+    wrong["arms"][ARM]["summary"]["gamma_tilde"] = 1.0 / 1.5
+    assert not core.radius_control_reading([wrong], [runs.stored])["checks"]["gain is 4 times the cap over 1.5 on every seed"]
+    with pytest.raises(ValueError, match="needs a gain that follows the radius"):
+        core.TriggerGatedRadiusOnlyK8(SimpleNamespace(), None, scale_gain=False, gain_factor=2.0)  # type: ignore[arg-type]
+    for k in (2, 4, 8):
+        new = yaml.safe_load((CONFIGS / f"p4_gemma2_2b_radius_control_gain{k}.yaml").read_text(encoding="utf-8"))
+        base = yaml.safe_load((CONFIGS / "p4_gemma2_2b_radius_control.yaml").read_text(encoding="utf-8"))
+        assert new["suite_c1"].pop("l1_gain_factor") == float(k) and new["suite_c1"] == base["suite_c1"]
+        assert {key for key in new if new[key] != base[key]} <= {"experiment"}
+        assert core._only_arms(new) == [ARM] and core._unchanged_source({**new, "suite_c1": {**new["suite_c1"], "l1_gain_factor": float(k)}}) is not None
+        assert new["experiment"]["output_root"].endswith(f"_gain{k}") and new["experiment"]["num_threads"] == base["experiment"]["num_threads"]
+
+
 @pytest.mark.parametrize("model", MODELS)
 def test_radius_configs_differ_from_the_deployed_gate_in_this_arm_only(model: str) -> None:
     new, old = (yaml.safe_load((CONFIGS / f"p4_{model}_{tail}.yaml").read_text(encoding="utf-8")) for tail in ("radius_control", "deployed_gate"))
