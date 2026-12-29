@@ -30,3 +30,7 @@ then the same with `gemma2_2b`, then `llm_efe_picbreeder/scripts/analyze_p4_equa
 - Each pair over four levels, at each level alone, on each model alone and without the five tasks of fixed answer format.
 - Each pair with the change interpolated as a power of the gain, as in experiment 3, which shows how far the interpolation used there was off.
 - The best and last gain of every arm and the KL behind the router after the sixth task.
+
+## Added after the outcome, 28 December
+
+The rule above is unchanged. Check 3 failed: the test lifts at the snapshots that are read differ by 0.145 nats in the mean, the unconfined edit being the higher. The cause was looked for, as the rule requires, with `llm_efe_picbreeder/scripts/diagnose_p4_smallgain_check3.py`, which was written after the outcome. Of the 0.145 nats, 0.121 is the difference of the matching lifts at those snapshots: each arm is read at its first snapshot above the level, and the unconfined edit lies further above it than the attributed span. The rest is a slightly larger lift from matching to test prompts in the unconfined arm. Both parts mean that the unconfined edit has learned somewhat more where it is read than the span has. That raises the ratio of its change to the span's and hence favors the claim of protection. The primary verdict is a refutation, so the cause works against it. Check 3 was written without allowing for the overshoot of a reading that interpolates nothing; the same quantity is 0.25 and 0.41 nats in experiments E1 and 3 at their rate, computed in the same way.
