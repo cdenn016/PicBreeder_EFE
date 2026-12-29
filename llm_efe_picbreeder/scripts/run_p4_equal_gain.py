@@ -669,15 +669,25 @@ WRITE_BASES: dict[str, Callable[[Bench, str, dict[str, Any]], torch.Tensor]] = {
 # ---------------------------------------------------------------------------
 
 
+def arm_settings(name: str) -> dict[str, Any]:
+    """The fields of an arm as they enter a unit's fingerprint.
+
+    ``preservation`` is left out where it is off, so that units stored before the field existed keep theirs. The
+    stopped stream of protocol 11 takes its fingerprints from this function as well.
+    """
+    fields = dataclasses.asdict(ARMS[name])
+    if not fields["preservation"]:
+        del fields["preservation"]
+    return fields
+
+
 def unit_header(cfg: dict[str, Any], u: Unit) -> dict[str, Any]:
     """Identity of a unit and the hash of every setting that determines its result.
 
     The commit is not part of the hash, because edits to unrelated tracked files during a campaign of hours would
     then discard finished units; every unit records it, and the analysis lists the code states it finds.
     """
-    arm = {k: v for k, v in dataclasses.asdict(ARMS[u.arm]).items() if k not in ("every_seed", "suites")}
-    if not arm["preservation"]:
-        del arm["preservation"]  # absent from the settings of the units stored before the field existed
+    arm = {k: v for k, v in arm_settings(u.arm).items() if k not in ("every_seed", "suites")}
     settings = {
         "schema": UNIT_SCHEMA,
         "unit": dataclasses.asdict(u),

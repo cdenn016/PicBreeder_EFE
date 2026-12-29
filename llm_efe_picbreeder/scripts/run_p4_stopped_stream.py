@@ -232,7 +232,7 @@ def unit_header(cfg: dict[str, Any], u: Unit) -> dict[str, Any]:
     settings = {
         "schema": UNIT_SCHEMA,
         "unit": dataclasses.asdict(u),
-        "arm": dataclasses.asdict(eg.ARMS[u.arm]),
+        "arm": eg.arm_settings(u.arm),
         "patience": PATIENCE,
         "precision": bool(cfg["experiment"]["cpu_bf16"]),
         "use_wikitext": bool(cfg["experiment"]["use_wikitext"]),
@@ -282,8 +282,13 @@ def restore_module(bench: eg.Bench, u: Unit, graft: Any, out_dir: Path, kind: st
     return step
 
 
-def train_unit(bench: eg.Bench, u: Unit, graft: Any, packs: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Train one module as ``run_p4_equal_gain._run_train_unit`` does; returns the measurements and the kept modules."""
+def train_unit(
+    bench: eg.Bench, u: Unit, graft: Any, packs: dict[str, dict[str, Any]], *, lr_factor: float = 1.0
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Train one module as ``run_p4_equal_gain._run_train_unit`` does; returns the measurements and the kept modules.
+
+    ``lr_factor`` multiplies the arm's registered rate (experiment E4); ``u`` needs ``arm``, ``seed`` and ``step`` only.
+    """
     cfg, arm, slot = bench.cfg, eg.ARMS[u.arm], u.step - 1
     s_cfg = cfg["suite_c1"]
     m_seed = eg.module_seed(cfg, arm, "c1", u.seed, u.step)
@@ -311,7 +316,7 @@ def train_unit(bench: eg.Bench, u: Unit, graft: Any, packs: dict[str, dict[str, 
         packs["train"],
         steps=n,
         batch_size=int(s_cfg["batch_size"]),
-        lr=eg.learning_rate(cfg, arm, "c1"),
+        lr=eg.learning_rate(cfg, arm, "c1") * lr_factor,
         seed=u.seed * 100 + u.step * 17,
         snapshot_steps=range(1, n + 1),
         on_snapshot=_after_step,
@@ -325,13 +330,22 @@ def train_unit(bench: eg.Bench, u: Unit, graft: Any, packs: dict[str, dict[str, 
     return result, {"module_seed": m_seed, "write_basis": basis, "steps": steps, "snapshots": states}
 
 
-def stream_unit(bench: StreamBench, u: Unit, pack: Callable[[int, str], dict[str, Any]], out_dir: Path) -> dict[str, Any]:
+def stream_unit(
+    bench: StreamBench,
+    u: Unit,
+    pack: Callable[[int, str], dict[str, Any]],
+    out_dir: Path,
+    *,
+    source: Callable[[int], Any] | None = None,
+    kind: str | None = None,
+) -> dict[str, Any]:
     """The six kept modules of one kind behind a router that grew task by task, evaluated after the sixth task.
 
     The averages over T0 to T5 need the outputs on the test prompts of T1 to T5 right after their own task, as in
     ``run_six_task_continual_arm``; these are the only evaluations before the end. All prompts are cached first,
     because a resumed campaign may not have cached them yet and their base logits must not pass through an attached
-    LoRA.
+    LoRA. ``source(i)`` names the training unit whose module of kind ``kind`` is task ``i``'s; by default the unit
+    of ``u``'s split and arm, and ``u.kind``.
     """
     for i in range(1, N_TASKS + 1):
         pack(i, "train")
@@ -348,7 +362,8 @@ def stream_unit(bench: StreamBench, u: Unit, pack: Callable[[int, str], dict[str
     with eg.attached(graft):
         for i in range(1, N_TASKS + 1):
             router.register_task(core._gather_pred_h(pack(i, "train"), bench.layer), bench.bg)
-            steps.append(restore_module(bench, Unit(u.seed, u.arm, i, "train"), graft, out_dir, u.kind))
+            trained = Unit(u.seed, u.arm, i, "train") if source is None else source(i)
+            steps.append(restore_module(bench, trained, graft, out_dir, kind or u.kind))
             if i < N_TASKS:
                 own[i] = _test(i)[1]
         rows = {i: _test(i) for i in range(1, N_TASKS + 1)}
