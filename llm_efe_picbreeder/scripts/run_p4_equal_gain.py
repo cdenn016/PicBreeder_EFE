@@ -19,6 +19,12 @@ One arm was added later, for experiment E1 (``docs/reading-rules_2026-12-28_e1.m
 ``span64_attr``       ``span64`` with its 64 atoms chosen by the gradient of the task loss instead of by activation,
                       seeds 42 and 137.
 
+Two arms were added for experiment E3 (``docs/reading-rules_2026-12-29_e3.md``). Each is trained with a loss that
+preserves the outputs on off-topic text beside the loss of the task:
+
+``free_r4_pres``      ``free_r4`` with the preservation loss, seeds 42 and 137.
+``span64_attr_pres``  ``span64_attr`` with the preservation loss, seeds 42 and 137.
+
 Tasks are the outer loop and arms the inner one. The router registers a task before any arm trains on it, and
 since registration reads the data only, the arms share one router per suite and seed. Seed 42 keeps the
 registered split of the cases; any other seed permutes the case list of every task before the split.
@@ -142,6 +148,7 @@ class ArmSpec:
     suites: tuple[str, ...] = ("c1", "c2")
     slowed: bool = False
     basis: str = ""
+    preservation: bool = False  # trained with the preservation loss on off-topic text (experiment E3)
 
 
 ARMS: dict[str, ArmSpec] = {
@@ -153,6 +160,8 @@ ARMS: dict[str, ArmSpec] = {
         ArmSpec("routed_lora_r4", "lora"),
         ArmSpec("routed_loreft_r4", "loreft", suites=("c1",)),
         ArmSpec("span64_attr", "span", every_seed=True, basis="attributed"),  # experiment E1
+        ArmSpec("free_r4_pres", "free", every_seed=True, preservation=True),  # experiment E3
+        ArmSpec("span64_attr_pres", "span", every_seed=True, basis="attributed", preservation=True),  # experiment E3
     ]
 }
 # Module seeds of the registered code are seed * 100 + step * k, plus an offset (p4_runner_core.py).
@@ -210,6 +219,8 @@ def check_config(cfg: dict[str, Any]) -> None:
             "routing.train_gate has no effect here: train_with_snapshots trains every edit through the gate of the registered "
             "runs, at least 0.25 on every content token, so that such a run would carry a wrong label"
         )
+    if any(ARMS[a].preservation for a in cfg["experiment"]["arms"]) and not float(eg.get("preservation_weight", 0.0)) > 0.0:
+        raise SystemExit("an arm with the preservation loss needs equal_gain.preservation_weight above zero")
     if int(eg["span_atoms"]) not in _c1_block_sizes(cfg):
         raise SystemExit(f"span_atoms={eg['span_atoms']} is not a block size of the registered recruitment")
 
@@ -340,11 +351,13 @@ def train_with_snapshots(
     on_snapshot: Callable[[int, list[float]], None],
     slow_param: nn.Parameter | None = None,
     slow_factor: float = 1.0,
+    extra_loss: Callable[[], torch.Tensor] | None = None,
 ) -> list[float]:
     """``core.train_modular_single_task`` with a callback after the given steps; returns the loss of every step.
 
     The callback must not draw from the minibatch generator, which is local to this function. With
-    ``slow_param`` that parameter forms a second Adam group whose rate is ``lr * slow_factor``.
+    ``slow_param`` that parameter forms a second Adam group whose rate is ``lr * slow_factor``. ``extra_loss`` is
+    added to the loss of every step before the gradient; the returned losses are those of the task alone.
     """
     c_tr, pp_tr, pv_tr, tgt_tr = (train_pack[k] for k in ("cache", "pp", "pv", "tgt"))
     params = [p for p in mod.modules_list[int(task_idx)].parameters() if p.requires_grad]
@@ -365,7 +378,7 @@ def train_with_snapshots(
         pv_sub = pv_tr.index_select(0, idx).float()
         ce = F.cross_entropy(lg.reshape(-1, lg.shape[-1]), t_sub.reshape(-1), reduction="none").reshape_as(t_sub)
         loss = (ce * pv_sub).sum() / pv_sub.sum().clamp_min(1.0)
-        loss.backward()
+        (loss if extra_loss is None else loss + extra_loss()).backward()
         torch.nn.utils.clip_grad_norm_(params, max_norm=2.0)
         opt.step()
         losses.append(float(loss.item()))
@@ -482,6 +495,31 @@ class Bench:
         if arm.family == "loreft":
             return RoutedPerTaskLoReFTGraft(router, layer_idx=self.layer, rank=rank, rho_cap=rho)
         return RoutedPerTaskTailLoRA(router, self.runner, layer_idx=self.layer, rank=rank, alpha=float(ctl["routed_lora_alpha"]))
+
+    @cached_property
+    def holdout(self) -> dict[str, Any]:
+        r"""Off-topic training passages with the unedited model's log-probabilities at their last positions.
+
+        These are the passages that the background statistics and the router use; none is an evaluation prompt.
+        """
+        cache = self.off_dorm["cache"]
+        pos, mask = cache.valid_last_k_indices, cache.valid_last_k_mask  # (B, k)
+        with torch.no_grad():
+            logits = self.runner.forward_tail(cache.hidden_at_hook, cache, position_indices=pos).logits.float()  # (B, k, V)
+        return {"cache": cache, "pos": pos, "mask": mask.float(), "log_p": F.log_softmax(logits, dim=-1)}
+
+    def preservation_loss(self, graft: Any, slot: int, idx: torch.Tensor) -> torch.Tensor:
+        r"""Mean $\mathrm{KL}(p_{\mathrm{base}} \Vert p_{\mathrm{edit}})$ on the holdout passages ``idx``, gate held at 1.
+
+        The gate is that of the measurement of the change (``evaluate``): the module's write on every content token.
+        """
+        h = self.holdout
+        sub = h["cache"].slice_batch(idx)
+        edited = graft.forward_active_task_train(sub.hidden_at_hook, sub.content_mask, int(slot), min_train_gate=1.0)
+        logits = self.runner.forward_tail(edited, sub, position_indices=h["pos"].index_select(0, idx)).logits.float()
+        base_lp, mask = h["log_p"].index_select(0, idx), h["mask"].index_select(0, idx)  # (B, k, V), (B, k)
+        kl = (base_lp.exp() * (base_lp - F.log_softmax(logits, dim=-1))).sum(dim=-1)  # (B, k)
+        return (kl * mask).sum() / mask.sum().clamp_min(1.0)
 
     def write_basis(self, arm: ArmSpec, suite: str, train_pack: dict[str, Any]) -> torch.Tensor | None:
         return WRITE_BASES[arm.basis](self, suite, train_pack) if arm.basis else None
@@ -638,6 +676,8 @@ def unit_header(cfg: dict[str, Any], u: Unit) -> dict[str, Any]:
     then discard finished units; every unit records it, and the analysis lists the code states it finds.
     """
     arm = {k: v for k, v in dataclasses.asdict(ARMS[u.arm]).items() if k not in ("every_seed", "suites")}
+    if not arm["preservation"]:
+        del arm["preservation"]  # absent from the settings of the units stored before the field existed
     settings = {
         "schema": UNIT_SCHEMA,
         "unit": dataclasses.asdict(u),
@@ -720,6 +760,18 @@ def _run_train_unit(bench: Bench, u: Unit, graft: Any, train: dict[str, Any], ma
         rows.append({"step": step, "loss_last3": sum(last3) / len(last3), **bench.evaluate(graft, slot, match, test)})
         states[step] = {n: p.detach().clone() for n, p in mod.named_parameters()}
 
+    preserved: list[float] = []
+    extra_loss = None
+    if arm.preservation:
+        draw = torch.Generator(device="cpu").manual_seed(u.seed * 100 + u.step * 17 + 5)
+        n_holdout, weight = bench.holdout["cache"].batch_size, float(cfg["equal_gain"]["preservation_weight"])
+
+        def extra_loss() -> torch.Tensor:
+            idx = torch.randperm(n_holdout, generator=draw)[: min(int(s_cfg["batch_size"]), n_holdout)]
+            kl = bench.preservation_loss(graft, slot, idx)
+            preserved.append(float(kl.item()))
+            return weight * kl
+
     losses = train_with_snapshots(
         bench.runner,
         graft,
@@ -733,8 +785,11 @@ def _run_train_unit(bench: Bench, u: Unit, graft: Any, train: dict[str, Any], ma
         on_snapshot=_snapshot,
         slow_param=mod.W_val if arm.slowed else None,
         slow_factor=slow_factor(int(cfg["equal_gain"]["span_atoms"]), bench.runner.d_model),
+        extra_loss=extra_loss,
     )
     result = {"module_seed": m_seed, "read_init_sha256": read_init, "n_parameters": n_parameters, "losses": losses, "snapshots": rows}
+    if arm.preservation:
+        result["preservation_losses"] = preserved
     return result, {"module_seed": m_seed, "write_basis": basis, "snapshots": states}
 
 
