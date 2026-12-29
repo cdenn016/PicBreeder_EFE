@@ -1,6 +1,6 @@
 # What remains before the Picbreeder papers are publishable
 
-Status on 2026-12-28. The status columns were compared with `outputs/INDEX.md` (state of 28 December), `docs/audit-results_2026-12-28.md`, `docs/rerun-manifest_2026-12-09.md`, `docs/supplementary-measurements_2026-12-24.md`, `docs/audit-remaining_2026-12-27.md`, the status table in `docs/hypotheses_2026-12-21_protocols.md` and the git history since 22 December.
+Status on 2026-12-29. On 29 December the runs E1 to E3, the venue of the editing paper, the go-ahead for further runs and the selector paper were added; the rest is the state of 28 December. The status columns were compared with `outputs/INDEX.md` (state of 28 December), `docs/audit-results_2026-12-28.md`, `docs/rerun-manifest_2026-12-09.md`, `docs/supplementary-measurements_2026-12-24.md`, `docs/audit-remaining_2026-12-27.md`, the status table in `docs/hypotheses_2026-12-21_protocols.md` and the git history since 22 December.
 
 - **Paths.** Folders are named as in the index: Paper 1 folders lie under `outputs/paper1/`, the others under `llm_efe_picbreeder/outputs/paper2/`, `paper3/` and `paper4/`. Configs named without a folder lie in `llm_efe_picbreeder/configs/`.
 - **What "run" means here.** The index or a dated document lists the run as finished. The result folders and the manuscripts are not in this repository and were not opened for this file. The check of 28 December (`docs/audit-results_2026-12-28.md`, PR #77) compared both with the statements made here; its limits are in its section "What was not checked". Outcomes are given where a file in the repository records them. Vault pull requests are cited as reported by the sessions that merged them.
@@ -88,11 +88,11 @@ Target: none of its own since 28 December. Its network sections go into the meas
 
 ## Papers 3 and 4: merge into one negative-results paper on SAE-span adapter grafting
 
-Target: none of its own since 28 December. The editing paper is cut from this draft, around the comparison at equal gain. Its venue is open; the earlier candidates were a negative-results or failure-modes workshop and TMLR.
+Target: none of its own since 28 December. The editing paper is cut from this draft, around the comparison at equal gain. On 29 December the author chose TMLR for it.
 
 ### Thesis of the merged draft
 
-An edit confined to eight fixed SAE atoms is selective mainly because it is small. Among edits that learn, most of the protection of earlier skills comes from routing and from storage that is separate for each task. A span of 64 atoms lowers the change on untouched skills further, about fivefold on every seed of both models after equal numbers of steps and without a loss of accuracy. The unconfined edit reached a training loss 22 and 8 times lower in those steps, nine tenths of the change comes from two of the six tasks, the seeds share prompts, atoms and router keys, and a random subspace of that size was not run. A comparison at equal gain was run on 22 December (protocol 3, `p4_equal_gain`), and its stored verdict refutes protection at equal gain. The draft also prints a second reading, whose rule was changed after the outcome and which refutes it as well (`p4_equal_gain_reanalysis`). The fivefold factor therefore describes edits after equal steps and is no protection by confinement as such. Protocol 11 (`p4_stopped_stream`) asked the same of edits stopped on validation data; its outcome is not recorded in this repository. Edits without a span overfit and repeat themselves, and token decay removes the repetition by switching the edit off, which is known from steering vectors and is no finding of this paper.
+An edit confined to eight fixed SAE atoms is selective mainly because it is small. Among edits that learn, most of the protection of earlier skills comes from routing and from storage that is separate for each task. A span of 64 atoms lowers the change on untouched skills further, about fivefold on every seed of both models after equal numbers of steps and without a loss of accuracy. The unconfined edit reached a training loss 22 and 8 times lower in those steps, nine tenths of the change comes from two of the six tasks, the seeds share prompts, atoms and router keys, and a random subspace of that size was not run. A comparison at equal gain was run on 22 December (protocol 3, `p4_equal_gain`), and its stored verdict refutes protection at equal gain. The draft also prints a second reading, whose rule was changed after the outcome and which refutes it as well (`p4_equal_gain_reanalysis`). The fivefold factor therefore describes edits after equal steps and is no protection by confinement as such. Protocol 11 (`p4_stopped_stream`) asked the same of edits stopped on validation data; the primary verdict of its stored report, read on 29 December, is undecided. Edits without a span overfit and repeat themselves, and token decay removes the repetition by switching the edit off, which is known from steering vectors and is no finding of this paper.
 
 ### Experiments
 
@@ -173,7 +173,7 @@ Done (2026-12-21): every registered refutation clause is scored in one table, th
 ## Program-level tasks
 
 - **One commit for every reported table.** Run all reruns at one code commit; the orchestrator now records the commit of each step. Not met: the printed folders come from several commits, some with uncommitted changes ("+" in the index, e.g. `knn_clone_control_10seed`) and some with no stored commit (`semantic_emergence_10seed_f64`, `phase5b_tier2_and_horizon_l8`). The author has to accept this and disclose it, or rerun.
-- **Order.** Protocols 1 to 4, 6 to 8 and 11 have been run. Of the rest, 9 needs a script and raters, 10 raters, and 5 is dropped. Next is the first run of the editing paper (last section).
+- **Order.** Protocols 1 to 4, 6 to 8 and 11 have been run. Of the rest, 9 needs a script and raters, 10 raters, and 5 is dropped. The runs of the two planned papers are in the last section.
 - **Seed counts.** Five seeds give an exact sign-flip floor of 0.0625, so nothing is significant at 0.05 with a single test. Where a claim needs significance, use ten seeds; Paper 3 and 4 ten-seed runs need ten-seed Paper 3 Suite A checkpoints first. No ten-seed run of Papers 3 and 4 exists. In Paper 2 only Track 1 has one, and its other ten-seed presets now hold corrected settings, so they would be new campaigns and not replications.
 - **Compute.** Concurrent heavy runs need sign-off.
 - **Vault rule 0.** The vault keeps the manuscripts only. Wiki ingest of these results needs an explicit request.
@@ -206,30 +206,31 @@ Done (2026-12-21): every registered refutation clause is scored in one table, th
 - **Experiments.** The plan is final: ten experiments, about 21 hours of machine time, in `docs/hypotheses_2026-12-21.md`, with one protocol each in `docs/hypotheses_2026-12-21_protocols.md`. The first three (about 7.5 hours) each bear on one open sentence of one paper. None has been run. The scripts for experiments 1, 3 and 4 are `scripts/score_names_forced_choice.py`, `llm_efe_picbreeder/scripts/run_p4_equal_gain.py` with `analyze_p4_equal_gain.py`, and `llm_efe_picbreeder/scripts/run_track1_random_graphs.py`.
 - **For the author to confirm.** Whether the go/no-go row of Phase 1 in the plan of Paper 2 ("NO-GO: paper's central weight-space claim refuted") was meant as a condition for refutation. The paper reads it that way.
 
-## What still blocks submission (2026-12-28)
+## What still blocks submission (2026-12-29)
 
 "Blocks" means that a claim or table of the paper depends on it. The earlier lists for the three manuscripts are replaced by the two below. Item 3.1 (the full rerun of Suite A), token decay (4.3), a run with `experiment.exact_model: true`, the selector audit at 1e-4, the cascading runs with copies barred, Phase 5b with a reserved null set and the random sentences at an equal number of texts belong to parts that neither paper is planned to use, so none of them blocks submission.
 
 ### Editing paper
 
-- **Runs.** The first run asks whether atoms chosen by gradient attribution protect at equal gain where atoms chosen by activation do not. The author approved it on 28 December; its code and its reading rule are being prepared, and the rule is to be committed before the run. The outcome can change the claim of the paper. Further runs are planned and not approved.
-- **Author decisions.** Approval of the further runs. Venue and length.
-- **Writing.** The paper has to be cut from the merged draft, after the first run has been read.
+- **Runs done.** Each had its reading rule committed first (`docs/reading-rules_2026-12-28_e1.md`, `_e2.md`, `docs/reading-rules_2026-12-29_e3.md`). E1 asked whether atoms chosen by gradient attribution protect at equal gain where atoms chosen by activation do not; E2 asked the same at small gains; E3 asked it with a loss on both edits that preserves outputs on off-topic text. In all three, twofold protection by the span is refuted by its rule. In E2 one check failed, in a direction that favors protection. Index rows: `p4_equal_gain_attribution`, `p4_equal_gain_smallgain`, `p4_equal_gain_preservation`.
+- **Runs left.** E4, the stopped stream with every edit's rate chosen on validation data, is approved and has not been run. E5 (a standard editing benchmark) is planned and not approved; E6 is optional and not approved.
+- **Author decisions.** Venue: TMLR, chosen on 29 December. Length, and whether to run E5.
+- **Writing.** The paper has to be cut from the merged draft. It has to state the contrary result of SAE-Locked LoRA ([arXiv 2612.31107](https://arxiv.org/abs/2612.31107)) and disclose the pilot behind the thresholds.
 
 ### Measurement paper
 
-- **Runs.** Planned and not approved. They compare networks from independent searches, and the human-bred networks, with controls made from their own parts, and count maps by one rule in both sets of networks.
-- **Author decisions.** Approval of the runs. Venue and length.
+- **Runs.** M1 to M3, approved on 29 December and not yet run. They compare networks from independent searches, and the human-bred networks, with controls made from their own parts, and count maps by one rule in both sets of networks. M1 and M2 have reading rules (`docs/reading-rules_2026-12-28_m1-m2.md`); their code and the rule of M3 are being written. M4 and M5 are not approved.
+- **Author decisions.** Venue and length.
 - **Permission.** Settled by the author's report of 28 December: the authors of the Picbreeder archive have approved publishing results on its genomes (protocol 8). They set no specific terms. This repository holds no copy of the approval. The archive itself must still not be redistributed.
 - **Writing.** The paper has to be assembled from the network sections of Papers 1 and 2, with one definition of the measures.
 
 ### For the author to confirm
 
 1. That the written approval of the archive's authors is kept on file.
-2. Whether the stored results have been backed up outside the computer that holds them. The advice of 22 December has no recorded follow-up. The paper drafts of one worktree were copied to a second disk of the same computer on 28 December; the results were not. Both papers rest on stored genomes and checkpoints.
+2. Whether the stored results have been backed up outside the computer that holds them. On 29 December the author named a network drive for the copy; this file does not yet record that it was made. The paper drafts of one worktree were copied to a second disk of the same computer on 28 December; the results were not. Both papers rest on stored genomes and checkpoints.
 3. What the Phase 1 "NO-GO" row of the plan of Paper 2 was meant to be. It matters only if the measurement paper scores that hypothesis.
 4. That the two human ratings (protocols 9 and 10) are left out. The two papers as planned make no claim that needs them.
-5. Whether the comparison of selectors in Paper 1 becomes a short paper.
+5. Answered on 29 December: the comparison of selectors in Paper 1 does not become a short paper.
 6. These numbers, for which the check of 28 December found no source: the wall time of 52.8 min and the parity of L13 to L25 under 4.2, the 39 pages of Paper 1 on 22 December, and the counts of checked numbers in the update of 21 December.
 
 The other points of the earlier list were answered on 28 December (`docs/audit-results_2026-12-28.md`, items 1 to 4 and 6): the folders that the index lists as finished exist with their output files, the outcomes of 27 and 28 December and the verdict of protocol 3 agree with the stored files, the vault holds the installed text, and the remaining numbers without a source were traced. The two p values under 2.5 do not conflict; 0.671 is one-sided and 0.660 two-sided.
