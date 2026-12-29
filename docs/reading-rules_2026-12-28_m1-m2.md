@@ -41,3 +41,11 @@ A supported lead is written as a lead over rewirings. It is written as something
 3. Otherwise it is undecided.
 
 **Second readings**, described: the paired difference between this lead and the stored lead over the unrestricted rewirings; each proxy alone; the three released networks one by one; the number of swaps accepted per link.
+
+## Added on 29 December 2026, with the code and before either run
+
+The author approved both runs on 29 December 2026. The scripts are `scripts/run_searched_network_control.py` (M1) and `scripts/run_degree_preserving_control.py` (M2). Writing them settled the following points, which the rule above had left open.
+
+**M1.** The hidden nodes of a winner are counted after the nodes from which no output is reached are removed and duplicate links are merged, as the archive import does. The draw is uniform over the winner entries of generations 151 to 200, so a network that won twice is listed twice. A network whose picture protocol 8 would refuse (constant, or not determined in float32), or for which one of its six graphs cannot be drawn, is passed over for the next in the same random order. The difference from the bred networks is printed against their stored composite and against the composite with the live shares recounted.
+
+**M2.** A rewiring is drawn again, as in protocol 8, while its picture is constant or not determined in float32, and a network with no usable rewiring in 100 draws is left out and counted. The three released networks are read one by one and enter neither the primary reading nor the count of check 3. Each network is audited again in the same run as its rewirings, so that both sides count live units the same way. The stored lead over the unrestricted rewirings is recomputed from the stored audits with the live shares of `outputs/paper1/live_unit_recount`.

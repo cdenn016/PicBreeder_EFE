@@ -42,7 +42,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 
 def _early_threads(argv: list[str], default: int = 8) -> int:
@@ -179,10 +179,13 @@ def run_one(
     generations: int,
     render_size: int,
     resume: bool,
+    on_generation: Callable[[int, list[Genome], list[int]], None] | None = None,
 ) -> dict[str, Any]:
     """Run one arm and seed, or return its stored summary when ``resume`` finds it complete.
 
-    A finished run that is not reused is never deleted: the script stops instead.
+    A finished run that is not reused is never deleted: the script stops instead. ``on_generation``, if given, gets
+    the generation, its population and the indices of its winners before the next population is bred; it reads and
+    changes nothing of the search. A reused run calls it for no generation.
     """
     name = arm.name
     run_dir = output_dir / "runs" / f"{name}_seed{seed}"
@@ -241,6 +244,8 @@ def run_one(
             # as scripts/run_ablations.py: the winners' images, one unshifted view, in DINOv2 space
             uniform_rows.append(dinov2.encode(images[winner_idx]).detach().float().cpu())  # (M, d)
             uniform_gens.extend([int(gen)] * len(winner_idx))
+        if on_generation is not None:
+            on_generation(int(gen), population, [int(i) for i in winner_idx])
 
     t0 = time.perf_counter()
     runner.run(verbose=False, on_generation_end=_on_gen)
