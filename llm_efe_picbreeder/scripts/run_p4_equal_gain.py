@@ -31,6 +31,16 @@ Two arms were added for experiment E6 (``docs/reading-rules_2026-12-30_e6.md``),
                       background hidden states instead of among the SAE decoder directions, seeds 42 and 137.
 ``span64_rand``       64 random orthonormal directions, drawn anew for every task and seed, seeds 42 and 137.
 
+One arm was added for experiment E7 (``docs/reading-rules_2026-12-30_e7.md``), a span that uses no dictionary:
+
+``span64_grad``       the 64 leading right singular vectors of the task's loss gradient over its training tokens,
+                      seeds 42 and 137.
+
+Three arms were added for experiment E8 (``docs/reading-rules_2026-12-30_e8.md``), the size of the span:
+
+``span16_attr``, ``span256_attr``, ``span1024_attr``
+                      ``span64_attr`` with 16, 256 or 1024 atoms, seeds 42 and 137.
+
 Tasks are the outer loop and arms the inner one. The router registers a task before any arm trains on it, and
 since registration reads the data only, the arms share one router per suite and seed. Seed 42 keeps the
 registered split of the cases; any other seed permutes the case list of every task before the split.
@@ -155,6 +165,7 @@ class ArmSpec:
     slowed: bool = False
     basis: str = ""
     preservation: bool = False  # trained with the preservation loss on off-topic text (experiment E3)
+    atoms: int = 0  # size of the span where it differs from equal_gain.span_atoms (experiment E8)
 
 
 ARMS: dict[str, ArmSpec] = {
@@ -170,6 +181,10 @@ ARMS: dict[str, ArmSpec] = {
         ArmSpec("span64_attr_pres", "span", every_seed=True, basis="attributed", preservation=True),  # experiment E3
         ArmSpec("span64_pca_attr", "span", every_seed=True, basis="pca_attributed"),  # experiment E6
         ArmSpec("span64_rand", "span", every_seed=True, basis="random"),  # experiment E6
+        ArmSpec("span64_grad", "span", every_seed=True, basis="gradient"),  # experiment E7
+        ArmSpec("span16_attr", "span", every_seed=True, basis="attributed", atoms=16),  # experiment E8
+        ArmSpec("span256_attr", "span", every_seed=True, basis="attributed", atoms=256),  # experiment E8
+        ArmSpec("span1024_attr", "span", every_seed=True, basis="attributed", atoms=1024),  # experiment E8
     ]
 }
 # Module seeds of the registered code are seed * 100 + step * k, plus an offset (p4_runner_core.py).
@@ -539,6 +554,10 @@ class Bench:
         """The directions ``(m, d)`` that a span writes into; ``module_seed_`` seeds the random span of experiment E6."""
         if not arm.basis:
             return None
+        if arm.atoms:
+            if arm.basis != "attributed":
+                raise ValueError(f"{arm.name}: a span size of its own is defined for attributed atoms only")
+            return _attributed_atoms(self, suite, train_pack, arm.atoms)
         if arm.basis == "random":
             return random_directions(int(self.runner.d_model), int(self.cfg["equal_gain"]["span_atoms"]), module_seed_)
         return WRITE_BASES[arm.basis](self, suite, train_pack)
@@ -670,10 +689,30 @@ def task_loss_gradient(runner: CachedTailRunner, train_pack: dict[str, Any], *, 
     return torch.cat(grads, dim=0)
 
 
-def _attributed_atoms(bench: Bench, suite: str, train_pack: dict[str, Any]) -> torch.Tensor:
-    """The task's atoms ``(m, d)`` ranked by the gradient of its training loss at the unedited model."""
+def _attributed_atoms(bench: Bench, suite: str, train_pack: dict[str, Any], atoms: int = 0) -> torch.Tensor:
+    """The task's atoms ``(m, d)`` ranked by the gradient of its training loss at the unedited model.
+
+    ``m`` is ``equal_gain.span_atoms``, or ``atoms`` where an arm of experiment E8 gives one.
+    """
     grad = task_loss_gradient(bench.runner, train_pack)
-    return recruit_attributed_sae_atoms(bench.bg, bench.sae, grad, top_m=int(bench.cfg["equal_gain"]["span_atoms"]))[1]
+    top_m = int(atoms or bench.cfg["equal_gain"]["span_atoms"])
+    return recruit_attributed_sae_atoms(bench.bg, bench.sae, grad, top_m=top_m)[1]
+
+
+def gradient_directions(grad: torch.Tensor, m: int) -> torch.Tensor:
+    r"""The ``m`` leading right singular vectors ``(m, d)`` of the gradients $G$ ``(n, d)``, without centering.
+
+    They maximize $\sum_t \lVert P g_t \rVert^2$ over the orthogonal projections $P$ of rank $m$. Directions of
+    vanishing singular value are left out, so that fewer than ``m`` remain if $G$ has a smaller rank.
+    """
+    _, s, vh = torch.linalg.svd(grad.double(), full_matrices=False)
+    keep = int((s > 1e-6 * s[0]).sum())
+    return vh[: min(int(m), keep)].float()
+
+
+def _gradient_span(bench: Bench, suite: str, train_pack: dict[str, Any]) -> torch.Tensor:
+    """The task's gradient directions ``(m, d)``: the gradient of ``span64_attr`` with no dictionary."""
+    return gradient_directions(task_loss_gradient(bench.runner, train_pack), int(bench.cfg["equal_gain"]["span_atoms"]))
 
 
 def principal_directions(h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -712,6 +751,7 @@ WRITE_BASES: dict[str, Callable[[Bench, str, dict[str, Any]], torch.Tensor]] = {
     "recruited": _recruited_atoms,
     "attributed": _attributed_atoms,
     "pca_attributed": _pca_attributed,
+    "gradient": _gradient_span,
 }
 
 
@@ -723,12 +763,13 @@ WRITE_BASES: dict[str, Callable[[Bench, str, dict[str, Any]], torch.Tensor]] = {
 def arm_settings(name: str) -> dict[str, Any]:
     """The fields of an arm as they enter a unit's fingerprint.
 
-    ``preservation`` is left out where it is off, so that units stored before the field existed keep theirs. The
-    stopped stream of protocol 11 takes its fingerprints from this function as well.
+    ``preservation`` and ``atoms`` are left out where they are unset, so that units stored before the fields existed
+    keep theirs. The stopped stream of protocol 11 takes its fingerprints from this function as well.
     """
     fields = dataclasses.asdict(ARMS[name])
-    if not fields["preservation"]:
-        del fields["preservation"]
+    for later in ("preservation", "atoms"):
+        if not fields[later]:
+            del fields[later]
     return fields
 
 
