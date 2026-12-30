@@ -228,7 +228,7 @@ Done (2026-12-21): every registered refutation clause is scored in one table, th
 ### For the author to confirm
 
 1. That the written approval of the archive's authors is kept on file.
-2. Whether the stored results have been backed up outside the computer that holds them. On 29 December the author named a network drive for the copy; this file does not yet record that it was made. The paper drafts of one worktree were copied to a second disk of the same computer on 28 December; the results were not. Both papers rest on stored genomes and checkpoints.
+2. Answered on 29 December: a copy of the stored results was made on a network drive that the author named, outside the computer that holds them, and the session that made it reports that the copied files match their originals by SHA-256. This was not checked again for this file. E4 and M1 to M3 finished after that copy, and adding their outputs was under way when this was written. Both papers rest on stored genomes and checkpoints.
 3. What the Phase 1 "NO-GO" row of the plan of Paper 2 was meant to be. It matters only if the measurement paper scores that hypothesis.
 4. That the two human ratings (protocols 9 and 10) are left out. The two papers as planned make no claim that needs them.
 5. Answered on 29 December: the comparison of selectors in Paper 1 does not become a short paper.
