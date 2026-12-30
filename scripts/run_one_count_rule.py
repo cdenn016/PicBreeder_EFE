@@ -9,7 +9,8 @@ their rewirings and random graphs), ``text`` (Track 1 networks and one rewiring 
 ``text_nulls`` (Track 1 networks against 20 rewirings and 20 redrawn graphs, 100 seeds).
 
 ``--stage count`` writes ``rows_<set>.json`` (the set ``text`` also one file per unit), ``--stage analyze`` reads
-them and writes ``analysis.json`` and ``M3_REPORT.md``. ``--root`` is the checkout that holds the stored results;
+them and writes ``analysis.json`` and ``M3_REPORT.md``; with ``--empty-graphs-return-zero`` (added after the outcome
+of the first run) it reads a stored 0 of a graph without a hidden unit as returned. ``--root`` is the checkout that holds the stored results;
 the output folder is read and written there. The code is that of the checkout this script lies in.
 """
 
@@ -59,7 +60,7 @@ from efe_picbreeder.diagnostics.one_count_rule import (  # noqa: E402
     shares,
 )
 from efe_picbreeder.diagnostics.selector_ufr import canonicalize_for_renderer, render_is_fp32_determined  # noqa: E402
-from efe_picbreeder.provenance import build_provenance, config_hash, write_provenance  # noqa: E402
+from efe_picbreeder.provenance import build_provenance, config_hash, file_sha256, write_provenance  # noqa: E402
 from efe_picbreeder.stats import exact_sign_flip_test, paired_t_interval, sample_sd  # noqa: E402
 
 EXPERIMENT = "m3_one_count_rule"
@@ -454,18 +455,29 @@ def rewiring_reading(checks_pass: bool, d: dict[str, Any]) -> str:
     return "refuted" if high < 0.0 else "supported" if low > 0.0 else "undecided"
 
 
-def checks(rows: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+def _returned(r: dict[str, Any], empty_graphs_return_zero: bool) -> bool:
+    """Whether a row returns its stored values.
+
+    A graph without a hidden slot has no share, and the concept study stored 0 for it (``novel / max(1, slots)``).
+    With ``empty_graphs_return_zero`` such a stored 0 counts as returned; no other difference does.
+    """
+    if r["reproduced"]:
+        return True
+    return empty_graphs_return_zero and r["counts"]["slots"] == 0 and all(value == 0.0 for value in r["stored"].values())
+
+
+def checks(rows: dict[str, list[dict[str, Any]]], empty_graphs_return_zero: bool = False) -> list[dict[str, Any]]:
     """Check 1 per set: recounts return the stored values. Check 2: the retrained twins return the stored shares."""
     out = []
     for name, found in rows.items():
         stored = [r for r in found if r["group"] not in TEXT_TWINS or name != "text"]
-        wrong = [f"{r['unit']}/{r['group']}" for r in stored if not r["reproduced"]]
+        wrong = [f"{r['unit']}/{r['group']}" for r in stored if not _returned(r, empty_graphs_return_zero)]
         out.append({"id": f"1 {name}", "passed": not wrong and bool(found), "graphs": len(stored), "differ": len(wrong), "first": wrong[:10]})
     if "text" in rows:
         twins = [r for r in rows["text"] if r["group"] in TEXT_TWINS]
-        same = sum(r["reproduced"] for r in twins)
-        out.append({"id": "2 retrained twins", "passed": bool(twins) and same >= RETRAINED_SHARE * len(twins),
-                    "graphs": len(twins), "differ": len(twins) - same, "first": [f"{r['unit']}/{r['group']}" for r in twins if not r["reproduced"]][:10]})
+        wrong = [f"{r['unit']}/{r['group']}" for r in twins if not _returned(r, empty_graphs_return_zero)]
+        out.append({"id": "2 retrained twins", "passed": bool(twins) and len(twins) - len(wrong) >= RETRAINED_SHARE * len(twins),
+                    "graphs": len(twins), "differ": len(wrong), "first": wrong[:10]})
     return out
 
 
@@ -473,10 +485,24 @@ LLM_TEACHERS: tuple[str, ...] = ("primary_gemma3_1b", "crosscheck_gemma2_2b")
 TORUS = "algo_companion"
 
 
-def analyze(root: Path, rows: dict[str, list[dict[str, Any]]], limit: int = 0) -> dict[str, Any]:
-    found = checks(rows)
+def without_a_share(rows: dict[str, list[dict[str, Any]]]) -> dict[str, dict[str, int]]:
+    """Graphs without a share under the primary rule, by set and group; the means leave them out."""
+    out: dict[str, dict[str, int]] = {}
+    for name, found in rows.items():
+        for r in found:
+            if math.isnan(shares(r["counts"])[PRIMARY_RULE]):
+                groups = out.setdefault(name, {})
+                groups[r["group"]] = groups.get(r["group"], 0) + 1
+    return out
+
+
+def analyze(
+    root: Path, rows: dict[str, list[dict[str, Any]]], limit: int = 0, empty_graphs_return_zero: bool = False
+) -> dict[str, Any]:
+    found = checks(rows, empty_graphs_return_zero)
     passed = {c["id"]: c["passed"] for c in found}
-    out: dict[str, Any] = {"primary_rule": PRIMARY_RULE, "checks": found, "sets_counted": sorted(rows), "limit": limit}
+    out: dict[str, Any] = {"primary_rule": PRIMARY_RULE, "checks": found, "sets_counted": sorted(rows), "limit": limit,
+                           "empty_graphs_return_zero": empty_graphs_return_zero, "without_a_share": without_a_share(rows)}
     if "heroes" in rows:
         h = rows["heroes"]
         out["images"] = {twin: {rule: image_twin_gaps(h, twin, rule) for rule in RULES} for twin in HERO_TWINS}
@@ -521,6 +547,12 @@ def report(analysis: dict[str, Any]) -> str:
         lines += [f"Only {analysis['limit']} units per set were read. This is a trial of the script and not the run.", ""]
     lines += ["## Checks", "", "| check | passed | graphs | differ |", "| --- | --- | --- | --- |"]
     lines += [f"| {c['id']} | {c['passed']} | {c['graphs']} | {c['differ']} |" for c in analysis["checks"]]
+    if analysis["empty_graphs_return_zero"]:
+        lines += ["", "Checks 1 and 2 read a stored 0 of a graph without a hidden unit as returned. This was added after the "
+                      "outcome of the first run, and the registered result stands as read without it."]
+    if analysis["without_a_share"]:
+        left = "; ".join(f"{name} {group} {n}" for name, groups in analysis["without_a_share"].items() for group, n in groups.items())
+        lines += ["", f"Graphs without a share under the primary rule, left out of the means: {left}."]
     for key, label in (("reading_images", "Images"), ("reading_text", "Concept networks"), ("reading_rewirings", "Rewirings (D)")):
         if key in analysis:
             lines += ["", f"{label}: {analysis[key]}."]
@@ -579,6 +611,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--stage", choices=("count", "analyze", "all"), default="all")
     p.add_argument("--num-threads", type=int, default=6, help="The stored concept twins were trained on 6.")
     p.add_argument("--resume", action="store_true", help="Reuse the files already in the output folder.")
+    p.add_argument("--empty-graphs-return-zero", action="store_true",
+                   help="Read a stored 0 of a graph without a hidden unit as returned (added after the outcome).")
     p.add_argument("--dry-run", action="store_true", help="List the inputs and stop.")
     p.add_argument("--limit", type=int, default=0, help="Read only this many units per set (a smoke test).")
     args = p.parse_args(argv)
@@ -621,7 +655,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         if not stored:
             raise SystemExit(f"no rows in {out}")
         rows = {name: payload["rows"] for name, payload in stored.items()}
-        analysis = analyze(root, rows, max(int(payload.get("limit", 0)) for payload in stored.values()))
+        earlier = out / "analysis.json"
+        if earlier.exists() and bool(_json(earlier).get("empty_graphs_return_zero")) != args.empty_graphs_return_zero:
+            raise SystemExit(f"{out} holds an analysis that reads empty graphs the other way; choose another --output-dir")
+        if not (out / "provenance.json").exists():  # rows copied from another run: record what is read, and by what code
+            write_provenance(out, build_provenance({
+                "experiment": EXPERIMENT, "stage": "analyze", "primary_rule": PRIMARY_RULE,
+                "empty_graphs_return_zero": args.empty_graphs_return_zero,
+                "rows_sha256": {name: file_sha256(out / f"rows_{name}.json") for name in stored}}, repo_root=REPO_ROOT))
+        analysis = analyze(root, rows, max(int(payload.get("limit", 0)) for payload in stored.values()),
+                           args.empty_graphs_return_zero)
         write_json_atomic(out / "analysis.json", analysis)
         (out / "M3_REPORT.md").write_text(report(analysis), encoding="utf-8")
         for key in ("reading_images", "reading_text", "reading_rewirings"):

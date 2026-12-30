@@ -113,6 +113,47 @@ def test_check_2_allows_a_few_retrained_twins_to_differ() -> None:
     assert not found["2 retrained twins"]["passed"]
 
 
+def test_a_graph_without_a_hidden_unit_stored_as_zero_is_returned_only_when_asked() -> None:
+    stored = {"slots_all_1e-4": 0.0, "own_all_1e-4": 0.0}
+    empty = mod.row("text_nulls", "u", "redrawn", _counts(0, 0), stored)
+    with_slots = mod.row("bred", "v", "network", {**_counts(0, 0), "slots": 3, "own": 3}, {"own_live_1e-3": 0.0})
+    not_zero = mod.row("text_nulls", "w", "redrawn", _counts(0, 0), {"slots_all_1e-4": 0.5})
+    assert not mod.checks({"text_nulls": [empty]})[0]["passed"]
+    assert mod.checks({"text_nulls": [empty]}, empty_graphs_return_zero=True)[0]["passed"]
+    for row in (with_slots, not_zero):
+        assert not mod.checks({"text_nulls": [row]}, empty_graphs_return_zero=True)[0]["passed"]
+
+
+def test_stored_rows_are_read_again_without_a_recount(tmp_path: Path) -> None:
+    rows = [mod.row("bred", "a", "network", _counts(1, 4), {"own_all_1e-4": 0.25}),
+            mod.row("bred", "a", "rewirings", _counts(0, 0), {"own_all_1e-4": 0.0})]
+    out = tmp_path / "again"
+    out.mkdir()
+    (out / "rows_bred.json").write_text(json.dumps({"schema": mod.SCHEMA, "limit": 0, "rows": rows}), encoding="utf-8")
+    argv = ["--root", str(tmp_path), "--output-dir", "again", "--stage", "analyze"]
+
+    mod.main(argv)
+    as_registered = json.loads((out / "analysis.json").read_text(encoding="utf-8"))
+    assert not as_registered["checks"][0]["passed"] and not as_registered["empty_graphs_return_zero"]
+    assert as_registered["without_a_share"] == {"bred": {"rewirings": 1}}
+    assert "after the outcome" not in (out / "M3_REPORT.md").read_text(encoding="utf-8")
+    record = json.loads((out / "provenance.json").read_text(encoding="utf-8"))["config"]
+    assert record["stage"] == "analyze" and list(record["rows_sha256"]) == ["bred"]
+
+    with pytest.raises(SystemExit, match="another --output-dir"):
+        mod.main(argv + ["--empty-graphs-return-zero"])  # the registered reading is not written over
+
+    other = tmp_path / "after"
+    other.mkdir()
+    (other / "rows_bred.json").write_bytes((out / "rows_bred.json").read_bytes())
+    mod.main(["--root", str(tmp_path), "--output-dir", "after", "--stage", "analyze", "--empty-graphs-return-zero"])
+    after = json.loads((other / "analysis.json").read_text(encoding="utf-8"))
+    assert after["checks"][0]["passed"] and after["empty_graphs_return_zero"]
+    assert json.loads((other / "provenance.json").read_text(encoding="utf-8"))["config"]["empty_graphs_return_zero"]
+    text = (other / "M3_REPORT.md").read_text(encoding="utf-8")
+    assert "after the outcome" in text and "bred rewirings 1" in text
+
+
 def _made_up(seed: int, cfg: CPPNConfig) -> Genome:
     tracker = InnovationTracker(initial_node_id=cfg.num_inputs + cfg.num_outputs)
     rng = random.Random(seed)

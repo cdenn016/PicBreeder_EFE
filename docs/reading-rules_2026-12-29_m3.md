@@ -63,3 +63,21 @@ by seed. The claim is that the rewired graphs show at least half of the evolved 
 ## Second readings, described
 
 The same table under every rule of the script: thresholds $10^{-4}$ and $10^{-3}$, each with the denominators of live own units, all own units, all slots, live slots, and live own units without the relays (identity units with one input). The ReLU twins and the two wider ReLU twins. The twins that meet the fit rule only, with the number excluded. Each teacher alone and the torus teacher. Networks against their own graphs without twins: the human-bred and released networks against rewirings, growths and random graphs, and the concept networks against their 20 rewirings and 20 redrawn graphs over 100 seeds. The twins of the selector control and of the random sparse graphs were not saved; their stored shares are printed under `own_all_1e-4` and under no other rule.
+
+## Change after the outcome (30 December 2026)
+
+This section was written after the run and after its outcome was known. It is marked "after the outcome", and so is every reading that rests on it.
+
+**The registered result.** The run was made at commit `47dc8e0`. Check 1 failed for the concept networks, in the twin set and in the set with 20 rewirings and 20 redrawn graphs. By the rule above, neither concept set is read: the concept networks against their twins and the rewiring reading are "not read". This stays the registered result of M3.
+
+**Cause.** The failing rows are graphs without a hidden unit: 2 networks of the twin set and 42 graphs of the other set. Their 4 retrained twins differed in the same way, within the 5% that check 2 allows. Such a graph has no slot and so no share. The concept study had stored 0 for it, computed as distinct maps over $\max(1, \text{slots})$, and the script writes no share. Every other recount returned its stored value.
+
+**Change.** With `--empty-graphs-return-zero` the two checks count a stored 0 on a graph without a hidden unit as returned. Nothing else passes that did not pass before. No count changes and nothing is counted or trained again: the analysis reads the stored rows of the run and writes into the new folder `outputs/paper1/m3_one_count_rule_after_outcome`, with its own provenance. The report also prints how many graphs have no share under the primary rule and are left out of the means, as the primary rule requires. Without the option the checks are those of the registered run.
+
+From a checkout that has this change, with `$root` the folder that holds the stored results:
+
+    $old = "$root\outputs\paper1\m3_one_count_rule"
+    $new = "$root\outputs\paper1\m3_one_count_rule_after_outcome"
+    New-Item -ItemType Directory $new
+    Copy-Item "$old\rows_*.json" $new
+    C:/anaconda/python.exe scripts/run_one_count_rule.py --root $root --stage analyze --empty-graphs-return-zero --output-dir outputs/paper1/m3_one_count_rule_after_outcome
