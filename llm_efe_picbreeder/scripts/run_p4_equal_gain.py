@@ -25,6 +25,12 @@ preserves the outputs on off-topic text beside the loss of the task:
 ``free_r4_pres``      ``free_r4`` with the preservation loss, seeds 42 and 137.
 ``span64_attr_pres``  ``span64_attr`` with the preservation loss, seeds 42 and 137.
 
+Two arms were added for experiment E6 (``docs/reading-rules_2026-12-30_e6.md``), spans that hold no SAE atom:
+
+``span64_pca_attr``   the 64 directions chosen by the rule of ``span64_attr`` among the principal components of the
+                      background hidden states instead of among the SAE decoder directions, seeds 42 and 137.
+``span64_rand``       64 random orthonormal directions, drawn anew for every task and seed, seeds 42 and 137.
+
 Tasks are the outer loop and arms the inner one. The router registers a task before any arm trains on it, and
 since registration reads the data only, the arms share one router per suite and seed. Seed 42 keeps the
 registered split of the cases; any other seed permutes the case list of every task before the split.
@@ -162,6 +168,8 @@ ARMS: dict[str, ArmSpec] = {
         ArmSpec("span64_attr", "span", every_seed=True, basis="attributed"),  # experiment E1
         ArmSpec("free_r4_pres", "free", every_seed=True, preservation=True),  # experiment E3
         ArmSpec("span64_attr_pres", "span", every_seed=True, basis="attributed", preservation=True),  # experiment E3
+        ArmSpec("span64_pca_attr", "span", every_seed=True, basis="pca_attributed"),  # experiment E6
+        ArmSpec("span64_rand", "span", every_seed=True, basis="random"),  # experiment E6
     ]
 }
 # Module seeds of the registered code are seed * 100 + step * k, plus an offset (p4_runner_core.py).
@@ -521,8 +529,19 @@ class Bench:
         kl = (base_lp.exp() * (base_lp - F.log_softmax(logits, dim=-1))).sum(dim=-1)  # (B, k)
         return (kl * mask).sum() / mask.sum().clamp_min(1.0)
 
-    def write_basis(self, arm: ArmSpec, suite: str, train_pack: dict[str, Any]) -> torch.Tensor | None:
-        return WRITE_BASES[arm.basis](self, suite, train_pack) if arm.basis else None
+    @cached_property
+    def background_components(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Principal directions ``(r, d)`` of the background hidden states at the hook layer and their spread ``(r,)``."""
+        mask = self.off_dorm["cache"].content_mask.bool()  # (B, S)
+        return principal_directions(self.off_dorm["h_layers"][self.layer].detach().float()[mask])
+
+    def write_basis(self, arm: ArmSpec, suite: str, train_pack: dict[str, Any], module_seed_: int = 0) -> torch.Tensor | None:
+        """The directions ``(m, d)`` that a span writes into; ``module_seed_`` seeds the random span of experiment E6."""
+        if not arm.basis:
+            return None
+        if arm.basis == "random":
+            return random_directions(int(self.runner.d_model), int(self.cfg["equal_gain"]["span_atoms"]), module_seed_)
+        return WRITE_BASES[arm.basis](self, suite, train_pack)
 
     @staticmethod
     def add_module(arm: ArmSpec, graft: Any, basis: torch.Tensor | None, seed: int) -> nn.Module:
@@ -657,10 +676,42 @@ def _attributed_atoms(bench: Bench, suite: str, train_pack: dict[str, Any]) -> t
     return recruit_attributed_sae_atoms(bench.bg, bench.sae, grad, top_m=int(bench.cfg["equal_gain"]["span_atoms"]))[1]
 
 
+def principal_directions(h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""Principal directions $u_j$ of ``h`` ``(n, d)`` and the standard deviation $\sigma_j$ of $\langle h, u_j \rangle$,
+    without the directions along which ``h`` does not vary; at most $\min(n - 1, d)$ remain."""
+    x = h.double() - h.double().mean(dim=0, keepdim=True)
+    _, s, vh = torch.linalg.svd(x, full_matrices=False)
+    spread = s / math.sqrt(max(1, x.shape[0] - 1))
+    keep = spread > 1e-6 * spread[0]
+    return vh[keep].float(), spread[keep].float()
+
+
+def attributed_directions(directions: torch.Tensor, spread: torch.Tensor, grad: torch.Tensor, m: int) -> torch.Tensor:
+    r"""The ``m`` directions ``(r, d)`` of largest $\frac{1}{\sigma_j + 1} \frac1n \sum_t |\langle g_t, u_j \rangle|$,
+    the score of ``recruit_attributed_sae_atoms``, for the gradients ``grad`` ``(n, d)``."""
+    score = (grad.float() @ directions.T).abs().mean(dim=0) / (spread + 1.0)  # (r,)
+    return directions[torch.topk(score, k=min(int(m), directions.shape[0])).indices]
+
+
+def random_directions(d: int, m: int, seed: int) -> torch.Tensor:
+    """``m`` orthonormal directions ``(m, d)`` drawn from the rotation-invariant distribution, from ``seed``."""
+    generator = torch.Generator(device="cpu").manual_seed(int(seed) + 7919)  # apart from the read matrix's stream
+    q, r = torch.linalg.qr(torch.randn(int(d), int(m), generator=generator, dtype=torch.float64))
+    return (q * torch.sign(torch.diagonal(r))).T.float()
+
+
+def _pca_attributed(bench: Bench, suite: str, train_pack: dict[str, Any]) -> torch.Tensor:
+    """The task's principal components ``(m, d)`` of the background, ranked as ``span64_attr`` ranks SAE atoms."""
+    directions, spread = bench.background_components
+    grad = task_loss_gradient(bench.runner, train_pack)
+    return attributed_directions(directions, spread, grad, int(bench.cfg["equal_gain"]["span_atoms"]))
+
+
 # A further span (experiment 5) needs an entry here and an ArmSpec that names it.
 WRITE_BASES: dict[str, Callable[[Bench, str, dict[str, Any]], torch.Tensor]] = {
     "recruited": _recruited_atoms,
     "attributed": _attributed_atoms,
+    "pca_attributed": _pca_attributed,
 }
 
 
@@ -758,7 +809,7 @@ def _run_train_unit(bench: Bench, u: Unit, graft: Any, train: dict[str, Any], ma
     cfg, arm = bench.cfg, ARMS[u.arm]
     s_cfg, slot = cfg[f"suite_{u.suite}"], u.step - 1
     m_seed = module_seed(cfg, arm, u.suite, u.seed, u.step)
-    basis = bench.write_basis(arm, u.suite, train)
+    basis = bench.write_basis(arm, u.suite, train, m_seed)
     mod = bench.add_module(arm, graft, basis, m_seed)
     read_init = hashlib.sha256(mod.V.detach().numpy().tobytes()).hexdigest() if hasattr(mod, "V") else None
     n_parameters = sum(int(p.numel()) for p in mod.parameters())
