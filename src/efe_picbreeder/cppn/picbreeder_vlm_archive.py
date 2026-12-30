@@ -11,6 +11,9 @@ from the engine's source (neat-python 0.92 and ``blog/breed/cppn.js`` of smearle
   zero and not $f(0)$, so that an output of this kind is drawn as $g(0)$.
 * Whether a picture is in color is recorded per image (``color_enabled`` in ``archive_metadata.json``). A grayscale
   picture is drawn from the brightness output.
+* Every activation but the identity clamps its input to $[-60, 60]$, which the renderer does not. Sigmoid and Gaussian
+  have saturated there, so that only a sine or cosine node beyond the clamp is drawn otherwise
+  (:func:`max_periodic_input`).
 
 The pictures are drawn on the grid of the human archive's viewer, so that the input weights are divided by the same
 factors (:data:`efe_picbreeder.cppn.picbreeder_archive.WEIGHT_SCALE`). An output with $g$ other than the identity
@@ -22,10 +25,13 @@ The archive is downloaded data under CC BY-NC 4.0: nothing of it belongs into th
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
+
+import torch
 
 from efe_picbreeder.config import CPPNConfig
-from efe_picbreeder.cppn.genome import Genome
+from efe_picbreeder.cppn.activations import ACTIVATION_NAME_TO_ID, get_activation_fns
+from efe_picbreeder.cppn.genome import ConnGene, Genome, NodeGene, NodeKind
 from efe_picbreeder.cppn.picbreeder_archive import ACTIVATIONS, INPUT_KEYS, OUTPUT_KEYS, WEIGHT_SCALE
 from efe_picbreeder.cppn.picbreeder_import import (
     PicbreederGraph,
@@ -33,8 +39,10 @@ from efe_picbreeder.cppn.picbreeder_import import (
     PicbreederNode,
     picbreeder_graph_to_genome,
 )
+from efe_picbreeder.cppn.renderer import make_coordinate_grid
 
 _AFTER = "after:"  # key prefix of the hidden half of an output whose value passes through outAct
+ENGINE_CLAMP = 60.0  # the engine clamps the input of its activations to this
 
 
 def evaluated_nodes(inputs: set[int], links: list[tuple[int, int, float]]) -> set[int]:
@@ -111,3 +119,55 @@ def entry_to_graph(entry: Mapping[str, Any], color: bool) -> PicbreederGraph:
 def import_entry(entry: Mapping[str, Any], color: bool, cppn_cfg: CPPNConfig, genome_id: int = 0) -> tuple[Genome, dict[str, Any]]:
     """An entry as a ``Genome`` and the record of what was pruned and split, by the path of the released networks."""
     return picbreeder_graph_to_genome(entry_to_graph(entry, color), cppn_cfg, genome_id=genome_id)
+
+
+def apply_out_act(genome: Genome, out_act: Sequence[str] | None, color: bool) -> Genome:
+    r"""``genome`` with the engine's output activations: output $k$ draws $g_k(y_k)$, where ``genome`` draws $y_k$.
+
+    A rewiring or a growth of a network is drawn from the network without ``outAct`` and is then given the same $g$,
+    because $g$ is applied after the network and is no part of its wiring. An output with the identity takes $g$ itself.
+    Any other becomes a hidden node that an output with $g$ reads with weight one. A grayscale network takes $g$ on its
+    brightness output only.
+    """
+    out = genome.clone()
+    identity = ACTIVATION_NAME_TO_ID["identity"]
+    node_id, innovation = max(out.nodes) + 1, max(out.connections, default=-1) + 1
+    for channel, (output, g) in enumerate(zip(out.output_ids(), out_act or ["identity"] * 3, strict=True)):
+        if g == "identity" or (not color and channel != 2):
+            continue
+        node = out.nodes[output]
+        if node.activation_id != identity or node.bias != 0.0:
+            out.nodes[node_id] = NodeGene(id=node_id, kind=NodeKind.HIDDEN, activation_id=node.activation_id, bias=node.bias)
+            for c in out.connections.values():
+                if c.out_id == output:
+                    c.out_id = node_id
+            out.connections[innovation] = ConnGene(in_id=node_id, out_id=output, weight=1.0, enabled=True, innovation_id=innovation)
+            node.bias = 0.0
+            node_id, innovation = node_id + 1, innovation + 1
+        node.activation_id = ACTIVATION_NAME_TO_ID[g]
+    return out
+
+
+def max_periodic_input(genome: Genome, cppn_cfg: CPPNConfig, size: int) -> float:
+    r"""Largest $|z|$ that a sine or cosine node of ``genome`` receives on a grid of ``size`` points a side.
+
+    The renderer's picture is the engine's only if this does not exceed :data:`ENGINE_CLAMP`.
+    """
+    activations = get_activation_fns(cppn_cfg.activation_preset)
+    periodic = {ACTIVATION_NAME_TO_ID["sin"], ACTIVATION_NAME_TO_ID["cos"]}
+    grid = make_coordinate_grid(size, torch.device("cpu"), radial_scale=float(cppn_cfg.radial_scale)).double()  # (P, 4)
+    values = {node: grid[:, i] for i, node in enumerate(genome.input_ids())}
+    incoming: dict[int, list[tuple[int, float]]] = {node: [] for node in genome.nodes}
+    for c in genome.enabled_connections():
+        incoming[c.out_id].append((c.in_id, c.weight))
+    depths = genome.topological_depths()
+    largest = 0.0
+    for key in sorted((k for k in genome.nodes if k not in values), key=depths.__getitem__):
+        node = genome.nodes[key]
+        z = torch.full_like(grid[:, 0], node.bias)  # (P,)
+        for source, weight in incoming[key]:
+            z = z + weight * values[source]
+        if node.activation_id in periodic:
+            largest = max(largest, float(z.abs().max()))
+        values[key] = activations[node.activation_id](z)
+    return largest

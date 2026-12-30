@@ -17,7 +17,14 @@ import pytest
 
 from efe_picbreeder.config import CPPNConfig
 from efe_picbreeder.cppn import CPPNRenderer
-from efe_picbreeder.cppn.picbreeder_vlm_archive import entry_to_graph, evaluated_nodes, import_entry
+from efe_picbreeder.cppn.picbreeder_vlm_archive import (
+    ENGINE_CLAMP,
+    apply_out_act,
+    entry_to_graph,
+    evaluated_nodes,
+    import_entry,
+    max_periodic_input,
+)
 
 SIZE = 128  # the size of the engine's thumbnails, for which the input weights are rescaled
 NAMES = ("sin", "sigmoid", "gaussian", "cos", "identity")
@@ -89,3 +96,29 @@ def test_a_node_without_incoming_links_has_the_value_zero_and_stops_what_it_feed
 def test_input_activations_that_the_engine_would_apply_are_refused() -> None:
     with pytest.raises(ValueError, match="input activations"):
         entry_to_graph({**_entry(0), "inAct": ["sin"] * 4}, True)
+
+
+@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("color", [True, False])
+def test_out_act_given_to_the_network_without_it_draws_what_the_engine_draws(seed: int, color: bool) -> None:
+    cfg, entry = _config(), _entry(seed)
+    without, _ = import_entry({**entry, "outAct": None}, color, cfg)
+    genome = apply_out_act(without, entry["outAct"], color)
+    ours = CPPNRenderer(cfg, device="cpu").render_batch([genome], render_size=SIZE)[0].double().numpy()
+    assert np.abs(ours - _engine(entry, color)).max() < 2e-3
+    assert apply_out_act(without, ["identity"] * 3, color).to_dict() == without.to_dict()
+
+
+@pytest.mark.parametrize("weight, beyond", [(2.0, False), (400.0, True)])
+def test_a_periodic_node_beyond_the_engines_clamp_is_found(weight: float, beyond: bool) -> None:
+    cfg = _config()
+    entry = {
+        "nodes": [{"key": k, "activation": "sin" if k == 3 else "identity"} for k in (-1, -2, -3, -4, 0, 1, 2, 3)],
+        "connections": [{"from": -4, "to": 3, "weight": weight, "enabled": True}, {"from": -1, "to": 3, "weight": weight, "enabled": True},
+                        {"from": 3, "to": 2, "weight": 1.0, "enabled": True}],
+        "outAct": ["identity"] * 3,
+    }
+    genome, _ = import_entry(entry, False, cfg)
+    assert (max_periodic_input(genome, cfg, SIZE) > ENGINE_CLAMP) is beyond
+    ours = CPPNRenderer(cfg, device="cpu").render_batch([genome], render_size=SIZE)[0].double().numpy()
+    assert bool(np.abs(ours - _engine(entry, False)).max() > 0.1) is beyond
