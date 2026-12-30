@@ -1,6 +1,6 @@
 # What remains before the Picbreeder papers are publishable
 
-Status on 2026-12-29. On 29 December the runs E1 to E4, the venue of the editing paper, the go-ahead for further runs and the selector paper were added; the rest is the state of 28 December. The status columns were compared with `outputs/INDEX.md` (state of 28 December), `docs/audit-results_2026-12-28.md`, `docs/rerun-manifest_2026-12-09.md`, `docs/supplementary-measurements_2026-12-24.md`, `docs/audit-remaining_2026-12-27.md`, the status table in `docs/hypotheses_2026-12-21_protocols.md` and the git history since 22 December.
+Status on 2026-12-29. On 29 December the runs E1 to E4 and M1 to M3, the venue of the editing paper, the go-ahead for further runs and the selector paper were added; the rest is the state of 28 December. The status columns were compared with `outputs/INDEX.md` (state of 28 December), `docs/audit-results_2026-12-28.md`, `docs/rerun-manifest_2026-12-09.md`, `docs/supplementary-measurements_2026-12-24.md`, `docs/audit-remaining_2026-12-27.md`, the status table in `docs/hypotheses_2026-12-21_protocols.md` and the git history since 22 December.
 
 - **Paths.** Folders are named as in the index: Paper 1 folders lie under `outputs/paper1/`, the others under `llm_efe_picbreeder/outputs/paper2/`, `paper3/` and `paper4/`. Configs named without a folder lie in `llm_efe_picbreeder/configs/`.
 - **What "run" means here.** The index or a dated document lists the run as finished. The result folders and the manuscripts are not in this repository and were not opened for this file. The check of 28 December (`docs/audit-results_2026-12-28.md`, PR #77) compared both with the statements made here; its limits are in its section "What was not checked". Outcomes are given where a file in the repository records them. Vault pull requests are cited as reported by the sessions that merged them.
@@ -219,10 +219,11 @@ Done (2026-12-21): every registered refutation clause is scored in one table, th
 
 ### Measurement paper
 
-- **Runs.** M1 to M3, approved on 29 December and started that evening. They compare networks from independent searches, and the human-bred networks, with controls made from their own parts, and count maps by one rule in both sets of networks. Their reading rules are `docs/reading-rules_2026-12-28_m1-m2.md` and `docs/reading-rules_2026-12-29_m3.md`; their code and the rule of M3 are in PicBreeder_EFE#83. M4 and M5 are not approved.
+- **Runs done.** M1 to M3, approved and run on 29 December, each with its rule written first (`docs/reading-rules_2026-12-28_m1-m2.md`, `docs/reading-rules_2026-12-29_m3.md`; code and the rule of M3 in PicBreeder_EFE#83). M1: whether networks from searches without people lead rewirings of their own parts is undecided. M2: the lead of the human-bred networks over rewirings that keep every node's degree is supported. M3 as registered: the image networks have fewer distinct maps per live unit than their dense twins, which repeats a known value, and the concept networks are not read, because a check failed on graphs without a hidden unit. Read again with that check changed after the outcome, the concept networks show the same difference and the rewiring reading is undecided. Index rows: `m1_selector_searches`, `m2_degree_rewirings`, `m3_one_count_rule`, `m3_one_count_rule_after_outcome`.
+- **Runs left.** None approved. M4 and M5 are not approved.
 - **Author decisions.** Venue and length.
 - **Permission.** Settled by the author's report of 28 December: the authors of the Picbreeder archive have approved publishing results on its genomes (protocol 8). They set no specific terms. This repository holds no copy of the approval. The archive itself must still not be redistributed.
-- **Writing.** The paper has to be assembled from the network sections of Papers 1 and 2, with one definition of the measures.
+- **Writing.** The paper has to be assembled from the network sections of Papers 1 and 2, with one definition of the measures. If it states the difference for the concept networks, it has to say that this reading was made after the outcome, and that in a second reading of M3, described only, the difference is not above zero when the relay units are left out of the count.
 
 ### For the author to confirm
 
