@@ -405,6 +405,88 @@ def _edge_swap_wiring(
     return current, {"attempted_swaps": attempts, "accepted_swaps": accepted, "swap_possible": accepted > 0}
 
 
+def _split_free_connections(source: Genome) -> tuple[list[tuple[int, int, float]], list[int], list[ConnGene]]:
+    """``(fixed, live_outputs, free_conns)`` of a source to be rewired.
+
+    An output that the source feeds only through zero-weight links from inputs (hue and saturation of a grayscale
+    genome) is not live: its links are ``fixed`` and it takes part in no rewiring. ``free_conns`` are the rest.
+    """
+    outputs = source.output_ids()
+    conns = source.enabled_connections()
+    input_set = set(source.input_ids())
+    fixed: list[tuple[int, int, float]] = []
+    live_outputs: list[int] = []
+    for o in outputs:
+        into = [c for c in conns if c.out_id == o]
+        if into and all(c.weight == 0.0 and c.in_id in input_set for c in into):
+            fixed.extend((c.in_id, o, 0.0) for c in into)
+        else:
+            live_outputs.append(o)
+    return fixed, live_outputs, [c for c in conns if not (c.out_id in outputs and c.out_id not in live_outputs)]
+
+
+def _rebuild(
+    source: Genome,
+    edges: set[tuple[int, int]],
+    free_weights: list[float],
+    fixed: list[tuple[int, int, float]],
+    rng: random.Random,
+    *,
+    shuffle_biases: bool,
+    genome_id: int,
+) -> Genome:
+    """A genome on the wiring ``edges`` with the source's parts; the draws are activations, weights, biases, in this order."""
+    inputs, outputs, hidden = source.input_ids(), source.output_ids(), source.hidden_ids()
+    activations = [source.nodes[h].activation_id for h in hidden]
+    rng.shuffle(activations)
+    rng.shuffle(free_weights)
+    biases = [float(source.nodes[h].bias) if shuffle_biases else 0.0 for h in hidden]
+    if shuffle_biases:  # drawn last, so that the wiring and the weights do not depend on this option
+        rng.shuffle(biases)
+    nodes: dict[int, NodeGene] = {
+        i: NodeGene(id=i, kind=NodeKind.INPUT, activation_id=source.nodes[i].activation_id, bias=0.0) for i in inputs
+    }
+    for o in outputs:
+        bias = float(source.nodes[o].bias) if shuffle_biases else 0.0
+        nodes[o] = NodeGene(id=o, kind=NodeKind.OUTPUT, activation_id=source.nodes[o].activation_id, bias=bias)
+    for h, act, bias in zip(hidden, activations, biases):
+        nodes[h] = NodeGene(id=h, kind=NodeKind.HIDDEN, activation_id=act, bias=bias)
+    wired = [(u, v, w) for (u, v), w in zip(sorted(edges), free_weights)] + fixed
+    connections = {
+        innov: ConnGene(in_id=u, out_id=v, weight=w, enabled=True, innovation_id=innov)
+        for innov, (u, v, w) in enumerate(wired)
+    }
+    return Genome(genome_id=int(genome_id), nodes=nodes, connections=connections)
+
+
+def degree_preserving_rewiring(
+    source: Genome,
+    rng: random.Random,
+    genome_id: int = 0,
+    *,
+    info: dict[str, Any] | None = None,
+) -> Genome:
+    r"""The source's parts on a wiring that keeps every node's in- and out-degree.
+
+    The wiring is rewired by double edge swaps (:func:`_edge_swap_wiring`, ten attempted swaps per free link).
+    Hidden activations, connection weights and hidden biases are reassigned at random among their places and an
+    output keeps its own activation and bias, as in the rewirings of :func:`matched_marginal_random_genome` with
+    ``shuffle_biases``. ``info``, if given, is filled with the swap counts, ``free_connections`` (the links that
+    take part) and ``wiring_kept``. With ``swap_possible`` false the wiring is that of the source.
+    ``source`` must hold no pair of nodes twice; merge duplicates first (``canonicalize_for_renderer``).
+    """
+    fixed, live_outputs, free_conns = _split_free_connections(source)
+    pairs = [(c.in_id, c.out_id) for c in free_conns]
+    if len(set(pairs)) != len(pairs):
+        raise ValueError("the source holds a pair of nodes twice; merge duplicate connections first")
+    edges, swaps = _edge_swap_wiring(pairs, source.input_ids(), live_outputs, rng)
+    if info is not None:
+        info.update(swaps)
+        info.update({"free_connections": len(pairs), "wiring_kept": edges == set(pairs)})
+    weights = [float(c.weight) for c in free_conns]
+    return _rebuild(source, edges, weights, fixed, rng, shuffle_biases=True, genome_id=genome_id)
+
+
 def matched_marginal_random_genome(
     source: Genome,
     cppn_cfg: CPPNConfig,
@@ -436,18 +518,8 @@ def matched_marginal_random_genome(
     counts, which are ``None`` without the fallback. With all three at their defaults the function
     returns the same genomes from the same random state as before they existed.
     """
-    inputs, outputs, hidden = source.input_ids(), source.output_ids(), source.hidden_ids()
-    conns = source.enabled_connections()
-    input_set = set(inputs)
-    fixed: list[tuple[int, int, float]] = []
-    live_outputs: list[int] = []
-    for o in outputs:
-        into = [c for c in conns if c.out_id == o]
-        if into and all(c.weight == 0.0 and c.in_id in input_set for c in into):
-            fixed.extend((c.in_id, o, 0.0) for c in into)
-        else:
-            live_outputs.append(o)
-    free_conns = [c for c in conns if not (c.out_id in outputs and c.out_id not in live_outputs)]
+    inputs, hidden = source.input_ids(), source.hidden_ids()
+    fixed, live_outputs, free_conns = _split_free_connections(source)
     free_weights = [float(c.weight) for c in free_conns]
     num_free = len(free_conns)
     if not hidden or not live_outputs:
@@ -488,23 +560,4 @@ def matched_marginal_random_genome(
         info.update({"from_fallback": swaps is not None, "wiring_kept": edges == {(c.in_id, c.out_id) for c in free_conns}})
         info.update(swaps or {"attempted_swaps": None, "accepted_swaps": None, "swap_possible": None})
 
-    activations = [source.nodes[h].activation_id for h in hidden]
-    rng.shuffle(activations)
-    rng.shuffle(free_weights)
-    biases = [float(source.nodes[h].bias) if shuffle_biases else 0.0 for h in hidden]
-    if shuffle_biases:  # drawn last, so that the wiring and the weights do not depend on this option
-        rng.shuffle(biases)
-    nodes: dict[int, NodeGene] = {
-        i: NodeGene(id=i, kind=NodeKind.INPUT, activation_id=source.nodes[i].activation_id, bias=0.0) for i in inputs
-    }
-    for o in outputs:
-        bias = float(source.nodes[o].bias) if shuffle_biases else 0.0
-        nodes[o] = NodeGene(id=o, kind=NodeKind.OUTPUT, activation_id=source.nodes[o].activation_id, bias=bias)
-    for h, act, bias in zip(hidden, activations, biases):
-        nodes[h] = NodeGene(id=h, kind=NodeKind.HIDDEN, activation_id=act, bias=bias)
-    wired = [(u, v, w) for (u, v), w in zip(sorted(edges), free_weights)] + fixed
-    connections = {
-        innov: ConnGene(in_id=u, out_id=v, weight=w, enabled=True, innovation_id=innov)
-        for innov, (u, v, w) in enumerate(wired)
-    }
-    return Genome(genome_id=int(genome_id), nodes=nodes, connections=connections)
+    return _rebuild(source, edges, free_weights, fixed, rng, shuffle_biases=shuffle_biases, genome_id=genome_id)
