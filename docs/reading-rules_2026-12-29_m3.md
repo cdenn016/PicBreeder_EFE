@@ -64,7 +64,7 @@ by seed. The claim is that the rewired graphs show at least half of the evolved 
 
 The same table under every rule of the script: thresholds $10^{-4}$ and $10^{-3}$, each with the denominators of live own units, all own units, all slots, live slots, and live own units without the relays (identity units with one input). The ReLU twins and the two wider ReLU twins. The twins that meet the fit rule only, with the number excluded. Each teacher alone and the torus teacher. Networks against their own graphs without twins: the human-bred and released networks against rewirings, growths and random graphs, and the concept networks against their 20 rewirings and 20 redrawn graphs over 100 seeds. The twins of the selector control and of the random sparse graphs were not saved; their stored shares are printed under `own_all_1e-4` and under no other rule.
 
-## Change after the outcome (30 December 2026)
+## Change after the outcome (29 December 2026)
 
 This section was written after the run and after its outcome was known. It is marked "after the outcome", and so is every reading that rests on it.
 
