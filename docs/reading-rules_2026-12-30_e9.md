@@ -29,3 +29,9 @@ then with `gemma2_2b`, then `--analyze`. The output goes into the new folder `ll
 ## Added during the run, 30 December
 
 The rule above is unchanged. The first start stopped after five of the 48 streams on a fault of the new script, which left the LoRA attached after its held-open reading, so that the next LoRA stream could not attach its own. The fault was fixed, the five streams were set aside and the run was started over. No outcome had been read.
+
+## Outcome, 30 December
+
+All 48 streams were read and all three checks passed. The anchored reading returns the stored KL and lift exactly. Case 1 of the rule applies: the claim that the router without anchors at least halves the change is refuted. The ratio of the KL without anchors over the mean KL with one module held open is 0.57 [0.51, 0.64] for the span, 0.67 [0.56, 0.81] for the unconfined edit and 0.78 [0.68, 0.89] for LoRA over the eight splits. With the anchors it is 0.15 [0.12, 0.20], 0.20 [0.14, 0.28] and 0.23 [0.17, 0.29].
+
+Described only. The KL without anchors over the KL with them is 3.76 [3.11, 4.55], 3.40 [2.71, 4.27] and 3.46 [2.93, 4.08]. The router opens on 11.7% of the T0 tokens with anchors and 40.3% without on Gemma-3-1B, and on 12.4% and 39.4% on Gemma-2-2B. Without anchors the unconfined edit over the span is 0.78 [0.57, 1.08] (0.87 [0.55, 1.36] with them) and LoRA over the span 0.44 [0.35, 0.57] (0.48 [0.39, 0.60]). The full report is `llm_efe_picbreeder/outputs/paper4/p4_router_anchors/E9_REPORT.md`, which is not tracked.
