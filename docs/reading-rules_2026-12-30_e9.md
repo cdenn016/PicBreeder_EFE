@@ -25,3 +25,7 @@ then with `gemma2_2b`, then `--analyze`. The output goes into the new folder `ll
 **What follows for the text.** The paper states the anchors in every case. If the claim is supported, it says that the router keeps the change low also without them, and gives the KL with and without. If it is refuted or undecided, the paper drops the router from the statement of what keeps the change low and reports the run.
 
 **Second readings, described only.** None changes the primary reading. The KL without anchors divided by the KL with them; the share of T0 tokens opened with and without; the test lift with and without; and, without anchors, the unconfined edit over the span and the LoRA over the span.
+
+## Added during the run, 30 December
+
+The rule above is unchanged. The first start stopped after five of the 48 streams on a fault of the new script, which left the LoRA attached after its held-open reading, so that the next LoRA stream could not attach its own. The fault was fixed, the five streams were set aside and the run was started over. No outcome had been read.

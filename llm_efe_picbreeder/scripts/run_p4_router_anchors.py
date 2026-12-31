@@ -112,7 +112,8 @@ def evaluate(bench: Any, split: int, arm: str, pack: Callable[[int, str], dict[s
         router.t0_anchor_gamma = gamma
     was_open = routed["anchors"] >= 0
     result["superset"] = bool((routed["no_anchors"][was_open] == routed["anchors"][was_open]).all())
-    result["held_open"] = [float(bench._t0_kl_float32(graft, slot)) for slot in range(ss.N_TASKS)]
+    with eg.attached(graft):  # the adapter's reading re-attaches it, and this detaches it again
+        result["held_open"] = [float(bench._t0_kl_float32(graft, slot)) for slot in range(ss.N_TASKS)]
     return result
 
 

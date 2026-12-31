@@ -37,6 +37,8 @@ def test_the_anchored_reading_is_the_stored_one(bench: Any, streams: dict[int, A
         return packs[step, part]
 
     got = ra.evaluate(bench, 42, arm, pack, campaign)
+    left = [m for blk in bench.runner.tail_layers for m in blk.modules() if type(m).__name__ == "_RoutedLoRALinear"]
+    assert not left, "an adapter stays attached, so that the next stream cannot attach its own"
     stored = json.loads((campaign / f"{ss.Unit(42, arm, 0, 'stopped').stem}.json").read_text(encoding="utf-8"))["final"]
     assert got["anchors"]["mean_lift"] == pytest.approx(stored["mean_lift"], abs=1e-6)
     assert got["anchors"]["kl_t0"] == pytest.approx(stored["kl_t0"], rel=1e-6, abs=1e-9)
