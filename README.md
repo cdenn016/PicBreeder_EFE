@@ -4,15 +4,23 @@
 
 Expected Free Energy (BALD) driven automated Picbreeder: an open-ended visual evolution system that combines a vectorized PyTorch CPPN-NEAT engine, frozen pretrained perceptual encoders (DINOv2, CLIP), and an online Bayesian observer $q_t(\theta)$ that selects evolutionary parents by Bayesian Active Learning by Disagreement (BALD) epistemic value.
 
-The language-model companion package (Papers 2 to 4) lives in [`llm_efe_picbreeder/`](llm_efe_picbreeder/README.md), with the adapter-grafting study in [`GRAFTING_README.md`](llm_efe_picbreeder/GRAFTING_README.md) and the plasticity study in [`PLASTICITY_README.md`](llm_efe_picbreeder/PLASTICITY_README.md). The system design is in [`ARCHITECTURE.md`](ARCHITECTURE.md).
+The top-level package (`src/efe_picbreeder/`, Paper 1) evolves images. The language-model package in [`llm_efe_picbreeder/`](llm_efe_picbreeder/README.md) holds Paper 2 and the merged draft of Papers 3 and 4, whose adapter grafting and plasticity parts are described in [`GRAFTING_README.md`](llm_efe_picbreeder/GRAFTING_README.md) and [`PLASTICITY_README.md`](llm_efe_picbreeder/PLASTICITY_README.md). The system design is in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
+## Current status (31 December 2026)
 
+We first wrote this work up as three manuscripts: Paper 1 on the visual search, Paper 2 on the search against a frozen language model, and a merged draft of Papers 3 and 4 on adapter grafting and plasticity. Their registered hypotheses were mostly refuted. None of their results shows that novelty-driven search produces networks that are better organized or that forget less. On 28 December 2026 we reorganized the work into the two studies below. Folder, script and config names keep the old numbering (`paper3/`, `p3_*`, `p4_*`).
+
+The editing study is taken from the merged draft. It asks whether confining an edit of a language model to a span of sparse-autoencoder (SAE) atoms protects untouched skills once the edits are compared at equal gain. At equal gain the span did not halve the change on untouched skills, either with 64 atoms chosen by their activation or with 16, 64, 256 or 1,024 atoms chosen by the gradient of the task loss. When the rate of each edit is chosen on validation data, the question is undecided. The span of 64 atoms chosen by the gradient did change less than spans of random directions or principal components of the same size.
+
+The measurement study is taken from the network sections of Papers 1 and 2. It asks what counts of distinct feature maps, and related proxies, say about how a network was found. Networks that people bred on Picbreeder score above rewirings of their own parts on a composite of five proxies. Since networks bred with every choice drawn at random do so too, we cannot read this lead as the mark of what people chose. The two sets come from different engines, and this comparison therefore does not isolate the choosing. Whether networks from searches without people score above their own rewirings is undecided.
+
+Each verdict here is the one that the run's rule gave at the settings the rule fixed. [Section 5.2](#52-runs-after-the-registered-protocol) lists the runs and their rules, and [`outputs/INDEX.md`](outputs/INDEX.md) gives the script, config and commit of each run.
 
 ## 1. Overview and hypothesis
 
 Human-in-the-loop Picbreeder (Secretan et al., 2008) produces open-ended visual morphologies because human selectors gravitate toward patterns that are structured yet surprising and lose interest in both uniformity and unstructured noise. Automated alternatives either lack semantic visual priors (pixel novelty, scratch autoencoders), lock onto fixed taxonomies (ImageNet classifiers), or use static distance metrics (ASAL-style $k$-NN) that do not separate reducible epistemic uncertainty from irreducible aleatoric noise.
 
-The working hypothesis is that replacing the human selector with an online Bayesian observer $q_t(\theta)$ in a frozen foundation-model embedding space $z_i = \phi(o_i)/\|\phi(o_i)\|_2 \in \mathbb{S}^{d-1}$, selecting parents by the BALD mutual information $I_t(o_i; \theta)$, sustains CPPN structural complexification and semantic coverage while avoiding evolutionary limit cycles, white-noise and blank traps, and high-frequency aliasing. Whether it does is what the experiments test.
+The working hypothesis is that replacing the human selector with an online Bayesian observer $q_t(\theta)$ in a frozen foundation-model embedding space $z_i = \phi(o_i)/\|\phi(o_i)\|_2 \in \mathbb{S}^{d-1}$, selecting parents by the BALD mutual information $I_t(o_i; \theta)$, sustains CPPN structural complexification and semantic coverage while avoiding evolutionary limit cycles, white-noise and blank traps, and high-frequency aliasing. Paper 1 tested this. In its ablations the selector had no advantage over nearest-neighbor novelty, and the gains in objectness and refinement exist only under the search's own encoder.
 
 Main components:
 
@@ -86,7 +94,9 @@ The CUDA code paths are kept: the Paper 1 scripts take `--device` (`auto` resolv
 
 The orchestrator [`scripts/run_all_reruns.py`](scripts/run_all_reruns.py) reproduces the registered protocol. It runs the steps of the re-run manifest in dependency order on one commit, records each step (status, times, exit code, log, commit, uncommitted files, device, PyTorch build) in a JSON state file, runs `scripts/check_determinism.py` before any step, refuses a checkout with uncommitted changes and output folders that hold stale files, and after the steps hashes every step's outputs into a provenance manifest and writes `rerun_summary.md` beside the state file. Running the same command again skips completed steps.
 
-Several manuscript items come from later runs with corrected settings, which the orchestrator does not start. Their commands are in the manifest, section ["Corrected reruns (2026-12-23)"](docs/rerun-manifest_2026-12-09.md#corrected-reruns-2026-12-23), and [`outputs/INDEX.md`](outputs/INDEX.md) says which folder each manuscript item is printed from. Under a ten-seed preset the Paper 1 steps repeat the registered protocol with more seeds and do not turn the corrections on. The Paper 2 ten-seed configs other than Track 1 carry corrected settings, as do the Suite B settings in the Paper 3 ten-seed configs.
+Several manuscript items come from later runs with corrected settings, which the orchestrator does not start. Their commands are in the manifest, section ["Corrected reruns (2026-12-23)"](docs/rerun-manifest_2026-12-09.md#corrected-reruns-2026-12-23), and [`outputs/INDEX.md`](outputs/INDEX.md) says which folder each manuscript item is printed from. Under a ten-seed preset the Paper 1 steps repeat the registered protocol with more seeds and do not turn the corrections on. The Paper 2 ten-seed configs other than Track 1 carry corrected settings, as do the Suite B settings in the Paper 3 ten-seed configs. The experiments made for the two current studies are also started by hand ([section 5.2](#52-runs-after-the-registered-protocol)).
+
+The result folders are not under version control. The repository does track older summary files under flat paths such as `outputs/ablations_5seed`. They date from before the folders were reorganized on 15 December 2026 and are not what the manuscripts print.
 
 ```bash
 # Show the models, SAE files and dataset the steps load, then fetch them
@@ -99,8 +109,8 @@ python scripts/run_all_reruns.py --dry-run
 # Run everything locally on the CPU (default state file outputs/rerun_campaign/state.json)
 python scripts/run_all_reruns.py --device cpu
 
-# Progress of a campaign
-python scripts/run_all_reruns.py --status --state-file runs/rerun_campaign/state.json
+# Progress of the campaign in the default state file (--state-file selects another)
+python scripts/run_all_reruns.py --status
 ```
 
 Useful options: `--papers p1` or `--only STEP ...` restrict the steps, `--seed-preset {registered,dev5,fresh10,dev5_plus_fresh5}` selects the seeds, `--with-controls` turns on the stage 2 controls, `--jobs N --thread-budget T` runs up to N steps at once within T threads, `--threads K` overrides each script's own thread pin, and `--keep-going` continues past a failed step with the steps that do not depend on it. `--rerun STEP ...` runs completed steps again, together with the completed steps of the same campaign that depend on them. A step that is repeated, or that was interrupted or failed, starts from scratch and replaces its own files; with `--resume-interrupted` an interrupted or failed step keeps its finished runs whose recorded settings match. Two steps keep stored runs in every case: `p1_ufr_forgetting` reuses the heroes it evolved under the same settings, and `p1c_selector_ablated_ufr` keeps every run that matches and stops at one that does not. To compute those again, move the step's output folder away first. Under a ten-seed preset every Paper 1 step that has a ten-seed run writes to its own `*_10seed` folder (`*_fresh10` for `fresh10`) and never into the registered five-seed folders. A step that cannot run under the selected preset, or that needs files made by hand (`p1x_factorial_ufr`), is left out and named in the output, unless `--only` names it. The preset `fresh10` exists for Paper 1 only (`--papers shared p1`).
@@ -117,7 +127,7 @@ The manifest, section "Supplementary campaign (2026-12-10)", records the orchest
 
 Results are grouped by paper: Paper 1 writes under `outputs/paper1/`, and Papers 2 to 4 under `llm_efe_picbreeder/outputs/paper2/`, `paper3/` and `paper4/`, with the Phase 0 artifacts that several papers read under `llm_efe_picbreeder/outputs/shared/`. [`outputs/INDEX.md`](outputs/INDEX.md) maps every manuscript item of the four papers to its step, its folder under each seed preset and the campaigns in which it completed.
 
-The table lists the orchestrator step for each Paper 1 item, the folder it writes in the registered (five-seed) run and in the `dev5_plus_fresh5` ten-seed run, the summary file, and the archived pre-re-run report where one exists. The step definitions in `default_steps()` of `scripts/run_all_reruns.py` are authoritative.
+The table lists the orchestrator step for each Paper 1 item, the folder it writes in the registered (five-seed) run and in the `dev5_plus_fresh5` ten-seed run, the summary file, and the archived pre-re-run report where one exists. The step definitions in `default_steps()` of `scripts/run_all_reruns.py` are authoritative. The item numbers (Table 1, Table A4 and so on) are those of the Paper 1 manuscript.
 
 | Item | Step | Script | Registered output | Ten-seed output | Summary | Archived report |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -143,6 +153,39 @@ The table lists the orchestrator step for each Paper 1 item, the folder it write
 | Stage 2 control: budget-matched exaptation | `p1c_exaptation_budget_matched` | `run_exaptation_bursts.py --budget-matched-controls` | `outputs/paper1/phase11_exaptation/budget_matched` | `outputs/paper1/phase11_exaptation_10seed/budget_matched` | | |
 
 The two `p1c_*` steps run only with `--with-controls` or when named in `--only`. Their ten-seed runs of December 2026 were made before these steps had ten-seed folders and lie in the registered ones. With `--with-controls`, `p1_ablations` adds the `full_exact_gp` and `baseline_b_asal_knn_jitter` regimes and `p1_cascading` adds the `flat_matched_injection` arm.
+
+### 5.2 Runs after the registered protocol
+
+We made these runs between 22 and 30 December 2026. The orchestrator does not start them. Each has a rule, written before the run, that says how it is read, and later changes and additions are marked as such. The rules of protocols 3, 8 and 11 are in [`docs/hypotheses_2026-12-21_protocols.md`](docs/hypotheses_2026-12-21_protocols.md), and the other runs have a file each. Most rules also give the commands, written for our Windows workstation (`C:/anaconda/python.exe`).
+
+The editing runs use the scripts in `llm_efe_picbreeder/scripts/` with the configs in `llm_efe_picbreeder/configs/`, one config per model (`*_gemma3_1b.yaml`, `*_gemma2_2b.yaml`). Their analysis scripts are named in the index.
+
+| Run | Question | Script and configs | Verdict by its rule |
+| :--- | :--- | :--- | :--- |
+| [Protocol 3](docs/hypotheses_2026-12-21_protocols.md) | Do 64 atoms chosen by activation halve the change at equal gain? | `run_p4_equal_gain.py`, `p4_equal_gain_gemma*` | Refuted |
+| [E1](docs/reading-rules_2026-12-28_e1.md) | Do 64 atoms chosen by the gradient halve it? | `run_p4_equal_gain.py`, `p4_equal_gain_attribution_*` | Refuted |
+| [E2](docs/reading-rules_2026-12-28_e2.md) | Does the span protect twofold at small gains? | `run_p4_equal_gain.py`, `p4_equal_gain_smallgain_*` | Refuted; one check failed in a direction that favors protection |
+| [E3](docs/reading-rules_2026-12-29_e3.md) | Does the span protect twofold when both edits are trained to preserve other outputs? | `run_p4_equal_gain.py`, `p4_equal_gain_preservation_*` | Refuted |
+| [Protocol 11](docs/hypotheses_2026-12-21_protocols.md) | Does an edit stopped on validation data need confinement? | `run_p4_stopped_stream.py`, `p4_stopped_stream_*` | Undecided |
+| [E4](docs/reading-rules_2026-12-29_e4.md) | Does the span protect twofold with each edit's rate chosen on validation data? | `run_p4_rate_grid.py`, `p4_rate_grid_*` | Undecided |
+| [E6](docs/reading-rules_2026-12-30_e6.md) | Does the SAE span change less than random and principal-component spans? | `run_p4_equal_gain.py`, `p4_equal_gain_span_controls_*` | Supported |
+| [E7](docs/reading-rules_2026-12-30_e7.md) | Does it change less than a span of gradient directions? | `run_p4_equal_gain.py`, `p4_equal_gain_gradient_span_*` | A check failed. With its cause, found after the outcome, supported on Gemma-3-1B and not on Gemma-2-2B |
+| [E8](docs/reading-rules_2026-12-30_e8.md) | Do 16, 256 or 1,024 atoms protect twofold? | `run_p4_equal_gain.py`, `p4_equal_gain_span_size_*` | Refuted for each size |
+| [E9](docs/reading-rules_2026-12-30_e9.md) | Does the router still halve the change without its anchors on the base skills? | `run_p4_router_anchors.py`, `p4_stopped_stream_*` | Refuted |
+
+The measurement runs use the scripts in `scripts/`.
+
+| Run | Question | Script | Verdict by its rule |
+| :--- | :--- | :--- | :--- |
+| [Protocol 8](docs/hypotheses_2026-12-21_protocols.md) | Do 150 human-bred networks score above rewirings of their own parts? | `run_human_bred_control.py` | Supported |
+| [M1](docs/reading-rules_2026-12-28_m1-m2.md) | Do networks from 50 searches without people score above rewirings of their own parts? | `run_searched_network_control.py` | Undecided |
+| [M2](docs/reading-rules_2026-12-28_m1-m2.md) | Do the bred networks score above rewirings that keep every node's degree? | `run_degree_preserving_control.py` | Supported |
+| [M3](docs/reading-rules_2026-12-29_m3.md) | What are the counts of distinct maps under one rule? | `run_one_count_rule.py` | Image networks have fewer per live unit than their SGD twins; concept networks not read because a check failed |
+| [M6](docs/reading-rules_2026-12-30_m6.md) | Do the bred networks score above rewirings that draw much the same picture? | `run_picture_matched_control.py` | Refuted, narrowly; the interval still lies above zero |
+| [M7](docs/reading-rules_2026-12-30_m7.md) | Is the lead larger for pictures bred on through further sessions than for founding pictures? | `run_lineage_depth_control.py` | Undecided |
+| [M8](docs/reading-rules_2026-12-30_m8.md) | Do networks bred with random choices score above their own rewirings? | `run_random_selection_control.py` | Supported |
+
+These runs need files that the repository does not hold. The editing runs read stored runs of earlier steps, such as `p4_gemma3_1b`, and the Gemma models, which are gated and need a Hugging Face token. The measurement runs read stored outputs of Paper 1 runs. Several also read the human-bred Picbreeder archive (`data/picbreeder_human_archive/`) and the genomes released with Kumar et al. (`data/external/kumar2025_fer_picbreeder_genomes/`). M8 reads three runs of [picbreeder-vlm-archive](https://huggingface.co/datasets/picbreeder-vlm/picbreeder-vlm-archive) (CC BY-NC 4.0) from `data/picbreeder_vlm_random/`. Since the license of the human archive does not allow redistribution, neither the archive nor networks taken from it belong in the repository.
 
 ## 6. Running individual scripts
 
@@ -280,8 +323,10 @@ EFE_Picbreeder/
 ├── README.md                         # This file: overview, method, how to run
 ├── ARCHITECTURE.md                   # System design, module interfaces, verification protocol
 ├── RESEARCH_NOTES.md                 # Literature notes and observer derivations
-├── docs/                             # Re-run manifest, stage 2 decisions, audits and peer reviews
+├── PUBLICATION_ROADMAP.md            # Open items and their status
+├── docs/                             # Re-run manifest, reading rules, protocols, decisions, audits and reviews
 │   └── archive/reports_pre_rerun/    # Per-phase reports written before the 2026-12 re-run (superseded)
+├── outputs/                          # INDEX.md (script, config and commit of every run) and pre-reorganization summaries
 ├── pyproject.toml                    # Package metadata and dependencies
 ├── LICENSE, CITATION.cff
 ├── configs/                          # YAML experiment configs (RFF-BLR, exact GP, baselines, branching, presets)
@@ -289,7 +334,7 @@ EFE_Picbreeder/
 ├── src/efe_picbreeder/               # Core package (cppn, encoder, observer, engine, diagnostics, app)
 ├── scripts/                          # CLI runners and the re-run orchestrator
 ├── tests/                            # Pytest suite
-└── llm_efe_picbreeder/               # Language-model companion package (Papers 2 to 4)
+└── llm_efe_picbreeder/               # Language-model package (Paper 2 and the merged draft), with its own scripts, configs and tests
 ```
 
 ## 9. Citation
