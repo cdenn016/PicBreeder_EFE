@@ -44,16 +44,25 @@ def transfer(curves: Curves, levels: tuple[float, ...]) -> dict[str, dict[base.K
     return out
 
 
-def at_equal_test_gain(curves: Curves) -> dict[base.Key, float]:
-    r"""$\ln K_{grad} - \ln K_{attr}$ over the four levels of the common gain measured on the test prompts."""
+def at_equal_test_gain(curves: Curves, *, linear: bool = False) -> dict[base.Key, float]:
+    r"""$\ln K_{grad} - \ln K_{attr}$ over the four levels of the common gain measured on the test prompts.
+
+    Between snapshots the change is a power of the gain, as in the primary reading. ``linear`` takes $\ln K$ as linear
+    in the gain instead, the rule that the editing paper rejects and by which the values were first printed.
+    """
     out: dict[base.Key, float] = {}
     for key in (k for k in curves[GRAD] if k in curves[ATTR]):
         a, b = curves[GRAD][key], curves[ATTR][key]
         common = min(max(a["test"]), max(b["test"]))
         if common < base.MIN_GAIN:
             continue
-        diffs = [base.read_at(f * common, a["test"], a["kl"], a["lift"]).ln_kl
-                 - base.read_at(f * common, b["test"], b["kl"], b["lift"]).ln_kl for f in base.LEVELS]
+
+        def _ln_kl(c: base.Curve, level: float) -> float:
+            if linear:
+                return base.read_at(level, c["test"], c["kl"], c["lift"]).ln_kl
+            return base.read_power(level, c["test"], c["kl"], 2.0)[0]
+
+        diffs = [_ln_kl(a, f * common) - _ln_kl(b, f * common) for f in base.LEVELS]
         out[key] = sum(diffs) / len(diffs)
     return out
 
@@ -83,13 +92,14 @@ def main() -> None:
             a, b = group_mean(t[GRAD], model)[0], group_mean(t[ATTR], model)[0]
             print(f"{name}, {model or 'both models'}: test lift minus matching lift, {GRAD} {a:+.3f}, {ATTR} {b:+.3f}, "
                   f"difference {a - b:+.3f}")
-    ratios = at_equal_test_gain(curves)
-    for model in (None, *fu.MODELS):
-        _, means = group_mean(ratios, model)
-        r = base.infer(means, 1.0)
-        lo, hi = r["ci95"]
-        print(f"{GRAD}/{ATTR} at equal test lift, {model or 'both models'}: ratio {r['ratio']:.2f}, "
-              f"95% CI [{lo:.2f}, {hi:.2f}], {r['n_clusters']} clusters")
+    for linear, rule in ((False, "power of the gain"), (True, "ln KL linear in the gain, as first printed")):
+        ratios = at_equal_test_gain(curves, linear=linear)
+        for model in (None, *fu.MODELS):
+            _, means = group_mean(ratios, model)
+            r = base.infer(means, 1.0)
+            lo, hi = r["ci95"]
+            print(f"{GRAD}/{ATTR} at equal test lift, {rule}, {model or 'both models'}: ratio {r['ratio']:.2f}, "
+                  f"95% CI [{lo:.2f}, {hi:.2f}], {r['n_clusters']} clusters")
 
 
 if __name__ == "__main__":
