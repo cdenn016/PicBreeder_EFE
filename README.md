@@ -14,7 +14,9 @@ The editing study is taken from the merged draft. It asks whether confining an e
 
 The measurement study is taken from the network sections of Papers 1 and 2. It asks what counts of distinct feature maps, and related proxies, say about how a network was found. Networks that people bred on Picbreeder score above rewirings of their own parts on a composite of five proxies. Since networks bred with every choice drawn at random do so too, we cannot read this lead as the mark of what people chose. The two sets come from different engines, and this comparison therefore does not isolate the choosing. Whether networks from searches without people score above their own rewirings is undecided.
 
-Each verdict here is the one that the run's rule gave at the settings the rule fixed. [Section 5.2](#52-runs-after-the-registered-protocol) lists the runs and their rules, and [`outputs/INDEX.md`](outputs/INDEX.md) gives the script, config and commit of each run.
+Each verdict here is the one that the run's rule gave at the settings the rule fixed. After all outcomes were known, we counted the stored graphs again with other correlation thresholds for when two feature maps are distinct (`scripts/run_threshold_sensitivity.py`). The verdicts of M6 and M8 change with that threshold, and at the lower thresholds tried the image networks cannot be told apart from their dense twins on their own live units. This [recount](docs/supplementary-measurements_2026-12-30.md) is described only, and no verdict rests on it.
+
+[Section 5.2](#52-runs-after-the-registered-protocol) lists the runs and their rules, and [`outputs/INDEX.md`](outputs/INDEX.md) gives the script, config and commit of each run.
 
 ## 1. Overview and hypothesis
 
