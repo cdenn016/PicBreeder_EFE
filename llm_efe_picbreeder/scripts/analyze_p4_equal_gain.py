@@ -405,15 +405,27 @@ _GROUP_LABELS |= {f"C2 T{i}/T{i + 1}": f"C2 $T_{i}$, $T_{i + 1}$" for i in (1, 3
 _GROUP_LABELS |= {f"C2 T{i}": f"C2 $T_{{{i}}}$" if i <= 12 else f"$T_{{{i}}}$" for i in range(9, 17)}
 
 
-def draw_equal_gain_figure(curves: dict[str, dict[Key, Curve]], models: Sequence[str], seed: int, reading: dict[str, Any], path: Path) -> None:
+def draw_equal_gain_figure(
+    curves: dict[str, dict[Key, Curve]],
+    models: Sequence[str],
+    seed: int,
+    reading: dict[str, Any],
+    path: Path,
+    *,
+    first_label: str = "span of 64 atoms",
+    second: tuple[str, str, str, dict[str, Any]] | None = None,
+) -> None:
     """Change against gain on both models (first seed, means over the task groups), and the ratio for every task group.
 
-    Between symbols the curves follow the power rule, below the first symbol the square law (dotted).
+    Between symbols the curves follow the power rule, below the first symbol the square law (dotted). ``second`` adds a
+    further confined arm, given as ``(arm, label, color, reading)`` with the second reading of the unconfined arm over it;
+    ``first_label`` then names the first one.
     """
     merged._style()
     ink, muted, grid = merged.INK, merged.MUTED, merged.GRID
     arms = (
-        ("span64", "span of 64 atoms", merged.BLUE, "o"),
+        ("span64", first_label, merged.BLUE, "o"),
+        *(() if second is None else ((second[0], second[1], second[2], "D"),)),
         ("free_r4", "unconfined, rank 4", merged.ORANGE, "s"),
         ("routed_lora_r4", "LoRA, one module per task", merged.AQUA, "^"),
     )
@@ -466,13 +478,24 @@ def draw_equal_gain_figure(curves: dict[str, dict[Key, Curve]], models: Sequence
         if res["ci95"] is not None:
             ax.plot(res["ci95"], [-0.7, -0.7], color=ink, lw=1.4, zorder=3)
         ax.plot(res["ratio"], -0.7, "D", ms=5.4, mfc=face, mec=ink, mew=1.1, zorder=4)
+    bottom = -0.7
+    if second is not None:
+        other = second[3]["equal_gain"]
+        for row, c in enumerate(order):
+            ax.plot(other["clusters"][c], len(order) - row, "D", ms=3.8, color=second[2], mec="white", mew=0.5, zorder=5)
+        bottom = -1.9
+        if other["ci95"] is not None:
+            ax.plot(other["ci95"], [bottom, bottom], color=second[2], lw=1.4, zorder=3)
+        ax.plot(other["ratio"], bottom, "D", ms=5.4, color=second[2], mec=second[2], mew=1.1, zorder=4)
     ax.axhline(0.25, color=grid, lw=0.8)
     ax.axvline(1, color=muted, lw=0.9, zorder=1)
-    ax.set_yticks([*(len(order) - row for row in range(len(order))), -0.7])
-    ax.set_yticklabels([*(_GROUP_LABELS[c] for c in order), "mean, 95%"], fontsize=6.2)
+    means = [-0.7] if second is None else [-0.7, bottom]
+    ax.set_yticks([*(len(order) - row for row in range(len(order))), *means])
+    names = ["mean, 95%"] if second is None else ["mean, activation", "mean, gradient"]
+    ax.set_yticklabels([*(_GROUP_LABELS[c] for c in order), *names], fontsize=6.2)
     ax.set_xscale("log")
     ax.set_xlim(0.09, 14)
-    ax.set_ylim(-1.5, len(order) + 0.8)
+    ax.set_ylim(bottom - 0.8, len(order) + 0.8)
     ax.set_xticks([0.1, 0.3, 1, 3, 10])
     ax.set_xticklabels(["0.1", "0.3", "1", "3", "10"])
     ax.minorticks_off()
@@ -486,8 +509,10 @@ def draw_equal_gain_figure(curves: dict[str, dict[Key, Curve]], models: Sequence
         mlines.Line2D([], [], ls="none", marker="o", ms=4.8, color=ink, label="at equal gain"),
         mlines.Line2D([], [], ls="none", marker="o", ms=4.6, mfc="white", mec=ink, label="after equal steps"),
     ]
-    fig.legend(handles=handles, loc="lower center", ncol=5, bbox_to_anchor=(0.5, -0.012), columnspacing=1.4, handletextpad=0.5, fontsize=6.9)
-    fig.tight_layout(rect=(0, 0.065, 1, 1), w_pad=0.9)
+    rows_of_legend = 1 if second is None else 2
+    fig.legend(handles=handles, loc="lower center", ncol=5 if second is None else 3, bbox_to_anchor=(0.5, -0.012), columnspacing=1.4,
+               handletextpad=0.5, fontsize=6.9)
+    fig.tight_layout(rect=(0, 0.065 if rows_of_legend == 1 else 0.095, 1, 1), w_pad=0.9)
     fig.savefig(path, dpi=300)
     plt.close(fig)
 
