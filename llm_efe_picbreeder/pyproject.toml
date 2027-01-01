@@ -10,7 +10,8 @@ requires-python = ">=3.10"
 license = {text = "MIT"}
 dependencies = [
     "torch>=2.5",
-    "transformers>=4.56,!=4.57.2",
+    # 4.x only: the model code calls transformers internals that the 5 series changed.
+    "transformers>=4.56,<5,!=4.57.2",
     "safetensors>=0.4",
     "huggingface_hub>=0.25",
     "datasets>=2.18",
