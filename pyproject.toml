@@ -14,7 +14,7 @@ authors = [
 ]
 dependencies = [
     "torch>=2.5",
-    "transformers>=4.45",
+    "transformers>=4.45,<5",
     "numpy>=1.26",
     "scipy>=1.11",
     "pillow>=10.0",
