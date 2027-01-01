@@ -2,7 +2,7 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/cdenn016/PicBreeder_EFE/blob/main/notebooks/EFE_Picbreeder_Colab_GPU.ipynb)
 
-Expected Free Energy (BALD) driven automated Picbreeder: an open-ended visual evolution system that combines a vectorized PyTorch CPPN-NEAT engine, frozen pretrained perceptual encoders (DINOv2, CLIP), and an online Bayesian observer $q_t(\theta)$ that selects evolutionary parents by Bayesian Active Learning by Disagreement (BALD) epistemic value.
+Expected Free Energy (BALD) driven automated Picbreeder: an open-ended visual evolution system that combines a vectorized PyTorch CPPN-NEAT engine, frozen pretrained perceptual encoders (DINOv2, CLIP), and an online Bayesian observer $q_t(\theta)$ that selects evolutionary parents by Bayesian Active Learning by Disagreement (BALD) epistemic value. In the main selector, a Bayesian linear regression on random Fourier features (RFF-BLR), the target of the regression is never observed. The score of a candidate therefore depends only on that candidate and on the images the observer was conditioned on before it, and the selector acts as a novelty score.
 
 The top-level package (`src/efe_picbreeder/`, Paper 1) evolves images. The language-model package in [`llm_efe_picbreeder/`](llm_efe_picbreeder/README.md) holds Paper 2 and the merged draft of Papers 3 and 4, whose adapter grafting and plasticity parts are described in [`GRAFTING_README.md`](llm_efe_picbreeder/GRAFTING_README.md) and [`PLASTICITY_README.md`](llm_efe_picbreeder/PLASTICITY_README.md). The system design is in [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
